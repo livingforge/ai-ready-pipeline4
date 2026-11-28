@@ -1378,16 +1378,33 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Convert a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt,
-    /// .pot, .pps), or every one below a folder, to Open XML with desktop
-    /// Office; import then reads it. Run only after the user approved
-    /// converting these originals: the Open XML file takes the original's
-    /// place under the same name and the binary file is not kept. A file
-    /// that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes
-    /// the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx
-    /// or .pptx; a template stays a template. The document ID follows the new
-    /// extension. Needs Windows and desktop Excel, Word or PowerPoint. An
-    /// original that cannot be converted, or whose Open XML name is taken,
+    /// Convert an original that import does not read for its format, or every
+    /// one below a folder: a binary Office original to Open XML, a text
+    /// original in another encoding than UTF-8 to UTF-8; import then reads
+    /// it. Run only after the user approved converting these originals: the
+    /// converted file takes the original's place and the original is not kept.
+    ///
+    /// A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot,
+    /// .pps) is saved as Open XML by desktop Office under the same name. A
+    /// file that holds macros (a VBA project or an Excel 4.0 macro sheet)
+    /// becomes the macro-enabled format (.xlsm, .docm, .pptm), any other
+    /// .xlsx, .docx or .pptx; a template stays a template. The document ID
+    /// follows the new extension. Needs Windows and desktop Excel, Word or
+    /// PowerPoint.
+    ///
+    /// A text original (.txt, .md, .csv, .tsv) is written over in UTF-8 under
+    /// the same name and document ID, CSV and TSV with a byte order mark,
+    /// which Excel needs to read them in UTF-8. It is read in --encoding when
+    /// given, else in the encoding its byte order mark names (UTF-16), else in
+    /// the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text
+    /// in. Bytes are never replaced: an original that holds bytes the encoding
+    /// does not define is refused (encoding_unknown), and one that reads in
+    /// more than one is refused with each candidate encoding and the first
+    /// lines it reads (encoding_ambiguous). Each converted original lists its
+    /// encoding and first lines (sample) to show the user. Originals in UTF-8
+    /// are left alone.
+    ///
+    /// An original that cannot be converted, or whose Open XML name is taken,
     /// stays as it was.
     Convert {
         /// The original, or a folder of originals, below the sources folder.
@@ -1395,6 +1412,11 @@ pub(crate) enum DocumentCommand {
         /// The user who approved converting these originals.
         #[arg(long)]
         approved_by: String,
+        /// The encoding the text originals not in UTF-8 are written in, a
+        /// WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le,
+        /// utf-16be and others. Without it the encoding is found as above.
+        #[arg(long)]
+        encoding: Option<String>,
     },
     /// Move or rename an original, or a folder of originals, with its records.
     ///

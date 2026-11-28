@@ -1313,6 +1313,74 @@
 | <code>/properties/assets/items/properties/pages</code> | <code>{"description":"PDFでこの画像・図（figure-NNN.svg）を描くページ（1から）","minItems":1,"type":"array"}</code> |
 | <code>/properties/assets/items/properties/pages/items</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/path</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture</code> | <code>{"additionalProperties":false,"description":"画像が文字以外に示すもの。図形とそれをつなぐ線、図形の包含、チェック欄、文字の強調、グラフの値、画面の入力欄とボタン、画像の種類。位置は OCR が読んだ画像の画素（ocr.layout と同じ。SVG は画像自身の単位）で、左上から数える。basis が records の図形と線は描画レコードに書かれた内容、それ以外は画素からの推定で、画像と照合して確認する","required":["basis","kind","size"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/basis</code> | <code>{"description":"shapes と connectors の根拠。records は EMF・WMF・SVG の描画レコードに書かれた図形と線、pixels は画素からの推定。marks・emphasis・chart・controls は常に画素からの推定","enum":["records","pixels"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart</code> | <code>{"additionalProperties":false,"description":"グラフの値。値軸に並ぶ数値と、軸に立つ棒・横断する線の位置から読む。負の棒、円グラフ、目盛りが等間隔でない軸は読まない","required":["type","plot","value_axis","categories","series"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/categories</code> | <code>{"description":"軸の下の項目名。左から","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/categories/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/horizontal</code> | <code>{"const":true,"description":"棒が左の軸から横に伸びるグラフ。categories は上から。折れ線は読まない"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/plot</code> | <code>{"description":"値を読んだ領域 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/plot/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series</code> | <code>{"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items</code> | <code>{"additionalProperties":false,"required":["type","color","values"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/color</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/name</code> | <code>{"description":"同じ色の印のそばにある凡例の文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/type</code> | <code>{"enum":["bar","line"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/values</code> | <code>{"description":"categories と同じ順の値。その項目に棒・線がなければ null","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/values/items</code> | <code>{"type":["number","null"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/stacked</code> | <code>{"const":true,"description":"棒が積み上がるグラフ。values は各段の高さ"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/type</code> | <code>{"enum":["bar","line","combo"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis</code> | <code>{"additionalProperties":false,"required":["min","max","per_pixel"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/max</code> | <code>{"description":"読めた目盛りの最大値","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/min</code> | <code>{"description":"読めた目盛りの最小値","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/per_pixel</code> | <code>{"description":"1画素あたりの値。values はこの細かさまでしか読めない","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors</code> | <code>{"description":"図形をつなぐ線。from と to は端にある図形で、どの図形にも届かない端は持たない。矢じりが片方にある線は矢じりの側を to とする","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items</code> | <code>{"additionalProperties":false,"required":["id","arrow","points"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/arrow</code> | <code>{"description":"矢じりのある端。none はなし、to は to の側、both は両端","enum":["none","to","both"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/from</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/id</code> | <code>{"pattern":"^c[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points</code> | <code>{"description":"線の両端 [x, y]（from の側、to の側の順）","maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points/items</code> | <code>{"maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points/items/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/to</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls</code> | <code>{"description":"画面の部品。kind が screen の画像だけが持つ","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items</code> | <code>{"additionalProperties":false,"required":["kind","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/inside</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/kind</code> | <code>{"description":"input は入力欄、select は右端に印のある選択欄、button は文字が中央にあるボタン","enum":["input","select","button"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/label</code> | <code>{"description":"入力欄・選択欄の名前。同じ行の左、なければ左上にある文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/text</code> | <code>{"description":"部品の中の文字（入力欄の値、ボタンの表示）","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis</code> | <code>{"description":"強調された文字。同じ行で同じ強調が続く範囲ごとに記録する","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items</code> | <code>{"additionalProperties":false,"required":["text","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/color</code> | <code>{"description":"ほかの文字と違う文字色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/highlight</code> | <code>{"description":"文字の上下で途切れる背景色（マーカー、RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/strike</code> | <code>{"const":true,"description":"取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/text</code> | <code>{"description":"OCR が読んだ文字。取り消し線のある文字は誤読が多い","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/underline</code> | <code>{"const":true,"description":"下線。文字とつながらない細い線が語の幅で下にある"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/kind</code> | <code>{"description":"画像の種類。diagram は線でつながれた図形、chart は値を読めたグラフ、screen は入力欄のある画面、table は罫線の表、text は文字だけ、photo は写真（中身は調べない）、blank は何もない画像、other はそれ以外","enum":["diagram","chart","screen","table","text","photo","blank","other"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks</code> | <code>{"description":"チェック欄。文字から離れて置かれた、縦横の等しい四角または丸の枠。丸は右に文字が続くものだけ（セルに単独の丸は記号で、OCRの文字として読む）","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items</code> | <code>{"additionalProperties":false,"required":["kind","checked","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/checked</code> | <code>{"description":"枠の中に何か描かれている","type":"boolean"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/kind</code> | <code>{"description":"checkbox は四角、radio は丸","enum":["checkbox","radio"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/text</code> | <code>{"description":"枠の右に続く文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes</code> | <code>{"description":"図形。読む順（上から、同じ高さは左から）に並ぶ。罫線の表のセルと、線で囲まれただけの領域は含めない","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items</code> | <code>{"additionalProperties":false,"required":["id","geometry","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/fill</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/geometry</code> | <code>{"description":"図形の種類（Office の図形名。can は円柱）。どれにも当たらない形は other","enum":["rect","roundRect","ellipse","diamond","triangle","parallelogram","hexagon","can","other"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/id</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/inside</code> | <code>{"description":"この図形を囲む図形のうち最も小さいもの","pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/line</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/text</code> | <code>{"description":"図形の中の文字。行は改行で区切る。records の画像でレコードが文字を持つときはその文字、それ以外は OCR の文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/size</code> | <code>{"description":"位置の単位での画像の幅と高さ","maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/size/items</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/chart_parts</code> | <code>{"type":"array"}</code> |
 | <code>/properties/chart_parts/items</code> | <code>{"additionalProperties":false,"required":["part","formulas","xml"],"type":"object"}</code> |
@@ -1734,6 +1802,74 @@
 | <code>/properties/assets/items/properties/pages</code> | <code>{"description":"PDFでこの画像・図（figure-NNN.svg）を描くページ（1から）","minItems":1,"type":"array"}</code> |
 | <code>/properties/assets/items/properties/pages/items</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/path</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture</code> | <code>{"additionalProperties":false,"description":"画像が文字以外に示すもの。図形とそれをつなぐ線、図形の包含、チェック欄、文字の強調、グラフの値、画面の入力欄とボタン、画像の種類。位置は OCR が読んだ画像の画素（ocr.layout と同じ。SVG は画像自身の単位）で、左上から数える。basis が records の図形と線は描画レコードに書かれた内容、それ以外は画素からの推定で、画像と照合して確認する","required":["basis","kind","size"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/basis</code> | <code>{"description":"shapes と connectors の根拠。records は EMF・WMF・SVG の描画レコードに書かれた図形と線、pixels は画素からの推定。marks・emphasis・chart・controls は常に画素からの推定","enum":["records","pixels"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart</code> | <code>{"additionalProperties":false,"description":"グラフの値。値軸に並ぶ数値と、軸に立つ棒・横断する線の位置から読む。負の棒、円グラフ、目盛りが等間隔でない軸は読まない","required":["type","plot","value_axis","categories","series"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/categories</code> | <code>{"description":"軸の下の項目名。左から","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/categories/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/horizontal</code> | <code>{"const":true,"description":"棒が左の軸から横に伸びるグラフ。categories は上から。折れ線は読まない"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/plot</code> | <code>{"description":"値を読んだ領域 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/plot/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series</code> | <code>{"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items</code> | <code>{"additionalProperties":false,"required":["type","color","values"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/color</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/name</code> | <code>{"description":"同じ色の印のそばにある凡例の文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/type</code> | <code>{"enum":["bar","line"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/values</code> | <code>{"description":"categories と同じ順の値。その項目に棒・線がなければ null","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/series/items/properties/values/items</code> | <code>{"type":["number","null"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/stacked</code> | <code>{"const":true,"description":"棒が積み上がるグラフ。values は各段の高さ"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/type</code> | <code>{"enum":["bar","line","combo"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis</code> | <code>{"additionalProperties":false,"required":["min","max","per_pixel"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/max</code> | <code>{"description":"読めた目盛りの最大値","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/min</code> | <code>{"description":"読めた目盛りの最小値","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/chart/properties/value_axis/properties/per_pixel</code> | <code>{"description":"1画素あたりの値。values はこの細かさまでしか読めない","type":"number"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors</code> | <code>{"description":"図形をつなぐ線。from と to は端にある図形で、どの図形にも届かない端は持たない。矢じりが片方にある線は矢じりの側を to とする","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items</code> | <code>{"additionalProperties":false,"required":["id","arrow","points"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/arrow</code> | <code>{"description":"矢じりのある端。none はなし、to は to の側、both は両端","enum":["none","to","both"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/from</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/id</code> | <code>{"pattern":"^c[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points</code> | <code>{"description":"線の両端 [x, y]（from の側、to の側の順）","maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points/items</code> | <code>{"maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/points/items/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/connectors/items/properties/to</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls</code> | <code>{"description":"画面の部品。kind が screen の画像だけが持つ","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items</code> | <code>{"additionalProperties":false,"required":["kind","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/inside</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/kind</code> | <code>{"description":"input は入力欄、select は右端に印のある選択欄、button は文字が中央にあるボタン","enum":["input","select","button"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/label</code> | <code>{"description":"入力欄・選択欄の名前。同じ行の左、なければ左上にある文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/controls/items/properties/text</code> | <code>{"description":"部品の中の文字（入力欄の値、ボタンの表示）","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis</code> | <code>{"description":"強調された文字。同じ行で同じ強調が続く範囲ごとに記録する","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items</code> | <code>{"additionalProperties":false,"required":["text","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/color</code> | <code>{"description":"ほかの文字と違う文字色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/highlight</code> | <code>{"description":"文字の上下で途切れる背景色（マーカー、RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/strike</code> | <code>{"const":true,"description":"取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/text</code> | <code>{"description":"OCR が読んだ文字。取り消し線のある文字は誤読が多い","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/emphasis/items/properties/underline</code> | <code>{"const":true,"description":"下線。文字とつながらない細い線が語の幅で下にある"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/kind</code> | <code>{"description":"画像の種類。diagram は線でつながれた図形、chart は値を読めたグラフ、screen は入力欄のある画面、table は罫線の表、text は文字だけ、photo は写真（中身は調べない）、blank は何もない画像、other はそれ以外","enum":["diagram","chart","screen","table","text","photo","blank","other"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks</code> | <code>{"description":"チェック欄。文字から離れて置かれた、縦横の等しい四角または丸の枠。丸は右に文字が続くものだけ（セルに単独の丸は記号で、OCRの文字として読む）","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items</code> | <code>{"additionalProperties":false,"required":["kind","checked","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/checked</code> | <code>{"description":"枠の中に何か描かれている","type":"boolean"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/kind</code> | <code>{"description":"checkbox は四角、radio は丸","enum":["checkbox","radio"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/marks/items/properties/text</code> | <code>{"description":"枠の右に続く文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes</code> | <code>{"description":"図形。読む順（上から、同じ高さは左から）に並ぶ。罫線の表のセルと、線で囲まれただけの領域は含めない","type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items</code> | <code>{"additionalProperties":false,"required":["id","geometry","box"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/box</code> | <code>{"description":"画像上の位置 [x, y, 幅, 高さ]","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/fill</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/geometry</code> | <code>{"description":"図形の種類（Office の図形名。can は円柱）。どれにも当たらない形は other","enum":["rect","roundRect","ellipse","diamond","triangle","parallelogram","hexagon","can","other"]}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/id</code> | <code>{"pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/inside</code> | <code>{"description":"この図形を囲む図形のうち最も小さいもの","pattern":"^s[0-9]+$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/line</code> | <code>{"description":"色（RRGGBB）","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/shapes/items/properties/text</code> | <code>{"description":"図形の中の文字。行は改行で区切る。records の画像でレコードが文字を持つときはその文字、それ以外は OCR の文字","type":"string"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/size</code> | <code>{"description":"位置の単位での画像の幅と高さ","maxItems":2,"minItems":2,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/picture/properties/size/items</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/chart_parts</code> | <code>{"type":"array"}</code> |
 | <code>/properties/chart_parts/items</code> | <code>{"additionalProperties":false,"required":["part","formulas","xml"],"type":"object"}</code> |
@@ -2627,6 +2763,7 @@
 | <code>/properties/binary_originals</code> | <code>{"default":"skip","description":"What import does with a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), which ARP does not read. skip leaves it as it is and lists it under skipped; documents convert converts it once the user approves. convert lets import convert it as documents convert does: desktop Office on Windows saves it as Open XML under the same name (the macro-enabled format when it holds macros), the binary file is deleted and the Open XML file is imported.","enum":["skip","convert"],"type":"string"}</code> |
 | <code>/properties/exclude</code> | <code>{"default":[],"description":"Regular expressions (Rust regex syntax) of the files and folders below sources that are not documents. Each is searched for anywhere in a path relative to sources, with / between names; a folder's path ends with /, and a folder that matches excludes everything below it. Folder import leaves excluded originals out without listing them, and importing or moving a document to an excluded path is refused.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/exclude/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/ocr_engine</code> | <code>{"default":"auto","description":"What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv5 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.","enum":["auto","windows","ppocr"],"type":"string"}</code> |
 | <code>/properties/picture_folders</code> | <code>{"default":[],"description":"Folders besides sources whose picture files HTML pages may read as assets when they name them by a relative path, relative to the project root and inside it. Folders outside the project go in .arp/local.yml.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/picture_folders/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/protected_originals</code> | <code>{"default":"skip","description":"What import does with an original that opens only with its protection removed: an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document. skip leaves it as it is and lists it under skipped; documents protected lists such originals and documents unprotect removes the protection of an Office original once the user approves. unprotect lets import remove the protection of an Office original, save it over unprotected and import it. A protected PDF is skipped under both.","enum":["skip","unprotect"],"type":"string"}</code> |

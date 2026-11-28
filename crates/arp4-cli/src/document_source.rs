@@ -62,7 +62,9 @@ const PACKAGE_REL: &str = "http://schemas.openxmlformats.org/package/2006/relati
 const MARKUP_COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 const MAX_BYTES: usize = 512 * 1024 * 1024;
-const MAX_PAGE: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PAGE: usize = 32 * 1024 * 1024;
+/// The code of the refusal of a text original in another encoding than UTF-8.
+pub const TEXT_NOT_UTF8: &str = "text_not_utf8";
 
 /// Excel packages read as workbooks; templates share the workbook body.
 pub const EXCEL_FORMATS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm"];
@@ -581,10 +583,15 @@ impl Source {
         let mut pictures = html::Pictures::default();
         let (backend, mut sheets) = if native {
             let text = std::str::from_utf8(&raw)
-                .context("text documents require UTF-8 (optional BOM); convert the original explicitly before import")?;
+                .ok()
+                .filter(|_| !crate::text_conversion::is_iso_2022_jp(&raw))
+                .ok_or_else(|| {
+                    crate::data::Rejection(json!({"code":TEXT_NOT_UTF8,
+                        "message":"text documents are read in UTF-8 (optional BOM); with the user's approval convert the original with documents convert --approved-by, which finds its encoding or reads it in --encoding, then import it"}))
+                })?;
             ensure!(
                 !text.contains('\0'),
-                "text document contains NUL; binary/UTF-16 input is not supported"
+                "text document contains NUL: it is binary, or UTF-16 without a byte order mark, which documents convert --encoding utf-16le or utf-16be converts to UTF-8"
             );
             let sheet = match format.as_str() {
                 "md" => crate::native_text::markdown(text)?,

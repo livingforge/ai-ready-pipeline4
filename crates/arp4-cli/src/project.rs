@@ -383,6 +383,7 @@ mod tests {
                 "exclude": [],
                 "protected_originals": "skip",
                 "binary_originals": "skip",
+                "ocr_engine": "auto",
                 "assets": {"max_aspect_ratio": 20},
             })
         );
@@ -401,6 +402,11 @@ mod tests {
             BinaryOriginals::of(&config).unwrap(),
             BinaryOriginals::of(&none).unwrap()
         );
+        assert_eq!(
+            crate::ocr::Engine::of(&config).unwrap(),
+            crate::ocr::Engine::of(&none).unwrap()
+        );
+        assert!(crate::ocr::Engine::of(&json!({"ocr_engine": "other"})).is_err());
         assert_eq!(config["agent_read_format"], json!(AgentFormat::default()));
         assert!(Exclusion::of(&config).unwrap().0.is_empty());
     }

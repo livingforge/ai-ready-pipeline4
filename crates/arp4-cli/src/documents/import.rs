@@ -4,6 +4,7 @@ use crate::document_structure::Carrier;
 use crate::office_conversion::Converted;
 use crate::project::{BinaryOriginals, ProtectedOriginals};
 use crate::rights_management::Unprotected;
+use encoding_rs::Encoding;
 use foldhash::HashSet;
 use std::io::Read as _;
 
@@ -106,7 +107,8 @@ impl Store {
     /// `protection`, unless the project lets import remove it. A binary Office
     /// original is listed under `skipped` too, unless the project lets import
     /// convert it: it is then listed under `converted` and the Open XML file
-    /// that took its place is imported.
+    /// that took its place is imported. So is a text original in another
+    /// encoding than UTF-8, which `documents convert` converts.
     pub fn import_folder(
         &self,
         source: &Path,
@@ -185,9 +187,16 @@ impl Store {
                     Some(protected) => skipped.push(json!({"document_id":id,
                         "reason":protected.to_string(),
                         "protection":protected.protection.name()})),
-                    None => {
-                        failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
-                    }
+                    None => match crate::data::rejection(&error) {
+                        Some(payload)
+                            if payload["code"] == crate::document_source::TEXT_NOT_UTF8 =>
+                        {
+                            skipped.push(json!({"document_id":id,"reason":payload["message"]}));
+                        }
+                        _ => {
+                            failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                        }
+                    },
                 },
             }
         }
@@ -329,40 +338,98 @@ impl Store {
         Ok(json!({"unprotected":unprotected,"not_removable":not_removable,"failed":failed}))
     }
 
-    /// Converts the binary Office original `source`, or every binary Office
-    /// original below the folder `source`, to Open XML with desktop Office:
-    /// the Open XML file takes its place and the binary file is deleted;
-    /// import then reads it. Lists the originals `converted`, each with the
-    /// document ID of the Open XML file, the ID it is `from`, its `format`
-    /// and whether it holds `macros`, and, below a folder, those that could
-    /// not be converted (`failed`), which stay as they were.
-    pub fn convert(&self, source: &Path) -> Result<Value> {
-        self.convert_with(source, crate::office_conversion::convert)
+    /// Converts the original `source`, or every original below the folder
+    /// `source`, that import does not read for its format: a binary Office
+    /// original to Open XML with desktop Office, the Open XML file taking its
+    /// place and the binary file deleted, and a text original (.txt, .md,
+    /// .csv, .tsv) in another encoding than UTF-8 to UTF-8 under the same
+    /// name, read in `encoding` when given, else in the encoding found as
+    /// [`crate::text_conversion::convert`] finds it. Import then reads them.
+    /// Lists the originals `converted`: a binary Office original with the
+    /// document ID of the Open XML file, the ID it is `from`, its `format` and
+    /// whether it holds `macros`; a text original with its document ID,
+    /// `format`, the `encoding` it was read in, whether the UTF-8 text starts
+    /// with a byte order mark (`bom`) and its first lines with other
+    /// characters than ASCII (`sample`). Below a folder, the originals that
+    /// could not be converted are listed under `failed`, with the `code` and
+    /// the `candidates` of an encoding not found unambiguously; they stay as
+    /// they were.
+    pub fn convert(&self, source: &Path, encoding: Option<&'static Encoding>) -> Result<Value> {
+        self.convert_with(source, crate::office_conversion::convert, encoding)
     }
 
     /// [`Self::convert`] with `converter` in place of desktop Office.
-    pub fn convert_with(&self, source: &Path, converter: Converter) -> Result<Value> {
+    pub fn convert_with(
+        &self,
+        source: &Path,
+        converter: Converter,
+        encoding: Option<&'static Encoding>,
+    ) -> Result<Value> {
         let (path, id) = self.resolve(source)?;
         let named = path.is_file();
         let mut converted = vec![];
         let mut failed = vec![];
         for (path, id) in self.originals_at(Some(source))? {
-            if crate::document_source::binary_office_replacement(&extension(&path)).is_none() {
+            let format = extension(&path);
+            let outcome = if crate::document_source::binary_office_replacement(&format).is_some() {
+                self.convert_original(&path, &id, converter)
+                    .map(|(_, record)| Some(record))
+            } else if crate::text_conversion::is_text(&format) {
+                self.convert_text(&path, &id, encoding)
+            } else {
                 continue;
-            }
-            match self.convert_original(&path, &id, converter) {
-                Ok((_, record)) => converted.push(record),
+            };
+            match outcome {
+                Ok(Some(record)) => converted.push(record),
+                Ok(None) => {}
                 Err(error) if named => return Err(error),
                 Err(error) => {
-                    failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                    let mut record = json!({"document_id":id,"reason":format!("{error:#}")});
+                    if let Some(payload) = crate::data::rejection(&error) {
+                        record["reason"] = payload["message"].clone();
+                        record["code"] = payload["code"].clone();
+                        if let Some(candidates) = payload.get("candidates") {
+                            record["candidates"] = candidates.clone();
+                        }
+                    }
+                    failed.push(record);
                 }
             }
         }
-        ensure!(
-            !named || !converted.is_empty(),
-            "{id} is not a binary Office file (.xls/.xlsb/.xlt/.doc/.dot/.ppt/.pot/.pps)"
-        );
+        if named && converted.is_empty() {
+            if crate::text_conversion::is_text(&extension(&path)) {
+                bail!("{id} is UTF-8 already; import it as it is");
+            }
+            bail!(
+                "{id} is neither a binary Office file (.xls/.xlsb/.xlt/.doc/.dot/.ppt/.pot/.pps) nor a text file (.txt/.md/.csv/.tsv) in another encoding than UTF-8"
+            );
+        }
         Ok(json!({"converted":converted,"failed":failed}))
+    }
+
+    /// Writes the text original at `path`, of the ID `id`, over in UTF-8, read
+    /// in `encoding` or the encoding found. Returns the record of the
+    /// conversion, or `None` when the original is UTF-8 already. Nothing
+    /// changes when its encoding is not found or does not read it.
+    fn convert_text(
+        &self,
+        path: &Path,
+        id: &str,
+        encoding: Option<&'static Encoding>,
+    ) -> Result<Option<Value>> {
+        let raw = fs::read(path)?;
+        let format = extension(path);
+        let Some(converted) = crate::text_conversion::convert(&raw, &format, encoding)? else {
+            return Ok(None);
+        };
+        ensure!(
+            fs::read(path)? == raw,
+            "source changed while it was converted"
+        );
+        replace(path, &converted.bytes)?;
+        Ok(Some(json!({"document_id":id,"format":format,
+            "encoding":crate::text_conversion::label(converted.encoding),
+            "bom":converted.bom,"sample":converted.sample})))
     }
 
     /// Saves the binary Office original at `path`, of the ID `id`, as Open
@@ -774,10 +841,25 @@ impl Store {
             }
         }
         assets.extend(images.files);
+        // What the document writes, for the words of its pictures to be
+        // read by: a picture labels what the text about it names.
+        let known = if assets.is_empty() {
+            String::new()
+        } else {
+            crate::ocr::known_text(&book.sheets())
+        };
+        let engine = crate::ocr::Engine::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)?;
         let asset_info: Vec<_> = assets
             .iter()
             .map(|(name, bytes)| {
-                let mut info = json!({"path":name,"sha256":hash(bytes),"ocr":crate::ocr::recognize(name, bytes)});
+                let (ocr, picture) = crate::ocr::read_in(name, bytes, &known, engine);
+                let mut info = json!({"path":name,"sha256":hash(bytes),"ocr":ocr});
+                if let Some(picture) = picture {
+                    info["picture"] = picture;
+                }
                 if let Some(pages) = images.pages.get(name) {
                     info["pages"] = json!(pages);
                 }

@@ -1771,7 +1771,7 @@ Commands:
   import               Import an original, or every original below a folder, as proposals. The document ID is the original's path below the sources folder. Unchanged originals are skipped. Originals matching exclude of .arp/config.yml are left out of a folder unlisted and refused when named. An original that opens only with its protection removed (an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document) is not imported: a folder lists it under skipped with its protection, and it is refused when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder lists it under skipped, and it is refused when named. See convert. Where binary_originals of .arp/config.yml is convert, it is converted to Open XML first as convert does. See protected and unprotect. Where protected_originals of .arp/config.yml is unprotect, an encrypted Office original is decrypted and saved over without its encryption first: a password with --password-stdin, IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights
   protected            List the originals that import does not read because they open only with their protection removed: Office files encrypted with a password (removal: password), by IRM or by a sensitivity label (removal: office), both removed by unprotect, and PDFs that need a password or wrap an encrypted document (removal: manual), which are replaced with a copy unprotected outside ARP. Changes nothing
   unprotect            Remove the encryption of an Office original, or of every protected Office original below a folder, and save each over without it; import then reads them. Run only after the user approved removing the protection of these originals: the encrypted file is not kept. A password is read with --password-stdin; IRM and sensitivity labels are removed by desktop Office on Windows with the signed-in account's rights (owner or export). An original whose protection cannot be removed stays as it was
-  convert              Convert a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), or every one below a folder, to Open XML with desktop Office; import then reads it. Run only after the user approved converting these originals: the Open XML file takes the original's place under the same name and the binary file is not kept. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint. An original that cannot be converted, or whose Open XML name is taken, stays as it was
+  convert              Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept
   move                 Move or rename an original, or a folder of originals, with its records
   remove               Remove the documents and proposals at or below an ID
   discard              Discard one proposal, leaving the original and adopted document untouched
@@ -2008,7 +2008,13 @@ Options:
 ## `arp4 documents convert`
 
 ```text
-Convert a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), or every one below a folder, to Open XML with desktop Office; import then reads it. Run only after the user approved converting these originals: the Open XML file takes the original's place under the same name and the binary file is not kept. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint. An original that cannot be converted, or whose Open XML name is taken, stays as it was
+Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept.
+
+A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is saved as Open XML by desktop Office under the same name. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint.
+
+A text original (.txt, .md, .csv, .tsv) is written over in UTF-8 under the same name and document ID, CSV and TSV with a byte order mark, which Excel needs to read them in UTF-8. It is read in --encoding when given, else in the encoding its byte order mark names (UTF-16), else in the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text in. Bytes are never replaced: an original that holds bytes the encoding does not define is refused (encoding_unknown), and one that reads in more than one is refused with each candidate encoding and the first lines it reads (encoding_ambiguous). Each converted original lists its encoding and first lines (sample) to show the user. Originals in UTF-8 are left alone.
+
+An original that cannot be converted, or whose Open XML name is taken, stays as it was.
 
 Usage: arp4 documents convert [OPTIONS] --approved-by <APPROVED_BY> <SOURCE>
 
@@ -2026,6 +2032,9 @@ Options:
       --root <ROOT>
 
 
+      --encoding <ENCODING>
+          The encoding the text originals not in UTF-8 are written in, a WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le, utf-16be and others. Without it the encoding is found as above
+
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
@@ -2036,7 +2045,7 @@ Options:
           Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents move`

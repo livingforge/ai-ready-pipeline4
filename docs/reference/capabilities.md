@@ -95,7 +95,7 @@
       "review"
     ],
     "documents_candidate_rendering": "documents render draws an export candidate to PNG: Excel sheets and ranges by Excel, Word and PowerPoint pages through PDF saved by Office, PDF pages by Windows; HTML candidates are checked in a browser",
-    "documents_convert": "binary Office originals (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) are not read and are skipped by import; documents convert, run once the user approves, or import where binary_originals of .arp/config.yml is convert, has desktop Office on Windows save each as Open XML under the same name and deletes the binary file: .xlsm/.docm/.pptm when it holds macros (a VBA project or an Excel 4.0 macro sheet), else .xlsx/.docx/.pptx; templates stay templates; the document ID follows the new extension",
+    "documents_convert": "binary Office originals (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) are not read and are skipped by import; documents convert, run once the user approves, or import where binary_originals of .arp/config.yml is convert, has desktop Office on Windows save each as Open XML under the same name and deletes the binary file: .xlsm/.docm/.pptm when it holds macros (a VBA project or an Excel 4.0 macro sheet), else .xlsx/.docx/.pptx; templates stay templates; the document ID follows the new extension. Text originals (.txt, .md, .csv, .tsv) not in UTF-8 are skipped by import too; documents convert, run once the user approves, writes each over in UTF-8 under the same name and ID (CSV and TSV with a byte order mark), read in --encoding, else the encoding of its byte order mark (UTF-16), else the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text in; bytes are never replaced: an original holding bytes the encoding lacks is refused (encoding_unknown), one read in more than one encoding is refused with the first lines each reads (encoding_ambiguous), and each conversion returns its encoding and first lines (sample)",
     "documents_folder_import": true,
     "documents_font_edits": "Excel cells (one font name for latin and East Asian text) and shape text, Word paragraphs and table cells (sizes in half points), PowerPoint paragraphs and table cells (RRGGBB colors) through documents values; exact base and old font properties",
     "documents_import_adopt": "import --adopt adopts new proposals as extracted, without record or review; documents stay imported until edited",
@@ -164,11 +164,13 @@
     "native_text_writeback": false,
     "noncell_extraction": true,
     "ocr": true,
-    "ocr_engine": "Windows.Media.Ocr (imported Excel, Word and PowerPoint images on Windows)",
+    "ocr_engine": "Windows.Media.Ocr and, where the folder ocr beside the executable holds them, the PP-OCRv5 models, run by arp4 itself with no other library (imported Excel, Word and PowerPoint images on Windows); ocr_engine of .arp/config.yml chooses auto, windows or ppocr",
+    "ocr_mending": "the words read of an image are mended: a metafile's own strings take their place, the labels of diagrams, screens and charts are read again each by itself several ways and the reading most agree on is taken (one the document writes elsewhere before others), and letters alike are told by the script of those beside them",
     "office_unchanged_part_verification": true,
     "pdf_figure_extraction": "figures a PDF page draws with lines and areas (Office shapes, charts, printed SVG) are saved on import as SVG assets (figure-NNN.svg) with their paths, text and links to the page's saved images, the viewBox giving where they lie on the page; which paths are one figure is inferred, and rulings, shading, cell strikes, frames and marks under 16 points are left out; the lines of a figure rule no table of the page, and its text is read row by row where it stands; a gradient is painted in the colour it starts from; paths in Form XObjects, clipping, dashes, opacity and text not written along a level line are not drawn; images and figures more than assets.max_aspect_ratio of .arp/config.yml (20 by default, null for no limit) times longer than they are short are left out and their pages named in the findings",
     "pdf_import": true,
     "pdf_writeback": true,
+    "picture_structure": "what imported images show besides words: shapes and the lines joining them (from EMF, WMF and SVG records, else estimated from pixels), shapes in shapes, boxes to tick, marked words, chart values, screen controls and the kind of picture; on Windows, SVG everywhere",
     "pptx_drawing_extraction": "shapes, pictures (saved as assets), connectors, groups and graphic frames with places on the slide in points, fill, line and placeholder",
     "pptx_import": true,
     "pptx_shape_commands": [

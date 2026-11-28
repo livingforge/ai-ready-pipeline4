@@ -199,7 +199,7 @@ Excelのフォームコントロールのチェックボックスは、本文で
 | PowerPoint (`.pptx`) | スライド本文・表・ノートの段落と表のセル、図形・画像・コネクター・グループの位置と書式、画像とOCR、スライドレイアウト | 段落内の文字列・改行・タブを編集し、段落・表の行とスライドを追加削除して、同形式へ書き戻す |
 | PDF (`.pdf`) | ページのテキスト描画命令内の文字列 | 元フォントで表現できる文字列へ置換し、同形式へ書き戻す |
 | HTML (`.html` / `.htm`) | `<title>` と見出し・段落・リスト項目・表のセルのブロック、行・列・結合を保った表（UTF-8・Shift_JIS等の `<meta charset>` に従う） | ブロックの文字列を編集し（`<br>` としての改行を含む）、段落・リスト項目・表の行を追加削除して、変更した文字だけを原本の文字コードで書き戻す |
-| TXT・Markdown・CSV・TSV | UTF-8の本文と構造 | 原本を直接編集して同じパスのまま再取り込み。export/applyは未対応 |
+| TXT・Markdown・CSV・TSV | UTF-8の本文と構造（他の文字コードは `documents convert` でUTF-8に変換） | 原本を直接編集して同じパスのまま再取り込み。export/applyは未対応 |
 
 形式間の変換は行いません。表は概要であり、抽出対象外と書き戻し条件は以下を確認してください。
 
@@ -251,7 +251,19 @@ Excelの表を原本の表示と結び付け、書き戻しから独立して整
 
 ## テキスト・Markdown・CSV・TSV原本
 
-`.txt` / `.md` / `.csv` / `.tsv` は正式な文書原本として取り込めます。UTF-8（BOMあり・なし）、最大32 MiBに対応します。TXT・Markdownは最大1,048,576行、CSV・TSVは最大16,384列・1,048,576フィールドです。文字コードを推測・変換せず、非UTF-8やNULを含む入力は拒否します。Shift_JIS・UTF-16は、利用者が原本をUTF-8に変換してから取り込んでください。
+`.txt` / `.md` / `.csv` / `.tsv` は正式な文書原本として取り込めます。UTF-8（BOMあり・なし）、最大32 MiBに対応します。TXT・Markdownは最大1,048,576行、CSV・TSVは最大16,384列・1,048,576フィールドです。importは文字コードを推測・変換せず、NULを含む入力は拒否します。UTF-8以外の原本は拒否し（エラーコード `text_not_utf8`。フォルダの取り込みではskippedに挙がる）、原本は変えません。
+
+UTF-8以外の原本は、利用者が承認したものに限り `documents convert` でUTF-8に変換します。Agentや手作業で変換すると、文字コードの取り違えや表せないバイトの置換で文字化けしやすいためです。
+
+```powershell
+arp4 documents convert docs/legacy --approved-by <承認した利用者>
+arp4 documents convert docs/legacy/memo.txt --approved-by <承認した利用者> --encoding euc-jp
+```
+
+- 文字コードは `--encoding`（WHATWGのラベル。`shift_jis`（`cp932`）・`euc-jp`・`iso-2022-jp`・`utf-16le`・`utf-16be` など）、なければBOM（UTF-16）、どちらもなければShift_JIS・EUC-JP・ISO-2022-JPのうち日本語として読めるただ一つの文字コードで決めます。EUC-JPの日本語はShift_JISでも半角カナ混じりの文字列として読めることが多いため、片方だけがかなを含む場合はそちらを選びます。
+- バイトを置き換えて読むことはありません。文字コードにないバイトを含む原本は `encoding_unknown`、複数の文字コードで読めて決められない原本（かなを含まない漢字だけの短い文書など）は `encoding_ambiguous` で拒否し、候補ごとに読んだ先頭行（`candidates[].sample`）を返します。利用者に正しく読める候補を選んでもらい、`--encoding` で指定し直します。
+- 変換した原本は同じ名前・同じ文書IDのままUTF-8で上書きし、元の版は残りません。CSV・TSVはExcelがUTF-8として開けるようにBOMを付け、TXT・MarkdownはBOMなしで書きます。改行は変えません。応答の `converted` に文字コード（`encoding`）と、ASCII以外を含む先頭3行（`sample`）が入るので、利用者に読めることを確かめてもらってからimportします。
+- UTF-8の原本は変えません。BOMのないUTF-16はNULを含むため推定せず、`--encoding utf-16le` か `utf-16be` の指定が必要です。UTF-8にすると32 MiBを超える原本は拒否します。HTMLは `<meta charset>` に従って原本の文字コードのまま読み書きするため、変換の対象外です。
 
 ```powershell
 arp4 documents import docs/requirements.md --root C:/my-project

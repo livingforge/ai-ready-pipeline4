@@ -5842,6 +5842,396 @@
               ],
               "type": "object"
             },
+            "picture": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "画像が文字以外に示すもの。図形とそれをつなぐ線、図形の包含、チェック欄、文字の強調、グラフの値、画面の入力欄とボタン、画像の種類。位置は OCR が読んだ画像の画素（ocr.layout と同じ。SVG は画像自身の単位）で、左上から数える。basis が records の図形と線は描画レコードに書かれた内容、それ以外は画素からの推定で、画像と照合して確認する",
+              "required": [
+                "basis",
+                "kind",
+                "size"
+              ],
+              "properties": {
+                "basis": {
+                  "enum": [
+                    "records",
+                    "pixels"
+                  ],
+                  "description": "shapes と connectors の根拠。records は EMF・WMF・SVG の描画レコードに書かれた図形と線、pixels は画素からの推定。marks・emphasis・chart・controls は常に画素からの推定"
+                },
+                "kind": {
+                  "enum": [
+                    "diagram",
+                    "chart",
+                    "screen",
+                    "table",
+                    "text",
+                    "photo",
+                    "blank",
+                    "other"
+                  ],
+                  "description": "画像の種類。diagram は線でつながれた図形、chart は値を読めたグラフ、screen は入力欄のある画面、table は罫線の表、text は文字だけ、photo は写真（中身は調べない）、blank は何もない画像、other はそれ以外"
+                },
+                "size": {
+                  "type": "array",
+                  "description": "位置の単位での画像の幅と高さ",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "shapes": {
+                  "type": "array",
+                  "description": "図形。読む順（上から、同じ高さは左から）に並ぶ。罫線の表のセルと、線で囲まれただけの領域は含めない",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "geometry",
+                      "box"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "geometry": {
+                        "enum": [
+                          "rect",
+                          "roundRect",
+                          "ellipse",
+                          "diamond",
+                          "triangle",
+                          "parallelogram",
+                          "hexagon",
+                          "can",
+                          "other"
+                        ],
+                        "description": "図形の種類（Office の図形名。can は円柱）。どれにも当たらない形は other"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "図形の中の文字。行は改行で区切る。records の画像でレコードが文字を持つときはその文字、それ以外は OCR の文字"
+                      },
+                      "fill": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "色（RRGGBB）"
+                      },
+                      "line": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "色（RRGGBB）"
+                      },
+                      "inside": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$",
+                        "description": "この図形を囲む図形のうち最も小さいもの"
+                      }
+                    }
+                  }
+                },
+                "connectors": {
+                  "type": "array",
+                  "description": "図形をつなぐ線。from と to は端にある図形で、どの図形にも届かない端は持たない。矢じりが片方にある線は矢じりの側を to とする",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "arrow",
+                      "points"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^c[0-9]+$"
+                      },
+                      "from": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "to": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "arrow": {
+                        "enum": [
+                          "none",
+                          "to",
+                          "both"
+                        ],
+                        "description": "矢じりのある端。none はなし、to は to の側、both は両端"
+                      },
+                      "points": {
+                        "type": "array",
+                        "description": "線の両端 [x, y]（from の側、to の側の順）",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 2,
+                          "items": {
+                            "type": "integer"
+                          }
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "線のそばに書かれた文字"
+                      }
+                    }
+                  }
+                },
+                "controls": {
+                  "type": "array",
+                  "description": "画面の部品。kind が screen の画像だけが持つ",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "box"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "input",
+                          "select",
+                          "button"
+                        ],
+                        "description": "input は入力欄、select は右端に印のある選択欄、button は文字が中央にあるボタン"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "部品の中の文字（入力欄の値、ボタンの表示）"
+                      },
+                      "label": {
+                        "type": "string",
+                        "description": "入力欄・選択欄の名前。同じ行の左、なければ左上にある文字"
+                      },
+                      "inside": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      }
+                    }
+                  }
+                },
+                "marks": {
+                  "type": "array",
+                  "description": "チェック欄。文字から離れて置かれた、縦横の等しい四角または丸の枠。丸は右に文字が続くものだけ（セルに単独の丸は記号で、OCRの文字として読む）",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "checked",
+                      "box"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "checkbox",
+                          "radio"
+                        ],
+                        "description": "checkbox は四角、radio は丸"
+                      },
+                      "checked": {
+                        "type": "boolean",
+                        "description": "枠の中に何か描かれている"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "枠の右に続く文字"
+                      }
+                    }
+                  }
+                },
+                "emphasis": {
+                  "type": "array",
+                  "description": "強調された文字。同じ行で同じ強調が続く範囲ごとに記録する",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "text",
+                      "box"
+                    ],
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "description": "OCR が読んだ文字。取り消し線のある文字は誤読が多い"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "color": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "ほかの文字と違う文字色（RRGGBB）"
+                      },
+                      "highlight": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "文字の上下で途切れる背景色（マーカー、RRGGBB）"
+                      },
+                      "strike": {
+                        "const": true,
+                        "description": "取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"
+                      },
+                      "underline": {
+                        "const": true,
+                        "description": "下線。文字とつながらない細い線が語の幅で下にある"
+                      }
+                    }
+                  }
+                },
+                "chart": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "グラフの値。値軸に並ぶ数値と、軸に立つ棒・横断する線の位置から読む。負の棒、円グラフ、目盛りが等間隔でない軸は読まない",
+                  "required": [
+                    "type",
+                    "plot",
+                    "value_axis",
+                    "categories",
+                    "series"
+                  ],
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "bar",
+                        "line",
+                        "combo"
+                      ]
+                    },
+                    "horizontal": {
+                      "const": true,
+                      "description": "棒が左の軸から横に伸びるグラフ。categories は上から。折れ線は読まない"
+                    },
+                    "stacked": {
+                      "const": true,
+                      "description": "棒が積み上がるグラフ。values は各段の高さ"
+                    },
+                    "plot": {
+                      "type": "array",
+                      "description": "値を読んだ領域 [x, y, 幅, 高さ]",
+                      "minItems": 4,
+                      "maxItems": 4,
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "value_axis": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "min",
+                        "max",
+                        "per_pixel"
+                      ],
+                      "properties": {
+                        "min": {
+                          "type": "number",
+                          "description": "読めた目盛りの最小値"
+                        },
+                        "max": {
+                          "type": "number",
+                          "description": "読めた目盛りの最大値"
+                        },
+                        "per_pixel": {
+                          "type": "number",
+                          "description": "1画素あたりの値。values はこの細かさまでしか読めない"
+                        }
+                      }
+                    },
+                    "categories": {
+                      "type": "array",
+                      "description": "軸の下の項目名。左から",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "series": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "type",
+                          "color",
+                          "values"
+                        ],
+                        "properties": {
+                          "type": {
+                            "enum": [
+                              "bar",
+                              "line"
+                            ]
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "同じ色の印のそばにある凡例の文字"
+                          },
+                          "color": {
+                            "type": "string",
+                            "pattern": "^[0-9A-F]{6}$",
+                            "description": "色（RRGGBB）"
+                          },
+                          "values": {
+                            "type": "array",
+                            "description": "categories と同じ順の値。その項目に棒・線がなければ null",
+                            "items": {
+                              "type": [
+                                "number",
+                                "null"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
             "path": {
               "minLength": 1,
               "type": "string"
@@ -8185,6 +8575,396 @@
                 "reason"
               ],
               "type": "object"
+            },
+            "picture": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "画像が文字以外に示すもの。図形とそれをつなぐ線、図形の包含、チェック欄、文字の強調、グラフの値、画面の入力欄とボタン、画像の種類。位置は OCR が読んだ画像の画素（ocr.layout と同じ。SVG は画像自身の単位）で、左上から数える。basis が records の図形と線は描画レコードに書かれた内容、それ以外は画素からの推定で、画像と照合して確認する",
+              "required": [
+                "basis",
+                "kind",
+                "size"
+              ],
+              "properties": {
+                "basis": {
+                  "enum": [
+                    "records",
+                    "pixels"
+                  ],
+                  "description": "shapes と connectors の根拠。records は EMF・WMF・SVG の描画レコードに書かれた図形と線、pixels は画素からの推定。marks・emphasis・chart・controls は常に画素からの推定"
+                },
+                "kind": {
+                  "enum": [
+                    "diagram",
+                    "chart",
+                    "screen",
+                    "table",
+                    "text",
+                    "photo",
+                    "blank",
+                    "other"
+                  ],
+                  "description": "画像の種類。diagram は線でつながれた図形、chart は値を読めたグラフ、screen は入力欄のある画面、table は罫線の表、text は文字だけ、photo は写真（中身は調べない）、blank は何もない画像、other はそれ以外"
+                },
+                "size": {
+                  "type": "array",
+                  "description": "位置の単位での画像の幅と高さ",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "shapes": {
+                  "type": "array",
+                  "description": "図形。読む順（上から、同じ高さは左から）に並ぶ。罫線の表のセルと、線で囲まれただけの領域は含めない",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "geometry",
+                      "box"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "geometry": {
+                        "enum": [
+                          "rect",
+                          "roundRect",
+                          "ellipse",
+                          "diamond",
+                          "triangle",
+                          "parallelogram",
+                          "hexagon",
+                          "can",
+                          "other"
+                        ],
+                        "description": "図形の種類（Office の図形名。can は円柱）。どれにも当たらない形は other"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "図形の中の文字。行は改行で区切る。records の画像でレコードが文字を持つときはその文字、それ以外は OCR の文字"
+                      },
+                      "fill": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "色（RRGGBB）"
+                      },
+                      "line": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "色（RRGGBB）"
+                      },
+                      "inside": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$",
+                        "description": "この図形を囲む図形のうち最も小さいもの"
+                      }
+                    }
+                  }
+                },
+                "connectors": {
+                  "type": "array",
+                  "description": "図形をつなぐ線。from と to は端にある図形で、どの図形にも届かない端は持たない。矢じりが片方にある線は矢じりの側を to とする",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "arrow",
+                      "points"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^c[0-9]+$"
+                      },
+                      "from": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "to": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      },
+                      "arrow": {
+                        "enum": [
+                          "none",
+                          "to",
+                          "both"
+                        ],
+                        "description": "矢じりのある端。none はなし、to は to の側、both は両端"
+                      },
+                      "points": {
+                        "type": "array",
+                        "description": "線の両端 [x, y]（from の側、to の側の順）",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 2,
+                          "items": {
+                            "type": "integer"
+                          }
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "線のそばに書かれた文字"
+                      }
+                    }
+                  }
+                },
+                "controls": {
+                  "type": "array",
+                  "description": "画面の部品。kind が screen の画像だけが持つ",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "box"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "input",
+                          "select",
+                          "button"
+                        ],
+                        "description": "input は入力欄、select は右端に印のある選択欄、button は文字が中央にあるボタン"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "部品の中の文字（入力欄の値、ボタンの表示）"
+                      },
+                      "label": {
+                        "type": "string",
+                        "description": "入力欄・選択欄の名前。同じ行の左、なければ左上にある文字"
+                      },
+                      "inside": {
+                        "type": "string",
+                        "pattern": "^s[0-9]+$"
+                      }
+                    }
+                  }
+                },
+                "marks": {
+                  "type": "array",
+                  "description": "チェック欄。文字から離れて置かれた、縦横の等しい四角または丸の枠。丸は右に文字が続くものだけ（セルに単独の丸は記号で、OCRの文字として読む）",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "checked",
+                      "box"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "checkbox",
+                          "radio"
+                        ],
+                        "description": "checkbox は四角、radio は丸"
+                      },
+                      "checked": {
+                        "type": "boolean",
+                        "description": "枠の中に何か描かれている"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "枠の右に続く文字"
+                      }
+                    }
+                  }
+                },
+                "emphasis": {
+                  "type": "array",
+                  "description": "強調された文字。同じ行で同じ強調が続く範囲ごとに記録する",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "text",
+                      "box"
+                    ],
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "description": "OCR が読んだ文字。取り消し線のある文字は誤読が多い"
+                      },
+                      "box": {
+                        "type": "array",
+                        "description": "画像上の位置 [x, y, 幅, 高さ]",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "integer"
+                        }
+                      },
+                      "color": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "ほかの文字と違う文字色（RRGGBB）"
+                      },
+                      "highlight": {
+                        "type": "string",
+                        "pattern": "^[0-9A-F]{6}$",
+                        "description": "文字の上下で途切れる背景色（マーカー、RRGGBB）"
+                      },
+                      "strike": {
+                        "const": true,
+                        "description": "取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"
+                      },
+                      "underline": {
+                        "const": true,
+                        "description": "下線。文字とつながらない細い線が語の幅で下にある"
+                      }
+                    }
+                  }
+                },
+                "chart": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "グラフの値。値軸に並ぶ数値と、軸に立つ棒・横断する線の位置から読む。負の棒、円グラフ、目盛りが等間隔でない軸は読まない",
+                  "required": [
+                    "type",
+                    "plot",
+                    "value_axis",
+                    "categories",
+                    "series"
+                  ],
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "bar",
+                        "line",
+                        "combo"
+                      ]
+                    },
+                    "horizontal": {
+                      "const": true,
+                      "description": "棒が左の軸から横に伸びるグラフ。categories は上から。折れ線は読まない"
+                    },
+                    "stacked": {
+                      "const": true,
+                      "description": "棒が積み上がるグラフ。values は各段の高さ"
+                    },
+                    "plot": {
+                      "type": "array",
+                      "description": "値を読んだ領域 [x, y, 幅, 高さ]",
+                      "minItems": 4,
+                      "maxItems": 4,
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "value_axis": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "min",
+                        "max",
+                        "per_pixel"
+                      ],
+                      "properties": {
+                        "min": {
+                          "type": "number",
+                          "description": "読めた目盛りの最小値"
+                        },
+                        "max": {
+                          "type": "number",
+                          "description": "読めた目盛りの最大値"
+                        },
+                        "per_pixel": {
+                          "type": "number",
+                          "description": "1画素あたりの値。values はこの細かさまでしか読めない"
+                        }
+                      }
+                    },
+                    "categories": {
+                      "type": "array",
+                      "description": "軸の下の項目名。左から",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "series": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "type",
+                          "color",
+                          "values"
+                        ],
+                        "properties": {
+                          "type": {
+                            "enum": [
+                              "bar",
+                              "line"
+                            ]
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "同じ色の印のそばにある凡例の文字"
+                          },
+                          "color": {
+                            "type": "string",
+                            "pattern": "^[0-9A-F]{6}$",
+                            "description": "色（RRGGBB）"
+                          },
+                          "values": {
+                            "type": "array",
+                            "description": "categories と同じ順の値。その項目に棒・線がなければ null",
+                            "items": {
+                              "type": [
+                                "number",
+                                "null"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             },
             "path": {
               "minLength": 1,
@@ -13127,6 +13907,16 @@
           "convert"
         ],
         "default": "skip"
+      },
+      "ocr_engine": {
+        "description": "What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv5 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "windows",
+          "ppocr"
+        ],
+        "default": "auto"
       },
       "assets": {
         "description": "Which of the pictures an original shows import leaves out of its assets.",

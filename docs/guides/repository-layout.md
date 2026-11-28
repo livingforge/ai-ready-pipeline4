@@ -84,6 +84,7 @@ assets:
   max_aspect_ratio: 20
 binary_originals: skip
 exclude: []
+ocr_engine: auto
 picture_folders: []
 protected_originals: skip
 schema_version: "1"

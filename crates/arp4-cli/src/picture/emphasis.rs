@@ -1,0 +1,472 @@
+//! How the words of a picture are marked: written in a colour other than
+//! the rest, over a marker's colour, struck through or underlined. Read
+//! from the pixels of each word's box and of the line of text it is of.
+use super::{
+    Word,
+    raster::{Lots, Regions, apart, chroma, hex},
+};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+/// How far from what a word is written on its strokes are.
+const INKED: i32 = 60;
+/// How far from grey a colour words are written or marked in is.
+const COLOURED: i32 = 70;
+/// How far from grey a marker's colour is.
+const MARKED: i32 = 40;
+/// How far apart two colours of one emphasis may be.
+const SAME: i32 = 48;
+/// How far past its line of text, in heights of the text, a line through
+/// or under words may run: one that runs further rules something.
+const PAST: f64 = 0.7;
+/// Words that are a line themselves: a line through one says nothing.
+const DASHES: &str = "一ー―－-—–_=二三≡~〜";
+/// Filled marks an engine reads as letters: the mark of a legend, a
+/// bullet.
+const SYMBOLS: &str = "■□●○◆◇▲△▼▽★☆◎・";
+
+/// How a word looks.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Look {
+    colour: Option<[u8; 3]>,
+    marker: Option<[u8; 3]>,
+    strike: bool,
+    underline: bool,
+}
+
+impl Look {
+    fn plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether two words are marked alike.
+    fn like(&self, other: &Self) -> bool {
+        let same = |a: Option<[u8; 3]>, b: Option<[u8; 3]>| match (a, b) {
+            (Some(a), Some(b)) => apart(a, b) <= SAME,
+            (None, None) => true,
+            _ => false,
+        };
+        same(self.colour, other.colour)
+            && same(self.marker, other.marker)
+            && self.strike == other.strike
+            && self.underline == other.underline
+    }
+}
+
+/// A word as it is seen: its box in whole pixels, the colour it is
+/// written on and the colour of its strokes, where it has any.
+type Seen = ([i64; 4], [u8; 3], Option<[u8; 3]>);
+
+/// The box of a word in whole pixels, within the picture:
+/// `[x0, y0, x1, y1]`, the last ones not included.
+fn pixels(regions: &Regions<'_>, rect: &[f64; 4]) -> [i64; 4] {
+    [
+        (rect[0].floor() as i64).clamp(0, regions.width as i64),
+        (rect[1].floor() as i64).clamp(0, regions.height as i64),
+        ((rect[0] + rect[2]).ceil() as i64).clamp(0, regions.width as i64),
+        ((rect[1] + rect[3]).ceil() as i64).clamp(0, regions.height as i64),
+    ]
+}
+
+/// The colour most of a box has, and the colour of what is furthest from
+/// it there: what a word is written on and its strokes.
+fn colours(
+    regions: &Regions<'_>,
+    [x0, y0, x1, y1]: [i64; 4],
+) -> Option<([u8; 3], Option<[u8; 3]>)> {
+    let mut shades: BTreeMap<u16, (u32, [u32; 3])> = BTreeMap::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = regions.colour(y as usize * regions.width + x as usize);
+            let key =
+                (u16::from(c[0] >> 4) << 8) | (u16::from(c[1] >> 4) << 4) | u16::from(c[2] >> 4);
+            let shade = shades.entry(key).or_default();
+            shade.0 += 1;
+            for (sum, channel) in shade.1.iter_mut().zip(c) {
+                *sum += u32::from(channel);
+            }
+        }
+    }
+    let (count, sum) = shades.values().max_by_key(|shade| shade.0)?;
+    let ground = [0, 1, 2].map(|i| ((sum[i] + count / 2) / count) as u8);
+    let mut furthest = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = regions.colour(y as usize * regions.width + x as usize);
+            furthest = furthest.max(apart(c, ground));
+        }
+    }
+    if furthest < INKED {
+        return Some((ground, None));
+    }
+    // Of what is furthest, the colour most of it has: the edge of a mark
+    // beside the word is far from the ground too, but little of it.
+    let mut inks: BTreeMap<u16, (u32, [u32; 3])> = BTreeMap::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = regions.colour(y as usize * regions.width + x as usize);
+            if 10 * apart(c, ground) >= 9 * furthest {
+                let key = (u16::from(c[0] >> 6) << 4)
+                    | (u16::from(c[1] >> 6) << 2)
+                    | u16::from(c[2] >> 6);
+                let ink = inks.entry(key).or_default();
+                ink.0 += 1;
+                for (sum, channel) in ink.1.iter_mut().zip(c) {
+                    *sum += u32::from(channel);
+                }
+            }
+        }
+    }
+    let (inked, sum) = inks.values().max_by_key(|ink| ink.0)?;
+    // Letters drawn with their edges softened a colour each (as screens
+    // draw them) have strokes of many colours and none most of them: their
+    // colour is the ground's opposite, no colour to tell of.
+    let all: u32 = inks.values().map(|ink| ink.0).sum();
+    if 10 * inked < 6 * all || *inked < 10 {
+        let grey = if u32::from(ground[0]) + u32::from(ground[1]) + u32::from(ground[2]) > 384 {
+            0
+        } else {
+            255
+        };
+        return Some((ground, Some([grey; 3])));
+    }
+    let ink = [0, 1, 2].map(|i| ((sum[i] + inked / 2) / inked) as u8);
+    Some((ground, Some(ink)))
+}
+
+/// How the words of a picture are marked: for each run of words of a line
+/// of text marked alike, its text, its box and its marks. Measures are
+/// given `scale` times what they are found as; `em` is the height of the
+/// text.
+pub(crate) fn find(
+    regions: &Regions<'_>,
+    lots: &Lots,
+    words: &[Word],
+    em: f64,
+    scale: f64,
+) -> Vec<Value> {
+    let (width, height) = (regions.width as i64, regions.height as i64);
+    // The words of each line of text from left to right, and the line's box.
+    let mut lines: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, word) in words.iter().enumerate() {
+        lines.entry(word.line).or_default().push(i);
+    }
+    for line in lines.values_mut() {
+        line.sort_by(|a, b| words[*a].rect[0].total_cmp(&words[*b].rect[0]));
+    }
+    let seen: Vec<Option<Seen>> = words
+        .iter()
+        .map(|word| {
+            let b = pixels(regions, &word.rect);
+            if b[2] - b[0] < 2 || b[3] - b[1] < 2 {
+                return None;
+            }
+            colours(regions, b).map(|(ground, ink)| (b, ground, ink))
+        })
+        .collect();
+    // The colour most words are written in.
+    let mut written: Vec<[u8; 3]> = seen.iter().flatten().filter_map(|s| s.2).collect();
+    written.sort_by_key(|c| (c[0] >> 5, c[1] >> 5, c[2] >> 5));
+    let usual = written
+        .chunk_by(|a, b| (a[0] >> 5, a[1] >> 5, a[2] >> 5) == (b[0] >> 5, b[1] >> 5, b[2] >> 5))
+        .max_by_key(|run| run.len())
+        .map(|run| run[run.len() / 2]);
+    let inked = |x: i64, y: i64, ground: [u8; 3]| {
+        x >= 0
+            && y >= 0
+            && x < width
+            && y < height
+            && apart(
+                regions.colour(y as usize * regions.width + x as usize),
+                ground,
+            ) >= INKED
+    };
+    let mut looks: Vec<Look> = vec![Look::default(); words.len()];
+    for line in lines.values() {
+        let around = line.iter().filter_map(|i| seen[*i]).map(|s| s.0).fold(
+            [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
+            |a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            },
+        );
+        let past = (PAST * em) as i64;
+        for i in line {
+            let Some((b, ground, ink)) = seen[*i] else {
+                continue;
+            };
+            // A filled mark read as a letter is no word to tell of.
+            if SYMBOLS.contains(words[*i].text.trim()) {
+                continue;
+            }
+            let look = &mut looks[*i];
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            // Written in a colour other than the rest. A mark a pixel or
+            // two high has no colour to tell: drawn with its edges
+            // softened a colour each, it is all edge.
+            if let Some(ink) = ink
+                && (h as f64) >= 0.4 * em
+                && chroma(ink) >= COLOURED
+                && usual.is_some_and(|usual| apart(ink, usual) > SAME)
+            {
+                look.colour = Some(ink);
+            }
+            // Over a marker: a colour that ends a little above and below
+            // the word, as the fill of a shape or a cell does not.
+            // A speck read as a letter is on no marker: it is the colour
+            // it is drawn in.
+            let lettered = (w as f64) >= 0.5 * em && (h as f64) >= 0.5 * em;
+            if chroma(ground) >= MARKED && ink.is_some() && lettered {
+                let beyond = (0.7 * h as f64) as i64 + 1;
+                let ends = |y: i64| {
+                    let apart_at = |x: i64| {
+                        x < 0
+                            || y < 0
+                            || x >= width
+                            || y >= height
+                            || apart(
+                                regions.colour(y as usize * regions.width + x as usize),
+                                ground,
+                            ) >= 25
+                    };
+                    [b[0] + w / 4, b[0] + w / 2, b[0] + 3 * w / 4]
+                        .iter()
+                        .filter(|x| apart_at(**x))
+                        .count()
+                        >= 2
+                };
+                if ends(b[1] - beyond) && ends(b[3] + beyond) {
+                    look.marker = Some(ground);
+                }
+            }
+            // A line under the word: thin strokes by themselves along its
+            // foot, as wide as the word. A stroke along the foot of a
+            // letter is one with the letter's other strokes; a dash is
+            // such strokes itself.
+            if DASHES.contains(words[*i].text.trim())
+                || (h as f64) < 0.5 * em
+                || (w as f64) < 0.5 * em
+            {
+                continue;
+            }
+            let thin = ((0.25 * em) as usize).max(3);
+            let mut under: Vec<u32> = (b[3] - (0.15 * h as f64) as i64
+                ..(b[3] + (0.4 * h as f64) as i64 + 1).min(height))
+                .flat_map(|y| (b[0]..b[2]).map(move |x| y as usize * regions.width + x as usize))
+                .map(|i| lots.of[i])
+                .filter(|lot| *lot != 0)
+                .collect();
+            under.sort_unstable();
+            under.dedup();
+            look.underline = under.iter().any(|lot| {
+                let l = lots.list[*lot as usize - 1].bounds.map(|n| n as i64);
+                // The foot of a letter may be strokes by themselves too (登):
+                // under a word of one letter, a line runs on past it.
+                let on = (0.2 * em) as i64 + 1;
+                l[3] - l[1] < thin as i64
+                    && (words[*i].text.chars().count() > 1
+                        || l[0] <= b[0] - on
+                        || l[2] >= b[2] + on)
+                    && l[1] >= b[1] + h / 2
+                    && l[0] <= b[0] + w / 10 + 1
+                    && l[2] >= b[2] - w / 10 - 2
+                    && l[0] >= around[0] - past
+                    && l[2] <= around[2] + past
+            });
+        }
+        // A line through words: a row of strokes all the way across each
+        // and across the gaps between them. The strokes of letters cross
+        // a letter or two the same way (kanji are full of level strokes
+        // that meet those of the next): a line is one across a word of
+        // several letters, or across three words and more.
+        let boxes: Vec<Option<([i64; 4], [u8; 3])>> = line
+            .iter()
+            .map(|i| seen[*i].map(|(b, ground, _)| (b, ground)))
+            .collect();
+        let crossed = |n: usize, y: i64| {
+            boxes[n].is_some_and(|(b, ground)| {
+                (y - 1..=y + 1).any(|y| {
+                    (b[0]..b[2]).filter(|x| inked(*x, y, ground)).count() as i64 + 1 >= b[2] - b[0]
+                })
+            })
+        };
+        // From one word's edge to the next's, and two pixels into each:
+        // letters leave that clear.
+        let bridged = |n: usize, y: i64| {
+            let (Some((a, ground)), Some((b, _))) = (boxes[n], boxes[n + 1]) else {
+                return false;
+            };
+            let (from, to) = (a[2].min(b[0]) - 2, a[2].max(b[0]) + 2);
+            to - from <= (0.6 * em) as i64 + 4
+                && (from..to).all(|x| (y - 1..=y + 1).any(|y| inked(x, y, ground)))
+        };
+        // One letter in a colour among letters of another is the edges a
+        // screen softens with colours, as often as it is a letter written
+        // so: a colour is told of a word of several letters, or of letters
+        // side by side.
+        for n in 0..line.len() {
+            let Some(colour) = looks[line[n]].colour else {
+                continue;
+            };
+            let beside = |step: i64| {
+                usize::try_from(n as i64 + step)
+                    .ok()
+                    .and_then(|n| line.get(n))
+                    .and_then(|i| looks[*i].colour)
+                    .is_some_and(|other| apart(other, colour) <= SAME)
+            };
+            if words[line[n]].text.chars().count() < 2 && !beside(-1) && !beside(1) {
+                looks[line[n]].colour = None;
+            }
+        }
+        // A marker ends with the words it marks; the fill of a cell or a
+        // shape runs on past them. Of the words in a row over one colour,
+        // the colour past the first and the last tells which.
+        let mut n = 0;
+        while n < line.len() {
+            let Some(colour) = looks[line[n]].marker else {
+                n += 1;
+                continue;
+            };
+            let mut end = n + 1;
+            while end < line.len()
+                && looks[line[end]]
+                    .marker
+                    .is_some_and(|other| apart(other, colour) <= SAME)
+            {
+                end += 1;
+            }
+            if let (Some((first, ..)), Some((last, ..))) = (seen[line[n]], seen[line[end - 1]]) {
+                // Along the row over the letters, where no stroke is.
+                let y = (first[1].min(last[1]) - 1).max(0);
+                let runs_on = |from: i64, step: i64| {
+                    (1..=((0.25 * em) as i64).max(3) + 1).all(|n| {
+                        let x = from + step * n;
+                        x >= 0
+                            && x < width
+                            && apart(
+                                regions.colour(y as usize * regions.width + x as usize),
+                                colour,
+                            ) < 25
+                    })
+                };
+                if runs_on(around[0], -1) || runs_on(around[2] - 1, 1) {
+                    for i in &line[n..end] {
+                        looks[*i].marker = None;
+                    }
+                }
+            }
+            n = end;
+        }
+        let high = around[3] - around[1];
+        // Words one over the other are no line a line is struck through.
+        let tallest = line
+            .iter()
+            .filter_map(|i| seen[*i])
+            .map(|s| s.0[3] - s.0[1])
+            .max()
+            .unwrap_or(0);
+        if 5 * high > 11 * tallest {
+            continue;
+        }
+        for y in around[1] + (0.3 * high as f64) as i64..=around[1] + (0.7 * high as f64) as i64 {
+            let mut n = 0;
+            while n < line.len() {
+                if !crossed(n, y) {
+                    n += 1;
+                    continue;
+                }
+                let mut end = n + 1;
+                while end < line.len() && crossed(end, y) && bridged(end - 1, y) {
+                    end += 1;
+                }
+                let lettered = |i: &usize| !DASHES.contains(words[*i].text.trim());
+                let several = line[n..end].iter().any(|i| {
+                    // A word as large as words are: a speck read as letters
+                    // is all one stroke.
+                    lettered(i)
+                        && words[*i].text.chars().count() > 1
+                        && words[*i].rect[2] >= em
+                        && words[*i].rect[3] >= 0.6 * em
+                });
+                let (Some((first, ground)), Some((last, _))) = (boxes[n], boxes[end - 1]) else {
+                    n = end;
+                    continue;
+                };
+                // A line that runs far past the text rules something.
+                let along = |x: i64| (y - 1..=y + 1).any(|y| inked(x, y, ground));
+                let mut left = first[0];
+                while left > 0 && first[0] - left <= past && along(left - 1) {
+                    left -= 1;
+                }
+                let mut right = last[2];
+                while right < width && right - last[2] <= past && along(right) {
+                    right += 1;
+                }
+                let ruled = left < around[0] - past || right > around[2] + past;
+                if !ruled && (several || line[n..end].iter().filter(|i| lettered(i)).count() >= 5) {
+                    for i in &line[n..end] {
+                        looks[*i].strike = true;
+                    }
+                }
+                n = end;
+            }
+        }
+    }
+    let measure = |n: f64| (n * scale).round() as i64;
+    let mut found = vec![];
+    for line in lines.values() {
+        let mut n = 0;
+        while n < line.len() {
+            let look = looks[line[n]];
+            let mut end = n + 1;
+            while end < line.len() && looks[line[end]].like(&look) {
+                end += 1;
+            }
+            if !look.plain() {
+                let mut run: Vec<&Word> = line[n..end].iter().map(|i| &words[*i]).collect();
+                let text = super::text_of(&mut run, em);
+                let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+                for word in run {
+                    let r = &word.rect;
+                    bounds = [
+                        bounds[0].min(r[0]),
+                        bounds[1].min(r[1]),
+                        bounds[2].max(r[0] + r[2]),
+                        bounds[3].max(r[1] + r[3]),
+                    ];
+                }
+                let mut record = Map::new();
+                record.insert("text".into(), json!(text));
+                record.insert(
+                    "box".into(),
+                    json!([
+                        measure(bounds[0]),
+                        measure(bounds[1]),
+                        measure(bounds[2] - bounds[0]),
+                        measure(bounds[3] - bounds[1])
+                    ]),
+                );
+                if let Some(colour) = look.colour {
+                    record.insert("color".into(), json!(hex(colour)));
+                }
+                if let Some(marker) = look.marker {
+                    record.insert("highlight".into(), json!(hex(marker)));
+                }
+                if look.strike {
+                    record.insert("strike".into(), json!(true));
+                }
+                if look.underline {
+                    record.insert("underline".into(), json!(true));
+                }
+                found.push(Value::Object(record));
+            }
+            n = end;
+        }
+    }
+    found
+}

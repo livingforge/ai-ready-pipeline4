@@ -669,12 +669,17 @@ fn run(cli: Cli) -> Result<bool> {
                 DocumentCommand::Convert {
                     source,
                     approved_by,
+                    encoding,
                 } => {
                     ensure!(
                         !approved_by.trim().is_empty(),
                         "--approved-by names the user who approved converting the originals"
                     );
-                    let mut result = store.convert(&source)?;
+                    let encoding = encoding
+                        .as_deref()
+                        .map(arp4_cli::text_conversion::encoding)
+                        .transpose()?;
+                    let mut result = store.convert(&source, encoding)?;
                     result["approved_by"] = json!(approved_by);
                     result["state"] = json!(if array(&result["converted"])?.is_empty() {
                         "unchanged"
