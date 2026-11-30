@@ -40,6 +40,7 @@ mod slide_edit;
 mod value_edit;
 mod view;
 mod visual_elements;
+mod visual_readings;
 pub use cell_edit::CellRequest;
 pub use copy_edit::CopyRequest;
 pub use drawing_edit::DrawingRequest;
@@ -338,6 +339,12 @@ impl Store {
             );
             let mut classified =
                 elements::classify(&mut layout, &inspected.extraction, &reconstructed.elements)?;
+            // The pages write what is read of the visuals as saved now.
+            visual_elements::read(
+                &mut layout,
+                inspected.original_extraction(),
+                &mappings["interpretation"],
+            )?;
             for name in inspected.page_files.values() {
                 let page = self.read_content(&dir, name, &inspected.extraction)?;
                 let groups = classified.remove(string(&page["page_id"])?);

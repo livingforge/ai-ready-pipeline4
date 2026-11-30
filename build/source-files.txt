@@ -96,6 +96,7 @@ crates/arp4-cli/src/documents/status_cache.rs
 crates/arp4-cli/src/documents/value_edit.rs
 crates/arp4-cli/src/documents/view.rs
 crates/arp4-cli/src/documents/visual_elements.rs
+crates/arp4-cli/src/documents/visual_readings.rs
 crates/arp4-cli/src/documents/worksheet_edit.rs
 crates/arp4-cli/src/excel/calculation.rs
 crates/arp4-cli/src/excel/cell_objects.rs
@@ -139,6 +140,7 @@ crates/arp4-cli/src/native_text.rs
 crates/arp4-cli/src/ocr.rs
 crates/arp4-cli/src/ocr/mend.rs
 crates/arp4-cli/src/ocr/model.rs
+crates/arp4-cli/src/ocr/signs.rs
 crates/arp4-cli/src/office_com.rs
 crates/arp4-cli/src/office_conversion.rs
 crates/arp4-cli/src/office_pdf.rs

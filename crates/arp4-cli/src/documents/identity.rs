@@ -114,6 +114,7 @@ pub(super) fn stored(mut layout: Layout, extraction: &Extraction) -> Result<Vec<
                 rows: rows.clone(),
                 columns: columns.clone(),
                 diagrams: Default::default(),
+                readings: Default::default(),
             };
             restore_metadata(&mut restored, &inherited)?;
             ensure!(
@@ -929,6 +930,7 @@ fn expand(mut layout: Value) -> Result<Layout> {
                 rows,
                 columns,
                 diagrams: Default::default(),
+                readings: Default::default(),
             },
         );
     }
@@ -937,6 +939,7 @@ fn expand(mut layout: Value) -> Result<Layout> {
         sheets,
         operations: Default::default(),
         placements: Default::default(),
+        readings: Default::default(),
     })
 }
 
@@ -944,9 +947,13 @@ fn expand(mut layout: Value) -> Result<Layout> {
 /// `operations` of the same version, as [`load`] places them with the
 /// `extraction` of that version, and its element metadata complete. Its
 /// elements keep only the fonts stored.
-pub(super) fn placed(layout: Value, extraction: &Extraction, operations: &Value) -> Result<Layout> {
+pub(super) fn placed(layout: Value, extraction: &Extraction, mappings: &Value) -> Result<Layout> {
     let mut layout = expand(layout)?;
-    place(&mut layout, extraction, operations, false)?;
+    layout.readings = std::sync::Arc::new(super::visual_readings::Readings::of(
+        extraction,
+        &mappings["interpretation"],
+    )?);
+    place(&mut layout, extraction, &mappings["operations"], false)?;
     Ok(layout)
 }
 
@@ -1021,6 +1028,7 @@ pub(super) fn initial(extraction: &Extraction) -> Result<Layout> {
         sheets,
         operations: Default::default(),
         placements: Default::default(),
+        readings: Default::default(),
     };
     check_axes(&layout)?;
     Ok(layout)
@@ -1072,6 +1080,7 @@ pub(super) fn initial_sheet(sheet: &Sheet) -> Result<LayoutSheet> {
             rows,
             columns,
             diagrams: Default::default(),
+            readings: Default::default(),
         })
     }
 }
@@ -1113,6 +1122,11 @@ pub(super) fn load(dir: &Path, extraction: &Extraction, planned: &Planned) -> Re
         &dir.join("mappings.yml"),
         planned,
         "mappings",
+    )?);
+    // The pages write what is read of the visuals under the interpretation.
+    ordered.readings = std::sync::Arc::new(super::visual_readings::Readings::of(
+        extraction,
+        &mappings["interpretation"],
     )?);
     place(&mut ordered, extraction, &mappings["operations"], true)?;
     // mappings operations are the writeback authority. Project them even when

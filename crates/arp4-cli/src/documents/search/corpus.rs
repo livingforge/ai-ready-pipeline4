@@ -747,14 +747,95 @@ pub(super) fn build(
             }
         }
     }
-    for (i, asset) in array(&inspected.original_extraction()["assets"])?
-        .iter()
-        .enumerate()
-    {
+    // The pictures as the structure interpretation reads them: the text a
+    // reader corrected in place of the import's, and what a reader recorded
+    // of a picture or of the shapes of a sheet, its description and the
+    // labels of its relations.
+    let extraction = inspected.original_extraction();
+    let assets = array(&extraction["assets"])?;
+    let mut by_path: HashMap<&str, usize> = HashMap::default();
+    for (i, asset) in assets.iter().enumerate() {
+        if let Some(path) = asset["path"].as_str() {
+            by_path.entry(path).or_insert(i);
+        }
+    }
+    let document = string(&inspected.meta["document_id"])?;
+    // The texts indexed of each asset: a picture shown twice is read once.
+    let mut read: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for visual in structure["visuals"].as_array().into_iter().flatten() {
+        let Some(pointer) = visual["sources"][0].as_str() else {
+            continue;
+        };
+        let sheet = visual["sheet"].as_str().unwrap_or("");
+        let title = if sheet.is_empty() {
+            document.to_owned()
+        } else {
+            format!("{document} / {sheet}")
+        };
+        let asset = match pointer.strip_prefix("/assets/") {
+            Some(index) => index.parse::<usize>().ok(),
+            None => extraction
+                .pointer(pointer)
+                .and_then(|drawing| drawing["image"]["asset"].as_str())
+                .and_then(|path| by_path.get(path).copied()),
+        };
+        if visual["kind"] == "image"
+            && let Some(i) = asset.filter(|i| *i < assets.len())
+        {
+            let text = if visual["ocr"]["status"] == "available" {
+                &visual["ocr"]["text"]
+            } else {
+                &assets[i]["ocr"]["text"]
+            };
+            if let Some(body) = text.as_str()
+                && read.insert((i, body))
+            {
+                corpus.add(
+                    "ocr",
+                    &title,
+                    vec![source(
+                        format!("/assets/{i}/ocr/text"),
+                        sheet,
+                        "",
+                        &Value::Null,
+                        text,
+                    )],
+                    None,
+                )?;
+            }
+        }
+        let graph = &visual["graph"];
+        let recorded: Vec<Value> = std::iter::once(&visual["description"])
+            .chain(
+                graph["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|node| &node["label"]),
+            )
+            .chain(
+                graph["edges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|edge| &edge["label"]),
+            )
+            .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
+            .map(|value| source(pointer.to_owned(), sheet, "", &Value::Null, value))
+            .collect();
+        if !recorded.is_empty() {
+            corpus.add("visual", &title, recorded, None)?;
+        }
+    }
+    // The pictures no visual reads, as the import read them.
+    for (i, asset) in assets.iter().enumerate() {
+        if read.iter().any(|(index, _)| *index == i) {
+            continue;
+        }
         if asset["ocr"]["text"].is_string() {
             corpus.add(
                 "ocr",
-                string(&inspected.meta["document_id"])?,
+                document,
                 vec![source(
                     format!("/assets/{i}/ocr/text"),
                     "",

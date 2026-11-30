@@ -478,6 +478,30 @@ mod performance_tests {
     }
 }
 
+/// The visuals of `current` with the corrections of `journal` (null for
+/// none) that still hold in place.
+pub(super) fn visuals(journal: &Value, current: &Extraction) -> Result<Vec<Value>> {
+    let mut visuals = policy::visuals(current)?;
+    let Some(corrections) = journal["visuals"].as_array().filter(|c| !c.is_empty()) else {
+        return Ok(visuals);
+    };
+    let region_ids: BTreeSet<String> = journal["regions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|region| region["id"].as_str().map(str::to_owned))
+        .collect();
+    rebase_visuals(
+        &mut visuals,
+        corrections,
+        current,
+        journal["source_sha256"] == current["source"]["sha256"],
+        &region_ids,
+        &mut vec![],
+    )?;
+    Ok(visuals)
+}
+
 fn rebase_visuals(
     visuals: &mut [Value],
     corrections: &[Value],

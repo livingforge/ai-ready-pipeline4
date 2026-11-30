@@ -3,6 +3,25 @@
 use super::*;
 use foldhash::HashSet;
 
+/// Gives `layout` what is read of the visuals of `extraction` under the
+/// correction `journal` of its structure interpretation, for its pages to
+/// write: a layout loaded has those of the journal stored with it.
+pub(super) fn read(layout: &mut Layout, extraction: &Extraction, journal: &Value) -> Result<()> {
+    let readings = std::sync::Arc::new(super::visual_readings::Readings::of(extraction, journal)?);
+    for sheet in layout.sheets.values_mut() {
+        let mut page = readings.page(sheet["name"].as_str().unwrap_or(""), &sheet["visuals"]);
+        // What the shapes written apart are stays as the drawings give it.
+        for (reference, shape) in &sheet.readings.of {
+            if sheet["visuals"][reference.as_str()]["kind"] != "image" {
+                page.of.insert(reference.clone(), shape.clone());
+            }
+        }
+        sheet.readings = std::sync::Arc::new(page);
+    }
+    layout.readings = readings;
+    Ok(())
+}
+
 pub(super) fn refresh(
     layout: &mut Layout,
     extraction: &Extraction,
@@ -13,6 +32,7 @@ pub(super) fn refresh(
     let mut assets: Option<HashMap<&str, &Value>> = None;
     let mut chart_parts: Option<HashSet<&str>> = None;
     let placements = layout.placements.clone();
+    let readings = layout.readings.clone();
     for (si, sheet) in extraction.sheets.iter().enumerate() {
         let mut visuals = json!({});
         let deleted = deleted_drawings(sheet, operations, &placements)?;
@@ -112,12 +132,21 @@ pub(super) fn refresh(
             .entry(identity::page_id(&sheet.fields, si))
             .or_insert_with(|| LayoutSheet::new(json!({})));
         // The drawings the lines join, which the body writes together.
+        let mut apart = vec![];
         typed.diagrams = std::sync::Arc::new(super::diagrams::derive(
             sheet,
             &visuals,
             typed,
             &operations,
+            &mut apart,
         )?);
+        let mut page = readings.page(sheet["name"].as_str().unwrap_or(""), &visuals);
+        page.of.extend(
+            apart
+                .into_iter()
+                .map(|(reference, shape)| (reference, std::sync::Arc::new(shape))),
+        );
+        typed.readings = std::sync::Arc::new(page);
         typed["visuals"] = visuals;
     }
     Ok(())

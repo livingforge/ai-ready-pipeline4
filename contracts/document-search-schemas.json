@@ -100,7 +100,7 @@
       "document_id": {"type": "string"},
       "source_path": {"type": "string"},
       "extraction_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-      "kind": {"enum": ["row", "block", "comment", "drawing", "image", "ocr"]},
+      "kind": {"enum": ["row", "block", "comment", "drawing", "image", "ocr", "visual"], "description": "ocr is the text of a picture as the structure interpretation holds it, corrected or as the import read it; visual is what a reader recorded of a picture or of the shapes of a sheet: its description and the labels of its relations, at the pointer of the visual's source"},
       "title": {"type": "string"},
       "text": {"type": "string"},
       "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},

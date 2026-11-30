@@ -39,6 +39,14 @@ fn vocabulary() -> &'static Value {
     })
 }
 
+/// The name a diagram gives a shape of the preset geometry `geometry`.
+pub(super) fn shape_name(geometry: &str) -> String {
+    vocabulary()["names"][geometry]
+        .as_str()
+        .unwrap_or(geometry)
+        .to_owned()
+}
+
 /// How far from a shape a line's end may lie and meet it, in points.
 fn attach_distance() -> f64 {
     crate::document_structure::requirement_policy()["diagram_attach_distance_pt"]
@@ -556,6 +564,7 @@ pub(super) fn derive(
     visuals: &Value,
     typed: &LayoutSheet,
     operations: &[excel::StructuralOperation],
+    alone: &mut Vec<(String, crate::document_body::Ordered<'static>)>,
 ) -> Result<Vec<Diagram<String>>> {
     // The drawings the page shows: not those deleted with their cells.
     let list: Vec<&Value> = sheet["drawings"]
@@ -948,10 +957,37 @@ pub(super) fn derive(
             .and_then(|a| Some((a["from"]["col"].as_u64()?, a["from"]["row"].as_u64()?)))
             .unwrap_or((column, row))
     };
+    let name_of = |drawing: &Drawing| -> Result<String> {
+        let names = vocabulary();
+        Ok(
+            match (
+                drawing.value["kind"].as_str(),
+                drawing.value["geometry"].as_str(),
+            ) {
+                (Some("graphic"), _) => string(&names["graphic"])?.to_owned(),
+                (_, Some(geometry)) => names["names"][geometry]
+                    .as_str()
+                    .unwrap_or(geometry)
+                    .to_owned(),
+                (_, None) => string(&names["freeform"])?.to_owned(),
+            },
+        )
+    };
     let mut diagrams = vec![];
     let mut joined = BTreeSet::new();
     for members in groups.into_values() {
-        if !members.iter().any(|&i| drawings[i].role == Role::Line) {
+        // Shapes a group or a shape around them holds together are written
+        // together too, to show how they are arranged; form controls stay
+        // elements of their own, as a check box is written with its state.
+        let arranged = members
+            .iter()
+            .filter(|&&i| drawings[i].role == Role::Shape)
+            .count()
+            >= 2
+            && members
+                .iter()
+                .all(|&i| drawings[i].value["control"].is_null());
+        if !members.iter().any(|&i| drawings[i].role == Role::Line) && !arranged {
             continue;
         }
         joined.extend(members.iter().copied());
@@ -979,19 +1015,9 @@ pub(super) fn derive(
                     .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
                     .map(|(o, _)| drawings[o].key.clone())
             });
-            let geometry = drawing.value["geometry"].as_str();
-            let names = vocabulary();
-            let name = match (drawing.value["kind"].as_str(), geometry) {
-                (Some("graphic"), _) => string(&names["graphic"])?.to_owned(),
-                (_, Some(geometry)) => names["names"][geometry]
-                    .as_str()
-                    .unwrap_or(geometry)
-                    .to_owned(),
-                (_, None) => string(&names["freeform"])?.to_owned(),
-            };
             shapes.push(DiagramShape {
                 key: drawing.key.clone(),
-                name,
+                name: name_of(drawing)?,
                 at: place_of(index)?,
                 inside,
                 texts: text_elements(drawing),
@@ -1130,6 +1156,22 @@ pub(super) fn derive(
             members: vec![drawing.visual.clone()],
         });
     }
+    // A shape written apart is written with what it is and where: its text,
+    // an element of its own, follows it.
+    for (index, drawing) in drawings.iter().enumerate() {
+        if drawing.role != Role::Shape
+            || joined.contains(&index)
+            || !drawing.value["control"].is_null()
+        {
+            continue;
+        }
+        use crate::document_body::Ordered;
+        let mut members = vec![("shape", Ordered::Text(name_of(drawing)?))];
+        if let Some(at) = place_of(index)? {
+            members.push(("at", Ordered::Text(at)));
+        }
+        alone.push((drawing.visual.clone(), Ordered::Map(members)));
+    }
     Ok(diagrams)
 }
 
@@ -1138,7 +1180,7 @@ pub(super) fn derive(
 /// shapes and lines that are elements of their own.
 pub(super) fn of(sheet: &LayoutSheet) -> Result<crate::document_body::Diagrams> {
     use crate::document_body::Diagrams;
-    if sheet.diagrams.is_empty() {
+    if sheet.diagrams.is_empty() && sheet.readings.is_empty() {
         return Ok(Diagrams::default());
     }
     let mut drawings: HashMap<&str, usize> = HashMap::default();
@@ -1201,7 +1243,15 @@ pub(super) fn of(sheet: &LayoutSheet) -> Result<crate::document_body::Diagrams> 
             members,
         });
     }
-    Diagrams::new(diagrams)
+    let readings = sheet
+        .readings
+        .of
+        .iter()
+        .filter_map(|(reference, reading)| {
+            Some((*drawings.get(reference.as_str())?, reading.clone()))
+        })
+        .collect();
+    Ok(Diagrams::new(diagrams)?.read(readings, &sheet.readings.visuals))
 }
 
 #[cfg(test)]

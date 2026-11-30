@@ -16,6 +16,7 @@
 //! it stands.
 mod mend;
 mod model;
+mod signs;
 
 use crate::document_source::page_layout::{self, Rule, Shown};
 use anyhow::Result;
@@ -275,7 +276,20 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
                 ]
             })
         });
-    let (text, layout, tables) = laid(&read, diagram);
+    if let Some(parted) = reread_cells(&mut read) {
+        means.push(format!(
+            "{parted} of its words, read across the lines of a table, read again cell by cell"
+        ));
+    }
+    let (mut text, mut layout, mut tables) = laid(&read, diagram);
+    // The signs alone in the cells of its tables are told by their shapes,
+    // and the words laid out again with them.
+    if let Some(signs) = signed(&mut read, &tables, picture.as_ref(), diagram) {
+        means.push(format!(
+            "{signs} of the signs alone in the cells of its tables told by their shapes"
+        ));
+        (text, layout, tables) = laid(&read, diagram);
+    }
     if let Some(picture) = &mut picture {
         tabled(picture, &tables);
     }
@@ -1111,6 +1125,298 @@ impl Read {
 /// Marks an engine reads a line drawn down the picture as.
 const RULE_MARKS: [char; 6] = [':', '・', '|', '¦', '·', ';'];
 
+/// Whether a pixel of what was `read` is drawn on: far from the shade most
+/// of the picture has.
+fn drawn_of(read: &Read) -> impl Fn(usize, usize) -> bool + '_ {
+    let (width, height) = (read.width as usize, read.height as usize);
+    let luma = move |x: usize, y: usize| {
+        let p = &read.pixels[4 * (y * width + x)..];
+        (114 * u32::from(p[0]) + 587 * u32::from(p[1]) + 299 * u32::from(p[2])) / 1000
+    };
+    let mut shades = [0usize; 256];
+    for y in (0..height).step_by(7) {
+        for x in (0..width).step_by(7) {
+            shades[luma(x, y) as usize] += 1;
+        }
+    }
+    let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as u32;
+    move |x: usize, y: usize| x < width && y < height && luma(x, y).abs_diff(ground) >= 64
+}
+
+/// Where the upright lines of `rules` that pass the height `middle` stand
+/// between `from` and `to`, from the left: lines closer than half a height
+/// of the text `em` are one.
+fn upright_between(rules: &[Rule], middle: f64, [from, to]: [f64; 2], em: f64) -> Vec<f64> {
+    let mut cuts: Vec<f64> = rules
+        .iter()
+        .filter(|rule| {
+            !rule.level
+                && rule.from <= middle
+                && rule.to >= middle
+                && rule.at > from
+                && rule.at < to
+        })
+        .map(|rule| rule.at)
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|b, a| *b - *a < 0.5 * em);
+    cuts
+}
+
+/// The most cells read again of one picture.
+const MAX_CELLS: usize = 160;
+
+/// Reads again, cell by cell, the words read across the upright lines a
+/// picture rules: an engine reads the texts of cells side by side as one
+/// word where the line between them is thin or dashed, and which of its
+/// letters stand on which side the word does not say. Each part of such a
+/// word between two lines is shown to the engine by itself, twice its
+/// size, and what it reads there takes that part of the word's place
+/// where it is about as long as the letters of the word that stand there;
+/// a part it reads nothing like of keeps those letters. How many words
+/// were read so; none where the text is not level in the picture, where a
+/// metafile wrote the words or where no word crosses a line.
+fn reread_cells(read: &mut Read) -> Option<usize> {
+    if read.records.is_some() || !read.level() {
+        return None;
+    }
+    let (width, height) = (read.width as usize, read.height as usize);
+    let frame = [f64::from(read.width), f64::from(read.height)];
+    let mut heights: Vec<f64> = read
+        .lines
+        .iter()
+        .flatten()
+        .map(|(_, rect)| rect[3])
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    let em = heights.get(heights.len() / 2).copied()?.max(1.0);
+    let rules = pixel_rules(width, height, &read.pixels, em);
+    if !rules.iter().any(|rule| !rule.level) {
+        return None;
+    }
+    // Each word a line runs through, with the parts of it between lines.
+    let mut crossed: Vec<(usize, usize, Vec<[usize; 4]>)> = vec![];
+    let mut shown = vec![];
+    let mut scales = vec![];
+    'lines: for (l, line) in read.lines.iter().enumerate() {
+        for (w, (text, rect)) in line.iter().enumerate() {
+            if text.chars().count() < 2 {
+                continue;
+            }
+            let rect = read.stood(rect);
+            let cuts = upright_between(
+                &rules,
+                rect[1] + rect[3] / 2.0,
+                [rect[0] + 0.25 * em, rect[0] + rect[2] - 0.25 * em],
+                em,
+            );
+            if cuts.is_empty() {
+                continue;
+            }
+            if shown.len() + cuts.len() + 1 > MAX_CELLS {
+                break 'lines;
+            }
+            let mut edges = vec![rect[0] - 0.3 * em];
+            edges.extend(cuts);
+            edges.push(rect[0] + rect[2] + 0.3 * em);
+            let regions: Vec<[usize; 4]> = edges
+                .windows(2)
+                .map(|pair| {
+                    [
+                        (pair[0] + 3.0).max(0.0) as usize,
+                        (rect[1] - 0.2 * rect[3]).max(0.0) as usize,
+                        ((pair[1] - 3.0).max(0.0) as usize).min(width),
+                        ((rect[1] + 1.2 * rect[3]).max(0.0) as usize).min(height),
+                    ]
+                })
+                .collect();
+            for region in &regions {
+                let (wide, high, pixels, by) =
+                    mend::part(width, height, &read.pixels, *region, mend::Shown::Twice);
+                scales.push(([wide, high], by));
+                shown.push((wide as u32, high as u32, pixels));
+            }
+            crossed.push((l, w, regions));
+        }
+    }
+    if crossed.is_empty() {
+        return None;
+    }
+    let readings = read_parts(shown).ok()?;
+    let letters = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace() && !RULE_MARKS.contains(c))
+            .count()
+    };
+    let drawn = drawn_of(read);
+    let mut at = 0;
+    let mut taken: Vec<(usize, usize)> = vec![];
+    let mut added: Lines = vec![];
+    for (l, w, regions) in crossed {
+        // The letters of the word that stand in each part, as near as the
+        // word tells: what a part read alone must be about as long as.
+        let (text, rect) = &read.lines[l][w];
+        let stood = read.stood(rect);
+        let told = parted(
+            vec![(text.as_str(), stood, stood[1] + stood[3], stood[3])],
+            &rules,
+            em,
+            &drawn,
+        );
+        let mut cells: Lines = vec![];
+        let mut reread = false;
+        for region in &regions {
+            let (lines, angle) = &readings[at];
+            let (size, by) = scales[at];
+            at += 1;
+            let mut lines = mend::placed(lines.clone(), *angle, size, [region[0], region[1]], by);
+            mend::tell(&mut lines);
+            let alone: Vec<(String, [f64; 4])> = lines.into_iter().flatten().collect();
+            let there: Vec<(String, [f64; 4])> = told
+                .iter()
+                .filter(|(_, rect, ..)| {
+                    let middle = rect[0] + rect[2] / 2.0;
+                    middle >= region[0] as f64 - 3.0 && middle <= region[2] as f64 + 3.0
+                })
+                .map(|(text, rect, ..)| ((*text).to_owned(), *rect))
+                .collect();
+            let count = |words: &[(String, [f64; 4])]| -> usize {
+                words.iter().map(|(text, _)| letters(text)).sum()
+            };
+            let (now, was) = (count(&alone), count(&there).max(1));
+            // A part of a letter or two is read worse alone than in its
+            // word: an engine makes nothing of a digit by itself.
+            let cell = if now > 0 && 10 * now >= 6 * was && 10 * now <= 15 * was {
+                reread = true;
+                alone
+            } else {
+                there
+            };
+            if !cell.is_empty() {
+                cells.push(cell);
+            }
+        }
+        if !reread || cells.is_empty() {
+            continue;
+        }
+        taken.push((l, w));
+        added.extend(cells.into_iter().map(|cell| {
+            cell.into_iter()
+                .map(|(text, rect)| (text, turned(&rect, -read.angle, frame)))
+                .collect::<Vec<_>>()
+        }));
+    }
+    drop(drawn);
+    if taken.is_empty() {
+        return None;
+    }
+    for (l, line) in read.lines.iter_mut().enumerate() {
+        let mut w = 0;
+        line.retain(|_| {
+            w += 1;
+            !taken.contains(&(l, w - 1))
+        });
+    }
+    read.lines.retain(|line| !line.is_empty());
+    read.lines.extend(added);
+    Some(taken.len())
+}
+
+/// Tells the signs that stand alone in the cells of the `tables` a
+/// picture's words are laid out in by their shapes ([`signs`]): a circle,
+/// a cross, a dash. An engine reads them as letters like them or not at
+/// all. A sign takes the place of the one letter read where it stands, if
+/// that is a letter an engine reads the sign as, and is left alone where
+/// anything else was read; it is no sign in the diagram or the chart the
+/// `picture` draws, nor where the picture has a box to tick. How many
+/// signs were told; none where the text is not level in the picture or a
+/// metafile wrote the words.
+fn signed(
+    read: &mut Read,
+    tables: &Tabled,
+    picture: Option<&Value>,
+    diagram: Option<[f64; 4]>,
+) -> Option<usize> {
+    if read.records.is_some()
+        || tables.bounds.is_empty()
+        || picture.is_some_and(|picture| picture.get("chart").is_some())
+        || !read.level()
+    {
+        return None;
+    }
+    let frame = [f64::from(read.width), f64::from(read.height)];
+    let mut heights: Vec<f64> = read
+        .lines
+        .iter()
+        .flatten()
+        .map(|(_, rect)| rect[3])
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    let em = heights.get(heights.len() / 2).copied()?.max(1.0);
+    let within: Vec<[f64; 4]> = tables.bounds.iter().map(|(bounds, _)| *bounds).collect();
+    let found = signs::find(
+        read.width as usize,
+        read.height as usize,
+        &read.pixels,
+        em,
+        &within,
+    );
+    // The boxes to tick and the fields of a screen: `[x0, y0, x1, y1]`.
+    let boxes: Vec<[f64; 4]> = ["marks", "controls"]
+        .iter()
+        .filter_map(|key| picture?.get(key)?.as_array())
+        .flatten()
+        .filter_map(|record| serde_json::from_value::<[f64; 4]>(record["box"].clone()).ok())
+        .map(|b| [b[0], b[1], b[0] + b[2], b[1] + b[3]])
+        .chain(diagram)
+        .collect();
+    let mut told = 0;
+    for sign in found {
+        let b = sign.bounds.map(|n| n as f64);
+        let middle = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+        let holds =
+            |b: &[f64; 4], [x, y]: [f64; 2]| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];
+        if boxes.iter().any(|other| holds(other, middle)) {
+            continue;
+        }
+        // What was read where the sign stands.
+        let mut over = vec![];
+        for (l, line) in read.lines.iter().enumerate() {
+            for (w, (text, rect)) in line.iter().enumerate() {
+                let r = read.stood(rect);
+                if holds(&[r[0], r[1], r[0] + r[2], r[1] + r[3]], middle)
+                    || holds(&b, [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0])
+                {
+                    over.push((l, w, text.as_str()));
+                }
+            }
+        }
+        let like = signs::read_as(sign.text);
+        if over.iter().any(|(_, _, text)| {
+            let mut letters = text.chars();
+            !(letters.next().is_some_and(|c| like.contains(c)) && letters.next().is_none())
+        }) {
+            continue;
+        }
+        let over: Vec<(usize, usize)> = over.into_iter().map(|(l, w, _)| (l, w)).collect();
+        for (l, line) in read.lines.iter_mut().enumerate() {
+            let mut w = 0;
+            line.retain(|_| {
+                w += 1;
+                !over.contains(&(l, w - 1))
+            });
+        }
+        read.lines.retain(|line| !line.is_empty());
+        let rect = [b[0], b[1], b[2] - b[0], b[3] - b[1]];
+        read.lines.push(vec![(
+            sign.text.to_owned(),
+            turned(&rect, -read.angle, frame),
+        )]);
+        told += 1;
+    }
+    (told > 0).then_some(told)
+}
+
 /// The `words` (each with its box, the bottom and the height of its line)
 /// with those an upright line of `rules` runs through parted there: an
 /// engine reads the texts of cells side by side as one word where the line
@@ -1128,22 +1434,7 @@ fn parted<'a>(
     let mut out = Vec::with_capacity(words.len());
     for (text, rect, bottom, height) in words {
         let middle = rect[1] + rect[3] / 2.0;
-        let through = |from: f64, to: f64| -> Vec<f64> {
-            let mut cuts: Vec<f64> = rules
-                .iter()
-                .filter(|rule| {
-                    !rule.level
-                        && rule.from <= middle
-                        && rule.to >= middle
-                        && rule.at > from
-                        && rule.at < to
-                })
-                .map(|rule| rule.at)
-                .collect();
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|b, a| *b - *a < 0.5 * em);
-            cuts
-        };
+        let through = |from: f64, to: f64| upright_between(rules, middle, [from, to], em);
         // A mark alone on a line is the line.
         if !text.trim().is_empty()
             && text.chars().all(mark)
@@ -1319,22 +1610,7 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
         vec![]
     };
     let words = if ruled.iter().any(|rule| !rule.level) {
-        // What is drawn: far from the shade most of the picture has.
-        let luma = |x: usize, y: usize| {
-            let p = &read.pixels[4 * (y * read.width as usize + x)..];
-            (114 * u32::from(p[0]) + 587 * u32::from(p[1]) + 299 * u32::from(p[2])) / 1000
-        };
-        let mut shades = [0usize; 256];
-        for y in (0..read.height as usize).step_by(7) {
-            for x in (0..read.width as usize).step_by(7) {
-                shades[luma(x, y) as usize] += 1;
-            }
-        }
-        let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as u32;
-        let inked = |x: usize, y: usize| {
-            x < read.width as usize && y < read.height as usize && luma(x, y).abs_diff(ground) >= 64
-        };
-        parted(words, &ruled, em, &inked)
+        parted(words, &ruled, em, &drawn_of(read))
     } else {
         words
     };
@@ -2216,7 +2492,7 @@ fn flatten(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Read, enlarged, flatten, known_text, laid, pixel_rules, recognize, reread, slant,
+        Read, enlarged, flatten, known_text, laid, pixel_rules, recognize, reread, signed, slant,
         stand_back, turned,
     };
     use serde_json::json;
@@ -2564,6 +2840,83 @@ mod tests {
             json!({"address":"B3","text":"Hex bolt","box":[260, 158, 98, 20]})
         );
         assert_eq!(layout["cells"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn signs_alone_in_the_cells_of_a_table_are_told_by_their_shapes() {
+        // A table whose last column holds a circle, a cross and a circle:
+        // the first read as a zero, the second not read, the third read as
+        // a letter no engine takes a circle for.
+        let mut lines = vec![];
+        for y in [100, 150, 200, 250, 300] {
+            lines.push([40, y, 640, y]);
+        }
+        for x in [40, 240, 440, 640] {
+            lines.push([x, 100, x, 300]);
+        }
+        let mut pixels = ruled(700, 350, &lines);
+        let mut draw = |x: usize, y: usize| pixels[(y * 700 + x) * 4..][..3].fill(0);
+        for top in [166, 266] {
+            for y in 0..14 {
+                for x in 0..14 {
+                    let (dx, dy) = (x as f64 - 6.5, y as f64 - 6.5);
+                    if (5.0..=7.0).contains(&(dx * dx + dy * dy).sqrt()) {
+                        draw(470 + x, top + y);
+                    }
+                }
+            }
+        }
+        for n in 0..13 {
+            for thick in 0..2 {
+                draw(470 + n + thick, 216 + n);
+                draw(483 - n + thick, 216 + n);
+            }
+        }
+        let mut read = Read {
+            language: "en-US".into(),
+            width: 700,
+            height: 350,
+            lines: words(&[
+                ("Code", 60.0, 115.0),
+                ("Name", 260.0, 115.0),
+                ("Use", 460.0, 115.0),
+                ("A-1", 60.0, 165.0),
+                ("Bolt", 260.0, 165.0),
+                ("0", 471.0, 163.0),
+                ("B-2", 60.0, 215.0),
+                ("Nut", 260.0, 215.0),
+                ("C-3", 60.0, 265.0),
+                ("Pin", 260.0, 265.0),
+                ("8", 471.0, 263.0),
+            ]),
+            angle: 0.0,
+            pixels,
+            records: None,
+        };
+        let (text, _, tables) = laid(&read, None);
+        assert_eq!(
+            text,
+            "Code	Name	Use
+A-1	Bolt	0
+B-2	Nut
+C-3	Pin	8"
+        );
+        assert_eq!(signed(&mut read, &tables, None, None), Some(2));
+        let (text, layout, _) = laid(&read, None);
+        assert_eq!(
+            text,
+            "Code	Name	Use
+A-1	Bolt	○
+B-2	Nut	×
+C-3	Pin	8"
+        );
+        assert_eq!(
+            layout.unwrap()["cells"][5],
+            json!({"address":"C2","text":"○","box":[470, 166, 14, 14]})
+        );
+        // Nothing is told in the chart a picture draws.
+        let chart = json!({"kind":"chart","chart":{}});
+        assert_eq!(signed(&mut read, &tables, Some(&chart), None), None);
     }
 
     #[test]

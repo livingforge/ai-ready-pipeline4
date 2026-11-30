@@ -122,7 +122,7 @@
     "excel_copy_commands": "documents cells copy pastes a range to another place of its sheet as Excel does: values and formulas (relative references moved) as value edits, formats, merges, links, notes, validations and conditional formats as a copy_cells operation written on export",
     "excel_drawing_commands": "documents drawings place moves and sizes a shape, picture, group or chart outside groups by the cells of its corners, or sets how later row and column operations move it (twoCell, oneCell, absolute); connectors joined to what moves are named",
     "excel_drawing_extraction": true,
-    "excel_element_body_version": "9",
+    "excel_element_body_version": "10",
     "excel_embedded_image_extraction": true,
     "excel_external_reimport": "unchanged grid with at most one changed cell; ambiguous structural or multi-cell correspondence is refused",
     "excel_format_commands": "documents format changes a range of cells as format_cells operations: a cell's whole format copied (--from), wrapping, shrinking and alignment, bold, italic, strike and underline, solid fills, borders on edges of the range (lines facing it moved to its cells, as Excel keeps them), number formats, row heights (points or auto), column widths, merges and their taking apart; values stay",

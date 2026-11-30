@@ -1005,6 +1005,7 @@ impl Store {
             )?;
             let classified = elements::classify(&mut layout, &extraction, &structure.elements)?;
             elements::geometry(&mut layout, &extraction, &[])?;
+            visual_elements::read(&mut layout, &extraction, &interpretation)?;
             classified
         };
         if !assets.is_empty() {

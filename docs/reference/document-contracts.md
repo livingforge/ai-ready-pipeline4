@@ -22,7 +22,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 9). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. A shape written apart is written with what it is and where (shape, at), and shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (OCR, tables, shapes and lines, marks, emphasis, chart, controls) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
 | <code>/properties/elements</code> | <code>{"type":"array"}</code> |
 | <code>/properties/elements/items</code> | <code>{}</code> |
 | <code>/properties/elements/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["text"],"type":"object"}</code> |
@@ -45,13 +45,19 @@
 | <code>/properties/elements/items/oneOf/3</code> | <code>{"additionalProperties":false,"required":["blank"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/3/properties/blank</code> | <code>{"type":"null"}</code> |
 | <code>/properties/elements/items/oneOf/4</code> | <code>{"additionalProperties":false,"required":["image"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/4/properties/image</code> | <code>{"type":"null"}</code> |
+| <code>/properties/elements/items/oneOf/4/properties/image</code> | <code>{"description":"画像。取込時に保存した画像には、その読み取り内容を書く"}</code> |
+| <code>/properties/elements/items/oneOf/4/properties/image/anyOf/0</code> | <code>{"type":"null"}</code> |
+| <code>/properties/elements/items/oneOf/4/properties/image/anyOf/1</code> | <code>{"$ref":"#/$defs/picture_reading"}</code> |
 | <code>/properties/elements/items/oneOf/5</code> | <code>{"additionalProperties":false,"required":["chart"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/5/properties/chart</code> | <code>{"type":"null"}</code> |
 | <code>/properties/elements/items/oneOf/6</code> | <code>{"additionalProperties":false,"required":["drawing"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing</code> | <code>{"type":"null"}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing</code> | <code>{}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/0</code> | <code>{"type":"null"}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1</code> | <code>{"additionalProperties":false,"required":["shape"],"type":"object"}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1/properties/at</code> | <code>{"type":"string"}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1/properties/shape</code> | <code>{"type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/7</code> | <code>{"additionalProperties":false,"required":["diagram"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/7/properties/diagram</code> | <code>{"additionalProperties":false,"description":"線でつながった図形のまとまり。図形・位置・線の両端は原本の図形から決まり、編集できるのは text だけ。線の両端は原本に記録された接続先、記録がなければ端が接する・載る図形（構造ポリシーの距離以内）、Excelでは文字のあるセルとし、推定した端は注記する","required":["lines"],"type":"object"}</code> |
+| <code>/properties/elements/items/oneOf/7/properties/diagram</code> | <code>{"additionalProperties":false,"description":"図形のまとまり。線でつながった図形、同じグループの図形、図形に囲まれた図形を1つにまとめる（線のないまとまりは図形が2つ以上のとき）。図形・位置・線の両端は原本の図形から決まり、編集できるのは text だけ。線の両端は原本に記録された接続先、記録がなければ端が接する・載る図形（構造ポリシーの距離以内）、Excelでは文字のあるセルとし、推定した端は注記する","minProperties":1,"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/7/properties/diagram/properties/at</code> | <code>{"description":"Excel: まとまりが占めるセル範囲","type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/7/properties/diagram/properties/lines</code> | <code>{"description":"線。「始点 → 終点」（矢印の向き）、「A ↔ B」（両端に矢印）、「A — B」（矢印なし）。端は図形の文字（文字がないか重なる図形はキー）、セル、画像、未接続で表し、破線と近接で推定した端を括弧で注記する。文字を持つ線は line と text の組","minItems":1,"type":"array"}</code> |
 | <code>/properties/elements/items/oneOf/7/properties/diagram/properties/lines/items</code> | <code>{}</code> |
@@ -79,8 +85,29 @@
 | <code>/properties/elements/items/oneOf/8/properties/checkbox/properties/linked_cell</code> | <code>{"description":"リンク先セル。同じシートのセルは未適用の行列操作後の番地、ほかのシートのセルや名前は原本の表記","type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/8/properties/checkbox/properties/text</code> | <code>{"description":"チェックボックスのラベル。編集できるのはこの値だけ","type":["string","number","boolean","null"]}</code> |
 | <code>/properties/page_id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"9"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"10"}</code> |
 | <code>/properties/title</code> | <code>{"type":"string"}</code> |
+| <code>/properties/visuals</code> | <code>{"description":"このページの要素として置かれない画像（Word・PDF・HTMLの画像、図形に配置されていないExcelの画像など）の読み取り内容と、シートの図形のまとまりの解釈。本文では編集できない","minItems":1,"type":"array"}</code> |
+| <code>/properties/visuals/items</code> | <code>{}</code> |
+| <code>/properties/visuals/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["image"],"type":"object"}</code> |
+| <code>/properties/visuals/items/oneOf/0/properties/image</code> | <code>{"$ref":"#/$defs/picture_reading"}</code> |
+| <code>/properties/visuals/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["diagram"],"type":"object"}</code> |
+| <code>/properties/visuals/items/oneOf/1/properties/diagram</code> | <code>{"$ref":"#/$defs/diagram_reading"}</code> |
+| <code>/$defs/diagram_reading</code> | <code>{"additionalProperties":false,"description":"シートの図形のまとまり（図表候補）について構造解釈が記録した内容。誰かが読み取るまでは書かない","type":"object"}</code> |
+| <code>/$defs/diagram_reading/properties/description</code> | <code>{"description":"構造解釈が記録した説明","type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く","required":["nodes"],"type":"object"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges</code> | <code>{"description":"関係。「from → to」。端はノードの label（空か重なるときは id を添える）。文字を持つ関係は line と text の組","minItems":1,"type":"array"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges/items</code> | <code>{}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/0</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items</code> | <code>{"additionalProperties":false,"required":["id","label"],"type":"object"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items/properties/id</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items/properties/label</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/read_by</code> | <code>{"description":"関係を読み取った方法","enum":["parser","vision","human"]}</code> |
+| <code>/$defs/diagram_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
 | <code>/$defs/node</code> | <code>{"description":"表の1記録、または区分。記録のキーは列の見出しの文字（見出しのない列、見出しが空の列は列名。1つの記録で同じ見出しの列が2つあるときは「見出し(列名)」）。区分は、縦に結合するか先頭の記録の行だけに書いて複数の記録の見出しとなるセルで、記録と同じ規則のキーでその値を持ち、範囲の記録を children に持つ。区分のセルは先頭の記録のノードに置かず、区分の下の空のセルはどのノードにも置かない。値はセルの値で、キーと木の形は編集しない","type":"object"}</code> |
 | <code>/$defs/node/properties/blank_records</code> | <code>{"description":"何も書かないノード（値が上のノードの fill_down の数式だけの記録など）が同じ並びで続く数。このメンバーだけを持つノードは、その数の空のノード {} を表す。2ノード以上続くときに使う","minimum":2,"type":"integer"}</code> |
 | <code>/$defs/node/properties/children</code> | <code>{"description":"この記録の名前が見出しとなる記録。区分では、範囲の記録と内側の区分","minItems":1,"type":"array"}</code> |
@@ -90,6 +117,75 @@
 | <code>/$defs/node/properties/marks</code> | <code>{"description":"見出しを持たず何の見出しにもならない記録のセル（木を描く「+」など）の値。列の順","minItems":1,"type":"array"}</code> |
 | <code>/$defs/node/properties/marks/items</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/$defs/node/additionalProperties</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/$defs/picture_reading</code> | <code>{"additionalProperties":false,"description":"画像から読み取った内容。取込時の読み（抽出結果の assets の ocr・picture）に、構造解釈（mappings.yml の interpretation）の変更を反映したもの。本文では編集できず、変更は spec structure edit と documents structure-save で行う","type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/asset</code> | <code>{"description":"画像ファイル（文書フォルダからの相対パス）","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/chart</code> | <code>{"additionalProperties":false,"description":"グラフから読んだ値","required":["type","categories","series"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/categories</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/categories/items</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/horizontal</code> | <code>{"const":true}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items</code> | <code>{"additionalProperties":false,"required":["type","values"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/name</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/type</code> | <code>{"enum":["bar","line"]}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/values</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/values/items</code> | <code>{"type":["number","null"]}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/stacked</code> | <code>{"const":true}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/type</code> | <code>{"enum":["bar","line","combo"]}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/value_step</code> | <code>{"description":"値を読み取れる細かさ（1画素あたりの値）","type":"number"}</code> |
+| <code>/$defs/picture_reading/properties/controls</code> | <code>{"description":"画面の部品","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/controls/items</code> | <code>{"additionalProperties":false,"required":["kind"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/controls/items/properties/in</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/controls/items/properties/kind</code> | <code>{"enum":["input","select","button"]}</code> |
+| <code>/$defs/picture_reading/properties/controls/items/properties/label</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/controls/items/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/description</code> | <code>{"description":"構造解釈が記録した説明","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis</code> | <code>{"description":"強調された文字","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items</code> | <code>{"additionalProperties":false,"required":["text"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items/properties/color</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items/properties/highlight</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items/properties/strike</code> | <code>{"const":true}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/emphasis/items/properties/underline</code> | <code>{"const":true}</code> |
+| <code>/$defs/picture_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く","required":["nodes"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges</code> | <code>{"description":"関係。「from → to」。端はノードの label（空か重なるときは id を添える）。文字を持つ関係は line と text の組","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges/items</code> | <code>{}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/0</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes/items</code> | <code>{"additionalProperties":false,"required":["id","label"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes/items/properties/id</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes/items/properties/label</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/read_by</code> | <code>{"description":"関係を読み取った方法","enum":["parser","vision","human"]}</code> |
+| <code>/$defs/picture_reading/properties/kind</code> | <code>{"description":"画像の種類（抽出結果の picture.kind）","enum":["diagram","chart","screen","table","text","photo","blank","other"]}</code> |
+| <code>/$defs/picture_reading/properties/lines</code> | <code>{"description":"図形をつなぐ線。「A → B」（矢じりの向き）、「A ↔ B」、「A — B」（矢じりなし）。端は図形の文字（文字がないか重なる図形は id）、図形に届かない端は「未接続」。文字を持つ線は line と text の組","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/lines/items</code> | <code>{}</code> |
+| <code>/$defs/picture_reading/properties/lines/items/anyOf/0</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/lines/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/lines/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/lines/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/marks</code> | <code>{"description":"チェック欄","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/marks/items</code> | <code>{"additionalProperties":false,"required":["kind","checked"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/marks/items/properties/checked</code> | <code>{"type":"boolean"}</code> |
+| <code>/$defs/picture_reading/properties/marks/items/properties/kind</code> | <code>{"enum":["checkbox","radio"]}</code> |
+| <code>/$defs/picture_reading/properties/marks/items/properties/text</code> | <code>{"description":"枠の右に続く文字","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/shapes</code> | <code>{"description":"画像の中の図形。上から、左から順","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/shapes/items</code> | <code>{"additionalProperties":false,"required":["id","shape"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/shapes/items/properties/id</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/shapes/items/properties/in</code> | <code>{"description":"この図形を囲む最も小さい図形の id","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/shapes/items/properties/shape</code> | <code>{"description":"図形の種類。名前は contracts/diagram-shapes.json","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/shapes/items/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
+| <code>/$defs/picture_reading/properties/tables</code> | <code>{"description":"画像の中の表。text と同じ文字を行・列に並べたもの","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items</code> | <code>{"additionalProperties":false,"required":["rows"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/properties/header_rows</code> | <code>{"description":"網掛けが示す見出し行の数","minimum":1,"type":"integer"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/properties/rows</code> | <code>{"description":"行ごとのセルの文字（左から）。空のセルは空文字、結合に覆われたセルは null","type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/properties/rows/items</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/properties/rows/items/items</code> | <code>{"type":["string","null"]}</code> |
+| <code>/$defs/picture_reading/properties/text</code> | <code>{"description":"画像の文字。行を改行、行内のセルをタブで区切る。構造解釈が補正した場合は補正後の文字","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/text_corrected</code> | <code>{"const":true,"description":"text が構造解釈で補正されている。このとき tables は書かない"}</code> |
+| <code>/$defs/picture_reading/properties/unread</code> | <code>{"description":"OCRを実行できなかった理由","type":"string"}</code> |
 
 ## document
 
@@ -2847,7 +2943,7 @@
 | <code>/properties/formatted/items/properties/spans/items/properties/format</code> | <code>{"$ref":"#/$defs/format"}</code> |
 | <code>/properties/formatted/items/properties/spans/items/properties/start</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/formatted/items/properties/spans/items/properties/text</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/kind</code> | <code>{"enum":["row","block","comment","drawing","image","ocr"]}</code> |
+| <code>/properties/kind</code> | <code>{"description":"ocr is the text of a picture as the structure interpretation holds it, corrected or as the import read it; visual is what a reader recorded of a picture or of the shapes of a sheet: its description and the labels of its relations, at the pointer of the visual's source","enum":["row","block","comment","drawing","image","ocr","visual"]}</code> |
 | <code>/properties/row</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/row_context</code> | <code>{"description":"Row headers of other rows that head this row, such as a merged item name or a section row, outermost first.","minItems":1,"type":"array"}</code> |
 | <code>/properties/row_context/items</code> | <code>{"$ref":"#/$defs/field"}</code> |

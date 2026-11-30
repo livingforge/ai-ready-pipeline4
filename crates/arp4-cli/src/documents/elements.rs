@@ -2107,14 +2107,19 @@ pub(super) fn complete(sheet: &LayoutSheet, metadata: &mut [Meta]) -> Result<()>
 
 /// The version of content pages: tables as the trees of their records and
 /// categories, with the text written against each as its title and notes.
-pub(crate) const CONTENT_VERSION: &str = "9";
+pub(crate) const CONTENT_VERSION: &str = "10";
 
 /// The YAML of the content `page` of `layout` as a file holds it, each
 /// diagram written together, as [`crate::document_body::yaml`] orders it.
 pub(super) fn page_bytes(page: &Value, layout: &Layout) -> Result<Vec<u8>> {
     let sheet = layout.sheet(string(&page["page_id"])?)?;
     let diagrams = super::diagrams::of(sheet)?;
-    let Content { fields, elements } = Content::from_value(page.clone())?;
+    let Content {
+        mut fields,
+        elements,
+    } = Content::from_value(page.clone())?;
+    // Written again as the layout reads the page's visuals.
+    fields.remove(crate::document_body::VISUALS);
     let elements = crate::document_body::expand(elements, &sheet.metadata, &diagrams)?;
     let mut page = Value::Object(fields);
     page["elements"] = Value::Array(elements.into_iter().map(|e| e.into_value()).collect());
@@ -2783,9 +2788,13 @@ pub(super) fn decode_grid(page: Content, layout: &Layout) -> Result<GridPage> {
     let typed = layout.sheet(string(&page.fields["page_id"])?)?;
     // The body is read beside its metadata rather than joined into a copy,
     // its shape checked as joining it would.
-    let Content { fields, elements } = page;
-    let elements =
-        crate::document_body::expand(elements, &typed.metadata, &super::diagrams::of(typed)?)?;
+    let Content {
+        mut fields,
+        elements,
+    } = page;
+    let diagrams = super::diagrams::of(typed)?;
+    diagrams.take_visuals(&mut fields)?;
+    let elements = crate::document_body::expand(elements, &typed.metadata, &diagrams)?;
     let mut decoder = Decoder::new(typed)?;
     crate::document_body::into_each_element(elements, &typed.metadata, |element, value| {
         decoder.bind(element, value)

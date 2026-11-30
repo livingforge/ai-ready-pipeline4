@@ -429,6 +429,18 @@ fn read(
             on: Option<[usize; 4]>,
         }
         let mut bars: Vec<Bar> = vec![];
+        // A bar a line crosses aslant is cut short on one side: what is
+        // left of it under the line stands on the axis as wide as its box
+        // and fills half of the box or more.
+        let cut = |r: usize| {
+            let region = &regions.list[r];
+            let b = region.bounds;
+            let (w, h) = (b[2] - b[0] + 1, b[3] - b[1] + 1);
+            let foot = (b[0]..=b[2])
+                .filter(|x| regions.label[b[3].saturating_sub(1) * regions.width + x] as usize == r)
+                .count();
+            b[3] + 5 >= axis_top && 2 * region.area >= w * h && 10 * foot >= 9 * w
+        };
         // The filled boxes in the plot, and those of them on the axis.
         let mut boxes: Vec<([usize; 4], [u8; 3])> = vec![];
         for (r, region) in regions.list.iter().enumerate() {
@@ -439,7 +451,7 @@ fn read(
                 || apart(region.colour, ground) < INKED
                 || w < 3
                 || h < 2
-                || (region.area as f64) < FILLED * (w * h) as f64
+                || ((region.area as f64) < FILLED * (w * h) as f64 && !cut(r))
                 || (b[0] as f64) < plot[0] - 2.0
                 || (b[2] as f64) > plot[2] + 2.0
                 // A bar on the axis may stand higher than the highest

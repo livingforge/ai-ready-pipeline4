@@ -58,6 +58,14 @@ pub fn replay_corrections(
     )
 }
 
+/// The visuals of `extraction` with those the correction `journal` (null
+/// for none) records in place, as [`replay_corrections`] gives them, without
+/// inferring the tables of the extraction: what a content page writes of its
+/// pictures.
+pub fn replay_visuals(journal: &Value, extraction: &Extraction) -> Result<Vec<Value>> {
+    rebase::visuals(journal, extraction)
+}
+
 /// [`replay_corrections`] for an extraction whose canonical hash the caller has
 /// verified, such as the key of an inspected document.
 pub fn replay_verified_corrections(

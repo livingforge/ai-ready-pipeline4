@@ -840,6 +840,9 @@ pub(crate) struct LayoutSheet {
     /// Not stored: the diagrams the page's drawings make, by the IDs of their
     /// drawings and texts, which the extraction gives as the layout is placed.
     pub(crate) diagrams: std::sync::Arc<Vec<crate::document_body::Diagram<String>>>,
+    /// Not stored: what is read of the page's visuals, which the extraction
+    /// and the structure interpretation give as the layout is placed.
+    pub(crate) readings: std::sync::Arc<super::visual_readings::PageReadings>,
 }
 
 impl LayoutSheet {
@@ -851,6 +854,7 @@ impl LayoutSheet {
             rows: Lines::default(),
             columns: Lines::default(),
             diagrams: Default::default(),
+            readings: Default::default(),
         }
     }
 
@@ -888,6 +892,7 @@ impl LayoutSheet {
             rows,
             columns,
             diagrams: Default::default(),
+            readings: Default::default(),
         })
     }
 
@@ -934,6 +939,9 @@ pub(crate) struct Layout {
     /// Not stored: the pending placements of drawings, which with the
     /// operations tell which drawings a deletion takes.
     pub(crate) placements: std::sync::Arc<Vec<crate::excel::PlaceOperation>>,
+    /// Not stored: what is read of the document's visuals under its
+    /// structure interpretation, which its pages write.
+    pub(crate) readings: std::sync::Arc<super::visual_readings::Readings>,
 }
 
 impl Layout {
@@ -963,6 +971,7 @@ impl Layout {
             fields: value,
             operations: Default::default(),
             placements: Default::default(),
+            readings: Default::default(),
         })
     }
 

@@ -205,8 +205,8 @@ fn semantic_changes(
         };
         crate::extraction::parse(text, &value(files, "document.yml")?)
     };
-    let a = identity::placed(a, &extraction(before)?, &bm["operations"])?;
-    let b = identity::placed(b, &extraction(after)?, &am["operations"])?;
+    let a = identity::placed(a, &extraction(before)?, &bm)?;
+    let b = identity::placed(b, &extraction(after)?, &am)?;
     let names: BTreeSet<&String> = before
         .keys()
         .chain(after.keys())

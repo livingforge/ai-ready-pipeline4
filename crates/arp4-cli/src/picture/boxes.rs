@@ -6,7 +6,7 @@
 //! shape are an arrowhead.
 use super::{
     Word,
-    graph::{Connector, Graph, Shape},
+    graph::{Connector, Graph, Shape, stroke_like},
     raster::{Regions, Spans, apart, geometry},
 };
 use std::collections::BTreeMap;
@@ -480,6 +480,11 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
         return Boxes { graph, cells };
     }
     for word in words {
+        // A letter a line may have been read as hides no strokes: were it
+        // a letter, its own strokes are too few to be a line.
+        if stroke_like(&word.text) {
+            continue;
+        }
         let b = &word.rect;
         let (x0, y0) = (
             (b[0] - 1.0).max(0.0) as usize,
@@ -896,7 +901,43 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
                 // to each with one; where all are alike, between each two.
                 type End = (usize, [f64; 2], bool);
                 let (to, from): (Vec<&End>, Vec<&End>) = met.iter().partition(|end| end.2);
-                if to.is_empty() || from.is_empty() {
+                // Without arrowheads, a line from one shape that forks to
+                // shapes in a row (as that of a chart of who reports to
+                // whom) runs from the one to each of the row: the one end
+                // that lies off the level, or the upright, the others
+                // share.
+                let root = if to.is_empty() {
+                    [1, 0].into_iter().find_map(|axis| {
+                        (0..met.len()).find(|n| {
+                            let others: Vec<f64> = met
+                                .iter()
+                                .enumerate()
+                                .filter(|(m, _)| m != n)
+                                .map(|(_, end)| end.1[axis])
+                                .collect();
+                            let (least, most) = others
+                                .iter()
+                                .fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                            most - least <= em
+                                && (met[*n].1[axis] < least - 2.0 * em
+                                    || met[*n].1[axis] > most + 2.0 * em)
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(root) = root {
+                    for (n, end) in met.iter().enumerate() {
+                        if n != root {
+                            graph.connectors.push(Connector {
+                                ends: [Some(met[root].0), Some(end.0)],
+                                heads: [false; 2],
+                                points: [met[root].1, end.1],
+                                trace: trace.clone(),
+                            });
+                        }
+                    }
+                } else if to.is_empty() || from.is_empty() {
                     for (n, a) in met.iter().enumerate() {
                         for b in &met[n + 1..] {
                             graph.connectors.push(Connector {

@@ -72,12 +72,22 @@ pub(crate) struct Diagram<T = usize> {
     pub(crate) members: Vec<T>,
 }
 
-/// The diagrams of a page, by the places of their elements.
+/// The diagrams of a page, by the places of their elements, and what is
+/// read of its visuals: of each picture written as an element, by its place,
+/// and of the visuals of the page no element is written for. These readings
+/// follow the pictures and the structure interpretation: a page writes them,
+/// and they are checked, not taken, when it is read.
 #[derive(Default)]
 pub(crate) struct Diagrams {
     list: Vec<Diagram>,
     of: HashMap<usize, usize>,
+    readings: HashMap<usize, std::sync::Arc<Ordered<'static>>>,
+    visuals: Option<Ordered<'static>>,
 }
+
+/// The member of a page holding the readings of its visuals no element is
+/// written for.
+pub(crate) const VISUALS: &str = "visuals";
 
 impl Diagrams {
     pub(crate) fn new(mut list: Vec<Diagram>) -> Result<Self> {
@@ -90,7 +100,65 @@ impl Diagrams {
                 ensure!(of.insert(place, index).is_none(), "element in two diagrams");
             }
         }
-        Ok(Self { list, of })
+        Ok(Self {
+            list,
+            of,
+            readings: HashMap::default(),
+            visuals: None,
+        })
+    }
+
+    /// These with the readings `readings` of the pictures written as
+    /// elements, by their places, and `visuals` of the page's other visuals.
+    pub(crate) fn read(
+        mut self,
+        readings: HashMap<usize, std::sync::Arc<Ordered<'static>>>,
+        visuals: &[std::sync::Arc<Ordered<'static>>],
+    ) -> Self {
+        self.readings = readings;
+        self.visuals = (!visuals.is_empty())
+            .then(|| Ordered::List(visuals.iter().map(|v| (**v).clone()).collect()));
+        self
+    }
+
+    /// What is read of the picture written as the element at `place`.
+    pub(crate) fn reading(&self, place: usize) -> Option<&Ordered<'static>> {
+        self.readings.get(&place).map(|reading| &**reading)
+    }
+
+    /// What is read of the visuals of the page no element is written for.
+    pub(crate) fn visuals(&self) -> Option<&Ordered<'static>> {
+        self.visuals.as_ref()
+    }
+
+    /// The value of the element of the kind `kind` at `place` as the page
+    /// holds it, read from `value` as a page writes it: null for a picture
+    /// or a shape written with what is read of it, which is checked to be
+    /// what the original and the structure interpretation give. A page that
+    /// leaves it out (null) is taken too, and writes it when written again.
+    pub(crate) fn held(&self, place: usize, kind: &str, value: Value) -> Result<Value> {
+        let Some(reading) = self.reading(place) else {
+            return Ok(value);
+        };
+        ensure!(
+            value.is_null() || value == reading.to_json(),
+            "what is written of the {kind} follows the original and the structure interpretation; \
+             leave it as written and change it with `spec structure edit` and `documents structure-save`"
+        );
+        Ok(Value::Null)
+    }
+
+    /// Takes the readings of the page's other visuals out of the members
+    /// `fields` of a page as written, checked like [`Diagrams::held`]; a
+    /// page may leave them out.
+    pub(crate) fn take_visuals(&self, fields: &mut serde_json::Map<String, Value>) -> Result<()> {
+        let written = fields.remove(VISUALS);
+        ensure!(
+            written.is_none() || written == self.visuals.as_ref().map(Ordered::to_json),
+            "the readings under {VISUALS} follow the pictures and the structure interpretation; \
+             leave them as written and change them with `spec structure edit` and `documents structure-save`"
+        );
+        Ok(())
     }
 
     /// The diagram holding the element at `place`, and whether the element
@@ -101,21 +169,26 @@ impl Diagrams {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.list.is_empty() && self.readings.is_empty()
     }
 }
 
 /// A value written with its members in a set order.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ordered<'v> {
     Map(Vec<(&'static str, Ordered<'v>)>),
     List(Vec<Ordered<'v>>),
+    /// A list written on one line, such as a row of a table.
+    Row(Vec<Ordered<'v>>),
     Text(String),
     Flag(Option<bool>),
     Value(&'v Value),
+    /// A value held, such as a number a picture's chart shows.
+    Held(Value),
 }
 
 impl Ordered<'_> {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         match self {
             Self::Map(members) => Value::Object(
                 members
@@ -123,10 +196,13 @@ impl Ordered<'_> {
                     .map(|(key, value)| ((*key).to_owned(), value.to_json()))
                     .collect(),
             ),
-            Self::List(items) => Value::Array(items.iter().map(Ordered::to_json).collect()),
+            Self::List(items) | Self::Row(items) => {
+                Value::Array(items.iter().map(Ordered::to_json).collect())
+            }
             Self::Text(text) => Value::String(text.clone()),
             Self::Flag(flag) => json!(flag),
             Self::Value(value) => (*value).clone(),
+            Self::Held(value) => value.clone(),
         }
     }
 }
@@ -148,9 +224,11 @@ impl Serialize for Ordered<'_> {
                 }
                 seq.end()
             }
+            Self::Row(items) => serde_saphyr::FlowSeq(items).serialize(s),
             Self::Text(text) => s.serialize_str(text),
             Self::Flag(flag) => flag.serialize(s),
             Self::Value(value) => value.serialize(s),
+            Self::Held(value) => value.serialize(s),
         }
     }
 }
@@ -180,7 +258,7 @@ impl Diagram {
         if self.check_box.is_some() {
             "a check box is written as one checkbox element with its label; edit the label there"
         } else {
-            "the drawings lines join are written as one diagram; edit their texts there"
+            "the drawings lines join, a group holds or a shape encloses are written as one diagram; edit their texts there"
         }
     }
 
@@ -312,7 +390,9 @@ impl Diagram {
         if !shapes.is_empty() {
             members.push(("shapes", Ordered::List(shapes)));
         }
-        members.push(("lines", Ordered::List(lines)));
+        if !lines.is_empty() {
+            members.push(("lines", Ordered::List(lines)));
+        }
         Ok(Ordered::Map(members))
     }
 
@@ -409,9 +489,10 @@ impl Diagram {
         // What a line joins is written with the texts of the shapes, which
         // an edit of a text leaves behind until the page is written again.
         let mut value = value;
-        if let (Some(given), Some(lines)) =
-            (value["lines"].as_array_mut(), expected["lines"].as_array())
-        {
+        if let (Some(given), Some(lines)) = (
+            value.get_mut("lines").and_then(Value::as_array_mut),
+            expected["lines"].as_array(),
+        ) {
             for (given, line) in given.iter_mut().zip(lines) {
                 match (given, line) {
                     (given @ Value::String(_), Value::String(_)) => *given = line.clone(),
@@ -474,7 +555,11 @@ pub(crate) fn expand(
             if let Some((diagram, _)) = diagrams.of(place) {
                 bail!(diagram.written_apart());
             }
-            out.push(element);
+            let value = diagrams.held(place, element.kind, element.value)?;
+            out.push(BodyElement {
+                kind: element.kind,
+                value,
+            });
         }
     }
     ensure!(written.next().is_none(), "element count changed");

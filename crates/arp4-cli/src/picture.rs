@@ -784,6 +784,34 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_forks_from_one_shape_to_a_row_of_shapes_joins_it_to_each() {
+        // Who reports to whom: one box over three, a line down from it
+        // that runs along and down to each.
+        let mut canvas = Canvas::new(700, 260);
+        canvas.outline([290, 20, 410, 70], BLACK);
+        canvas.word("Head", (330, 37), 0, BLACK);
+        for (n, x) in [60, 290, 520].into_iter().enumerate() {
+            canvas.outline([x, 160, x + 120, 210], BLACK);
+            canvas.word(["One", "Two", "Six"][n], (x + 45, 177), 1, BLACK);
+            canvas.line((x + 60, 115), (x + 60, 158), 2, BLACK);
+        }
+        canvas.line((350, 72), (350, 115), 2, BLACK);
+        canvas.line((120, 115), (580, 115), 2, BLACK);
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        let joined: Vec<(&str, &str)> = picture["connectors"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{picture}"))
+            .iter()
+            .map(|c| (c["from"].as_str().unwrap(), c["to"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            joined,
+            [("s1", "s2"), ("s1", "s3"), ("s1", "s4")],
+            "{picture}"
+        );
+    }
+
+    #[test]
     fn cells_with_worn_corners_are_a_table_still() {
         // A table of three columns and rows as a scan shows it: where its
         // rules cross they are blotted, so no cell has square corners.

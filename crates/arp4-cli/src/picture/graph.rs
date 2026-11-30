@@ -70,6 +70,15 @@ pub(crate) struct Graph {
     pub connectors: Vec<Connector>,
 }
 
+/// Letters an engine reads the strokes of a line or an arrowhead as.
+const STROKES: &str = "Il1|!+-_:;'¦†↑↓↕ー一十";
+
+/// Whether a word is one letter that a line drawn in a picture is read as.
+pub(crate) fn stroke_like(text: &str) -> bool {
+    let mut letters = text.trim().chars();
+    matches!((letters.next(), letters.next()), (Some(letter), None) if STROKES.contains(letter))
+}
+
 /// How far from a line, in heights of the text, its label may stand.
 const LABEL_REACH: f64 = 1.0;
 /// The widest gap, in heights of the text, between words of one label.
@@ -212,8 +221,22 @@ impl Graph {
                 .filter(|i| self.shapes[*i].holds(centre[0], centre[1]))
                 .min_by(|a, b| self.shapes[*a].area().total_cmp(&self.shapes[*b].area()))
         };
-        let mut order: Vec<(&Label, Option<usize>)> =
-            labels.iter().map(|label| (label, within(label))).collect();
+        // A letter read where a line runs is the line, misread: a dashed
+        // arrow is read as 1 or +.
+        let drawn = |label: &Label| {
+            stroke_like(&label.text)
+                && self.connectors.iter().any(|connector| {
+                    connector
+                        .trace
+                        .iter()
+                        .any(|point| away(&label.bounds, point) <= 1.0)
+                })
+        };
+        let mut order: Vec<(&Label, Option<usize>)> = labels
+            .iter()
+            .filter(|label| !drawn(label))
+            .map(|label| (label, within(label)))
+            .collect();
         order.sort_by(|a, b| {
             a.0.line
                 .cmp(&b.0.line)

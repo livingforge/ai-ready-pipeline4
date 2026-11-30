@@ -15,10 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 mod diagrams;
-use diagrams::Ordered;
 pub(crate) use diagrams::{
     Arrow, CHECKBOX, CheckBox, DIAGRAM, Diagram, DiagramLine, DiagramShape, Diagrams, LineEnd,
-    expand,
+    Ordered, VISUALS, expand,
 };
 
 /// The member of a node holding the values of its record's cells that head
@@ -1950,7 +1949,7 @@ pub(crate) fn read_each_element<'a>(
                 visit_cells_back(e, read_table(&mut reader, e, 3)?, &mut visit)?;
             } else {
                 // Each kind of element as the content contract has it.
-                let value = reader.value(node, 3)?;
+                let value = diagrams.held(place - 1, kind, reader.value(node, 3)?)?;
                 ensure!(
                     match kind {
                         "text" => scalar(&value),
@@ -1968,6 +1967,7 @@ pub(crate) fn read_each_element<'a>(
     }
     reader.end()?;
     ensure!(read, "page elements missing");
+    diagrams.take_visuals(&mut fields)?;
     // The members besides the elements, as the contract checks them.
     let mut part = Value::Object(fields);
     part["elements"] = json!([]);
@@ -2067,10 +2067,20 @@ pub fn split_json(elements: Value) -> Result<(Value, Value)> {
     ))
 }
 
-/// [`join`] of element metadata given as JSON, the elements given as JSON.
+/// [`join`] of element metadata given as JSON, the elements given as JSON,
+/// as a page holds them or as it writes them: what a page writes of a
+/// picture or of a shape apart is read of it and no value, and is left out.
 pub fn join_json(body: &Value, metadata: &Value) -> Result<Value> {
     let metadata = crate::documents::metadata_from(metadata.clone())?;
-    Ok(crate::documents::metadata_value(&join(body, &metadata)?))
+    let mut body = body.clone();
+    for element in body.as_array_mut().into_iter().flatten() {
+        for kind in ["image", "drawing"] {
+            if let Some(read) = element.get_mut(kind).filter(|read| read.is_object()) {
+                *read = Value::Null;
+            }
+        }
+    }
+    Ok(crate::documents::metadata_value(&join(&body, &metadata)?))
 }
 
 /// [`yaml`] written to `out` as it is made.
@@ -2122,6 +2132,10 @@ pub(crate) fn encoded_yaml_to(
             }
             continue;
         }
+        if let Some(reading) = diagrams.reading(place) {
+            elements.push(Out::Read(string(&e["type"])?, reading));
+            continue;
+        }
         elements.push(match element {
             // A table of a tree made whole writes its members in the order a
             // table written by its cells does.
@@ -2135,7 +2149,7 @@ pub(crate) fn encoded_yaml_to(
             }
         });
     }
-    write_page_yaml(&page.fields, &elements, out)
+    write_page_yaml(&page.fields, &elements, diagrams.visuals(), out)
 }
 
 /// The YAML of a page with the members `fields` besides its elements, each
@@ -2157,6 +2171,10 @@ fn page_yaml(
             }
             continue;
         }
+        if let Some(reading) = diagrams.reading(place) {
+            outs.push(Out::Read(kind, reading));
+            continue;
+        }
         outs.push(if e["type"] == "table" {
             let values = table_values(e, Cow::Borrowed(value))?;
             Out::Cells(Box::new(CellsBody::new(e, Values::Borrowed(values))?))
@@ -2164,16 +2182,24 @@ fn page_yaml(
             Out::Value(kind, value)
         });
     }
-    write_page_yaml(fields, &outs, out)
+    write_page_yaml(fields, &outs, diagrams.visuals(), out)
 }
 
 /// Writes the page with the members `fields` besides its elements.
 fn write_page_yaml(
     fields: &serde_json::Map<String, Value>,
     elements: &[Out<'_>],
+    visuals: Option<&Ordered<'_>>,
     out: &mut impl std::io::Write,
 ) -> Result<()> {
-    serde_saphyr::to_io_writer(out, &Page { fields, elements })?;
+    serde_saphyr::to_io_writer(
+        out,
+        &Page {
+            fields,
+            elements,
+            visuals,
+        },
+    )?;
     Ok(())
 }
 
@@ -2185,6 +2211,8 @@ enum Out<'a> {
     /// The elements of a diagram or of a check box, written together as one
     /// element of the kind given.
     Diagram(&'static str, Ordered<'a>),
+    /// A picture of the kind given with what is read of it.
+    Read(&'a str, &'a Ordered<'a>),
 }
 
 /// The values of the cells of a table by their places: held by an encoded
@@ -2357,13 +2385,21 @@ impl Fills {
 struct Page<'a> {
     fields: &'a serde_json::Map<String, Value>,
     elements: &'a [Out<'a>],
+    /// The readings of the page's visuals no element is written for,
+    /// written last.
+    visuals: Option<&'a Ordered<'a>>,
 }
 
 impl Serialize for Page<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let elements = Elements(self.elements);
-        let others = self.fields.iter().filter(|(key, _)| *key != "elements");
-        let mut map = s.serialize_map(Some(others.clone().count() + 1))?;
+        let others = self
+            .fields
+            .iter()
+            .filter(|(key, _)| *key != "elements" && *key != VISUALS);
+        let mut map = s.serialize_map(Some(
+            others.clone().count() + 1 + usize::from(self.visuals.is_some()),
+        ))?;
         let mut placed = false;
         for (key, value) in others {
             if !placed && key.as_str() > "elements" {
@@ -2374,6 +2410,9 @@ impl Serialize for Page<'_> {
         }
         if !placed {
             map.serialize_entry("elements", &elements)?;
+        }
+        if let Some(visuals) = self.visuals {
+            map.serialize_entry(VISUALS, visuals)?;
         }
         map.end()
     }
@@ -2401,6 +2440,7 @@ impl Serialize for Element<'_> {
             Out::Value(kind, value) => map.serialize_entry(kind, value)?,
             Out::Cells(body) => map.serialize_entry("table", body)?,
             Out::Diagram(kind, body) => map.serialize_entry(kind, body)?,
+            Out::Read(kind, reading) => map.serialize_entry(kind, reading)?,
         }
         map.end()
     }
@@ -2703,7 +2743,7 @@ mod tests {
                 {"マシン名":"Y","フォルダ構成":"/"}]})
         );
         assert_eq!(join_json(&body, &metadata).unwrap(), elements);
-        let page = json!({"elements":body,"page_id":"p","schema_version":"9","title":"t"});
+        let page = json!({"elements":body,"page_id":"p","schema_version":"10","title":"t"});
         // Values in the order of the columns, then marks, then children.
         let typed = crate::documents::metadata_from(metadata.clone()).unwrap();
         let text = String::from_utf8(yaml(&page, &typed, &Diagrams::default()).unwrap()).unwrap();
@@ -2732,7 +2772,7 @@ mod tests {
     - マシン名: "Y"
       フォルダ構成: /
 page_id: p
-schema_version: "9"
+schema_version: "10"
 title: t
 "#
         );
@@ -2780,7 +2820,7 @@ title: t
         let elements = json!([{"id":"t","type":"table","headings":1,
             "labels":labels,"columns":ids,"rows":rows}]);
         let (body, metadata) = split_json(elements).unwrap();
-        let page = json!({"elements":body,"page_id":"p","schema_version":"9","title":"t"});
+        let page = json!({"elements":body,"page_id":"p","schema_version":"10","title":"t"});
         let typed = crate::documents::metadata_from(metadata).unwrap();
         let text = String::from_utf8(yaml(&page, &typed, &Diagrams::default()).unwrap()).unwrap();
         (body, typed, text)
@@ -2859,7 +2899,7 @@ title: t
     - 数: 7
     - 数: 8
 page_id: p
-schema_version: "9"
+schema_version: "10"
 title: t
 "#
         );
@@ -2918,7 +2958,7 @@ title: t
     - 名: n9
     - blank_records: 3
 page_id: p
-schema_version: "9"
+schema_version: "10"
 title: t
 "#
         );
