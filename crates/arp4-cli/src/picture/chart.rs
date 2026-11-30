@@ -38,6 +38,52 @@ fn number(text: &str) -> Option<f64> {
     text.parse().ok()
 }
 
+/// `words` with the numbers read in parts made whole: a word of digits and
+/// the words right after it on its line that go on with a separator (as
+/// `1`, `,` and `500`, or `1` and `,500`) are one number where they stand
+/// closer than words do. So are one to three digits and three digits after
+/// them, a number whose separator was not read.
+fn whole_numbers(words: &[Word], em: f64) -> Vec<Word> {
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let separator = |c: char| ",，.．".contains(c);
+    let figure =
+        |text: &str| text.chars().any(digit) && text.chars().all(|c| digit(c) || separator(c));
+    let part = |text: &str| !text.is_empty() && text.chars().all(|c| digit(c) || separator(c));
+    let mut out: Vec<Word> = Vec::with_capacity(words.len());
+    for word in words {
+        let text = word.text.trim();
+        let joins = out.last().is_some_and(|last: &Word| {
+            let before = last.text.trim();
+            let on = text.chars().next().is_some_and(separator)
+                || before.chars().next_back().is_some_and(separator);
+            // Three digits after one to three: thousands.
+            let group = text.chars().count() == 3
+                && text.chars().all(digit)
+                && before.chars().count() <= 3
+                && before.chars().all(digit)
+                && !before.starts_with(['0', '０']);
+            last.line == word.line
+                && figure(before)
+                && part(text)
+                && (on || group)
+                && word.rect[0] >= last.rect[0] + last.rect[2] - 0.2 * em
+                && word.rect[0] - (last.rect[0] + last.rect[2]) <= 0.8 * em
+        });
+        match out.last_mut() {
+            Some(last) if joins => {
+                let right = word.rect[0] + word.rect[2];
+                let bottom = (last.rect[1] + last.rect[3]).max(word.rect[1] + word.rect[3]);
+                last.text = format!("{}{}", last.text.trim(), text);
+                last.rect[1] = last.rect[1].min(word.rect[1]);
+                last.rect[2] = right - last.rect[0];
+                last.rect[3] = bottom - last.rect[1];
+            }
+            _ => out.push(word.clone()),
+        }
+    }
+    out
+}
+
 /// A value to the fineness the axis gives it: `per_pixel` is how much a
 /// pixel of the axis is.
 fn rounded(value: f64, per_pixel: f64) -> f64 {
@@ -64,6 +110,8 @@ struct Lying<'a> {
 /// are read with the picture turned so that they stand: its left its foot
 /// and its foot its left.
 pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -> Option<Value> {
+    // A number read in parts at its separator (1 and ,500) is one number.
+    let words = &whole_numbers(words, em)[..];
     // A number with a word close after it on its line names something (a
     // month, a count of things): no number of an axis.
     let named_by = |word: &Word| {
@@ -78,8 +126,15 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
         .iter()
         .map(|word| number(&word.text).is_some() && !named_by(word))
         .collect();
-    if let Some(chart) = read(regions, words, &plain, em, scale, None) {
-        return Some(chart);
+    // Numbers one under another may name bars that lie along (years, as
+    // 2022 to 2026): read as the values of an axis they leave lines and no
+    // bars. The chart is then read lying, and is that one where it shows
+    // bars so.
+    let standing = read(regions, words, &plain, em, scale, None);
+    if let Some(chart) = &standing
+        && chart["type"] != "line"
+    {
+        return standing;
     }
     // Numbers in a row may be those of an axis along the foot.
     let middle = |word: &Word| word.rect[1] + word.rect[3] / 2.0;
@@ -95,7 +150,7 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
         .zip(&plain)
         .any(|(word, plain)| *plain && row(word) >= 3)
     {
-        return None;
+        return standing;
     }
     let (width, height) = (regions.width, regions.height);
     let mut pixels = vec![255u8; width * height * 4];
@@ -121,7 +176,10 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
         words,
         size: [width, height],
     };
-    let mut chart = read(&turned, &turned_words, &plain, em, scale, Some(&lying))?;
+    let lain = read(&turned, &turned_words, &plain, em, scale, Some(&lying));
+    let Some(mut chart) = lain else {
+        return standing;
+    };
     // As the picture lies: the categories from the top down, the plot
     // where it is.
     if let Some(categories) = chart["categories"].as_array_mut() {
@@ -384,7 +442,9 @@ fn read(
                 || (region.area as f64) < FILLED * (w * h) as f64
                 || (b[0] as f64) < plot[0] - 2.0
                 || (b[2] as f64) > plot[2] + 2.0
-                || (b[1] as f64) < plot[1] - em
+                // A bar on the axis may stand higher than the highest
+                // number read along it: that number may not have been read.
+                || ((b[1] as f64) < plot[1] - em && b[3] + 5 < axis_top)
                 || b[3] > axis_y + 2
                 || lettered(&b)
             {
@@ -398,6 +458,34 @@ fn read(
                     colour: region.colour,
                     on: None,
                 });
+            }
+        }
+        // A line drawn across a bar parts it: the bar goes on over the line
+        // in its own colour, up to where most of its columns end.
+        let over = ((0.4 * em) as usize).max(4);
+        for bar in &mut bars {
+            let [x0, y0, x1, _] = bar.bounds;
+            let mut tops: Vec<usize> = [1, 2, 3]
+                .iter()
+                .map(|share| {
+                    let x = x0 + (x1 - x0) * share / 4;
+                    let (mut top, mut other) = (y0, 0);
+                    for y in (0..y0).rev() {
+                        if apart(regions.colour(y * regions.width + x), bar.colour) <= SAME {
+                            (top, other) = (y, 0);
+                        } else {
+                            other += 1;
+                            if other > over {
+                                break;
+                            }
+                        }
+                    }
+                    top
+                })
+                .collect();
+            tops.sort_unstable();
+            if tops[1] < y0 && tops[1] - tops[0] <= 3 {
+                bar.bounds[1] = tops[1];
             }
         }
         // A box of another colour that stands on a bar, as wide as it, is
@@ -637,17 +725,30 @@ fn read(
         for (r, region) in regions.list.iter().enumerate() {
             let b = region.bounds;
             let (w, h) = ((b[2] - b[0] + 1) as f64, (b[3] - b[1] + 1) as f64);
+            // A small mark with words right beside it is that of a legend,
+            // which names a series and is no part of its line.
+            let marks = w.max(h) <= 3.0 * em
+                && words.iter().any(|word| {
+                    let gap = word.rect[0] - (b[2] as f64 + 1.0);
+                    (-2.0..=1.2 * em).contains(&gap)
+                        && (middle(word) - (b[1] + b[3]) as f64 / 2.0).abs()
+                            <= 0.6 * word.rect[3].max(h)
+                        && number(&word.text).is_none()
+                });
             if axis_regions.contains(&r)
                 || regions.grounded(r)
                 || apart(region.colour, ground) < INKED
                 || (b[0] as f64) < plot[0] - 2.0
                 || (b[2] as f64) > plot[2] + 2.0
-                || (b[1] as f64) < plot[1] - em
+                // A line across the plot may run over the highest number
+                // read along the axis.
+                || ((b[1] as f64) < plot[1] - em && w < 0.5 * (plot[2] - plot[0]))
                 || b[3] > axis_y
                 // A level line without a colour is a line of the grid.
                 || (h < 0.3 * em && w > 2.0 * em && chroma(region.colour) < 60)
                 || barred(r)
                 || lettered(&b)
+                || marks
             {
                 continue;
             }
@@ -698,6 +799,46 @@ fn read(
                     && i32::from(colour[i]) <= i32::from(high) + 8
             })
         };
+        // Where two bars touch, side by side or one on the other, where a
+        // bar stands on the axis and where a line crosses a bar, the pixels
+        // between them are of a colour between theirs: slivers, thin one
+        // way and no wider than a category. A line runs on from one category
+        // to the next, and where its marks part it, its parts slope.
+        let slot = plot_width / categories.len().max(1) as f64;
+        let thin = (0.25 * em).max(3.0);
+        let seam = |colour: [u8; 3], of: &[usize], area: usize| {
+            let mut drawn: Vec<[u8; 3]> = colours.clone();
+            drawn.push(line_colour);
+            drawn.extend(
+                strokes
+                    .iter()
+                    .filter(|(_, _, more)| *more > area)
+                    .map(|(other, ..)| *other),
+            );
+            of.iter().all(|r| {
+                let b = regions.list[*r].bounds;
+                let (w, h) = ((b[2] - b[0] + 1) as f64, (b[3] - b[1] + 1) as f64);
+                w <= slot && w.min(h) <= thin
+            }) && drawn.iter().enumerate().any(|(n, one)| {
+                drawn[n + 1..].iter().any(|other| {
+                    (0..3).all(|i| {
+                        let (low, high) = (one[i].min(other[i]), one[i].max(other[i]));
+                        i32::from(colour[i]) >= i32::from(low) - 8
+                            && i32::from(colour[i]) <= i32::from(high) + 8
+                    })
+                })
+            })
+        };
+        // Letters no word was read of (a title in a font the engine does
+        // not read) are of the colour the axis is drawn in, each no wider
+        // than a category: no line either.
+        let lettering = |colour: [u8; 3], of: &[usize]| {
+            apart(colour, line_colour) <= SAME
+                && of.iter().all(|r| {
+                    let b = regions.list[*r].bounds;
+                    ((b[2] - b[0] + 1) as f64) <= slot
+                })
+        };
         let lines: Vec<&([u8; 3], Vec<usize>, usize)> = strokes
             .iter()
             .filter(|(colour, of, area)| {
@@ -713,6 +854,8 @@ fn read(
                     && !colours
                         .iter()
                         .any(|bar| apart(*colour, *bar) <= SAME || between(*colour, *bar))
+                    && !seam(*colour, of, *area)
+                    && !lettering(*colour, of)
             })
             .collect();
         for (colour, of, _) in lines {

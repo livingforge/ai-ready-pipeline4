@@ -895,6 +895,34 @@ fn number_like(c: &Cell<'_>) -> bool {
     !c.string() || pattern.is_match(c.text().trim())
 }
 
+/// Whether the numbers written in `texts` count on from one another by one
+/// step, as years and months do. They may start again once, from the first
+/// of them (1月 after 12月).
+fn counts(texts: &[&str]) -> bool {
+    let digits = |text: &&str| -> Option<i64> {
+        let number: String = text.chars().filter(char::is_ascii_digit).collect();
+        number.parse().ok()
+    };
+    texts
+        .iter()
+        .map(digits)
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|n| {
+            let step = n
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .find(|by| *by > 0);
+            let again = n.windows(2).filter(|pair| pair[1] < pair[0]).count();
+            step.is_some_and(|step| {
+                again <= 1
+                    && n.windows(2).all(|pair| {
+                        pair[1] - pair[0] == step
+                            || (pair[1] < pair[0] && (pair[1] == 1 || pair[1] == step))
+                    })
+            })
+        })
+}
+
 /// The header rows of a table whose source draws its boundary and does not
 /// tell its header, as a Word table without repeated or emphasized rows and
 /// a ruled table of a PDF page: the first row of a table of three or more
@@ -902,14 +930,52 @@ fn number_like(c: &Cell<'_>) -> bool {
 /// subheadings under it ([`headings_end`]). None when that row reads as a
 /// record: a label of it is merged down over records ([`labels_merged_down`]),
 /// or it holds a number over numbers and no text over numbers. Numbers that
-/// count on from one another, as years and months, are headings. A text its
-/// column holds again tells nothing: a heading as 必須 stands over that mark.
+/// count on from one another, as years and months, are headings, and may
+/// start again once, as the months of a year that begins in April (12月 and
+/// then 1月). A text its column holds again tells nothing: a heading as 必須
+/// stands over that mark. A number, a date or a code over words is a value
+/// beside its label, as in the rows of a form, and the row a record too,
+/// unless the numbers of the row count on from one another.
 fn assumed_header_rows(
     group: &[&Cell<'_>],
     (left, top, right, bottom): Extent,
     first_height: u32,
     rows: u32,
 ) -> u32 {
+    // Cells filled differently tell the rows that head the table, as those
+    // of a sheet do: the first rows in fills no record uses. A first row
+    // filled in part, its fills in the same columns as those of the next,
+    // is a row of labels beside their values, and no heading.
+    let fills: BTreeSet<u64> = valued(group.to_vec()).iter().map(|c| c.fill()).collect();
+    if fills.len() >= 2 && rows >= 2 {
+        if let Some(end) = header_end(group, top, false).filter(|end| *end < bottom) {
+            return end - top + 1;
+        }
+        let filled = |y: u32| -> BTreeSet<u32> {
+            valued(row(group, y))
+                .iter()
+                .filter(|c| c.fill() != 0)
+                .map(|c| c.left)
+                .collect()
+        };
+        // The first rows whose cells are all filled, where a row after
+        // them is not, are set apart as headings are.
+        let tops: BTreeSet<u32> = valued(group.to_vec()).iter().map(|c| c.top).collect();
+        let whole = |y: &&u32| valued(row(group, **y)).iter().all(|c| c.fill() != 0);
+        let leading = tops.iter().take_while(whole).count();
+        if leading > 0
+            && leading < tops.len()
+            && let Some(after) = tops.iter().nth(leading)
+        {
+            return after - top;
+        }
+        let first = filled(top);
+        let all = valued(row(group, top)).len();
+        let next = group.iter().map(|c| c.top).filter(|y| *y > top).min();
+        if !first.is_empty() && first.len() < all && next.is_some_and(|y| filled(y) == first) {
+            return 0;
+        }
+    }
     if right - left < 2 || rows < 2 {
         return 0;
     }
@@ -920,28 +986,28 @@ fn assumed_header_rows(
     let heads = valued(in_rows(group, top, end).to_vec());
     let body = valued(group.iter().copied().filter(|c| c.top > end).collect());
     let (mut contrast, mut counted) = (false, vec![]);
+    // The numbers and the codes of the row that stand over words.
+    let (mut over_words, mut codes) = (vec![], false);
+    let code =
+        |c: &Cell<'_>| identifier(c) && c.text().chars().filter(char::is_ascii_digit).count() >= 3;
     for h in &heads {
         let under: Vec<_> = body.iter().filter(|c| c.span() == h.span()).collect();
         let numbers = under.len() >= 2 && under.iter().all(|c| number_like(c));
+        let words = under.iter().any(|c| !number_like(c) && !identifier(c));
         match (number_like(h), numbers) {
             (false, true) => contrast = true,
             (true, true) => counted.push(h.text().trim()),
+            (true, false) if words => over_words.push(h.text().trim()),
+            (false, false) if words && code(h) => codes = true,
             _ => {}
         }
     }
-    let digits = |text: &&str| -> Option<i64> {
-        let number: String = text.chars().filter(char::is_ascii_digit).collect();
-        number.parse().ok()
-    };
-    let counting = counted.len() >= 2
-        && counted
-            .iter()
-            .map(digits)
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|n| {
-                n[1] != n[0] && n.windows(2).all(|pair| pair[1] - pair[0] == n[1] - n[0])
-            });
+    let counting = counted.len() >= 2 && counts(&counted);
     if !counted.is_empty() && !counting && !contrast {
+        return 0;
+    }
+    let figures: Vec<&str> = counted.iter().chain(&over_words).copied().collect();
+    if codes || (!over_words.is_empty() && !(figures.len() >= 2 && counts(&figures))) {
         return 0;
     }
     end - top + 1
@@ -2372,6 +2438,33 @@ fn interpret(
             && c.nonempty()
     };
     let body = |c: &Cell<'_>| c.top >= body_top && !repeated.contains(&c.top) && !band(c);
+    // The last row totals the records when it starts with words merged
+    // across columns and holds nothing but numbers after them, as 合計 is
+    // written across the columns that name the records. A source without
+    // cell types tells it by no formula.
+    let summed: Option<&Cell<'_>> = group
+        .iter()
+        .copied()
+        .find(|c| {
+            body(c)
+                && c.left == left
+                && c.right > c.left
+                && c.right < right
+                && c.top == c.bottom
+                && c.bottom == bottom
+                && c.top >= body_top + 2
+                && c.string()
+                && c.nonempty()
+                && !number_like(c)
+        })
+        .filter(|label| {
+            let mut after = group
+                .iter()
+                .filter(|c| c.top == label.top && c.left > label.right && c.nonempty())
+                .peekable();
+            after.peek().is_some() && after.all(|c| number_like(c))
+        });
+    let summed_row = summed.map(|label| label.top);
     let leaf: Vec<_> = group
         .iter()
         .filter(|c| in_header(c) && header.is_some_and(|h| c.bottom == h.1) && c.nonempty())
@@ -2456,12 +2549,12 @@ fn interpret(
         let starting = |x: u32| -> Vec<&&Cell<'_>> {
             group
                 .iter()
-                .filter(|c| body(c) && c.nonempty() && c.left == x)
+                .filter(|c| body(c) && c.nonempty() && c.left == x && Some(c.top) != summed_row)
                 .collect()
         };
         let records: BTreeSet<u32> = group
             .iter()
-            .filter(|c| body(c) && c.nonempty())
+            .filter(|c| body(c) && c.nonempty() && Some(c.top) != summed_row)
             .map(|c| c.top)
             .collect();
         // One cell in every record, each standing under a heading of its own
@@ -2738,6 +2831,10 @@ fn interpret(
         .max();
     let mut total_labels: HashSet<(u32, u32)> = HashSet::default();
     let mut total_rows: BTreeSet<u32> = BTreeSet::new();
+    if let Some(label) = summed {
+        total_labels.insert((label.top, label.left));
+        total_rows.insert(label.top);
+    }
     for f in group
         .iter()
         .filter(|c| body(c) && last_label.is_some_and(|last| c.top > last) && totals_above(c))
@@ -3504,6 +3601,8 @@ pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
         }
         let mut assigned = hidden.clone();
         let mut groups: Vec<Candidate> = vec![];
+        // What the parts of a drawn table leave out of them.
+        let mut parted: Vec<usize> = vec![];
         // Explicit table boundaries have precedence over layout heuristics. A
         // table nested in another claims its cells first; the outer table
         // keeps the rest of its range.
@@ -3561,7 +3660,38 @@ pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
                 ));
             }
             found.sort_by_key(|(t, ..)| *t);
+            // Keys for the tables one drawn table is parted into, past
+            // those of the tables the source draws.
+            let mut parted_base = tables.len();
             for (t, mut indices, bounds, stated) in found {
+                // Rows of labels and values ruled over the header of a list,
+                // as a table's name and storage over its columns, are drawn
+                // as one table with it where the source rules them together:
+                // they are parted as those of a sheet are ([`refine`]).
+                if stated.is_none() && parents[t].is_none() && !parents.contains(&Some(t)) {
+                    let mut view: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
+                    view.sort_by_key(|c| (c.top, c.left));
+                    if view
+                        .first()
+                        .is_some_and(|first| frame_row(&row(&view, first.top)))
+                    {
+                        let parts =
+                            refine(&cells, &Boxes::new(vec![]), indices.clone(), &mut parted)?;
+                        if parts.len() > 1 {
+                            let count = parts.len();
+                            for (offset, (group, parent)) in parts.into_iter().enumerate() {
+                                groups.push(Candidate {
+                                    key: parted_base + offset,
+                                    group,
+                                    explicit: None,
+                                    parent: parent.map(|p| parted_base + p),
+                                });
+                            }
+                            parted_base += count;
+                            continue;
+                        }
+                    }
+                }
                 // The source tells the header rows, or leaves them to be read
                 // from the table's own cells.
                 let mut header_rows = match stated {
@@ -3614,6 +3744,7 @@ pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
             }
         }
         let mut leftovers = side_annotations(&cells, &assigned);
+        leftovers.extend(parted);
         leftovers.extend(hidden.iter().copied());
         assigned.extend(leftovers.iter().copied());
         let prose = prose_bullets(&cells, &assigned);
@@ -4362,6 +4493,20 @@ mod tests {
             &["利益", "90", "110"],
         ]);
         assert_eq!(header_rows(years, &[], table("A1:C3")), 1);
+        // The months of a year that begins in April count on past December.
+        let months = grid(&[
+            &["部門", "11月", "12月", "1月"],
+            &["営業部", "120", "80", "95"],
+            &["開発部", "300", "210", "180"],
+        ]);
+        assert_eq!(header_rows(months, &[], table("A1:D3")), 1);
+        // Numbers in no order are a record still.
+        let amounts = grid(&[
+            &["りんご", "120", "80", "300"],
+            &["みかん", "80", "95", "20"],
+            &["ぶどう", "300", "210", "180"],
+        ]);
+        assert_eq!(header_rows(amounts, &[], table("A1:D3")), 0);
         let mixed = grid(&[
             &["品名", "2024", "単価"],
             &["りんご", "120", "30円"],

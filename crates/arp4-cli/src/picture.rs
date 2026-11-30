@@ -658,6 +658,190 @@ mod tests {
     }
 
     #[test]
+    fn a_dashed_line_across_the_outlines_of_two_frames_joins_the_shapes_in_them() {
+        let mut canvas = Canvas::new(760, 300);
+        canvas.outline([20, 20, 300, 280], BLACK);
+        canvas.word("Left", (30, 28), 0, BLACK);
+        canvas.outline([460, 20, 740, 280], BLACK);
+        canvas.word("Right", (470, 28), 0, BLACK);
+        canvas.outline([70, 120, 220, 190], BLACK);
+        canvas.word("A", (140, 147), 1, BLACK);
+        canvas.outline([540, 120, 690, 190], BLACK);
+        canvas.word("B", (610, 147), 1, BLACK);
+        // Dashes that leave the outlines of the frames in their gaps.
+        for x in (222..538).step_by(20) {
+            canvas.line((x, 155), ((x + 14).min(538), 155), 2, BLACK);
+        }
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        let shapes = picture["shapes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{picture}"));
+        let named: Vec<&str> = shapes
+            .iter()
+            .map(|shape| shape["text"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(named, ["Left", "A", "Right", "B"], "{picture}");
+        let connectors = picture["connectors"].as_array().unwrap();
+        assert_eq!(connectors.len(), 1, "{picture}");
+        assert_eq!(connectors[0]["from"], "s2", "{picture}");
+        assert_eq!(connectors[0]["to"], "s4", "{picture}");
+        assert_eq!(connectors[0]["arrow"], "none", "{picture}");
+    }
+
+    #[test]
+    fn a_frame_the_lines_of_its_shapes_part_is_a_shape_still() {
+        // Two boxes in a frame, a line between them and one from each out
+        // of the frame: the lines close off part of the frame's inside.
+        let mut canvas = Canvas::new(700, 420);
+        canvas.outline([20, 20, 380, 400], BLACK);
+        canvas.word("Zone", (30, 28), 0, BLACK);
+        canvas.outline([80, 80, 240, 150], BLACK);
+        canvas.word("A", (155, 107), 1, BLACK);
+        canvas.outline([80, 270, 240, 340], BLACK);
+        canvas.word("B", (155, 297), 2, BLACK);
+        canvas.outline([520, 80, 680, 150], BLACK);
+        canvas.word("C", (595, 107), 1, BLACK);
+        canvas.outline([520, 270, 680, 340], BLACK);
+        canvas.word("D", (595, 297), 2, BLACK);
+        canvas.line((160, 152), (160, 268), 2, BLACK);
+        canvas.line((242, 115), (518, 115), 2, BLACK);
+        canvas.line((242, 305), (518, 305), 2, BLACK);
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        let shapes = picture["shapes"].as_array().unwrap();
+        let zone = shapes
+            .iter()
+            .find(|shape| shape["text"] == "Zone")
+            .unwrap_or_else(|| panic!("{picture}"));
+        assert_eq!(zone["geometry"], "rect", "{picture}");
+        assert_eq!(shapes.len(), 5, "{picture}");
+        let name = |id: &serde_json::Value| {
+            shapes
+                .iter()
+                .find(|shape| shape["id"] == *id)
+                .map(|shape| shape["text"].as_str().unwrap().to_string())
+                .unwrap()
+        };
+        let mut joined: Vec<(String, String)> = picture["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (name(&c["from"]), name(&c["to"])))
+            .collect();
+        joined.sort();
+        assert_eq!(
+            joined,
+            [
+                ("A".to_string(), "B".to_string()),
+                ("A".to_string(), "C".to_string()),
+                ("B".to_string(), "D".to_string())
+            ],
+            "{picture}"
+        );
+    }
+
+    #[test]
+    fn a_field_is_a_list_to_choose_from_only_with_a_mark_at_its_end() {
+        let mut canvas = Canvas::new(600, 260);
+        canvas.word("Name", (40, 70), 0, BLACK);
+        canvas.outline([200, 60, 500, 96], [122, 122, 122]);
+        canvas.word("Dept", (40, 130), 1, BLACK);
+        canvas.outline([200, 120, 500, 156], [122, 122, 122]);
+        canvas.polygon(&[(474, 133), (488, 133), (481, 142)], BLACK);
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        assert_eq!(picture["kind"], "screen", "{picture}");
+        let kinds: Vec<(&str, &str)> = picture["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["kind"].as_str().unwrap(), c["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(kinds, [("input", "Name"), ("select", "Dept")], "{picture}");
+    }
+
+    #[test]
+    fn a_box_filled_clear_of_its_outline_is_ticked_and_a_filled_square_is_none() {
+        let mut canvas = Canvas::new(400, 200);
+        canvas.outline([40, 40, 64, 64], BLACK);
+        canvas.fill([47, 47, 57, 57], BLACK);
+        canvas.word("Done", (80, 44), 0, BLACK);
+        canvas.outline([40, 100, 64, 124], BLACK);
+        canvas.word("Open", (80, 104), 1, BLACK);
+        canvas.fill([40, 150, 64, 174], BLACK);
+        canvas.word("Mark", (80, 154), 2, BLACK);
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        let marks: Vec<(&str, bool)> = picture["marks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{picture}"))
+            .iter()
+            .map(|mark| {
+                (
+                    mark["text"].as_str().unwrap(),
+                    mark["checked"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(marks, [("Done", true), ("Open", false)], "{picture}");
+    }
+
+    #[test]
+    fn cells_with_worn_corners_are_a_table_still() {
+        // A table of three columns and rows as a scan shows it: where its
+        // rules cross they are blotted, so no cell has square corners.
+        let mut canvas = Canvas::new(520, 300);
+        let (xs, ys) = ([40, 180, 320, 460], [40, 110, 180, 250]);
+        for y in ys {
+            canvas.line((xs[0], y), (xs[3], y), 2, BLACK);
+        }
+        for x in xs {
+            canvas.line((x, ys[0]), (x, ys[3]), 2, BLACK);
+        }
+        for y in ys {
+            for x in xs {
+                for n in 0..7 {
+                    // A blot wider at the crossing than away from it.
+                    canvas.fill([x - 7 + n, y - n, x + 8 - n, y + 1 + n], BLACK);
+                }
+            }
+        }
+        for (row, y) in ys[..3].iter().enumerate() {
+            for (column, x) in xs[..3].iter().enumerate() {
+                canvas.word("cell", (x + 40, y + 28), row * 3 + column, BLACK);
+            }
+        }
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        assert_eq!(picture["kind"], "table", "{picture}");
+        assert!(picture.get("shapes").is_none(), "{picture}");
+    }
+
+    #[test]
+    fn the_seam_between_bars_that_touch_is_no_line_of_a_chart() {
+        // Two bars side by side at each of three categories, one column of
+        // pixels between them of a colour between theirs, as a picture
+        // scaled down shows bars that touch.
+        let (blue, orange, seam) = ([68, 114, 196], [237, 125, 49], [152, 120, 122]);
+        let mut canvas = Canvas::new(520, 340);
+        canvas.line((80, 30), (80, 280), 2, BLACK);
+        canvas.line((80, 280), (500, 280), 2, BLACK);
+        for (n, text) in ["0", "50", "100"].iter().enumerate() {
+            let y = 280 - 100 * n as i64;
+            canvas.word(text, (70 - 10 * text.len() as i64, y - 8), n, BLACK);
+        }
+        let heights = [[120, 60], [200, 160], [80, 140]];
+        for (n, name) in ["Q1", "Q2", "Q3"].iter().enumerate() {
+            let x = 120 + 130 * n as i64;
+            canvas.fill([x, 280 - heights[n][0], x + 39, 279], blue);
+            canvas.fill([x + 41, 280 - heights[n][1], x + 80, 279], orange);
+            let low = heights[n][0].min(heights[n][1]);
+            canvas.fill([x + 40, 280 - low, x + 40, 279], seam);
+            canvas.word(name, (x + 30, 292), 3, BLACK);
+        }
+        let picture = of_pixels(&canvas.seen()).unwrap();
+        let chart = &picture["chart"];
+        assert_eq!(chart["type"], "bar", "{picture}");
+        assert_eq!(chart["series"].as_array().unwrap().len(), 2, "{picture}");
+    }
+
+    #[test]
     fn what_lines_close_off_between_shapes_is_no_shape() {
         // Two boxes one over the other, joined by a line at each side: the
         // ground between the lines is closed off, and is no shape.

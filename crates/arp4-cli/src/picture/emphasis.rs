@@ -100,29 +100,39 @@ fn colours(
         return Some((ground, None));
     }
     // Of what is furthest, the colour most of it has: the edge of a mark
-    // beside the word is far from the ground too, but little of it.
-    let mut inks: BTreeMap<u16, (u32, [u32; 3])> = BTreeMap::new();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let c = regions.colour(y as usize * regions.width + x as usize);
-            if 10 * apart(c, ground) >= 9 * furthest {
-                let key = (u16::from(c[0] >> 6) << 4)
-                    | (u16::from(c[1] >> 6) << 2)
-                    | u16::from(c[2] >> 6);
-                let ink = inks.entry(key).or_default();
-                ink.0 += 1;
-                for (sum, channel) in ink.1.iter_mut().zip(c) {
-                    *sum += u32::from(channel);
+    // beside the word is far from the ground too, but little of it. The
+    // colours are gathered by quarters of each channel, and by quarters
+    // set half a quarter off as well: a colour that lies where two
+    // quarters meet (C0 of FF) falls on both sides of it once softened.
+    let gathered = |off: u8| {
+        let mut inks: BTreeMap<u16, (u32, [u32; 3])> = BTreeMap::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = regions.colour(y as usize * regions.width + x as usize);
+                if 10 * apart(c, ground) >= 9 * furthest {
+                    let part = |channel: u8| u16::from(channel.saturating_add(off) >> 6);
+                    let key = (part(c[0]) << 4) | (part(c[1]) << 2) | part(c[2]);
+                    let ink = inks.entry(key).or_default();
+                    ink.0 += 1;
+                    for (sum, channel) in ink.1.iter_mut().zip(c) {
+                        *sum += u32::from(channel);
+                    }
                 }
             }
         }
-    }
-    let (inked, sum) = inks.values().max_by_key(|ink| ink.0)?;
+        let all: u32 = inks.values().map(|ink| ink.0).sum();
+        inks.into_values()
+            .max_by_key(|ink| ink.0)
+            .map(|(inked, sum)| (inked, sum, all))
+    };
+    let (inked, sum, all) = [gathered(0)?, gathered(32)?]
+        .into_iter()
+        .max_by_key(|(inked, ..)| *inked)?;
+    let (inked, sum) = (&inked, &sum);
     // Letters drawn with their edges softened a colour each (as screens
     // draw them) have strokes of many colours and none most of them: their
     // colour is the ground's opposite, no colour to tell of.
-    let all: u32 = inks.values().map(|ink| ink.0).sum();
-    if 10 * inked < 6 * all || *inked < 10 {
+    if 10 * inked < 6 * all || *inked < 8 {
         let grey = if u32::from(ground[0]) + u32::from(ground[1]) + u32::from(ground[2]) > 384 {
             0
         } else {
@@ -408,12 +418,104 @@ pub(crate) fn find(
                     right += 1;
                 }
                 let ruled = left < around[0] - past || right > around[2] + past;
-                if !ruled && (several || line[n..end].iter().filter(|i| lettered(i)).count() >= 5) {
+                if !ruled && (several || line[n..end].iter().filter(|i| lettered(i)).count() >= 3) {
                     for i in &line[n..end] {
                         looks[*i].strike = true;
                     }
                 }
                 n = end;
+            }
+        }
+    }
+    // A narrow letter, a digit or a letter at the end of what is marked
+    // shows too little of the mark to tell it alone: it is marked as the
+    // word beside it is where it is written the same way, over the same
+    // colour, or the line through or under that word runs on across it.
+    for line in lines.values() {
+        loop {
+            let mut spread = None;
+            'words: for n in 0..line.len() {
+                let Some((b, ground, ink)) = seen[line[n]] else {
+                    continue;
+                };
+                if SYMBOLS.contains(words[line[n]].text.trim()) {
+                    continue;
+                }
+                let w = b[2] - b[0];
+                // The rows a line runs all the way along the word: the
+                // strokes of a letter leave a pixel free somewhere.
+                let lined = |b: [i64; 4], ground: [u8; 3], from: i64, to: i64| -> Vec<i64> {
+                    (from..to)
+                        .filter(|y| {
+                            (b[0]..b[2]).filter(|x| inked(*x, *y, ground)).count() as i64 + 1
+                                >= b[2] - b[0]
+                        })
+                        .collect()
+                };
+                for other in [n.checked_sub(1), Some(n + 1)].into_iter().flatten() {
+                    let Some(Some((o, other_ground, _))) = line.get(other).map(|i| seen[*i]) else {
+                        continue;
+                    };
+                    if (b[0].max(o[0]) - b[2].min(o[2])) as f64 > 0.6 * em {
+                        continue;
+                    }
+                    let (mine, theirs) = (looks[line[n]], looks[line[other]]);
+                    let mut look = mine;
+                    if mine.colour.is_none()
+                        && let (Some(colour), Some(ink)) = (theirs.colour, ink)
+                        && apart(colour, ink) <= SAME
+                    {
+                        look.colour = Some(colour);
+                    }
+                    if mine.marker.is_none()
+                        && let Some(marker) = theirs.marker
+                        && apart(marker, ground) <= SAME / 2
+                    {
+                        look.marker = Some(marker);
+                    }
+                    let h = b[3] - b[1];
+                    // The line runs on from the one word to the other: across
+                    // the gap between them too, which the level strokes of
+                    // a letter (those of a kanji look like a line through
+                    // it) do not reach.
+                    let (near, far) = (b[2].min(o[2]) - 2, b[0].max(o[0]) + 2);
+                    let shared = |from: i64, to: i64| {
+                        let here = lined(b, ground, from, to);
+                        let there = lined(o, other_ground, from, to);
+                        w >= 2
+                            && here.iter().any(|y| {
+                                there.contains(y)
+                                    && (near..far)
+                                        .all(|x| (y - 1..=y + 1).any(|y| inked(x, y, ground)))
+                            })
+                    };
+                    if !mine.strike
+                        && theirs.strike
+                        && shared(
+                            b[1] + (0.25 * h as f64) as i64,
+                            b[1] + (0.75 * h as f64) as i64 + 1,
+                        )
+                    {
+                        look.strike = true;
+                    }
+                    if !mine.underline
+                        && theirs.underline
+                        && shared(
+                            o[3] - (0.15 * h as f64) as i64,
+                            (o[3] + (0.4 * h as f64) as i64 + 1).min(height),
+                        )
+                    {
+                        look.underline = true;
+                    }
+                    if look != mine {
+                        spread = Some((line[n], look));
+                        break 'words;
+                    }
+                }
+            }
+            match spread {
+                Some((word, look)) => looks[word] = look,
+                None => break,
             }
         }
     }

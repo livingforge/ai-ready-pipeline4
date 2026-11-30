@@ -69,6 +69,11 @@ pub struct Cell {
     pub column: u32,
     pub row: u32,
     pub pieces: Vec<Piece>,
+    /// The colour the page fills the cell with, as a number from 1 that
+    /// cells of one colour on the page share; 0 when it fills it with none.
+    pub fill: u32,
+    /// Whether the cell is one of a table the page rules.
+    pub ruled: bool,
 }
 
 /// The sheet of a page: its cells by row and column, the ranges its merged
@@ -84,6 +89,9 @@ pub struct Layout {
 
 /// The widest gap, in sizes of the text, between strings of one text.
 const TEXT_GAP: f64 = 1.8;
+/// That gap between the lines a page draws between rows without ruling
+/// their columns.
+const FRAMED_TEXT_GAP: f64 = 1.0;
 /// The gap, in sizes of the text, from which strings are a space apart.
 const SPACE_GAP: f64 = 0.18;
 /// That gap where one of the strings is written without spaces: programs
@@ -263,8 +271,14 @@ fn lines(mut words: Vec<Word>) -> Vec<Vec<Word>> {
 /// that a text starts or ends with are not of it, as a program writes one
 /// after a paragraph; a text of nothing else is none.
 fn fragments(line: &[Word], shown: &[Shown<'_>], split: bool) -> Vec<Fragment> {
+    fragments_apart(line, shown, split.then_some(TEXT_GAP))
+}
+
+/// [`fragments`] of strings no further apart than `gap` sizes of the text,
+/// or however far apart when none is given.
+fn fragments_apart(line: &[Word], shown: &[Shown<'_>], gap: Option<f64>) -> Vec<Fragment> {
     let blank = |piece: &Piece| shown[piece.string].text.trim().is_empty();
-    let mut out = spaced_fragments(line, shown, split);
+    let mut out = spaced_fragments(line, shown, gap);
     for fragment in &mut out {
         let keep = fragment.pieces.iter().position(|p| !blank(p));
         fragment
@@ -292,7 +306,7 @@ fn fragments(line: &[Word], shown: &[Shown<'_>], split: bool) -> Vec<Fragment> {
 }
 
 /// [`fragments`] with the strings of only spaces at their ends.
-fn spaced_fragments(line: &[Word], shown: &[Shown<'_>], split: bool) -> Vec<Fragment> {
+fn spaced_fragments(line: &[Word], shown: &[Shown<'_>], gap: Option<f64>) -> Vec<Fragment> {
     let mut out: Vec<Fragment> = vec![];
     let mut previous: Option<&Word> = None;
     for word in line {
@@ -300,7 +314,9 @@ fn spaced_fragments(line: &[Word], shown: &[Shown<'_>], split: bool) -> Vec<Frag
         match (out.last_mut(), previous) {
             (Some(fragment), Some(last))
                 if shown[word.string].invisible == shown[last.string].invisible
-                    && (!split || word.x0 - fragment.x1 <= TEXT_GAP * word.size.max(last.size)) =>
+                    && gap.is_none_or(|gap| {
+                        word.x0 - fragment.x1 <= gap * word.size.max(last.size)
+                    }) =>
             {
                 fragment.pieces.push(Piece {
                     string: word.string,
@@ -347,6 +363,45 @@ fn cell_pieces(mut texts: Vec<Fragment>) -> Vec<Piece> {
         previous = Some((text.y, text.last, text.size));
     }
     pieces
+}
+
+/// The pieces of the `texts` of a ruled cell that reaches from `left` to
+/// `right`: its lines top to bottom, a line wrapped at the edge of the cell
+/// joined to the next as running text is ([`paragraph`]) and a line break
+/// after one that was ended. Lines that start one under another leave as
+/// much of the cell free on the right as on the left; lines set otherwise
+/// are taken to run up to the ruling. Paragraphs the page names are kept
+/// as they are, a line break between them.
+fn ruled_cell(mut texts: Vec<Fragment>, shown: &[Shown<'_>], left: f64, right: f64) -> Vec<Piece> {
+    if texts.iter().any(|text| text.y != text.last) {
+        return cell_pieces(texts);
+    }
+    texts.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x0.total_cmp(&b.x0)));
+    let mut lines: Vec<Fragment> = vec![];
+    for text in texts {
+        match lines.last_mut() {
+            Some(line) if text.y - line.y <= 0.3 * text.size.min(line.size) => {
+                let first = line.pieces.len();
+                line.pieces.extend(text.pieces);
+                line.pieces[first].before = " ";
+                line.x1 = line.x1.max(text.x1);
+            }
+            _ => lines.push(text),
+        }
+    }
+    let Some(first) = lines.first() else {
+        return vec![];
+    };
+    let inset = first.x0 - left;
+    let flush = lines
+        .iter()
+        .all(|line| (line.x0 - first.x0).abs() <= 0.25 * line.size);
+    let right = if flush && (0.0..=1.5 * first.size).contains(&inset) {
+        right - inset
+    } else {
+        right
+    };
+    paragraph(lines, shown, Some(right)).pieces
 }
 
 /// The texts of the lines `words` make, each line one text.
@@ -402,6 +457,63 @@ fn drawn_lines(words: Vec<Word>, shown: &[Shown<'_>]) -> Vec<Fragment> {
         .collect()
 }
 
+/// How many characters a line that ends in `ends` would have had to take
+/// to run on with the first word of `next`: up to the first space, with the
+/// space before it where both are letters written with spaces; of what is
+/// written without spaces a character, with the marks after it that begin
+/// no line (a comma, a closing bracket), and after an opening bracket, which
+/// ends none, the character it opens.
+fn first_word(ends: Option<char>, next: &str) -> f64 {
+    let closes = |c: &char| {
+        matches!(
+            c,
+            '、' | '。'
+                | '，'
+                | '．'
+                | '・'
+                | '：'
+                | '；'
+                | '？'
+                | '！'
+                | 'ー'
+                | '々'
+                | '）'
+                | '］'
+                | '｝'
+                | '」'
+                | '』'
+                | '】'
+                | '〕'
+                | '〉'
+                | '》'
+                | ','
+                | '.'
+                | ')'
+                | ']'
+        )
+    };
+    let opens = |c: char| {
+        matches!(
+            c,
+            '（' | '［' | '｛' | '「' | '『' | '【' | '〔' | '〈' | '《'
+        )
+    };
+    let mut chars = next.chars();
+    match chars.next() {
+        None => 0.0,
+        Some(c) if unspaced(c) => {
+            let opened = usize::from(opens(c) && chars.clone().next().is_some());
+            (1 + opened + chars.skip(opened).take_while(closes).count()) as f64
+        }
+        Some(c) => {
+            let word = 1 + chars.take_while(|c| !c.is_whitespace()).count();
+            let apart =
+                ends.is_some_and(|e| !e.is_whitespace() && !unspaced(e)) && !c.is_whitespace();
+            (word + usize::from(apart)) as f64
+        }
+    }
+}
+
 /// The one text of the `lines` of a paragraph (at least one), which may
 /// run as far as `right`, or as far as the longest line of its column when
 /// none is given. A line that the first word of the next would not have
@@ -443,13 +555,8 @@ fn paragraph(lines: Vec<Fragment>, shown: &[Shown<'_>], right: Option<f64>) -> F
             .and_then(|piece| shown[piece.string].text.chars().next_back());
         let next = text(&line);
         let begins = next.chars().next();
-        // The first word of the line: a character of what is written
-        // without spaces, else up to the first space.
-        let word = match begins {
-            Some(c) if unspaced(c) => 1,
-            _ => next.chars().take_while(|c| !c.is_whitespace()).count(),
-        };
-        let wide = (line.x1 - line.x0) * word as f64 / next.chars().count().max(1) as f64;
+        let wide =
+            (line.x1 - line.x0) * first_word(ends, &next) / next.chars().count().max(1) as f64;
         let wrapped = down || onward || reach + wide > right - 0.5 * line.size;
         let apart = ends.zip(begins).is_some_and(|(a, b)| {
             !a.is_whitespace()
@@ -485,8 +592,29 @@ pub(crate) struct Rule {
     pub to: f64,
 }
 
-/// An area a page fills with a colour, `[x0, y0, x1, y1]`.
-pub(crate) type Shade = [f64; 4];
+/// An area a page fills with a colour: where it lies, `[x0, y0, x1, y1]`,
+/// and the colour as `0xRRGGBB`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shade {
+    pub bounds: [f64; 4],
+    pub colour: u32,
+}
+
+/// The colour of the smallest of `shades` over a point, and 1 added to it:
+/// 0 where none lies over it. Areas of `most` or more are a ground, not the
+/// fill of a cell.
+fn shade_at(shades: &[Shade], [x, y]: [f64; 2], most: f64) -> u32 {
+    let area =
+        |shade: &Shade| (shade.bounds[2] - shade.bounds[0]) * (shade.bounds[3] - shade.bounds[1]);
+    shades
+        .iter()
+        .filter(|shade| {
+            let [x0, y0, x1, y1] = shade.bounds;
+            area(shade) < most && (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
+        })
+        .min_by(|a, b| area(a).total_cmp(&area(b)))
+        .map_or(0, |shade| shade.colour + 1)
+}
 
 /// A subpath of an outline: its points, whether it closes and whether it
 /// curves.
@@ -660,7 +788,14 @@ fn rulings_of<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<S
                         to: y1,
                     });
                 } else if wide > THICK && high > THICK {
-                    shades.push([x0, y0, x1, y1]);
+                    let colour = path
+                        .fill
+                        .as_deref()
+                        .and_then(|c| u32::from_str_radix(c, 16).ok());
+                    shades.push(Shade {
+                        bounds: [x0, y0, x1, y1],
+                        colour: colour.unwrap_or(0),
+                    });
                 }
             }
         }
@@ -727,8 +862,14 @@ struct Table {
     columns: usize,
     rows: usize,
     cells: Vec<([usize; 4], Vec<Piece>)>,
-    /// The header rows the page tells, by tags or shading; `None` when it
-    /// tells none.
+    /// The colour each of `cells` is filled with and 1 added to it, 0 for
+    /// none ([`shade_at`]); empty when none is filled.
+    fills: Vec<u32>,
+    /// Whether rulings that cross draw its cells.
+    ruled: bool,
+    /// The header rows the page tells, by tags or by a line under them;
+    /// `None` when it tells none. Rows set apart by their fill are told by
+    /// the fills of the cells, and read from them as those of a sheet are.
     header_rows: Option<usize>,
 }
 
@@ -771,14 +912,21 @@ impl Lattice {
     }
 }
 
-/// The lattices of `rules`: each set of level and upright rulings that
-/// cross, where it rules more than one box.
+/// The lattices of `rules` ([`lattices_and_spare`]).
 fn lattices(rules: Vec<Rule>) -> Vec<Lattice> {
+    lattices_and_spare(rules).0
+}
+
+/// The lattices of `rules`: each set of level and upright rulings that
+/// cross, where it rules more than one box. Also the rulings that cross too
+/// few others to rule boxes, those along one line made one.
+fn lattices_and_spare(rules: Vec<Rule>) -> (Vec<Lattice>, Vec<Rule>) {
     let (level, upright): (Vec<Rule>, Vec<Rule>) = rules.into_iter().partition(|r| r.level);
     let (level, upright) = (joined(level), joined(upright));
     if level.len() + upright.len() > MAX_RULES {
-        return vec![];
+        return (vec![], vec![]);
     }
+    let mut spare = vec![];
     // Rulings that cross are of one set.
     let mut parent: Vec<usize> = (0..level.len() + upright.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -815,6 +963,7 @@ fn lattices(rules: Vec<Rule>) -> Vec<Lattice> {
             || (level.len() >= 3 && !upright.is_empty())
             || (upright.len() >= 3 && !level.is_empty());
         if !enough {
+            spare.extend(level.into_iter().chain(upright));
             continue;
         }
         let xs = clustered(
@@ -831,6 +980,22 @@ fn lattices(rules: Vec<Rule>) -> Vec<Lattice> {
                 .chain(upright.iter().flat_map(|r| [r.from, r.to]))
                 .collect(),
         );
+        // A line of the grid inside it is one a ruling runs along. Where
+        // only rulings end (one drawn in pieces, or read broken from a
+        // picture), no cell is parted: such a line would join the cells
+        // on either side of it into one.
+        let along = |lines: Vec<f64>, rules: &[Rule]| -> Vec<f64> {
+            let last = lines.len().saturating_sub(1);
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(i, at)| {
+                    *i == 0 || *i == last || rules.iter().any(|r| (r.at - **at).abs() <= MEET)
+                })
+                .map(|(_, at)| *at)
+                .collect()
+        };
+        let (xs, ys) = (along(xs, &upright), along(ys, &level));
         if xs.len() < 2 || ys.len() < 2 || xs.len() > MAX_COLUMNS {
             continue;
         }
@@ -926,23 +1091,252 @@ fn lattices(rules: Vec<Rule>) -> Vec<Lattice> {
             spans,
         });
     }
+    (out, spare)
+}
+
+/// Rows a page sets apart without ruling their columns: by level rulings of
+/// one length one under another, or by shading them in stripes.
+struct Frame {
+    /// Where it lies on the page, `[x0, y0, x1, y1]`.
+    bounds: [f64; 4],
+    /// The lines between its rows, top to bottom: the first is its top and
+    /// the last its bottom.
+    lines: Vec<f64>,
+    /// Whether it is shaded in stripes, over or under which a row may
+    /// stand unshaded.
+    striped: bool,
+}
+
+/// The most areas stripes are looked for among.
+const MAX_SHADES: usize = 4_000;
+
+/// The frames `rules` and `shades` make outside the areas `taken` by tables
+/// and figures: two or more level rulings that start and end together, and
+/// two or more shaded rows as wide as one another. A row shaded cell by
+/// cell is one shaded row; the edges of its cells that lie across are lines
+/// between rows too, as those of a heading over two rows are.
+fn frames(rules: &[Rule], shades: &[Shade], taken: &[[f64; 4]]) -> Vec<Frame> {
+    let inside = |b: [f64; 4]| {
+        taken.iter().any(|t| {
+            b[0] >= t[0] - MEET && b[1] >= t[1] - MEET && b[2] <= t[2] + MEET && b[3] <= t[3] + MEET
+        })
+    };
+    let mut out: Vec<Frame> = vec![];
+    let mut groups: Vec<(f64, f64, Vec<f64>)> = vec![];
+    for rule in rules
+        .iter()
+        .filter(|r| r.level && !inside([r.from, r.at, r.to, r.at]))
+    {
+        match groups
+            .iter_mut()
+            .find(|(from, to, _)| (from - rule.from).abs() <= MEET && (to - rule.to).abs() <= MEET)
+        {
+            Some((.., ats)) => ats.push(rule.at),
+            None => groups.push((rule.from, rule.to, vec![rule.at])),
+        }
+    }
+    for (from, to, ats) in groups {
+        let lines = clustered(ats);
+        if lines.len() >= 2 {
+            out.push(Frame {
+                bounds: [from, lines[0], to, lines[lines.len() - 1]],
+                lines,
+                striped: false,
+            });
+        }
+    }
+    let shades: Vec<[f64; 4]> = shades
+        .iter()
+        .map(|shade| shade.bounds)
+        .filter(|bounds| !inside(*bounds))
+        .collect();
+    if shades.len() < 2 || shades.len() > MAX_SHADES {
+        return out;
+    }
+    // Areas side by side that touch are one shaded row.
+    let mut parent: Vec<usize> = (0..shades.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for (i, a) in shades.iter().enumerate() {
+        for (j, b) in shades.iter().enumerate().skip(i + 1) {
+            let beside =
+                a[3].min(b[3]) - a[1].max(b[1]) > 0.5 && a[0] <= b[2] + MEET && b[0] <= a[2] + MEET;
+            if beside {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut blocks: BTreeMap<usize, ([f64; 4], Vec<f64>)> = BTreeMap::new();
+    for (i, shade) in shades.iter().enumerate() {
+        let (bounds, edges) = blocks
+            .entry(root(&mut parent, i))
+            .or_insert((*shade, vec![]));
+        *bounds = [
+            bounds[0].min(shade[0]),
+            bounds[1].min(shade[1]),
+            bounds[2].max(shade[2]),
+            bounds[3].max(shade[3]),
+        ];
+        edges.extend([shade[1], shade[3]]);
+    }
+    let mut stripes: Vec<([f64; 4], Vec<f64>, usize)> = vec![];
+    for (bounds, edges) in blocks.into_values() {
+        match stripes
+            .iter_mut()
+            .find(|(b, ..)| (b[0] - bounds[0]).abs() <= MEET && (b[2] - bounds[2]).abs() <= MEET)
+        {
+            Some((b, all, count)) => {
+                (b[1], b[3]) = (b[1].min(bounds[1]), b[3].max(bounds[3]));
+                all.extend(edges);
+                *count += 1;
+            }
+            None => stripes.push((bounds, edges, 1)),
+        }
+    }
+    for (bounds, edges, count) in stripes {
+        let over = |frame: &Frame| {
+            frame.bounds[0] < bounds[2]
+                && bounds[0] < frame.bounds[2]
+                && frame.bounds[1] < bounds[3]
+                && bounds[1] < frame.bounds[3]
+        };
+        if count >= 2 && !out.iter().any(over) {
+            out.push(Frame {
+                bounds,
+                lines: clustered(edges),
+                striped: true,
+            });
+        }
+    }
     out
 }
 
-/// The header rows the page tells by shading, as a Word table's are: its
-/// leading rows whose cells are all shaded. `None` when it shades none or all,
-/// and structure inference reads them from the table's cells.
-fn header_rows(cells: &[([usize; 4], Vec<Piece>)], shaded: &[bool], rows: usize) -> Option<usize> {
-    let mut all = vec![(0usize, true); rows];
-    for ((span, _), shaded) in cells.iter().zip(shaded) {
-        all[span[1]].0 += 1;
-        all[span[1]].1 &= shaded;
+/// The tables among `texts` that `frame` sets the rows of, each with the
+/// texts of its cells taken from `texts`.
+///
+/// The parts between the lines of a frame that hold texts side by side are
+/// rows of a table, and so is a part between them with one short text, a row
+/// with one cell filled. Other parts hold what stands between tables ruled
+/// alike: nothing, or a line of text. Each run of parts is a table when its
+/// texts stand in columns ([`unruled`]), from its first line to its last and
+/// as wide as the frame. Under the last stripe of rows shaded in stripes, and
+/// over the first, a row of texts side by side is of the table as well.
+fn framed(
+    frame: &Frame,
+    texts: &mut Vec<Fragment>,
+    shown: &[Shown<'_>],
+    shades: &[Shade],
+) -> Vec<Table> {
+    let mut lines = frame.lines.clone();
+    let centre = |text: &Fragment| text.y - 0.3 * text.size;
+    let within =
+        |text: &Fragment| text.x0 >= frame.bounds[0] - MEET && text.x0 <= frame.bounds[2] + MEET;
+    if frame.striped && lines.len() >= 3 {
+        let pitch = median(
+            lines.windows(2).map(|pair| pair[1] - pair[0]).collect(),
+            0.0,
+        );
+        // Texts side by side on one line in the part beyond an end.
+        let beside = |from: f64, to: f64| {
+            let held: Vec<&Fragment> = texts
+                .iter()
+                .filter(|text| within(text) && (from..to).contains(&centre(text)))
+                .collect();
+            held.iter().any(|a| {
+                held.iter()
+                    .any(|b| a.x1 < b.x0 && (a.y - b.y).abs() <= 0.3 * a.size.min(b.size))
+            })
+        };
+        let (top, bottom) = (lines[0], lines[lines.len() - 1]);
+        if beside(bottom, bottom + 1.2 * pitch) {
+            lines.push(bottom + 1.2 * pitch);
+        }
+        if beside(top - 1.2 * pitch, top) {
+            lines.insert(0, top - 1.2 * pitch);
+        }
     }
-    let emphasized = all
-        .iter()
-        .take_while(|(count, all)| *count > 0 && *all)
-        .count();
-    (emphasized > 0 && emphasized < rows).then_some(emphasized)
+    let (top, bottom) = (lines[0], lines[lines.len() - 1]);
+    // The texts of each part, by their index.
+    let mut parts: Vec<Vec<usize>> = vec![vec![]; lines.len() - 1];
+    for (i, text) in texts.iter().enumerate() {
+        if within(text) && (top..bottom).contains(&centre(text)) {
+            let part = lines.partition_point(|at| *at <= centre(text)) - 1;
+            parts[part.min(lines.len() - 2)].push(i);
+        }
+    }
+    // Whether a part holds texts side by side, and whether one short text.
+    let beside = |part: &[usize]| {
+        part.iter().any(|a| {
+            part.iter().any(|b| {
+                let (a, b) = (&texts[*a], &texts[*b]);
+                a.x1 < b.x0 && (a.y - b.y).abs() <= 0.3 * a.size.min(b.size)
+            })
+        })
+    };
+    let high = median(
+        (0..parts.len())
+            .filter(|at| beside(&parts[*at]))
+            .map(|at| lines[at + 1] - lines[at])
+            .collect(),
+        0.0,
+    );
+    let wide = frame.bounds[2] - frame.bounds[0];
+    let row = |at: usize| {
+        beside(&parts[at])
+            || (frame.striped && !parts[at].is_empty())
+            || (at > 0
+                && at + 1 < parts.len()
+                && lines[at + 1] - lines[at] <= 1.6 * high
+                && matches!(&parts[at][..], [one] if texts[*one].x1 - texts[*one].x0 <= 0.5 * wide))
+    };
+    let mut tables = vec![];
+    let mut taken = vec![false; texts.len()];
+    let mut from = 0;
+    while from < parts.len() {
+        if !row(from) {
+            from += 1;
+            continue;
+        }
+        let mut to = from;
+        while to + 1 < parts.len() && row(to + 1) {
+            to += 1;
+        }
+        // The texts in columns: a new one where no text reaches across a
+        // gap as wide as parts columns of a page.
+        let mut held: Vec<usize> = parts[from..=to].iter().flatten().copied().collect();
+        held.sort_by(|a, b| texts[*a].x0.total_cmp(&texts[*b].x0));
+        let em = median(held.iter().map(|i| texts[*i].size).collect(), 10.0);
+        let mut columns: Vec<Vec<Fragment>> = vec![];
+        let mut reach = f64::MIN;
+        for i in &held {
+            if texts[*i].x0 - reach >= (0.8 * em).max(6.0) {
+                columns.push(vec![]);
+            }
+            reach = reach.max(texts[*i].x1);
+            columns
+                .last_mut()
+                .expect("a column")
+                .push(texts[*i].clone());
+        }
+        let ruled = Some(&lines[from..=to + 1]);
+        if let Columns::Table(mut table) = unruled(columns, shown, ruled, shades) {
+            table.bounds = [frame.bounds[0], lines[from], frame.bounds[2], lines[to + 1]];
+            tables.push(table);
+            for i in held {
+                taken[i] = true;
+            }
+        }
+        from = to + 1;
+    }
+    let mut taken = taken.into_iter();
+    texts.retain(|_| !taken.next().unwrap_or(false));
+    tables
 }
 
 /// What a region of the page holds, in the order it is read.
@@ -1013,12 +1407,104 @@ impl Free<'_> {
         groups
     }
 
+    /// Lays out `items` that hold tables side by side: what stands over
+    /// them, then each table with the texts set over and under it alone
+    /// (its title and its notes), left to right, then the rest.
+    /// A text across the tables, as a paragraph over them, parts no gap
+    /// between them and is of none. The items back when no tables stand
+    /// side by side.
+    fn beside(&mut self, items: Vec<Item>) -> Option<Vec<Item>> {
+        let table = |item: &Item| match item {
+            Item::Table(t) if !self.tables[*t].plain => Some(self.tables[*t].bounds),
+            _ => None,
+        };
+        let apart = |a: [f64; 4], b: [f64; 4]| {
+            let shared = a[3].min(b[3]) - a[1].max(b[1]);
+            (a[2] < b[0] || b[2] < a[0]) && shared > 0.5 * (a[3] - a[1]).min(b[3] - b[1])
+        };
+        let bounds: Vec<[f64; 4]> = items.iter().filter_map(table).collect();
+        let Some(first) = bounds
+            .iter()
+            .find(|a| bounds.iter().any(|b| apart(**a, *b)))
+            .copied()
+        else {
+            return Some(items);
+        };
+        let em = median(
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Text(f) => Some(f.size),
+                    Item::Table(_) => None,
+                })
+                .collect(),
+            10.0,
+        );
+        // The tables beside the first, each with how far it reaches with
+        // the texts taken to it.
+        let mut groups: Vec<([f64; 4], Vec<Item>)> = vec![];
+        let mut rest = vec![];
+        for item in items {
+            match table(&item) {
+                Some(b) if b == first || apart(first, b) => groups.push((b, vec![item])),
+                _ => rest.push(item),
+            }
+        }
+        loop {
+            let taken = rest.iter().enumerate().find_map(|(at, item)| {
+                let Item::Text(text) = item else {
+                    return None;
+                };
+                let group = groups.iter().position(|(b, _)| {
+                    // It starts within the table's width and reaches over
+                    // or under no other: a note may run on past its table.
+                    let within = text.x0 >= b[0] - em
+                        && text.x0 <= b[2]
+                        && groups.iter().all(|(other, _)| {
+                            other == b || text.x1 < other[0] || text.x0 > other[2]
+                        });
+                    let over = text.bottom() <= b[1] + 0.3 * em && b[1] - text.bottom() <= 1.5 * em;
+                    let under = text.top() >= b[3] - 0.3 * em && text.top() - b[3] <= 1.5 * em;
+                    within && (over || under)
+                })?;
+                Some((at, group))
+            });
+            let Some((at, group)) = taken else {
+                break;
+            };
+            let item = rest.remove(at);
+            let b = self.bounds(&item);
+            let (reach, held) = &mut groups[group];
+            (reach[1], reach[3]) = (reach[1].min(b[1]), reach[3].max(b[3]));
+            held.push(item);
+        }
+        let top = groups.iter().map(|(b, _)| b[1]).fold(f64::MAX, f64::min);
+        let (above, below): (Vec<Item>, Vec<Item>) = rest
+            .into_iter()
+            .partition(|item| self.bounds(item)[3] <= top + 0.3 * em);
+        groups.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        self.lay(above);
+        // A row left empty parts each table from the next: what ends one
+        // (its note) stands over the next on the sheet, but not on the page.
+        for (at, (_, group)) in groups.into_iter().enumerate() {
+            if at > 0 {
+                self.out.push(Block::Row(vec![]));
+            }
+            self.lay(group);
+        }
+        self.lay(below);
+        None
+    }
+
     /// Lays `items` out: side by side where a gap runs down between them,
     /// else one under another where they stand apart, else line by line.
     fn lay(&mut self, items: Vec<Item>) {
         if items.is_empty() {
             return;
         }
+        let Some(items) = self.beside(items) else {
+            return;
+        };
         let em = median(
             items
                 .iter()
@@ -1093,7 +1579,7 @@ impl Free<'_> {
                 }
                 return;
             };
-            match unruled(texts, self.shown) {
+            match unruled(texts, self.shown, None, &[]) {
                 Columns::Table(table) => {
                     self.out.push(Block::Table(table));
                     return;
@@ -1110,10 +1596,13 @@ impl Free<'_> {
         }
         let items: Vec<Item> = columns.into_iter().flatten().collect();
         // Lines stand apart where the gap between them is wider than a
-        // line and than most gaps there.
+        // line and than most gaps there. The widest gaps part them first:
+        // what stands far off (the number at the foot of a page, between
+        // its columns) is set aside, and the rest may then be columns.
         let bands = self.cut(items, 1, 3, |gaps| {
             let between: Vec<f64> = gaps.iter().copied().filter(|g| *g > 0.0).collect();
-            (0.9 * em).max(1.6 * median(between, 0.0))
+            let widest = between.iter().copied().fold(0.0, f64::max);
+            (0.9 * em).max(1.6 * median(between, 0.0)).max(0.5 * widest)
         });
         if bands.len() > 1 {
             for band in bands {
@@ -1194,11 +1683,11 @@ impl Free<'_> {
             // The texts of the lines of a run, column by column.
             let columns = |run: &[Vec<Fragment>]| {
                 grid(run).map(|placed| {
-                    let width = placed.iter().flatten().max().map_or(0, |last| last + 1);
-                    let mut columns: Vec<Vec<Fragment>> = vec![vec![]; width];
+                    let width = placed.iter().flatten().map(|span| span[1] + 1).max();
+                    let mut columns: Vec<Vec<Fragment>> = vec![vec![]; width.unwrap_or(0)];
                     for (line, placed) in run.iter().zip(&placed) {
-                        for (text, column) in line.iter().zip(placed) {
-                            columns[*column].push(text.clone());
+                        for (text, span) in line.iter().zip(placed) {
+                            columns[span[0]].push(text.clone());
                         }
                     }
                     columns
@@ -1217,7 +1706,7 @@ impl Free<'_> {
                 let Some(columns) = columns(&run[..tail]) else {
                     break;
                 };
-                match unruled(columns.clone(), self.shown) {
+                match unruled(columns.clone(), self.shown, None, &[]) {
                     Columns::Table(table) => {
                         if !(on && table.rows <= 3) {
                             taken = Some((tail, Ok(table)));
@@ -1269,54 +1758,444 @@ impl Free<'_> {
     }
 }
 
-/// The column of each text of `rows` (each left to right), when they
-/// stand in columns: a text is of the column whose texts it stands over or
-/// under, a text over or under none is a column of its own, and no text
-/// stands across two columns nor two of a row in one. The rows with most
-/// texts say first where the columns are. None when they do not.
-fn grid(rows: &[Vec<Fragment>]) -> Option<Vec<Vec<usize>>> {
-    // The columns left to right: how far their texts reach, and a number
-    // each keeps as columns are put in between.
-    let mut columns: Vec<(f64, f64, usize)> = vec![];
-    let mut placed: Vec<Vec<usize>> = rows.iter().map(|row| vec![0; row.len()]).collect();
+/// `blocks` with the lines of each paragraph as one text, on a page `width`
+/// wide that does not say which of its lines are one paragraph.
+///
+/// A line alone on its row runs on from the line above when that line was
+/// wrapped: it is running text, it reaches the right edge of its column (the
+/// first word of this line would not have fitted on it), and this line
+/// follows it as closely as the lines of the text there follow one another,
+/// in the same size. A line that ends a sentence at the edge is taken to
+/// run on only where the page sets its paragraphs apart, by a gap or by
+/// first lines standing in. The edge of a column is where two of its lines end, or
+/// where one ends as far from the right of the page as the column starts
+/// from the left: the longer of two short lines shows no edge. The lines of
+/// a paragraph start one under another, but that its first may stand in or
+/// out: a line that stands in from the one after it begins a paragraph, an
+/// item of a list begins one, and under an item its lines may stand in. The
+/// lines are joined as running text is ([`paragraph`]). A paragraph runs
+/// on into the next column where the last line of a column was wrapped
+/// without ending a sentence and the first of the next begins none. It is
+/// not joined across pages, and neither are lines drawn invisibly, whose
+/// places were read from a picture.
+fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block> {
+    let text = |f: &Fragment| composed(&f.pieces, |i| shown[i].text);
+    let like = |a: &Fragment, b: &Fragment| (a.size - b.size).abs() <= 0.05 * a.size.max(b.size);
+    // The line alone on each row.
+    let alone: Vec<Option<Fragment>> = blocks
+        .iter()
+        .map(|block| match block {
+            Block::Row(texts) if texts.len() == 1 => Some(&texts[0]),
+            _ => None,
+        })
+        .map(|line| {
+            line.filter(|f| f.y == f.last && f.pieces.iter().all(|p| !shown[p.string].invisible))
+                .cloned()
+        })
+        .collect();
+    let every: Vec<Fragment> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Row(texts) => Some(texts),
+            Block::Table(_) => None,
+        })
+        .flatten()
+        .cloned()
+        .collect();
+    // How far the lines of the column of `line` run, when the page shows it.
+    let edge = |line: &Fragment| {
+        let beside = || {
+            every
+                .iter()
+                .filter(|f| like(line, f) && f.x0 < line.x1 && line.x0 < f.x1)
+        };
+        let right = beside().map(|f| f.x1).fold(line.x1, f64::max);
+        let left = beside().map(|f| f.x0).fold(line.x0, f64::min);
+        let reach = beside().filter(|f| f.x1 >= right - 1.5 * line.size).count();
+        // Lines of letters all as wide end at one place, short of where a
+        // line with narrower letters among them ends: where three end
+        // together near the edge is the edge for them.
+        let together = beside()
+            .filter(|f| (f.x1 - line.x1).abs() <= 0.25 * line.size)
+            .count();
+        let right = if together >= 3 && line.x1 >= right - 2.0 * line.size {
+            line.x1
+        } else {
+            right
+        };
+        (reach >= 2 || (width - right - left).abs() <= 1.5 * line.size).then_some(right)
+    };
+    // How far the baseline of each line is under the one before it, where
+    // both are of one size, and the least for a size: the pitch of its text.
+    let step = |i: usize| match (&alone[i - 1], &alone[i]) {
+        (Some(above), Some(line)) if like(above, line) && line.y - above.y > 0.5 * line.size => {
+            Some(line.y - above.y)
+        }
+        _ => None,
+    };
+    let pitch = |line: &Fragment| {
+        (1..alone.len())
+            .filter(|i| alone[*i].as_ref().is_some_and(|f| like(line, f)))
+            .filter_map(step)
+            .fold(f64::MAX, f64::min)
+    };
+    // Whether the page sets the paragraphs of the size of `line` apart: a
+    // line stands further under the one above it than lines follow one
+    // another (`pitch`), both starting at one place, or a line stands in
+    // from the one after it; neither among the items of a list, which are
+    // set as lists are.
+    let parted = |line: &Fragment, pitch: f64| {
+        let plain = |f: &Fragment| like(line, f) && !listed(&text(f));
+        (1..alone.len()).any(|i| {
+            let (Some(above), Some(under)) = (&alone[i - 1], &alone[i]) else {
+                return false;
+            };
+            let Some(down) = step(i).filter(|_| plain(above) && plain(under)) else {
+                return false;
+            };
+            let aside = above.x0 - under.x0;
+            let gap =
+                aside.abs() <= 0.5 * line.size && down > 1.2 * pitch && down <= 2.5 * line.size;
+            // The line before one that stands in starts elsewhere, and is
+            // no item whose lines stand in under it.
+            let before = (i >= 2).then(|| alone[i - 2].as_ref()).flatten();
+            let stands_in = aside > 0.5 * line.size
+                && aside <= 3.0 * line.size
+                && down <= 1.2 * pitch
+                && before
+                    .is_none_or(|f| !listed(&text(f)) && (f.x0 - above.x0).abs() > 0.5 * line.size);
+            gap || stands_in
+        })
+    };
+    // Whether line `i` stands at the top of the column to the right of the
+    // one line `i - 1` ends: back up the page, right of all of that line.
+    let onward = |i: usize| match (&alone[i - 1], &alone[i]) {
+        (Some(above), Some(line)) => {
+            like(above, line) && line.y < above.y - above.size && line.x0 > above.x1
+        }
+        _ => false,
+    };
+    // Whether line `i` was wrapped into the next, going by the two alone.
+    let wrapped = |i: usize| {
+        let (Some(Some(above)), Some(Some(line))) = (alone.get(i), alone.get(i + 1)) else {
+            return false;
+        };
+        let Some(right) = edge(above) else {
+            return false;
+        };
+        // Into the next column no step tells how closely the line follows,
+        // nor a gap that a paragraph ended: a sentence ended there ends it.
+        let onward = onward(i + 1);
+        let down = match step(i + 1) {
+            Some(down) => down,
+            None if onward => 0.0,
+            None => return false,
+        };
+        let size = above.size.max(line.size);
+        let written = text(above);
+        let running = written.chars().filter(|c| unspaced(*c)).count() >= 8
+            || written.split_whitespace().count() >= 4;
+        let next = text(line);
+        let wide = (line.x1 - line.x0) * first_word(written.chars().next_back(), &next)
+            / next.chars().count().max(1) as f64;
+        // As closely as lines of the text follow one another: a step wider
+        // than lines are mostly set at is the pitch only where three show it.
+        let pitch = pitch(line);
+        let shown = || {
+            (1..alone.len())
+                .filter(|i| alone[*i].as_ref().is_some_and(|f| like(line, f)))
+                .filter_map(step)
+                .filter(|step| *step <= 1.2 * pitch)
+                .count()
+        };
+        // A full line that ends a sentence may end its paragraph. Where
+        // the page sets its paragraphs apart, the line that follows as
+        // closely and starts no further in is of the same one; where it
+        // does not, what follows is left apart, a paragraph parted between
+        // two sentences rather than two paragraphs made one.
+        let ended = written
+            .trim_end()
+            .ends_with(['。', '．', '.', '！', '？', '!', '?']);
+        running
+            && (!ended || (!onward && parted(line, pitch)))
+            && above.x1 - above.x0 >= 8.0 * size
+            && down <= (1.2 * pitch).min(2.5 * size)
+            && (down <= 1.7 * size || shown() >= 3)
+            && !listed(&next)
+            && above.x1 + wide > right - 0.5 * size
+    };
+    // Whether each line runs on from the one above it.
+    let mut on = vec![false; alone.len()];
+    let mut lines = 1;
+    // How far the last line joined stands under the one before it, where
+    // both are of one column.
+    let mut last: Option<f64> = None;
+    for i in 1..alone.len() {
+        let (Some(above), Some(line)) = (&alone[i - 1], &alone[i]) else {
+            lines = 1;
+            continue;
+        };
+        let size = above.size.max(line.size);
+        let aside = line.x0 - above.x0;
+        // A line the next stands left of begins a paragraph.
+        let begins = || {
+            alone
+                .get(i + 1)
+                .and_then(Option::as_ref)
+                .is_some_and(|after| {
+                    let back = line.x0 - after.x0;
+                    wrapped(i) && back > 0.5 * size && back <= 3.0 * size
+                })
+        };
+        let under = if onward(i) {
+            !begins()
+        } else if lines > 1 {
+            // As the lines before it, and as far under.
+            aside.abs() <= 0.5 * size
+                && step(i).is_some_and(|b| last.is_none_or(|a| (a - b).abs() <= 0.1 * size))
+        } else if aside > 0.5 * size {
+            aside <= 3.0 * size && listed(&text(above))
+        } else if aside < -0.5 * size {
+            aside >= -3.0 * size
+        } else {
+            !begins()
+        };
+        on[i] = under && wrapped(i - 1);
+        lines = if on[i] { lines + 1 } else { 1 };
+        last = step(i).filter(|_| on[i]);
+    }
+    let mut out: Vec<Block> = vec![];
+    let mut open: Vec<Fragment> = vec![];
+    let close = |open: &mut Vec<Fragment>, out: &mut Vec<Block>| {
+        if !open.is_empty() {
+            // As far as the lines wrapped needed to reach.
+            let right = open[..open.len() - 1]
+                .iter()
+                .filter_map(&edge)
+                .reduce(f64::min);
+            out.push(Block::Row(vec![paragraph(
+                std::mem::take(open),
+                shown,
+                right,
+            )]));
+        }
+    };
+    for (i, block) in blocks.into_iter().enumerate() {
+        if !on[i] {
+            close(&mut open, &mut out);
+        }
+        match &alone[i] {
+            Some(line) => open.push(line.clone()),
+            None => out.push(block),
+        }
+    }
+    close(&mut open, &mut out);
+    out
+}
+
+/// The columns each text of `rows` (lines top to bottom, each left to
+/// right) stands in, the first and the last, when the texts stand in
+/// columns: a text is of the column whose texts it stands over or under, and
+/// a text over or under none is a column of its own. The rows with most
+/// texts say first where the columns are.
+///
+/// A text that stands across columns spans them, as a heading over several
+/// columns does, when those columns hold texts side by side on some line.
+/// Columns no line holds side by side are one column that the text shows
+/// whole: a heading set in the middle of it and values set to its left
+/// overlap one another nowhere. So are a column whose texts all stand above
+/// those of the column beside it; one above both of its neighbours is a
+/// heading over the two.
+///
+/// None when they stand in no columns: two texts of a line in one column,
+/// columns grown into one another, or a text across all of them, which is a
+/// line of its own over or under a table.
+fn grid(rows: &[Vec<Fragment>]) -> Option<Vec<Vec<[usize; 2]>>> {
+    use std::collections::BTreeSet;
+    // The columns by the order they were found in: how far their texts
+    // reach and the lines they have texts on. One joined to another is
+    // left without lines.
+    let mut columns: Vec<(f64, f64)> = vec![];
+    let mut held: Vec<BTreeSet<usize>> = vec![];
+    let over = |columns: &[(f64, f64)], text: &Fragment| -> Vec<usize> {
+        columns
+            .iter()
+            .enumerate()
+            .filter(|(_, (left, right))| right.min(text.x1) - left.max(text.x0) > 0.5)
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let mut placed: Vec<Vec<Option<usize>>> =
+        rows.iter().map(|row| vec![None; row.len()]).collect();
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by_key(|row| std::cmp::Reverse(rows[*row].len()));
     for row in order {
-        let mut last = None;
         for (i, text) in rows[row].iter().enumerate() {
-            let mut over = columns
-                .iter()
-                .enumerate()
-                .filter(|(_, (left, right, _))| right.min(text.x1) - left.max(text.x0) > 0.5);
-            let column = match (over.next(), over.next()) {
-                (Some(_), Some(_)) => return None,
-                (Some((at, _)), None) => at,
-                (None, _) => {
-                    let at = columns.partition_point(|(left, ..)| *left < text.x0);
-                    columns.insert(at, (text.x0, text.x1, columns.len()));
-                    at
+            match over(&columns, text)[..] {
+                [] => {
+                    columns.push((text.x0, text.x1));
+                    held.push(BTreeSet::from([row]));
+                    placed[row][i] = Some(columns.len() - 1);
                 }
-            };
-            let (left, right, id) = &mut columns[column];
-            (*left, *right) = (left.min(text.x0), right.max(text.x1));
-            if last.replace(*id) == Some(*id) {
-                return None;
+                [id] => {
+                    let (left, right) = &mut columns[id];
+                    (*left, *right) = (left.min(text.x0), right.max(text.x1));
+                    if !held[id].insert(row) {
+                        return None;
+                    }
+                    placed[row][i] = Some(id);
+                }
+                _ => {}
             }
-            placed[row][i] = *id;
         }
     }
+    // `from` joined to `into`.
+    fn join(
+        columns: &mut [(f64, f64)],
+        held: &mut [BTreeSet<usize>],
+        placed: &mut [Vec<Option<usize>>],
+        into: usize,
+        from: usize,
+    ) {
+        columns[into] = (
+            columns[into].0.min(columns[from].0),
+            columns[into].1.max(columns[from].1),
+        );
+        columns[from] = (f64::MAX, f64::MIN);
+        let lines = std::mem::take(&mut held[from]);
+        held[into].extend(lines);
+        for at in placed.iter_mut().flatten() {
+            if *at == Some(from) {
+                *at = Some(into);
+            }
+        }
+    }
+    // A text across columns that no line holds side by side shows them to
+    // be one.
+    loop {
+        let mut changed = false;
+        for row in 0..rows.len() {
+            for (i, text) in rows[row].iter().enumerate() {
+                if placed[row][i].is_some() {
+                    continue;
+                }
+                let across = over(&columns, text);
+                let apart = across.iter().all(|id| !held[*id].contains(&row))
+                    && across.iter().enumerate().all(|(n, a)| {
+                        across[n + 1..]
+                            .iter()
+                            .all(|b| held[*a].is_disjoint(&held[*b]))
+                    });
+                let [first, rest @ ..] = &across[..] else {
+                    return None;
+                };
+                if !apart {
+                    continue;
+                }
+                for other in rest {
+                    join(&mut columns, &mut held, &mut placed, *first, *other);
+                }
+                let (left, right) = &mut columns[*first];
+                (*left, *right) = (left.min(text.x0), right.max(text.x1));
+                held[*first].insert(row);
+                placed[row][i] = Some(*first);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // The columns left to right. Texts all above those of the column
+    // beside them head it; those above both neighbours head the two.
+    let mut heads: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+    let sorted = |columns: &[(f64, f64)], held: &[BTreeSet<usize>]| {
+        let mut live: Vec<usize> = (0..columns.len())
+            .filter(|id| !held[*id].is_empty())
+            .collect();
+        live.sort_by(|a, b| columns[*a].0.total_cmp(&columns[*b].0));
+        live
+    };
+    loop {
+        let live = sorted(&columns, &held);
+        let above = |a: usize, b: usize| held[a].last() < held[b].first();
+        let found = live.iter().enumerate().find_map(|(at, id)| {
+            if heads.contains_key(id) {
+                return None;
+            }
+            let left = at
+                .checked_sub(1)
+                .map(|at| live[at])
+                .filter(|n| !heads.contains_key(n));
+            let right = live.get(at + 1).copied().filter(|n| !heads.contains_key(n));
+            match (
+                left.filter(|n| above(*id, *n)),
+                right.filter(|n| above(*id, *n)),
+            ) {
+                (Some(left), Some(right)) => Some((*id, Err([left, right]))),
+                (Some(beside), None) | (None, Some(beside)) => Some((*id, Ok(beside))),
+                (None, None) => None,
+            }
+        });
+        match found {
+            Some((id, Ok(beside))) => join(&mut columns, &mut held, &mut placed, beside, id),
+            Some((id, Err(between))) => {
+                heads.insert(id, between);
+            }
+            None => break,
+        }
+    }
+    let live: Vec<usize> = sorted(&columns, &held)
+        .into_iter()
+        .filter(|id| !heads.contains_key(id))
+        .collect();
+    if live.is_empty() {
+        return None;
+    }
     // Columns grown into one another are not columns.
-    if columns.windows(2).any(|pair| pair[0].1 > pair[1].0 + 0.5) {
+    if live
+        .windows(2)
+        .any(|pair| columns[pair[0]].1 > columns[pair[1]].0 + 0.5)
+    {
         return None;
     }
     let mut index = vec![0; columns.len()];
-    for (at, (.., id)) in columns.iter().enumerate() {
+    for (at, id) in live.iter().enumerate() {
         index[*id] = at;
     }
-    for id in placed.iter_mut().flatten() {
-        *id = index[*id];
+    let mut out: Vec<Vec<[usize; 2]>> = Vec::with_capacity(rows.len());
+    for (row, at) in rows.iter().zip(&placed) {
+        let mut spans: Vec<[usize; 2]> = Vec::with_capacity(row.len());
+        for (text, at) in row.iter().zip(at) {
+            let span = match at {
+                Some(id) => match heads.get(id) {
+                    Some([left, right]) => [index[*left], index[*right]],
+                    None => [index[*id], index[*id]],
+                },
+                None => {
+                    let across: Vec<usize> = live
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, id)| {
+                            columns[**id].1.min(text.x1) - columns[**id].0.max(text.x0) > 0.5
+                        })
+                        .map(|(at, _)| at)
+                        .collect();
+                    [*across.first()?, *across.last()?]
+                }
+            };
+            // A text across every column is a line over or under a table.
+            if span[0] != span[1] && span[1] - span[0] + 1 == live.len() {
+                return None;
+            }
+            if spans.last().is_some_and(|last| last[1] >= span[0]) {
+                return None;
+            }
+            spans.push(span);
+        }
+        out.push(spans);
     }
-    Some(placed)
+    Some(out)
 }
 
 /// What texts with gaps running down between them are.
@@ -1357,25 +2236,49 @@ fn listed(text: &str) -> bool {
 
 /// What the texts set in `columns` are.
 ///
-/// The rows of a table are its lines, except that a line whose texts each
-/// run on from the line above in their column is of the row above: the
-/// line above was wrapped (the first word of this one would not have fitted
-/// on it, it is long, and it does not end a sentence), and a cell holds the
-/// lines it was wrapped into; only running text wraps, not a value as long
-/// as its column is wide. A line where one text runs on and another
-/// begins shows columns each wrapped on its own, which are not the columns
-/// of a table: they are read one after another when each holds sentences,
-/// and columns that are all lists are lists side by side.
-fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
+/// The rows of a table are its lines, with these put together. A line
+/// whose texts each run on from the row above in their column is of that
+/// row: the line above was wrapped (the first word of this one would not
+/// have fitted on it, it is long, and it does not end a sentence), and a
+/// cell holds the lines it was wrapped into; only running text wraps, not a
+/// value as long as its column is wide. So is a line whose texts all run on
+/// into the row below, the first line of a cell set at the middle of its
+/// row. A line that stands between two others closer than lines of one text
+/// can follow one another is set at the middle of what is beside it: where
+/// the lines around it hold fewer columns they are the lines of a cell
+/// wrapped beside it, and are of its row; where they hold more they are rows,
+/// and its texts are cells spanning them ([`spanned`]).
+///
+/// A line where one text runs on and another begins shows columns each
+/// wrapped on its own, which are not the columns of a table: they are read
+/// one after another when each holds sentences, and columns that are all
+/// lists are lists side by side.
+///
+/// `ruled` are the lines a page draws between the rows, top to bottom with
+/// the first above them and the last under them, where it draws them: level
+/// rulings, or the edges of the stripes it shades its rows with. A row does
+/// not reach across one; where most of the parts they make hold one row
+/// each, every part is a row, whatever lines its cells are wrapped into. A
+/// text set on such a line spans the rows on either side of it. Lines
+/// drawn only over and under the rows and under those that head them say
+/// which rows head the table.
+fn unruled(
+    columns: Vec<Vec<Fragment>>,
+    shown: &[Shown<'_>],
+    ruled: Option<&[f64]>,
+    shades: &[Shade],
+) -> Columns {
     let baselines = |texts: &mut dyn Iterator<Item = &Fragment>| {
         let mut ys: Vec<(f64, f64)> = texts.map(|f| (f.y, f.size)).collect();
         ys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut lines: Vec<f64> = vec![];
+        let mut lines: Vec<(f64, f64)> = vec![];
         let mut start = (f64::MIN, 0.0);
         for (y, size) in ys {
             if y - start.0 > 0.3 * size.min(start.1) {
-                lines.push(y);
+                lines.push((y, size));
                 start = (y, size);
+            } else if let Some(last) = lines.last_mut() {
+                last.1 = last.1.max(size);
             }
         }
         lines
@@ -1384,12 +2287,36 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
     if rows.len() < 2 {
         return Columns::Lines;
     }
+    // The lines that stand between two others closer than the lines of one
+    // text follow one another, about as far from each, with no such line
+    // before or after the three.
+    // Or, where the rows stand far apart, much closer than most rows do.
+    let mut apart: Vec<f64> = rows.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+    apart.sort_by(f64::total_cmp);
+    let pitch = apart[apart.len() / 2];
+    let near = |a: usize, b: usize| {
+        let gap = rows[b].0 - rows[a].0;
+        gap < 0.95 * rows[a].1.max(rows[b].1) || gap <= 0.62 * pitch
+    };
+    let middle: Vec<bool> = (0..rows.len())
+        .map(|i| {
+            i > 0
+                && i + 1 < rows.len()
+                && near(i - 1, i)
+                && near(i, i + 1)
+                && !(i > 1 && near(i - 2, i - 1))
+                && !(i + 2 < rows.len() && near(i + 1, i + 2))
+                && ((rows[i].0 - rows[i - 1].0) - (rows[i + 1].0 - rows[i].0)).abs()
+                    <= 0.25 * rows[i].1
+        })
+        .collect();
+    let between = middle.iter().filter(|middle| **middle).count();
     let own: Vec<usize> = columns
         .iter()
         .map(|column| baselines(&mut column.iter()).len())
         .collect();
     let most = own.iter().copied().max().unwrap_or(0);
-    if rows.len() as f64 > 1.3 * most as f64 || columns.len() > MAX_COLUMNS {
+    if (rows.len() - between) as f64 > 1.3 * most as f64 || columns.len() > MAX_COLUMNS {
         // Columns of running text stand side by side, each with about as
         // many lines there as the others.
         let extent = |column: &Vec<Fragment>| {
@@ -1422,7 +2349,8 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
             Columns::Lines
         };
     }
-    // Running text fills its column line after line.
+    // Running text fills its column line after line, and its lines are
+    // long: values of one length (codes, dates) fill a narrow column too.
     let running = columns.len() <= 3
         && columns.iter().zip(&own).all(|(column, lines)| {
             let (left, right) = column
@@ -1432,7 +2360,8 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
                 .iter()
                 .filter(|f| f.x1 - f.x0 >= 0.85 * (right - left))
                 .count();
-            *lines >= 4 && full as f64 >= 0.6 * *lines as f64
+            let size = column.iter().map(|f| f.size).fold(0.0, f64::max);
+            *lines >= 4 && full as f64 >= 0.6 * *lines as f64 && right - left >= 8.0 * size
         });
     if running {
         return Columns::Apart;
@@ -1443,13 +2372,13 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
     } else {
         Columns::Lines
     };
-    // The texts of each line, and the column each is of. A text standing
-    // across columns shows they are not the columns of a table: the lines
-    // are then read one by one, those of a table among them found there.
+    // The texts of each line, and the columns each is of. Texts that stand
+    // in no columns are read line by line, the lines of a table among them
+    // found there.
     let mut lines: Vec<Vec<Fragment>> = vec![vec![]; rows.len()];
     for text in columns.iter().flatten() {
         let row = rows
-            .partition_point(|y| *y <= text.y + 0.01)
+            .partition_point(|(y, _)| *y <= text.y + 0.01)
             .saturating_sub(1);
         lines[row].push(text.clone());
     }
@@ -1459,13 +2388,23 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
     let Some(placed) = grid(&lines) else {
         return Columns::Lines;
     };
-    let width = placed.iter().flatten().max().map_or(0, |last| last + 1);
+    let width = placed
+        .iter()
+        .flatten()
+        .map(|span| span[1] + 1)
+        .max()
+        .unwrap_or(0);
     // How far the texts of each column reach.
     let mut reach = vec![(f64::MAX, f64::MIN); width];
     for (line, placed) in lines.iter().zip(&placed) {
-        for (text, column) in line.iter().zip(placed) {
-            let (left, right) = &mut reach[*column];
-            (*left, *right) = (left.min(text.x0), right.max(text.x1));
+        for (text, span) in line.iter().zip(placed) {
+            if span[0] == span[1] {
+                let (left, right) = &mut reach[span[0]];
+                (*left, *right) = (left.min(text.x0), right.max(text.x1));
+            } else {
+                reach[span[0]].0 = reach[span[0]].0.min(text.x0);
+                reach[span[1]].1 = reach[span[1]].1.max(text.x1);
+            }
         }
     }
     let text = |f: &Fragment| composed(&f.pieces, |i| shown[i].text);
@@ -1496,63 +2435,215 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
             && !ended
             && last.x1 + wide > right - 0.5 * size
     };
-    // Each line: whether its texts all run on from the line above, and
-    // whether only some do.
-    let mut continued = vec![false; rows.len()];
-    let mut mixed = false;
-    for row in 1..rows.len() {
-        let on: Vec<bool> = lines[row]
-            .iter()
-            .zip(&placed[row])
-            .map(|(next, column)| {
-                lines[row - 1]
-                    .iter()
-                    .zip(&placed[row - 1])
-                    .find(|(_, above)| *above == column)
-                    .is_some_and(|(last, _)| runs_on(last, next, reach[*column]))
-            })
-            .collect();
-        continued[row] = !on.is_empty() && on.iter().all(|on| *on);
-        mixed |= !continued[row] && on.iter().any(|on| *on);
-    }
-    if mixed {
-        // Sentences in every column are running text side by side; a
-        // heading over the first column of a table runs on into no cell.
-        let sentences = columns.iter().all(|column| {
-            column.iter().any(|f| {
-                text(f)
-                    .trim_end()
-                    .ends_with(['。', '．', '.', '！', '？', '!', '?'])
-            })
-        });
-        return if sentences { apart } else { Columns::Lines };
-    }
-    // The rows: a line and the lines that run on from it.
-    let mut row_of = vec![0usize; rows.len()];
-    let mut count = 0;
-    for row in 0..rows.len() {
-        if row > 0 && !continued[row] {
-            count += 1;
+    // How many lines of each column run on from the line above it in the
+    // column, which may stand between the lines of another.
+    let mut ran = vec![0usize; width];
+    let mut above: Vec<Option<&Fragment>> = vec![None; width];
+    for (line, placed) in lines.iter().zip(&placed) {
+        for (text, span) in line.iter().zip(placed) {
+            if span[0] != span[1] {
+                continue;
+            }
+            if above[span[0]].is_some_and(|last| runs_on(last, text, reach[span[0]])) {
+                ran[span[0]] += 1;
+            }
+            above[span[0]] = Some(text);
         }
-        row_of[row] = count;
     }
-    let depth = count + 1;
-    let mut cells: BTreeMap<(usize, usize), Vec<Fragment>> = BTreeMap::new();
+    // The lines of each row to be. A line in the middle of two that hold
+    // more columns than it is no row: its texts span rows.
+    let mut units: Vec<Vec<usize>> = vec![];
+    let mut spanning: Vec<usize> = vec![];
+    // The part between the lines drawn that each line of text is in, and
+    // whether it is set on one of them.
+    let centre = |line: usize| rows[line].0 - 0.3 * rows[line].1;
+    let part =
+        |line: usize| ruled.map_or(0, |ruled| ruled.partition_point(|at| *at <= centre(line)));
+    let astride = |line: usize| {
+        ruled.is_some_and(|ruled| {
+            ruled.len() > 2
+                && ruled[1..ruled.len() - 1]
+                    .iter()
+                    .any(|at| (at - centre(line)).abs() <= 0.25 * rows[line].1)
+        })
+    };
+    let mut row = 0;
+    while row < rows.len() {
+        if row + 2 < rows.len() && astride(row + 1) {
+            units.push(vec![row]);
+            spanning.push(row + 1);
+            row += 2;
+            continue;
+        }
+        if row + 2 < rows.len() && middle[row + 1] && part(row) == part(row + 2) {
+            let around: std::collections::BTreeSet<usize> = placed[row]
+                .iter()
+                .chain(&placed[row + 2])
+                .map(|span| span[0])
+                .collect();
+            let inner = placed[row + 1].len();
+            let size = rows[row].1.max(rows[row + 2].1);
+            if inner > around.len()
+                || (inner == around.len() && rows[row + 2].0 - rows[row].0 <= 1.5 * size)
+            {
+                units.push(vec![row, row + 1, row + 2]);
+                row += 3;
+            } else {
+                units.push(vec![row]);
+                spanning.push(row + 1);
+                row += 2;
+            }
+            continue;
+        }
+        units.push(vec![row]);
+        row += 1;
+    }
+    // The texts of a unit that stand in one column, by column: the first
+    // and the last of each.
+    let ends_of = |unit: &[usize]| {
+        let mut ends: BTreeMap<usize, (&Fragment, &Fragment)> = BTreeMap::new();
+        let mut across = false;
+        for line in unit {
+            for (text, span) in lines[*line].iter().zip(&placed[*line]) {
+                if span[0] != span[1] {
+                    across = true;
+                    continue;
+                }
+                ends.entry(span[0])
+                    .and_modify(|(_, last)| *last = text)
+                    .or_insert((text, text));
+            }
+        }
+        (ends, across)
+    };
+    // The rows: a unit and those that run on from it or into it, or when
+    // `whole` every unit of a part between the lines drawn. How many lines
+    // run on, and whether only some texts of a line do.
+    let rows_of = |whole: bool| {
+        let mut grouped: Vec<Vec<usize>> = vec![];
+        let mut wrapped = 0;
+        let mut mixed = false;
+        for unit in &units {
+            let joins = grouped.last().is_some_and(|last| {
+                if part(last[0]) != part(unit[0]) {
+                    return false;
+                }
+                if whole {
+                    // The lines of a row of headings under headings hold
+                    // more texts than the line over them, or stand under
+                    // a heading over several columns: they are a row.
+                    let across = last
+                        .iter()
+                        .flat_map(|line| &placed[*line])
+                        .any(|span| span[0] != span[1]);
+                    let texts = |unit: &[usize]| {
+                        unit.iter()
+                            .map(|line| placed[*line].len())
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    return !across && texts(unit) <= placed[last[0]].len();
+                }
+                let ((before, across_before), (after, across_after)) =
+                    (ends_of(last), ends_of(unit));
+                let on = after
+                    .iter()
+                    .filter(|(column, (first, _))| {
+                        before
+                            .get(*column)
+                            .is_some_and(|(_, last)| runs_on(last, first, reach[**column]))
+                    })
+                    .count();
+                let down = on == after.len() && !across_after;
+                let up = on == before.len() && !across_before && before.len() < after.len();
+                mixed |= on > 0 && !down && !up;
+                on > 0 && (down || up)
+            });
+            match grouped.last_mut() {
+                Some(last) if joins => {
+                    wrapped += unit.len();
+                    last.extend(unit);
+                }
+                _ => grouped.push(unit.clone()),
+            }
+        }
+        (grouped, wrapped, mixed)
+    };
+    let (mut grouped, mut wrapped, mut mixed) = rows_of(false);
+    // Lines drawn between the rows: most parts hold one row.
+    let parts: std::collections::BTreeSet<usize> = grouped.iter().map(|row| part(row[0])).collect();
+    let single = parts
+        .iter()
+        .filter(|at| grouped.iter().filter(|row| part(row[0]) == **at).count() == 1)
+        .count();
+    let between = ruled.is_some() && parts.len() >= 3 && 5 * single >= 4 * parts.len();
+    if between {
+        (grouped, wrapped, _) = rows_of(true);
+        mixed = false;
+    }
+    // Sentences in every column are running text side by side.
+    let sentences = columns.iter().all(|column| {
+        column.iter().any(|f| {
+            text(f)
+                .trim_end()
+                .ends_with(['。', '．', '.', '！', '？', '!', '?'])
+        })
+    });
+    // A line where one text runs on and another begins: columns of
+    // sentences each wrapped on its own. Without sentences in each, the
+    // longest cell of a column reaches its edge as a wrapped line would,
+    // and the line under it is the next row.
+    if mixed && sentences {
+        return apart;
+    }
+    let depth = grouped.len();
+    // The rows over the line drawn under those that head the table, where
+    // lines are not drawn between all rows.
+    let heading = parts
+        .first()
+        .filter(|_| ruled.is_some() && !between && parts.len() == 2)
+        .map(|first| grouped.iter().filter(|row| part(row[0]) == *first).count())
+        .filter(|rows| 2 * *rows <= depth);
+    let mut row_of = vec![0usize; rows.len()];
+    for (row, unit) in grouped.iter().enumerate() {
+        for line in unit {
+            row_of[*line] = row;
+        }
+    }
+    // The cells by the row and column each starts in, with its last
+    // column, and the texts that span rows by where each stands: the rows
+    // it is between.
+    let mut cells: BTreeMap<(usize, usize), (usize, Vec<Fragment>)> = BTreeMap::new();
+    let mut labels: Vec<Label> = vec![];
     let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    for ((line, placed), row) in lines.into_iter().zip(placed).zip(&row_of) {
-        for (text, column) in line.into_iter().zip(placed) {
+    for (at, (line, placed)) in lines.into_iter().zip(placed).enumerate() {
+        let label = spanning.contains(&at);
+        for (text, span) in line.into_iter().zip(placed) {
             bounds = [
                 bounds[0].min(text.x0),
                 bounds[1].min(text.top()),
                 bounds[2].max(text.x1),
                 bounds[3].max(text.bottom()),
             ];
-            cells.entry((*row, column)).or_default().push(text);
+            let (upper, lower) = (
+                row_of[at - usize::from(label)],
+                row_of[at + usize::from(label)],
+            );
+            if label && upper != lower {
+                labels.push(([upper, lower], span, text));
+            } else {
+                let cell = cells.entry((upper, span[0])).or_insert((span[1], vec![]));
+                cell.0 = cell.0.max(span[1]);
+                cell.1.push(text);
+            }
         }
     }
     let mut filled = vec![0usize; depth];
     for (row, _) in cells.keys() {
         filled[*row] += 1;
+    }
+    for ([upper, _], ..) in &labels {
+        filled[*upper] += 1;
     }
     // A table has texts in several columns on two rows or more, on half
     // its rows, and on its first and last: fewer are lines with a text
@@ -1561,21 +2652,40 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
     let several = filled.iter().filter(|columns| **columns > 1).count();
     let ends = filled.first().is_some_and(|n| *n > 1) && filled.last().is_some_and(|n| *n > 1);
     if several < 2 || 2 * several < depth || !ends {
-        // Text wrapped line after line in each column is running text.
-        let wrapped = continued.iter().filter(|c| **c).count();
-        return if 2 * wrapped >= rows.len() {
+        // Text wrapped line after line in each column is running text,
+        // whether the columns share their lines or each has its own.
+        return if 2 * wrapped >= rows.len() || ran.iter().all(|lines| *lines >= 1) {
             apart
         } else {
             Columns::Lines
         };
     }
-    if cells.values().flatten().all(|f| listed(&text(f))) {
+    if cells
+        .values()
+        .flat_map(|(_, texts)| texts)
+        .chain(labels.iter().map(|(.., text)| text))
+        .all(|f| listed(&text(f)))
+    {
         return apart;
     }
-    let cells: Vec<([usize; 4], Vec<Piece>)> = cells
+    // Columns of running text whose paragraphs happen to end on the same
+    // lines look like the rows of a table: every column wraps line after
+    // line and holds sentences, which the cells of a table seldom all do.
+    if sentences && ran.iter().all(|lines| *lines >= 2) {
+        return apart;
+    }
+    widened(&mut cells, &labels, &reach, depth, shown);
+    let most = 0.8 * (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
+    let mut fills = vec![];
+    let cells: Vec<([usize; 4], Vec<Piece>)> = spanned(cells, labels, depth)
         .into_iter()
-        .map(|((row, column), mut texts)| {
+        .map(|(span, mut texts)| {
             texts.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x0.total_cmp(&b.x0)));
+            fills.push(
+                texts
+                    .first()
+                    .map_or(0, |text| shade_at(shades, start(text), most)),
+            );
             // The texts of a line a space apart, the lines as a paragraph's
             // are: joined where one was wrapped into the next.
             let mut of_lines: Vec<Fragment> = vec![];
@@ -1590,8 +2700,8 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
                     _ => of_lines.push(text),
                 }
             }
-            let whole = paragraph(of_lines, shown, Some(reach[column].1));
-            ([column, row, column, row], whole.pieces)
+            let whole = paragraph(of_lines, shown, Some(reach[span[2]].1));
+            (span, whole.pieces)
         })
         .collect();
     Columns::Table(Table {
@@ -1600,8 +2710,317 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
         columns: width,
         rows: depth,
         cells,
-        header_rows: None,
+        fills: if fills.iter().any(|fill| *fill > 0) {
+            fills
+        } else {
+            vec![]
+        },
+        ruled: false,
+        header_rows: heading,
     })
+}
+
+/// The most cells of a table without rulings whose empty cells are looked
+/// at for the cells that span them.
+const MAX_WIDENED: usize = 1_000_000;
+
+/// Widens the `cells` of a table without rulings that span columns
+/// (`cells` by the row and column each starts in, with its last column;
+/// `labels` the cells between rows; `reach` how far the texts of each column
+/// reach).
+///
+/// A cell spanning columns is set at the middle of them, and leaves the
+/// cells beside it empty. In the rows that head a table (those over the
+/// first row with a cell in every column) a heading takes the empty cells
+/// beside it that have a heading under them, when it then stands at the
+/// middle of what it spans: a heading over three columns stands over the
+/// second, as one over the second alone does. In other rows a text that
+/// stands neither where the texts of its column start, nor where they end,
+/// nor at their middle, as the label of a row of totals does, takes the
+/// empty cells beside it that put it at the middle.
+fn widened(
+    cells: &mut BTreeMap<(usize, usize), (usize, Vec<Fragment>)>,
+    labels: &[Label],
+    reach: &[(f64, f64)],
+    depth: usize,
+    shown: &[Shown<'_>],
+) {
+    let width = reach.len();
+    if width < 2 || depth.saturating_mul(width) > MAX_WIDENED {
+        return;
+    }
+    let mut covered = vec![vec![false; width]; depth];
+    for ((row, first), (last, _)) in cells.iter() {
+        covered[*row][*first..=*last].fill(true);
+    }
+    for ([upper, lower], span, _) in labels {
+        for row in &mut covered[*upper..=*lower] {
+            row[span[0]..=span[1]].fill(true);
+        }
+    }
+    let head = covered
+        .iter()
+        .position(|row| row.iter().all(|cell| *cell))
+        .unwrap_or(0);
+    let extent = |texts: &[Fragment]| {
+        texts
+            .iter()
+            .fold((f64::MAX, f64::MIN, 0.0), |(l, r, size), f| {
+                (l.min(f.x0), r.max(f.x1), f64::max(size, f.size))
+            })
+    };
+    // Where the cells of one column each stand, by row.
+    let mut stood: Vec<Vec<(usize, f64, f64)>> = vec![vec![]; width];
+    for ((row, first), (last, texts)) in cells.iter() {
+        if first == last {
+            let (left, right, _) = extent(texts);
+            stood[*first].push((*row, left, right));
+        }
+    }
+    let keys: Vec<(usize, usize)> = cells.keys().copied().collect();
+    for (row, first) in keys {
+        let (last, texts) = &cells[&(row, first)];
+        let last = *last;
+        let (left, right, size) = extent(texts);
+        let centre = (left + right) / 2.0;
+        let before = (0..first).rev().take_while(|c| !covered[row][*c]).count();
+        let after = (last + 1..width).take_while(|c| !covered[row][*c]).count();
+        if before + after == 0 {
+            continue;
+        }
+        // The first cell of a row, where every other row starts in the
+        // first column, starts there too when it is words that start
+        // where no other text of the column does: it is set to the right
+        // of the columns it spans, as the label of a row of totals often is.
+        let aside = stood[first]
+            .iter()
+            .all(|(other, l, _)| *other == row || (l - left).abs() > 0.5 * size);
+        let words = !texts
+            .iter()
+            .flat_map(|text| &text.pieces)
+            .any(|piece| shown[piece.string].text.chars().any(|c| c.is_ascii_digit()));
+        if first > 0
+            && before == first
+            && depth >= 3
+            && aside
+            && words
+            && (0..depth).all(|other| other == row || covered[other][0])
+        {
+            let (_, texts) = cells.remove(&(row, first)).expect("the cell");
+            covered[row][..=last].fill(true);
+            cells.insert((row, 0), (last, texts));
+            continue;
+        }
+        let heads = row < head;
+        let fits = first == last
+            && stood[first].iter().any(|(other, l, r)| {
+                *other != row
+                    && ((l - left).abs() <= 0.5 * size
+                        || (r - right).abs() <= 0.5 * size
+                        || ((l + r) / 2.0 - centre).abs() <= 0.5 * size)
+            });
+        if !heads && fits {
+            continue;
+        }
+        let off = |a: usize, b: usize| {
+            let (l, r) = (reach[a].0, reach[b].1);
+            (l < r).then(|| (centre - (l + r) / 2.0).abs())
+        };
+        let own = off(first, last).unwrap_or(f64::MAX);
+        let mut best = (first, last, own);
+        for i in 0..=before {
+            for j in 0..=after {
+                let (a, b) = (first - i, last + j);
+                let Some(apart) = off(a, b).filter(|_| i + j > 0) else {
+                    continue;
+                };
+                let under = (a..first)
+                    .chain(last + 1..=b)
+                    .all(|c| row + 1 < depth && covered[row + 1][c]);
+                let better = if heads {
+                    under
+                        && apart <= 2.0 * size
+                        && (apart + 0.25 * size < best.2
+                            || (b - a > best.1 - best.0 && apart <= best.2 + 0.25 * size))
+                } else {
+                    apart <= size && apart + 0.25 * size < best.2
+                };
+                if better {
+                    best = (a, b, apart);
+                }
+            }
+        }
+        if (best.0, best.1) != (first, last) {
+            let (_, texts) = cells.remove(&(row, first)).expect("the cell");
+            covered[row][best.0..=best.1].fill(true);
+            cells.insert((row, best.0), (best.1, texts));
+        }
+    }
+}
+
+/// A text of a table without rulings that stands between two rows: the
+/// rows it is between, the columns it stands in and the text.
+type Label = ([usize; 2], [usize; 2], Fragment);
+
+/// The cells of a table without rulings with the columns and rows each
+/// spans. `cells` are those that stand on a row, by the row and column each
+/// starts in, with its last column; `labels` those that stand between two
+/// rows, with their columns: each is set at the middle of the rows it
+/// spans.
+///
+/// A column that holds a text between rows is one of cells spanning rows,
+/// each set at the middle of its rows: the cells of the column, top to
+/// bottom, each span as many rows as put it at their middle, one after
+/// another from the first row down to the last. Where they do not fit so, a
+/// text between two rows spans the two when the column is empty there, and
+/// is otherwise of the upper.
+fn spanned(
+    mut cells: BTreeMap<(usize, usize), (usize, Vec<Fragment>)>,
+    labels: Vec<Label>,
+    depth: usize,
+) -> Vec<([usize; 4], Vec<Fragment>)> {
+    let mut out: Vec<([usize; 4], Vec<Fragment>)> = vec![];
+    let mut columns: BTreeMap<usize, Vec<Label>> = BTreeMap::new();
+    for label in labels {
+        columns.entry(label.1[0]).or_default().push(label);
+    }
+    let width = cells
+        .iter()
+        .map(|((_, first), (last, _))| (*first).max(*last) + 1)
+        .chain(columns.keys().map(|column| column + 1))
+        .max()
+        .unwrap_or(0);
+    // Whether every column so far holds cells spanning rows: the columns
+    // that name groups of rows stand first.
+    let mut stub = true;
+    for column in 0..width {
+        let labels = columns.remove(&column).unwrap_or_default();
+        if labels.is_empty() && !stub {
+            if columns.is_empty() {
+                break;
+            }
+            continue;
+        }
+        // Twice where each cell of the column stands, in rows: a cell on a
+        // row at an even place, one between two at the odd place between.
+        let mut places: Vec<usize> = cells
+            .keys()
+            .filter(|(_, c)| *c == column)
+            .map(|(row, _)| 2 * row)
+            .chain(labels.iter().map(|([upper, _], ..)| 2 * upper + 1))
+            .collect();
+        places.sort_unstable();
+        let Some(start) = places.first().map(|place| place / 2) else {
+            stub = false;
+            continue;
+        };
+        // From each row the first cell may start on: the rows of each.
+        let fitted = (0..=start).find_map(|first| {
+            let mut next = first;
+            let mut spans = vec![];
+            for place in &places {
+                // The cell from `next` whose middle is at `place`.
+                let last = place.checked_sub(next)?;
+                if last < next || last >= depth {
+                    return None;
+                }
+                spans.push((*place, [next, last]));
+                next = last + 1;
+            }
+            (next == depth).then_some(spans)
+        });
+        // Without a text between rows, cells on every second or third row
+        // may be all a column holds: two or more must span rows, with none
+        // of one row among them.
+        let fitted = fitted.filter(|spans| {
+            let wide: Vec<bool> = spans.iter().map(|(_, rows)| rows[1] > rows[0]).collect();
+            let (first, last) = (wide.iter().position(|w| *w), wide.iter().rposition(|w| *w));
+            !labels.is_empty()
+                || first.zip(last).is_some_and(|(first, last)| {
+                    last > first && wide[first..=last].iter().all(|w| *w)
+                })
+        });
+        stub &= fitted
+            .as_ref()
+            .is_some_and(|spans| spans.iter().any(|(_, rows)| rows[1] > rows[0]));
+        let rows_of = |place: usize| -> Option<[usize; 2]> {
+            fitted
+                .as_ref()?
+                .iter()
+                .find(|(at, _)| *at == place)
+                .map(|(_, rows)| *rows)
+        };
+        if fitted.is_some() {
+            let on_rows: Vec<usize> = cells
+                .keys()
+                .filter(|(_, c)| *c == column)
+                .map(|(row, _)| *row)
+                .collect();
+            for row in on_rows {
+                let (last, texts) = cells.remove(&(row, column)).expect("a cell of the column");
+                let [top, bottom] = rows_of(2 * row).expect("a cell fitted");
+                out.push(([column, top, last, bottom], texts));
+            }
+        }
+        for ([upper, lower], span, text) in labels {
+            match rows_of(2 * upper + 1) {
+                Some([top, bottom]) => out.push(([span[0], top, span[1], bottom], vec![text])),
+                None => {
+                    let free = |row: usize| {
+                        !cells.iter().any(|((r, c), (last, _))| {
+                            *r == row && *c <= span[1] && span[0] <= *last
+                        })
+                    };
+                    if free(upper) && free(lower) {
+                        out.push(([span[0], upper, span[1], lower], vec![text]));
+                    } else {
+                        let cell = cells.entry((upper, span[0])).or_insert((span[1], vec![]));
+                        cell.0 = cell.0.max(span[1]);
+                        cell.1.push(text);
+                    }
+                }
+            }
+        }
+    }
+    out.extend(
+        cells
+            .into_iter()
+            .map(|((row, column), (last, texts))| ([column, row, last, row], texts)),
+    );
+    // A cell spanning rows that would cover another is left on its row.
+    let covered: Vec<bool> = out
+        .iter()
+        .enumerate()
+        .map(|(i, (span, _))| {
+            span[1] != span[3]
+                && out.iter().enumerate().any(|(j, (other, _))| {
+                    i != j
+                        && other[0] <= span[2]
+                        && span[0] <= other[2]
+                        && other[1] <= span[3]
+                        && span[1] <= other[3]
+                })
+        })
+        .collect();
+    for ((span, _), covered) in out.iter_mut().zip(covered) {
+        if covered {
+            let row = (span[1] + span[3]) / 2;
+            (span[1], span[3]) = (row, row);
+        }
+    }
+    out.sort_by_key(|(span, _)| (span[1], span[0]));
+    // Those left on one place are one cell.
+    let mut cells: Vec<([usize; 4], Vec<Fragment>)> = vec![];
+    for (span, texts) in out {
+        match cells.last_mut() {
+            Some((last, held)) if last[..2] == span[..2] => {
+                (last[2], last[3]) = (last[2].max(span[2]), last[3].max(span[3]));
+                held.extend(texts);
+            }
+            _ => cells.push((span, texts)),
+        }
+    }
+    cells
 }
 
 /// Where the words of each of `lines` part though they stand closer than
@@ -1610,7 +3029,9 @@ fn unruled(columns: Vec<Vec<Fragment>>, shown: &[Shown<'_>]) -> Columns {
 /// A gap narrower than the one that parts texts is the space between
 /// columns when it runs down the page: three lines or more leave it free,
 /// two or more of them with words on both sides of it, and four and three
-/// where lines that run further leave little of it. A line alone cannot
+/// where lines that run further leave little of it; or six leave it free,
+/// three or more with words left of it and three or more right of it, as
+/// columns do whose lines stand at heights of their own. A line alone cannot
 /// tell such a gap from the space between words. The gap after the bullets
 /// or numbers of a list is not one: an item is one text with its bullet.
 fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
@@ -1620,8 +3041,8 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
     }
     // The band `a..b` as line `j` leaves it: none when a word runs through
     // it or it is left narrower than `least`; and whether the line has
-    // words on both sides of it.
-    let left = |j: usize, a: f64, b: f64, least: f64| -> Option<(f64, f64, bool)> {
+    // words left of it, and right of it.
+    let left = |j: usize, a: f64, b: f64, least: f64| -> Option<(f64, f64, bool, bool)> {
         let (mut a, mut b) = (a, b);
         for word in &lines[j] {
             if word.x1 <= a || word.x0 >= b {
@@ -1637,9 +3058,12 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
             }
         }
         (b - a >= least).then(|| {
-            let sides = lines[j].iter().any(|w| w.x1 <= a + 0.5)
-                && lines[j].iter().any(|w| w.x0 >= b - 0.5);
-            (a, b, sides)
+            (
+                a,
+                b,
+                lines[j].iter().any(|w| w.x1 <= a + 0.5),
+                lines[j].iter().any(|w| w.x0 >= b - 0.5),
+            )
         })
     };
     for (i, line) in lines.iter().enumerate() {
@@ -1671,6 +3095,8 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
             }
             let (mut a, mut b) = (a, b);
             let (mut span, mut sided) = (1, 1);
+            // The lines with words on one side of it alone.
+            let (mut lefts, mut rights) = (0, 0);
             // Down the page, then up, as far as lines follow one another.
             for step in [1isize, -1] {
                 let mut at = i as isize;
@@ -1683,17 +3109,24 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
                     if !there.upright || (there.y - here.y).abs() > 3.0 * size {
                         break;
                     }
-                    let Some((left_a, left_b, sides)) = left(next as usize, a, b, least) else {
+                    let Some((left_a, left_b, before, after)) = left(next as usize, a, b, least)
+                    else {
                         break;
                     };
                     (a, b) = (left_a, left_b);
                     span += 1;
-                    sided += usize::from(sides);
+                    sided += usize::from(before && after);
+                    lefts += usize::from(before && !after);
+                    rights += usize::from(after && !before);
                     at = next;
                 }
             }
             // A gap left narrow by the lines beside it needs more of them.
-            if (b - a >= wide && span >= 3 && sided >= 2) || (span >= 4 && sided >= 3) {
+            // Columns whose lines stand at heights of their own have few
+            // lines with words on both sides: lines on either side show
+            // the gap as well.
+            let apart = span >= 6 && sided + lefts >= 3 && sided + rights >= 3;
+            if (b - a >= wide && (span >= 3 && sided >= 2 || apart)) || (span >= 4 && sided >= 3) {
                 parts[i].push(k);
             }
         }
@@ -1737,6 +3170,7 @@ pub(super) fn layout(
     marked: &[Marked],
     figures: &[([f64; 4], bool)],
     sure: &[[f64; 4]],
+    width: Option<f64>,
 ) -> Layout {
     let against = |path: &PdfPath| {
         boxed(path).is_some_and(|b| {
@@ -1758,7 +3192,7 @@ pub(super) fn layout(
     } else {
         rulings_of(paths.iter().filter(|path| !against(path)))
     };
-    ruled_layout(shown, rules, &shades, marked, figures)
+    ruled_layout(shown, rules, &shades, marked, figures, width)
 }
 
 /// The table a page names by its rows and cells, whose text is that of the
@@ -1929,6 +3363,8 @@ fn marked_table(
         columns,
         rows: depth,
         cells,
+        fills: vec![],
+        ruled: false,
         header_rows,
     })
 }
@@ -1958,6 +3394,7 @@ pub(crate) fn ruled_layout(
     shades: &[Shade],
     marked: &[Marked],
     figures: &[([f64; 4], bool)],
+    width: Option<f64>,
 ) -> Layout {
     let mut tables = vec![];
     // The strings of each paragraph the page names are one text; a table
@@ -1991,7 +3428,7 @@ pub(crate) fn ruled_layout(
             units.insert(unit, lines);
         }
     }
-    let mut lattices = lattices(rules);
+    let (mut lattices, spare) = lattices_and_spare(rules);
     let ruled = |[x, y]: [f64; 2]| {
         lattices
             .iter()
@@ -2058,7 +3495,7 @@ pub(crate) fn ruled_layout(
                 lattice.texts[region].push(paragraph(lines, shown, Some(right)));
             }
             (None, Some(figure)) => drawn[figure].push(paragraph(lines, shown, None)),
-            (None, None) => items.push(Item::Text(paragraph(lines, shown, None))),
+            (None, None) => items.push(paragraph(lines, shown, None)),
         }
     }
     for mut lattice in lattices {
@@ -2090,22 +3527,18 @@ pub(crate) fn ruled_layout(
             continue;
         }
         let mut cells = vec![];
-        let mut shaded = vec![];
+        let mut fills = vec![];
         for (region, texts) in held {
-            let pieces = cell_pieces(texts);
+            let [c0, r0, c1, r1] = lattice.spans[region];
+            let pieces = ruled_cell(texts, shown, lattice.xs[c0], lattice.xs[c1 + 1]);
             if pieces.is_empty() {
                 continue;
             }
-            let [c0, r0, c1, r1] = lattice.spans[region];
             let centre = [
                 (lattice.xs[c0] + lattice.xs[c1 + 1]) / 2.0,
                 (lattice.ys[r0] + lattice.ys[r1 + 1]) / 2.0,
             ];
-            shaded.push(shades.iter().any(|[x0, y0, x1, y1]| {
-                (x1 - x0) * (y1 - y0) < 0.8 * whole
-                    && (*x0..=*x1).contains(&centre[0])
-                    && (*y0..=*y1).contains(&centre[1])
-            }));
+            fills.push(shade_at(shades, centre, 0.8 * whole));
             cells.push((lattice.spans[region], pieces));
         }
         if cells.is_empty() {
@@ -2116,8 +3549,10 @@ pub(crate) fn ruled_layout(
             bounds,
             columns,
             rows,
-            header_rows: header_rows(&cells, &shaded, rows),
+            header_rows: None,
             cells,
+            fills,
+            ruled: true,
         });
     }
     // The text of each figure, a row a line of it, where the figure stands.
@@ -2164,29 +3599,64 @@ pub(crate) fn ruled_layout(
             rows: cells.iter().map(|(span, _)| span[1] + 1).max().unwrap_or(1),
             header_rows: Some(0),
             cells,
+            fills: vec![],
+            ruled: false,
         });
     }
-    items.extend((0..tables.len()).map(Item::Table));
     // The texts of each line, parted where texts stand apart and where a
     // narrower gap runs down the lines between columns.
+    // The rows a page sets apart without ruling their columns are tables
+    // where their texts stand in columns. Between the lines of such rows
+    // texts stand apart at a narrower gap than elsewhere: a cell is set
+    // close to the next where the columns are narrow.
+    let taken: Vec<[f64; 4]> = tables
+        .iter()
+        .map(|table| table.bounds)
+        .chain(figures.iter().map(|(bounds, _)| *bounds))
+        .collect();
+    let frames = frames(&spare, shades, &taken);
+    let set_apart = |word: &Word| {
+        let at = [word.x0, word.y - 0.3 * word.size];
+        frames.iter().any(|frame| {
+            (frame.bounds[0] - MEET..=frame.bounds[2] + MEET).contains(&at[0])
+                && (frame.bounds[1]..=frame.bounds[3]).contains(&at[1])
+        })
+    };
+    let mut texts: Vec<Fragment> = items;
     let free = lines(free);
     for (line, parts) in free.iter().zip(rivers(&free, shown)) {
+        let gap = if line.first().is_some_and(set_apart) {
+            FRAMED_TEXT_GAP
+        } else {
+            TEXT_GAP
+        };
         let mut from = 0;
         for to in parts.into_iter().chain([line.len()]) {
-            let texts = fragments(&line[from..to], shown, true);
-            items.extend(texts.into_iter().map(Item::Text));
+            texts.extend(fragments_apart(&line[from..to], shown, Some(gap)));
             from = to;
         }
     }
+    for frame in &frames {
+        tables.extend(framed(frame, &mut texts, shown, shades));
+    }
+    let mut items: Vec<Item> = texts.into_iter().map(Item::Text).collect();
+    items.extend((0..tables.len()).map(Item::Table));
     let mut free = Free {
         tables: &tables,
         shown,
         out: vec![],
     };
     free.lay(items);
+    // A page that names its paragraphs has said which lines are one text.
+    let named = shown.iter().any(|s| s.unit.is_some());
+    let blocks = match width {
+        Some(width) if !named => paragraphs(free.out, shown, width),
+        _ => free.out,
+    };
     let mut layout = Layout::default();
+    let mut palette: Vec<u32> = vec![];
     let mut row = 1u32;
-    for block in free.out {
+    for block in blocks {
         match block {
             Block::Row(texts) => {
                 for (column, text) in texts.into_iter().enumerate() {
@@ -2201,13 +3671,22 @@ pub(crate) fn ruled_layout(
                             column: column as u32 + 1,
                             row,
                             pieces: text.pieces,
+                            fill: 0,
+                            ruled: false,
                         }),
                     }
                 }
                 row += 1;
             }
             Block::Table(mut table) => {
-                table.cells.sort_by_key(|(span, _)| (span[1], span[0]));
+                if table.fills.len() == table.cells.len() {
+                    let mut both: Vec<_> = table.cells.into_iter().zip(table.fills).collect();
+                    both.sort_by_key(|((span, _), _)| (span[1], span[0]));
+                    (table.cells, table.fills) = both.into_iter().unzip();
+                } else {
+                    table.fills.clear();
+                    table.cells.sort_by_key(|(span, _)| (span[1], span[0]));
+                }
                 if table.plain {
                     // Texts beyond the columns of a sheet join the last.
                     let mut last = None;
@@ -2225,12 +3704,27 @@ pub(crate) fn ruled_layout(
                             column: column as u32 + 1,
                             row: row + line as u32,
                             pieces,
+                            fill: 0,
+                            ruled: false,
                         });
                     }
                     row += table.rows as u32;
                     continue;
                 }
+                let mut fills = table.fills.into_iter();
                 for ([c0, r0, c1, r1], pieces) in table.cells {
+                    // The colours of the page by the order they are met in.
+                    let fill = match fills.next().unwrap_or(0) {
+                        0 => 0,
+                        colour => {
+                            let at = palette.iter().position(|seen| *seen == colour);
+                            at.unwrap_or_else(|| {
+                                palette.push(colour);
+                                palette.len() - 1
+                            }) as u32
+                                + 1
+                        }
+                    };
                     let (column, top) = (c0 as u32 + 1, row + r0 as u32);
                     if [c0, r0] != [c1, r1] {
                         layout.merges.push(format!(
@@ -2243,6 +3737,8 @@ pub(crate) fn ruled_layout(
                         column,
                         row: top,
                         pieces,
+                        fill,
+                        ruled: table.ruled,
                     });
                 }
                 let last = row + table.rows as u32 - 1;
@@ -2286,7 +3782,7 @@ mod tests {
 
     /// [`layout`] of a page that names no tables.
     fn layout(shown: &[Shown<'_>], paths: &[PdfPath]) -> Layout {
-        super::layout(shown, paths, &[], &[], &[])
+        super::layout(shown, paths, &[], &[], &[], Some(600.0))
     }
 
     fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> PdfPath {
@@ -2441,10 +3937,14 @@ mod tests {
             texts(&layout, &shown),
             pairs(&[("A1", "Name"), ("B1", "Value"), ("A2", "x"), ("B2", "1")])
         );
+        // The shading of the first row is told by the fill of its cells,
+        // from which the rows that head the table are read.
         assert_eq!(
             layout.tables,
-            [json!({"name":"table-1","range":"A1:B2","header_rows":1,"totals_rows":0})]
+            [json!({"name":"table-1","range":"A1:B2","totals_rows":0})]
         );
+        let looks: Vec<(u32, bool)> = layout.cells.iter().map(|c| (c.fill, c.ruled)).collect();
+        assert_eq!(looks, [(1, true), (1, true), (0, true), (0, true)]);
     }
 
     #[test]
@@ -2587,12 +4087,14 @@ mod tests {
             ("l2", 205.0, 135.0),
         ]);
         let layout = layout(&shown, &paths);
+        // A row is left empty between them: the right table stands beside
+        // the left one, not under it.
         assert_eq!(
             texts(&layout, &shown),
-            pairs(&[("A1", "l1"), ("B2", "l2"), ("A3", "r1"), ("B4", "r2")])
+            pairs(&[("A1", "l1"), ("B2", "l2"), ("A4", "r1"), ("B5", "r2")])
         );
         assert_eq!(layout.tables.len(), 2);
-        assert_eq!(layout.tables[1]["range"], "A3:B4");
+        assert_eq!(layout.tables[1]["range"], "A4:B5");
     }
 
     /// `strings` with the unit each is of.
@@ -2716,7 +4218,7 @@ mod tests {
             ],
             header_rows: 2,
         }];
-        let layout = super::layout(&shown, &[], &marked, &[], &[]);
+        let layout = super::layout(&shown, &[], &marked, &[], &[], Some(600.0));
         assert_eq!(
             texts(&layout, &shown),
             pairs(&[
@@ -2846,7 +4348,7 @@ mod tests {
             ],
             header_rows: 1,
         }];
-        let named = super::layout(&shown, &[], &marked, &[], &[]);
+        let named = super::layout(&shown, &[], &marked, &[], &[], Some(600.0));
         assert_eq!(
             texts(&named, &shown)[6..],
             pairs(&[("B3", "Nut"), ("C3", "9")])
@@ -2864,7 +4366,7 @@ mod tests {
         for x in [40.0, 110.0, 190.0, 260.0] {
             paths.push(line(x, 88.0, x, 132.0));
         }
-        let ruled = super::layout(&shown, &paths, &marked, &[], &[]);
+        let ruled = super::layout(&shown, &paths, &marked, &[], &[], Some(600.0));
         assert_eq!(ruled.merges, ["A2:A3"]);
         assert_eq!(texts(&ruled, &shown), texts(&named, &shown));
     }
@@ -2938,7 +4440,7 @@ mod tests {
         assert_eq!(read.tables.len(), 2, "{:?}", read.tables);
         // As a figure it is rows of its text; the table below stays one.
         let figure = [([100.0, 100.0, 360.0, 130.0], false)];
-        let read = super::layout(&shown, &paths, &[], &figure, &[]);
+        let read = super::layout(&shown, &paths, &[], &figure, &[], Some(600.0));
         assert_eq!(read.tables.len(), 1);
         assert_eq!(read.tables[0]["range"], "A3:B4");
         assert!(read.merges.is_empty(), "{:?}", read.merges);
@@ -2958,10 +4460,10 @@ mod tests {
         // and rows are a table still, unless the figure is a diagram of
         // boxes.
         let around = [([90.0, 90.0, 370.0, 250.0], false)];
-        let read = super::layout(&shown, &paths, &[], &around, &[]);
+        let read = super::layout(&shown, &paths, &[], &around, &[], Some(600.0));
         assert_eq!(read.tables.len(), 1, "{:?}", read.tables);
         let boxes = [([90.0, 90.0, 370.0, 250.0], true)];
-        let read = super::layout(&shown, &paths, &[], &boxes, &[]);
+        let read = super::layout(&shown, &paths, &[], &boxes, &[], Some(600.0));
         assert!(read.tables.is_empty(), "{:?}", read.tables);
         assert_eq!(read.cells.len(), 7);
     }
@@ -2992,13 +4494,13 @@ mod tests {
             ("Start", 105.0, 160.0),
         ]);
         // Read with the box, the table has a third row holding its label.
-        let read = super::layout(&shown, &paths, &[], &[], &[]);
+        let read = super::layout(&shown, &paths, &[], &[], &[], Some(600.0));
         assert_eq!(read.tables[0]["range"], "A1:B3");
         // The table is one beyond doubt without the box, and is read so.
         let sure = sure_tables(&shown, &paths);
         assert_eq!(sure.len(), 1);
         assert_eq!(sure[0].map(f64::round), [100.0, 100.0, 300.0, 140.0]);
-        let read = super::layout(&shown, &paths, &[], &[], &sure);
+        let read = super::layout(&shown, &paths, &[], &[], &sure, Some(600.0));
         assert_eq!(read.tables[0]["range"], "A1:B2");
         assert_eq!(
             texts(&read, &shown)[4],
@@ -3037,7 +4539,7 @@ mod tests {
         // A value as long as its column is wide is not wrapped: the row
         // under it is a row.
         let values = shown_values();
-        let read = super::layout(&values, &[], &[], &[], &[]);
+        let read = super::layout(&values, &[], &[], &[], &[], Some(600.0));
         assert_eq!(read.tables[0]["range"], "A1:B3");
         assert_eq!(read.cells.len(), 6);
     }
@@ -3091,10 +4593,258 @@ mod tests {
         );
     }
 
+    /// The texts of a page 400 points wide with the `lines` of size 10
+    /// (text, x and y of each), in the order they are read.
+    fn read_of(lines: &[(&str, f64, f64)]) -> Vec<String> {
+        let shown = shown(lines);
+        let laid = super::layout(&shown, &[], &[], &[], &[], Some(400.0));
+        assert!(laid.tables.is_empty(), "{:?}", laid.tables);
+        texts(&laid, &shown).into_iter().map(|(_, t)| t).collect()
+    }
+
+    #[test]
+    fn lines_wrapped_at_the_edge_of_their_column_are_one_paragraph() {
+        // Lines of sixty letters reach from 50 to 350 on a page 400 wide. A
+        // line short of the edge ends its paragraph, and so does a wider
+        // step down to the next.
+        let full = |c: &str| c.repeat(60);
+        let (a, b, c, d) = (full("あ"), full("い"), full("う"), full("え"));
+        let read = read_of(&[
+            ("見出し", 50.0, 80.0),
+            (&a, 50.0, 100.0),
+            (&b, 50.0, 116.0),
+            ("ここで終わる。", 50.0, 132.0),
+            (&c, 50.0, 148.0),
+            (&d, 50.0, 172.0),
+            ("最後の行。", 50.0, 188.0),
+        ]);
+        assert_eq!(
+            read,
+            [
+                "見出し".to_owned(),
+                format!("{a}{b}ここで終わる。"),
+                c.clone(),
+                format!("{d}最後の行。"),
+            ]
+        );
+        // Words are a space apart where a line was wrapped between them.
+        let read = read_of(&[
+            (
+                "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll",
+                50.0,
+                100.0,
+            ),
+            (
+                "mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx",
+                50.0,
+                116.0,
+            ),
+            ("yyyy zzzz.", 50.0, 132.0),
+        ]);
+        assert_eq!(
+            read,
+            [
+                "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_paragraph_wrapped_at_the_foot_of_a_column_runs_on_into_the_next() {
+        // Two columns of lines of 28 letters, from 50 and from 210. The
+        // last line of the first was wrapped, and the paragraph ends on the
+        // second line of the second; where the first column ends with a
+        // sentence, the second begins a paragraph.
+        let full = |c: &str| c.repeat(28);
+        let (a, b, c, d) = (full("あ"), full("い"), full("う"), full("え"));
+        let (e, f, g) = (full("か"), full("き"), full("く"));
+        let read = read_of(&[
+            (&a, 50.0, 100.0),
+            (&b, 50.0, 116.0),
+            (&c, 50.0, 132.0),
+            (&d, 50.0, 148.0),
+            (&e, 210.0, 100.0),
+            ("ここまで。", 210.0, 116.0),
+            (&f, 210.0, 132.0),
+            (&g, 210.0, 148.0),
+        ]);
+        assert_eq!(
+            read,
+            [format!("{a}{b}{c}{d}{e}ここまで。"), format!("{f}{g}")]
+        );
+        let ended = format!("{}。", "え".repeat(27));
+        let read = read_of(&[
+            (&a, 50.0, 100.0),
+            (&b, 50.0, 116.0),
+            (&c, 50.0, 132.0),
+            (&ended, 50.0, 148.0),
+            (&e, 210.0, 100.0),
+            ("ここまで。", 210.0, 116.0),
+            (&f, 210.0, 132.0),
+            (&g, 210.0, 148.0),
+        ]);
+        assert_eq!(
+            read,
+            [
+                format!("{a}{b}{c}{ended}"),
+                format!("{e}ここまで。"),
+                format!("{f}{g}")
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_set_close_with_lines_at_heights_of_their_own_are_read_apart() {
+        // Fifteen points part the columns, closer than texts of a line may
+        // stand, and only their first lines stand at one height: a heading
+        // sets the lines of the second lower than those of the first.
+        let full = |c: &str| c.repeat(28);
+        let (a, b, c) = (full("あ"), full("い"), full("う"));
+        let (e, f, g) = (full("か"), full("き"), full("く"));
+        let read = read_of(&[
+            (&a, 50.0, 100.0),
+            (&b, 50.0, 116.0),
+            (&c, 50.0, 132.0),
+            ("左の終わり。", 50.0, 148.0),
+            ("右の見出し", 205.0, 100.0),
+            (&e, 205.0, 124.0),
+            (&f, 205.0, 140.0),
+            (&g, 205.0, 156.0),
+            ("右の終わり。", 205.0, 172.0),
+        ]);
+        assert_eq!(
+            read,
+            [
+                format!("{a}{b}{c}左の終わり。"),
+                "右の見出し".to_owned(),
+                format!("{e}{f}{g}右の終わり。")
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_are_read_apart_under_a_page_number_and_where_their_lines_agree() {
+        // The number of the page stands at its foot between the columns:
+        // set aside by the widest gap, it leaves them columns. Their
+        // paragraphs end on the same lines, as the rows of a table would,
+        // and are running text all the same.
+        let full = |c: &str| c.repeat(28);
+        let (a, b, c) = (full("あ"), full("い"), full("う"));
+        let (e, f, g) = (full("か"), full("き"), full("く"));
+        let read = read_of(&[
+            (&a, 50.0, 100.0),
+            ("左の一つ目。", 50.0, 116.0),
+            (&b, 50.0, 140.0),
+            (&c, 50.0, 156.0),
+            ("左の二つ目。", 50.0, 172.0),
+            (&e, 210.0, 100.0),
+            ("右の一つ目。", 210.0, 116.0),
+            (&f, 210.0, 140.0),
+            (&g, 210.0, 156.0),
+            ("右の二つ目。", 210.0, 172.0),
+            ("- 1 -", 190.0, 380.0),
+        ]);
+        assert_eq!(
+            read,
+            [
+                format!("{a}左の一つ目。"),
+                format!("{b}{c}左の二つ目。"),
+                format!("{e}右の一つ目。"),
+                format!("{f}{g}右の二つ目。"),
+                "- 1 -".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_wrapped_in_a_ruled_cell_is_one_text() {
+        // A cell from 100 to 200: the first line reaches as near its right
+        // as it starts from its left, the second ends the text; two short
+        // lines are two lines still.
+        let shown = shown(&[
+            ("Name", 105.0, 112.0),
+            ("Note", 205.0, 112.0),
+            ("Pump", 105.0, 132.0),
+            ("あいうえおかきくけこさしすせそたちつ", 205.0, 132.0),
+            ("てと。", 205.0, 144.0),
+            ("Valve", 105.0, 172.0),
+            ("個数", 205.0, 172.0),
+            ("(個)", 205.0, 184.0),
+        ]);
+        let mut paths = vec![];
+        for y in [100.0, 120.0, 160.0, 200.0] {
+            paths.push(line(100.0, y, 300.0, y));
+        }
+        for x in [100.0, 200.0, 300.0] {
+            paths.push(line(x, 100.0, x, 200.0));
+        }
+        let laid = layout(&shown, &paths);
+        let read: Vec<String> = texts(&laid, &shown).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            read,
+            [
+                "Name",
+                "Note",
+                "Pump",
+                "あいうえおかきくけこさしすせそたちつてと。",
+                "Valve",
+                "個数\n(個)"
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_that_show_no_edge_or_begin_anew_are_not_joined() {
+        // The longer of two short lines shows no edge of a column.
+        let lines = [
+            ("東京都千代田区丸の内一丁目一番一号", 50.0, 100.0),
+            ("株式会社サンプル商事", 50.0, 116.0),
+            ("営業部", 50.0, 132.0),
+        ];
+        assert_eq!(read_of(&lines), lines.map(|(text, ..)| text.to_owned()));
+        // Paragraphs whose first lines stand in: a full line that the next
+        // stands left of begins one, though it follows a full line closely.
+        let full = |c: &str, n: usize| c.repeat(n);
+        let (a, b, c) = (full("あ", 58), full("い", 58), full("う", 60));
+        let read = read_of(&[
+            (&a, 60.0, 100.0),
+            (&b, 60.0, 116.0),
+            (&c, 50.0, 132.0),
+            ("終わり。", 50.0, 148.0),
+        ]);
+        assert_eq!(read, [a.clone(), format!("{b}{c}終わり。")]);
+        // A full line that ends a sentence ends its paragraph where the
+        // page sets no paragraphs apart; where a gap sets them apart, the
+        // line after it is of the same one.
+        let (f, g) = (format!("{}。", full("さ", 59)), full("し", 60));
+        let tight = [(f.as_str(), 50.0, 100.0), ("次の段落。", 50.0, 116.0)];
+        assert_eq!(read_of(&tight), [f.clone(), "次の段落。".to_owned()]);
+        let read = read_of(&[
+            (&g, 50.0, 100.0),
+            ("ここまで。", 50.0, 116.0),
+            (&f, 50.0, 140.0),
+            ("同じ段落。", 50.0, 156.0),
+        ]);
+        assert_eq!(read, [format!("{g}ここまで。"), format!("{f}同じ段落。")]);
+        // The items of a list each begin one; under an item its lines stand in.
+        let (d, e) = (
+            format!("・{}", full("か", 58)),
+            format!("・{}", full("き", 58)),
+        );
+        let read = read_of(&[
+            (&d, 50.0, 100.0),
+            ("つづき", 60.0, 116.0),
+            (&e, 50.0, 132.0),
+            (&d, 50.0, 148.0),
+        ]);
+        assert_eq!(read, [format!("{d}つづき"), e.clone(), d.clone()]);
+    }
+
     #[test]
     fn a_gap_running_down_the_lines_parts_columns_set_close() {
         // Two columns of running text ten points apart, closer than texts
-        // of one line may stand: each is read down, one after the other.
+        // of one line may stand: each is read down, one after the other,
+        // its lines one paragraph.
         let mut strings = vec![];
         let left = [
             "aaaa bbbb cccc dddd eeee ffff",
@@ -3116,9 +4866,7 @@ mod tests {
         let laid = layout(&columns, &[]);
         assert!(laid.tables.is_empty(), "{:?}", laid.tables);
         let read: Vec<String> = texts(&laid, &columns).into_iter().map(|(_, t)| t).collect();
-        assert_eq!(read.len(), 8, "{read:?}");
-        assert_eq!(read[..4], left);
-        assert_eq!(read[4..], right);
+        assert_eq!(read, [left.join(" "), right.join(" ")]);
         // The gap after the numbers of a list is the items' own.
         let shown = shown(&[
             ("1.", 50.0, 100.0),
@@ -3137,6 +4885,210 @@ mod tests {
                 "2. second item of the list",
                 "3. third item of the list"
             ]
+        );
+    }
+
+    #[test]
+    fn headings_over_columns_and_rows_span_them_in_a_table_without_rulings() {
+        // A heading over two columns stands across them, and one over two
+        // rows of headings stands between their lines.
+        let shown = shown(&[
+            ("前年度の実績値", 110.0, 100.0),
+            ("今年度の実績値", 190.0, 100.0),
+            ("地域", 50.0, 109.0),
+            ("件数", 100.0, 118.0),
+            ("金額", 140.0, 118.0),
+            ("件数", 180.0, 118.0),
+            ("金額", 220.0, 118.0),
+            ("近畿", 50.0, 136.0),
+            ("1234", 100.0, 136.0),
+            ("5678", 140.0, 136.0),
+            ("1234", 180.0, 136.0),
+            ("5678", 220.0, 136.0),
+            ("九州", 50.0, 154.0),
+            ("1234", 100.0, 154.0),
+            ("5678", 140.0, 154.0),
+            ("1234", 180.0, 154.0),
+            ("5678", 220.0, 154.0),
+        ]);
+        let layout = layout(&shown, &[]);
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A1:E4","totals_rows":0})]
+        );
+        assert_eq!(layout.merges, ["A1:A2", "B1:C1", "D1:E1"]);
+        let texts = texts(&layout, &shown);
+        assert_eq!(
+            texts[..7],
+            pairs(&[
+                ("A1", "地域"),
+                ("B1", "前年度の実績値"),
+                ("D1", "今年度の実績値"),
+                ("B2", "件数"),
+                ("C2", "金額"),
+                ("D2", "件数"),
+                ("E2", "金額"),
+            ])
+        );
+    }
+
+    #[test]
+    fn labels_set_at_the_middle_of_their_rows_span_them() {
+        // The first column names groups of rows: of three, the label on
+        // the line of the second, and of two, between their lines.
+        let shown = shown(&[
+            ("区分", 50.0, 100.0),
+            ("項目", 120.0, 100.0),
+            ("数量", 200.0, 100.0),
+            ("ボルト", 120.0, 118.0),
+            ("10", 200.0, 118.0),
+            ("総務部", 50.0, 136.0),
+            ("ナット", 120.0, 136.0),
+            ("20", 200.0, 136.0),
+            ("ばね", 120.0, 154.0),
+            ("30", 200.0, 154.0),
+            ("ねじ", 120.0, 172.0),
+            ("40", 200.0, 172.0),
+            ("営業部", 50.0, 181.0),
+            ("歯車", 120.0, 190.0),
+            ("50", 200.0, 190.0),
+        ]);
+        let layout = layout(&shown, &[]);
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A1:C6","totals_rows":0})]
+        );
+        assert_eq!(layout.merges, ["A2:A4", "A5:A6"]);
+    }
+
+    #[test]
+    fn a_label_between_rows_set_far_apart_spans_them() {
+        // The rows stand three heights of the text apart, as those of a
+        // table shown in a picture do: a label half way between two is
+        // further from each than lines of one text are, and between them
+        // all the same.
+        let shown = shown(&[
+            ("区分", 50.0, 100.0),
+            ("項目", 120.0, 100.0),
+            ("数量", 200.0, 100.0),
+            ("ボルト", 120.0, 130.0),
+            ("10", 200.0, 130.0),
+            ("総務部", 50.0, 160.0),
+            ("ナット", 120.0, 160.0),
+            ("20", 200.0, 160.0),
+            ("ばね", 120.0, 190.0),
+            ("30", 200.0, 190.0),
+            ("ねじ", 120.0, 220.0),
+            ("40", 200.0, 220.0),
+            ("営業部", 50.0, 235.0),
+            ("歯車", 120.0, 250.0),
+            ("50", 200.0, 250.0),
+        ]);
+        let layout = layout(&shown, &[]);
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A1:C6","totals_rows":0})]
+        );
+        assert_eq!(layout.merges, ["A2:A4", "A5:A6"]);
+    }
+
+    #[test]
+    fn a_cell_wrapped_beside_cells_set_at_its_middle_is_one_row() {
+        let shown = shown(&[
+            ("番号", 50.0, 100.0),
+            ("名称", 100.0, 100.0),
+            ("説明", 200.0, 100.0),
+            ("一覧は更新日時の降順に並べ、", 200.0, 120.0),
+            ("A-1", 50.0, 126.0),
+            ("部品", 100.0, 126.0),
+            ("先頭の二十件を表示する", 200.0, 132.0),
+            ("一覧は更新日時の降順に並べ、", 200.0, 150.0),
+            ("A-2", 50.0, 156.0),
+            ("部品", 100.0, 156.0),
+            ("先頭の二十件を表示する", 200.0, 162.0),
+        ]);
+        let layout = layout(&shown, &[]);
+        assert_eq!(
+            texts(&layout, &shown),
+            pairs(&[
+                ("A1", "番号"),
+                ("B1", "名称"),
+                ("C1", "説明"),
+                ("A2", "A-1"),
+                ("B2", "部品"),
+                ("C2", "一覧は更新日時の降順に並べ、先頭の二十件を表示する"),
+                ("A3", "A-2"),
+                ("B3", "部品"),
+                ("C3", "一覧は更新日時の降順に並べ、先頭の二十件を表示する"),
+            ])
+        );
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A1:C3","totals_rows":0})]
+        );
+    }
+
+    #[test]
+    fn level_rulings_between_rows_set_the_rows_of_a_table() {
+        // A line over and under every row, none between the columns: the
+        // second row holds a cell of two lines, and the text over the first
+        // line is not of the table.
+        let shown = shown(&[
+            ("表1 一覧", 40.0, 86.0),
+            ("番号", 50.0, 103.0),
+            ("名称", 100.0, 103.0),
+            ("備考", 200.0, 103.0),
+            ("A-1", 50.0, 119.0),
+            ("部品", 100.0, 119.0),
+            ("要確認", 200.0, 119.0),
+            ("追記", 200.0, 131.0),
+            ("A-2", 50.0, 147.0),
+            ("部品", 100.0, 147.0),
+            ("A-3", 50.0, 163.0),
+            ("部品", 100.0, 163.0),
+            ("済", 200.0, 163.0),
+            ("A-4", 50.0, 179.0),
+            ("部品", 100.0, 179.0),
+        ]);
+        let rules: Vec<PdfPath> = [92.0, 108.0, 136.0, 152.0, 168.0, 184.0]
+            .iter()
+            .map(|y| line(40.0, *y, 300.0, *y))
+            .collect();
+        let layout = layout(&shown, &rules);
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A2:C6","totals_rows":0})]
+        );
+        let texts = texts(&layout, &shown);
+        assert_eq!(texts[0], ("A1".to_owned(), "表1 一覧".to_owned()));
+        assert!(texts.contains(&("C3".to_owned(), "要確認追記".to_owned())));
+        assert!(texts.contains(&("A4".to_owned(), "A-2".to_owned())));
+    }
+
+    #[test]
+    fn a_line_under_the_rows_that_head_a_table_tells_them() {
+        let shown = shown(&[
+            ("番号", 50.0, 103.0),
+            ("名称", 100.0, 103.0),
+            ("数量", 200.0, 103.0),
+            ("A-1", 50.0, 119.0),
+            ("部品", 100.0, 119.0),
+            ("10", 200.0, 119.0),
+            ("A-2", 50.0, 135.0),
+            ("部品", 100.0, 135.0),
+            ("20", 200.0, 135.0),
+            ("A-3", 50.0, 151.0),
+            ("部品", 100.0, 151.0),
+            ("30", 200.0, 151.0),
+        ]);
+        let rules: Vec<PdfPath> = [92.0, 108.0, 156.0]
+            .iter()
+            .map(|y| line(40.0, *y, 300.0, *y))
+            .collect();
+        let layout = layout(&shown, &rules);
+        assert_eq!(
+            layout.tables,
+            [json!({"name":"table-1","range":"A1:C4","header_rows":1,"totals_rows":0})]
         );
     }
 }

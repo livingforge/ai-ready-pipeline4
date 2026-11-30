@@ -25,6 +25,7 @@ mod html;
 mod html_parse;
 mod package;
 pub(crate) mod page_layout;
+mod pdf_alike;
 mod pdf_figures;
 mod pdf_images;
 mod pdf_tags;
@@ -4101,10 +4102,13 @@ fn encode_content(raw: &[u8], content: &Content) -> Result<Vec<u8>> {
 }
 
 enum PdfEncoding<'a> {
-    /// `width` is the length of a character code in bytes.
+    /// `width` is the length of a character code in bytes. `japanese`
+    /// tells that the font writes kana, and so draws the radicals its map
+    /// names as Japanese fonts do ([`pdf_alike`]).
     Mapped {
         encoding: lopdf::Encoding<'a>,
         width: usize,
+        japanese: bool,
     },
     Unicode {
         ucs2: bool,
@@ -4224,9 +4228,17 @@ impl<'a> PdfEncoding<'a> {
         {
             return Ok(Self::Unreadable);
         }
+        // Kana a Japanese text hardly does without.
+        let japanese = matches!(encoding, lopdf::Encoding::UnicodeMapEncoding(_))
+            && "のにをはがるすたてしー・ンストル".chars().any(|kana| {
+                let kana = kana.to_string();
+                Pdf::decode_text(&encoding, &Pdf::encode_text(&encoding, &kana))
+                    .is_ok_and(|read| read == kana)
+            });
         Ok(Self::Mapped {
             encoding,
             width: code_width(font),
+            japanese,
         })
     }
 
@@ -4234,14 +4246,25 @@ impl<'a> PdfEncoding<'a> {
         match self {
             // Decoded code by code: lopdf reads a ToUnicode map greedily, so a code
             // missing from it would otherwise swallow the characters after it.
+            // A character the map names for a glyph is read as the letters
+            // the page shows: a ligature, a radical, a form of a letter.
             Self::Mapped {
-                encoding: encoding @ lopdf::Encoding::UnicodeMapEncoding(_),
+                encoding,
                 width,
-            } => bytes
-                .chunks(*width)
-                .map(|code| Ok(Pdf::decode_text(encoding, code)?))
-                .collect(),
-            Self::Mapped { encoding, .. } => Ok(Pdf::decode_text(encoding, bytes)?),
+                japanese,
+            } => {
+                let named = match encoding {
+                    lopdf::Encoding::UnicodeMapEncoding(_) => bytes
+                        .chunks(*width)
+                        .map(|code| Ok(Pdf::decode_text(encoding, code)?))
+                        .collect::<Result<String>>()?,
+                    _ => Pdf::decode_text(encoding, bytes)?,
+                };
+                Ok(named
+                    .chars()
+                    .map(|c| pdf_alike::read(c, *japanese))
+                    .collect())
+            }
             Self::Unreadable => bail!("PDF font codes cannot be read as text"),
             Self::Unicode { ucs2 } => {
                 ensure!(
@@ -4265,7 +4288,49 @@ impl<'a> PdfEncoding<'a> {
 
     fn encode(&self, text: &str) -> Result<Vec<u8>> {
         match self {
-            Self::Mapped { encoding, .. } => Ok(Pdf::encode_text(encoding, text)),
+            // Letters the font does not know are written with the character
+            // it knows that stands for them, as they were read: the ligature
+            // for an f and an i, the radical for an ideograph. Of those that
+            // stand for the letters ahead, the one for most of them.
+            Self::Mapped {
+                encoding, japanese, ..
+            } => {
+                let known = |text: &str| {
+                    let codes = Pdf::encode_text(encoding, text);
+                    Pdf::decode_text(encoding, &codes)
+                        .is_ok_and(|read| read == text)
+                        .then_some(codes)
+                };
+                let mut bytes = vec![];
+                let mut plain = String::new();
+                let mut rest = text;
+                while let Some(c) = rest.chars().next() {
+                    let stood =
+                        pdf_alike::named(rest, *japanese)
+                            .into_iter()
+                            .find_map(|(taken, named)| {
+                                let letters: String = rest.chars().take(taken).collect();
+                                let unknown = letters
+                                    .chars()
+                                    .any(|letter| known(&letter.to_string()).is_none());
+                                let codes = known(&named.to_string()).filter(|_| unknown)?;
+                                Some((letters.len(), codes))
+                            });
+                    match stood {
+                        Some((length, codes)) => {
+                            bytes.extend(Pdf::encode_text(encoding, &std::mem::take(&mut plain)));
+                            bytes.extend(codes);
+                            rest = &rest[length..];
+                        }
+                        None => {
+                            plain.push(c);
+                            rest = &rest[c.len_utf8()..];
+                        }
+                    }
+                }
+                bytes.extend(Pdf::encode_text(encoding, &plain));
+                Ok(bytes)
+            }
             Self::Unreadable => bail!("PDF font codes cannot be written from text"),
             Self::Unicode { ucs2 } => {
                 ensure!(
@@ -4560,14 +4625,14 @@ fn pdf_page_layout(
     let paths = pdf_paths(content, [x0, y1], &pdf_pattern_colors(doc, id));
     let marked = tags.map_or(&[][..], |tags| &tags.tables);
     let sure = page_layout::sure_tables(&shown, &paths);
-    let first = page_layout::layout(&shown, &paths, marked, &[], &sure);
+    let first = page_layout::layout(&shown, &paths, marked, &[], &sure, Some(x1 - x0));
     let figures = pdf_figures::regions(&paths, x1 - x0, y1 - y0, &first.table_bounds, &sure);
     if figures.is_empty() {
         let tables = first.table_bounds.clone();
         return (first, tables, sure);
     }
     (
-        page_layout::layout(&shown, &paths, marked, &figures, &sure),
+        page_layout::layout(&shown, &paths, marked, &figures, &sure, Some(x1 - x0)),
         first.table_bounds,
         sure,
     )
@@ -4664,11 +4729,18 @@ fn pdf_sheet(page: u32, strings: &[PdfString], layout: &page_layout::Layout) -> 
                 runs => crate::fonts::element_font(runs, &crate::fonts::RunFont::default()),
             };
             let column = crate::excel::column_name(cell.column).expect("a column of a sheet");
-            json!({
+            let mut cell_value = json!({
                 "id":format!("text-{}",i+1), "address":format!("{column}{}",cell.row),
                 "type":"string", "value":value, "formula":null, "cached":null,
                 "number_format":"", "font":font
-            })
+            });
+            // The fill and the rulings of a cell of a table, as a cell of
+            // a Word table tells them.
+            if cell.fill > 0 || cell.ruled {
+                cell_value["style"] =
+                    json!({"bold":false,"fill":cell.fill,"border":u8::from(cell.ruled)});
+            }
+            cell_value
         })
         .collect();
     let mut sheet = json!({"name":format!("page-{page}"),"part":format!("pdf:{page}"),

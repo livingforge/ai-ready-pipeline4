@@ -30,7 +30,8 @@ fn kanji(c: char) -> bool {
 
 /// A text with the letters the engine takes for others like them told by
 /// the letters beside them: 工 among katakana is エ, a dash after katakana
-/// is the long mark, カ after kanji is 力, a small kana that starts a word
+/// is the long mark and a long mark between the letters and digits of a code
+/// a hyphen, カ after kanji is 力, a small kana that starts a word
 /// is the large one, O among digits is 0. Letter for letter: as many
 /// letters as were given.
 pub(super) fn told(text: &str) -> String {
@@ -41,6 +42,7 @@ pub(super) fn told(text: &str) -> String {
         let after = given.get(i + 1).copied();
         let is = |c: Option<char>, of: fn(char) -> bool| c.is_some_and(of);
         let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let alnum = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
         // Katakana on one side, and no other script on the other.
         let among = |of: fn(char) -> bool| {
             (is(before, of) && (after.is_none() || is(after, of)))
@@ -50,6 +52,8 @@ pub(super) fn told(text: &str) -> String {
             '工' if is(after, katakana) || (is(before, katakana) && !is(after, kanji)) => 'エ',
             '-' | '―' | '—' | '－' | '−' if is(before, katakana) && !digit(after) => 'ー',
             '一' if is(before, katakana) && is(after, katakana) => 'ー',
+            // Between the letters and digits of a code is a hyphen.
+            'ー' | '一' if alnum(before) && alnum(after) => '-',
             '力' if among(katakana) => 'カ',
             'カ' if is(before, kanji) && !is(after, katakana) => '力',
             '口' if is(before, katakana) || is(after, katakana) => 'ロ',
@@ -424,6 +428,9 @@ mod tests {
             ("へッダ", "ヘッダ"),
             ("2O26", "2026"),
             ("A-1", "A-1"),
+            ("SOー6156", "SO-6156"),
+            ("C一3790", "C-3790"),
+            ("コーA", "コーA"),
             ("工事", "工事"),
             ("カタログ", "カタログ"),
         ] {

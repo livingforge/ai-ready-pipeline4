@@ -68,16 +68,23 @@ pub(crate) fn find(regions: &Regions<'_>, lots: &Lots, words: &[Word], em: f64) 
         }
         // Round: nothing at the corners, and the outline all around the
         // middle at the same distance.
-        let corner = (w.min(h) / 6).max(1);
-        let cornered = [
-            (x0, y0),
-            (x1 + 1 - corner, y0),
-            (x0, y1 + 1 - corner),
-            (x1 + 1 - corner, y1 + 1 - corner),
-        ]
-        .iter()
-        .filter(|(cx, cy)| (0..corner).any(|d| of(cx + d, cy + d)))
-        .count();
+        // The corners something is drawn at, as far in as `corner`.
+        let cornered = |corner: usize| {
+            [
+                (x0, y0),
+                (x1 + 1 - corner, y0),
+                (x0, y1 + 1 - corner),
+                (x1 + 1 - corner, y1 + 1 - corner),
+            ]
+            .iter()
+            .filter(|(cx, cy)| (0..corner).any(|d| of(cx + d, cy + d)))
+            .count()
+        };
+        // A square has its corners drawn, worn as they may be; the thick
+        // outline of a small circle comes close to them, and no closer
+        // than an eighth of it.
+        let square = cornered((w.min(h) / 6).max(1)) >= 3;
+        let empty = cornered((w.min(h) / 8).max(2)) == 0;
         let (mx, my) = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
         let around = (0..16)
             .filter(|n| {
@@ -119,12 +126,12 @@ pub(crate) fn find(regions: &Regions<'_>, lots: &Lots, words: &[Word], em: f64) 
                 * 10
                 >= h * 8,
         ];
-        let round = cornered == 0 && around >= 15;
+        let round = empty && around >= 15;
         // A box drawn sunk into the screen, as Windows draws its own: its
         // top and left dark, its foot and right light, its inside of
         // another colour than the screen.
         let sunk = sides[0] && sides[2] && !sides[1] && !sides[3];
-        if !round && !sunk && !(sides.iter().all(|side| *side) && cornered >= 3) {
+        if !round && !sunk && !(sides.iter().all(|side| *side) && square) {
             continue;
         }
         // What is drawn inside: what is far from the colour most of the
@@ -161,16 +168,38 @@ pub(crate) fn find(regions: &Regions<'_>, lots: &Lots, words: &[Word], em: f64) 
         let Some(plain) = within.iter().copied().find(|c| key(*c) == most_of) else {
             continue;
         };
-        // A filled square or dot is no box to tick.
-        if apart(plain, drawn_in) < INKED {
-            continue;
-        }
+        // A filled square or dot is no box to tick, unless the fill stands
+        // clear of the outline all around: a box ticked by filling it.
+        let (plain, filled) = if apart(plain, drawn_in) < INKED {
+            let ring: Vec<[u8; 3]> = (y0 + inset..=y1 - inset)
+                .flat_map(|y| (x0 + inset..=x1 - inset).map(move |x| (x, y)))
+                .filter(|(x, y)| {
+                    !round
+                        && (*x == x0 + inset
+                            || *x == x1 - inset
+                            || *y == y0 + inset
+                            || *y == y1 - inset)
+                })
+                .map(|(x, y)| regions.colour(y * width + x))
+                .collect();
+            let clear: Vec<[u8; 3]> = ring
+                .iter()
+                .copied()
+                .filter(|c| apart(*c, drawn_in) >= INKED)
+                .collect();
+            if ring.is_empty() || 10 * clear.len() < 8 * ring.len() {
+                continue;
+            }
+            (clear[clear.len() / 2], true)
+        } else {
+            (plain, false)
+        };
         // Two dark sides are a box where what they hold is not the ground.
         if sunk && apart(plain, regions.ground_colour()) < 10 {
             continue;
         }
         let drawn = within.iter().filter(|c| apart(**c, plain) >= INKED).count();
-        let ticked = drawn as f64 >= TICKED[usize::from(round)] * within.len() as f64;
+        let ticked = filled || drawn as f64 >= TICKED[usize::from(round)] * within.len() as f64;
         let bounds = [x0 as f64, y0 as f64, x1 as f64 + 1.0, y1 as f64 + 1.0];
         // A box to tick stands apart; the outline of a letter (a kanji is
         // often a box with strokes in it) stands close among the letters

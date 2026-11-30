@@ -172,6 +172,69 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
             beside,
         });
     }
+    // The lines between the shapes a frame holds close off parts of its
+    // inside, and what is left of it has no shape of its own. With the
+    // areas in its box it fills the box: its rows are theirs together.
+    for i in 0..candidates.len() {
+        if candidates[i].geometry != "other" {
+            continue;
+        }
+        let [x0, y0, x1, y1] = regions.list[candidates[i].region].bounds;
+        let within: Vec<usize> = (0..candidates.len())
+            .filter(|j| {
+                let o = regions.list[candidates[*j].region].bounds;
+                *j != i && o[0] >= x0 && o[1] >= y0 && o[2] <= x1 && o[3] <= y1
+            })
+            .collect();
+        if within.is_empty() {
+            continue;
+        }
+        let own = &candidates[i].spans;
+        let edge = |y: usize| {
+            own.row(y)
+                .is_some_and(|(a, b)| 10 * (b - a + 1) >= 8 * (x1 - x0 + 1))
+        };
+        if !edge(y0 + 2) || !edge(y1.saturating_sub(2)) {
+            continue;
+        }
+        let rows: Vec<Option<(usize, usize)>> = (y0..=y1)
+            .map(|y| {
+                within
+                    .iter()
+                    .filter_map(|j| candidates[*j].spans.row(y))
+                    .chain(own.row(y))
+                    .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+            })
+            .collect();
+        let whole =
+            |row: &Option<(usize, usize)>| row.is_some_and(|(a, b)| a <= x0 + 2 && b + 2 >= x1);
+        let full = rows.iter().filter(|row| whole(row)).count();
+        if 10 * full < 9 * rows.len() {
+            continue;
+        }
+        // A row a line lies along is as long as those over and under it.
+        let mut rows = rows;
+        for n in 0..rows.len() {
+            if !whole(&rows[n])
+                && rows[n.saturating_sub(limit)..n].iter().any(whole)
+                && rows[n + 1..(n + 1 + limit).min(rows.len())]
+                    .iter()
+                    .any(whole)
+            {
+                rows[n] = Some((x0, x1));
+            }
+        }
+        let shape = geometry(
+            &rows
+                .iter()
+                .map(|row| row.map(|(a, b)| (a as f64, b as f64 + 1.0)))
+                .collect::<Vec<_>>(),
+        );
+        if shape != "other" {
+            candidates[i].geometry = shape;
+            candidates[i].spans = Spans { top: y0, rows };
+        }
+    }
     // The areas that lie beside each other, a wall between, with the side
     // of the first the second lies at.
     let of_region: BTreeMap<usize, usize> = candidates
@@ -232,8 +295,11 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
     }
     // The cells of a ruled table are rectangles beside each other along and
     // down: no shapes. So is a rectangle beside a cell, as a heading across
-    // the table is.
-    let rect = |i: usize| candidates[i].geometry == "rect";
+    // the table is. A scan blots the crossings of the rules, a turned or
+    // noisy picture wears them, and the cells show rounded corners: shapes
+    // drawn rounded stand apart, with the ground between them, and are not
+    // beside each other.
+    let rect = |i: usize| matches!(candidates[i].geometry, "rect" | "roundRect");
     // A cell too small to be a shape is a cell all the same: an area that
     // fills its box, as the low heading row of a table has.
     let boxed = |region: usize| {
@@ -241,22 +307,39 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
         let b = found.bounds;
         !regions.grounded(region) && 10 * found.area >= 9 * (b[2] - b[0] + 1) * (b[3] - b[1] + 1)
     };
+    // Cells beside each other have an edge in line: a shape beside the
+    // areas the lines running out of it close off has none with them.
+    let level = |i: usize, other: usize, side: usize| {
+        let a = regions.list[candidates[i].region].bounds;
+        let b = regions.list[candidates[other].region].bounds;
+        let near = limit / 2 + 2;
+        if side < 2 {
+            a[1].abs_diff(b[1]) <= near || a[3].abs_diff(b[3]) <= near
+        } else {
+            a[0].abs_diff(b[0]) <= near || a[2].abs_diff(b[2]) <= near
+        }
+    };
     let mut cell: Vec<bool> = (0..candidates.len())
         .map(|i| {
             let at = |sides: [usize; 2]| {
-                beside[i]
-                    .iter()
-                    .any(|(other, side)| sides.contains(side) && rect(*other))
-                    || candidates[i].beside.iter().any(|(region, side)| {
-                        sides.contains(side) && !of_region.contains_key(region) && boxed(*region)
-                    })
+                beside[i].iter().any(|(other, side)| {
+                    sides.contains(side) && rect(*other) && level(i, *other, *side)
+                }) || candidates[i].beside.iter().any(|(region, side)| {
+                    sides.contains(side) && !of_region.contains_key(region) && boxed(*region)
+                })
             };
             rect(i) && !lid[i] && at([0, 1]) && at([2, 3])
         })
         .collect();
     loop {
         let more: Vec<usize> = (0..candidates.len())
-            .filter(|i| !cell[*i] && rect(*i) && beside[*i].iter().any(|(other, _)| cell[*other]))
+            .filter(|i| {
+                !cell[*i]
+                    && rect(*i)
+                    && beside[*i]
+                        .iter()
+                        .any(|(other, side)| cell[*other] && level(*i, *other, *side))
+            })
             .collect();
         if more.is_empty() {
             break;
@@ -374,11 +457,21 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
 
     // The strokes: what is thin and not of the ground's colour, without the
     // words read.
+    // An area too small to be a shape is a stroke all the same: a large
+    // arrowhead is one.
+    let massive: Vec<bool> = (0..regions.list.len())
+        .map(|r| {
+            let [x0, y0, x1, y1] = regions.list[r].bounds;
+            wide[r]
+                && (x1 - x0 + 1) as f64 >= LEAST[0] * em
+                && (y1 - y0 + 1) as f64 >= LEAST[1] * em
+        })
+        .collect();
     let count = width * height;
     let mut stroke = vec![false; count];
     let mut strokes = 0usize;
     for (i, on) in stroke.iter_mut().enumerate() {
-        if !wide[regions.label[i] as usize] && apart(regions.colour(i), ground) >= INKED {
+        if !massive[regions.label[i] as usize] && apart(regions.colour(i), ground) >= INKED {
             *on = true;
             strokes += 1;
         }
@@ -540,6 +633,24 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
             + count(&|n| (y >= n).then(|| i - n * width));
         level.min(upright)
     };
+    // The shapes each shape holds, and where lines crossed into one.
+    let held: Vec<Vec<usize>> = (0..graph.shapes.len())
+        .map(|outer| {
+            let b = &graph.shapes[outer].bounds;
+            (0..graph.shapes.len())
+                .filter(|inner| {
+                    let a = &graph.shapes[*inner].bounds;
+                    *inner != outer
+                        && a[0] >= b[0] - 1.0
+                        && a[1] >= b[1] - 1.0
+                        && a[2] <= b[2] + 1.0
+                        && a[3] <= b[3] + 1.0
+                        && (a[2] - a[0]) * (a[3] - a[1]) < (b[2] - b[0]) * (b[3] - b[1])
+                })
+                .collect()
+        })
+        .collect();
+    let mut crossings: Vec<(usize, [f64; 2])> = vec![];
     for line in lines.values() {
         let [mut x0, mut y0, mut x1, mut y1] = [usize::MAX, usize::MAX, 0, 0];
         for i in &line.strokes {
@@ -583,7 +694,7 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
             .filter(|(shape, touch)| touch.tight > 0 && !crossed(**shape))
             .map(|(shape, _)| *shape)
             .collect();
-        if ends.is_empty() || ends.len() > MAX_ENDS || length < em {
+        if ends.len() > MAX_ENDS || length < em {
             continue;
         }
         let step = (line.strokes.len() / 400).max(1);
@@ -600,21 +711,162 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
         // An arrowhead has more strokes than the line has further along;
         // than a line as thick as this one has, where it turns away or
         // meets another arrowhead there.
-        let head = |shape: usize| {
-            let touch = &line.touches[&shape];
+        // A dashed line has fewer strokes than its length: how many lie
+        // further along tells nothing of it.
+        let dashed = (line.strokes.len() as f64) < 0.85 * length * thick;
+        let headed = |by: usize, beyond: usize| {
             let plain = along as f64 * thick;
-            let beyond = touch.beyond as f64;
-            let plain = if beyond >= 0.5 * plain {
+            let beyond = beyond as f64;
+            let plain = if beyond >= 0.5 * plain && !dashed {
                 beyond.min(1.5 * plain)
             } else {
                 plain
             };
-            touch.by as f64 >= HEAD * plain
+            by as f64 >= HEAD * plain
         };
-        match ends[..] {
-            [only] => {
+        let head = |shape: usize| {
+            let touch = &line.touches[&shape];
+            headed(touch.by, touch.beyond)
+        };
+        // The strokes of a line go on where it stops short: a dashed line
+        // is parted where the outline of a frame it crosses was taken away,
+        // and its strokes beyond are other lines. From `at` the `way` the
+        // line runs, the shape that holds no others the strokes lead to,
+        // where, and whether with an arrowhead.
+        let follow = |at: [f64; 2], way: [f64; 2]| -> Option<(usize, [f64; 2], bool)> {
+            let reach = (width as f64).hypot(height as f64) as usize;
+            let mut drawn = 0usize;
+            let leaf = |x: f64, y: f64| {
+                (0..graph.shapes.len())
+                    .find(|shape| held[*shape].is_empty() && graph.shapes[*shape].holds(x, y))
+            };
+            // Strokes in a shape are of the shape.
+            if leaf(at[0], at[1]).is_some() {
+                return None;
+            }
+            for step in 1..reach {
+                let t = step as f64;
+                let (x, y) = (at[0] + way[0] * t, at[1] + way[1] * t);
+                if x < 0.0 || y < 0.0 || x >= width as f64 || y >= height as f64 {
+                    return None;
+                }
+                let hit = leaf(x, y);
+                if let Some(hit) = hit {
+                    if t > (2 * gap) as f64 + walls[hit] as f64 && (drawn as f64) < 0.3 * t {
+                        return None;
+                    }
+                    // The strokes by the shape there, as those of a line
+                    // that touches it are counted.
+                    let by = 2 * along as i64;
+                    let (mut first, mut beyond) = (0usize, 0usize);
+                    for dy in -by..=by {
+                        for dx in -by..=by {
+                            let (px, py) = (x as i64 + dx, y as i64 + dy);
+                            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                                continue;
+                            }
+                            let i = py as usize * width + px as usize;
+                            if stroke[i] && near[i] != 0 && (near[i] & SHAPE) as usize - 1 == hit {
+                                if near[i] & FIRST != 0 {
+                                    first += 1;
+                                } else {
+                                    beyond += 1;
+                                }
+                            }
+                        }
+                    }
+                    return Some((hit, [x, y], headed(first, beyond)));
+                }
+                // The strokes by the way, further off the further along.
+                let off = 2 + step / 40;
+                let found = (0..=2 * off).any(|n| {
+                    let d = n as f64 - off as f64;
+                    let (px, py) = (x - way[1] * d, y + way[0] * d);
+                    px >= 0.0
+                        && py >= 0.0
+                        && (px as usize) < width
+                        && (py as usize) < height
+                        && stroke[py as usize * width + px as usize]
+                });
+                drawn += usize::from(found);
+                if step >= 2 * along && (drawn as f64) < 0.3 * t {
+                    return None;
+                }
+            }
+            None
+        };
+        // The way the line runs where it ends at `at`: from its strokes
+        // further back.
+        let onward = |at: [f64; 2]| -> Option<[f64; 2]> {
+            let away = |p: &[f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
+            let back = trace
+                .iter()
+                .filter(|p| away(p) <= 6.0 * along as f64)
+                .max_by(|a, b| away(a).total_cmp(&away(b)))?;
+            let far = away(back);
+            (far >= 3.0).then(|| [(at[0] - back[0]) / far, (at[1] - back[1]) / far])
+        };
+        let mut met: Vec<(usize, [f64; 2], bool)> = vec![];
+        let mut passed: Vec<(usize, [f64; 2])> = vec![];
+        for end in &ends {
+            // An end at the outline of a frame, the line running into it.
+            let at = point(*end);
+            let inner = (!held[*end].is_empty())
+                .then(|| onward(at))
+                .flatten()
+                .filter(|way| {
+                    let deep = 2.0 * walls[*end] as f64 + gap as f64 + 4.0;
+                    graph.shapes[*end].holds(at[0] + way[0] * deep, at[1] + way[1] * deep)
+                })
+                .and_then(|way| follow(at, way));
+            let end = match inner {
+                Some(inner) => {
+                    passed.push((inner.0, at));
+                    inner
+                }
+                None => (*end, at, head(*end)),
+            };
+            if !met.iter().any(|(shape, ..)| *shape == end.0) {
+                met.push(end);
+            }
+        }
+        // An end at no shape: the strokes furthest from the end found, or
+        // those furthest from each other.
+        if met.len() < 2 && !trace.is_empty() {
+            let furthest = |from: [f64; 2]| {
+                trace
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| {
+                        (a[0] - from[0])
+                            .hypot(a[1] - from[1])
+                            .total_cmp(&(b[0] - from[0]).hypot(b[1] - from[1]))
+                    })
+                    .unwrap_or(from)
+            };
+            let loose: Vec<[f64; 2]> = match ends.first() {
+                Some(end) => vec![furthest(point(*end))],
+                None => {
+                    let one = furthest(trace[0]);
+                    vec![one, furthest(one)]
+                }
+            };
+            for at in loose {
+                if let Some(end) = onward(at).and_then(|way| follow(at, way))
+                    && !met.iter().any(|(shape, ..)| *shape == end.0)
+                {
+                    met.push(end);
+                }
+            }
+        }
+        // Strokes that touch no shape are a line where they lead to two.
+        if met.is_empty() || (ends.is_empty() && met.len() < 2) {
+            continue;
+        }
+        crossings.extend(passed);
+        match met[..] {
+            [(only, from, headed)] => {
                 // A line from a shape to nothing is one only when long.
-                let from = point(only);
                 let far = trace
                     .iter()
                     .copied()
@@ -627,29 +879,30 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
                 if (far[0] - from[0]).hypot(far[1] - from[1]) >= 2.0 * em {
                     graph.connectors.push(Connector {
                         ends: [Some(only), None],
-                        heads: [head(only), false],
+                        heads: [headed, false],
                         points: [from, far],
                         trace,
                     });
                 }
             }
             [a, b] => graph.connectors.push(Connector {
-                ends: [Some(a), Some(b)],
-                heads: [head(a), head(b)],
-                points: [point(a), point(b)],
+                ends: [Some(a.0), Some(b.0)],
+                heads: [a.2, b.2],
+                points: [a.1, b.1],
                 trace,
             }),
             _ => {
                 // A line that forks runs from each end without an arrowhead
                 // to each with one; where all are alike, between each two.
-                let (to, from): (Vec<usize>, Vec<usize>) = ends.iter().partition(|end| head(**end));
+                type End = (usize, [f64; 2], bool);
+                let (to, from): (Vec<&End>, Vec<&End>) = met.iter().partition(|end| end.2);
                 if to.is_empty() || from.is_empty() {
-                    for (n, a) in ends.iter().enumerate() {
-                        for b in &ends[n + 1..] {
+                    for (n, a) in met.iter().enumerate() {
+                        for b in &met[n + 1..] {
                             graph.connectors.push(Connector {
-                                ends: [Some(*a), Some(*b)],
+                                ends: [Some(a.0), Some(b.0)],
                                 heads: [!to.is_empty(); 2],
-                                points: [point(*a), point(*b)],
+                                points: [a.1, b.1],
                                 trace: trace.clone(),
                             });
                         }
@@ -658,9 +911,9 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
                     for a in &from {
                         for b in &to {
                             graph.connectors.push(Connector {
-                                ends: [Some(*a), Some(*b)],
+                                ends: [Some(a.0), Some(b.0)],
                                 heads: [false, true],
-                                points: [point(*a), point(*b)],
+                                points: [a.1, b.1],
                                 trace: trace.clone(),
                             });
                         }
@@ -669,5 +922,41 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
             }
         }
     }
+    // The strokes left inside the outline such a line crossed are of it.
+    graph.connectors.retain(|connector| {
+        connector.ends[1].is_some()
+            || !crossings.iter().any(|(shape, at)| {
+                connector.ends[0] == Some(*shape)
+                    && (connector.points[1][0] - at[0]).hypot(connector.points[1][1] - at[1])
+                        <= 3.0 * along as f64
+            })
+    });
+    // The parts of one parted line each lead to the same two shapes.
+    let mut once: Vec<Connector> = vec![];
+    for connector in std::mem::take(&mut graph.connectors) {
+        let close =
+            |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= 2.0 * along as f64;
+        let same = once.iter_mut().find(|other| {
+            connector.ends[1].is_some()
+                && ((other.ends == connector.ends
+                    && close(&other.points[0], &connector.points[0])
+                    && close(&other.points[1], &connector.points[1]))
+                    || (other.ends[0] == connector.ends[1]
+                        && other.ends[1] == connector.ends[0]
+                        && close(&other.points[0], &connector.points[1])
+                        && close(&other.points[1], &connector.points[0])))
+        });
+        match same {
+            Some(other) => {
+                let turned = other.ends != connector.ends;
+                for n in 0..2 {
+                    other.heads[n] |= connector.heads[if turned { 1 - n } else { n }];
+                }
+                other.trace.extend(connector.trace);
+            }
+            None => once.push(connector),
+        }
+    }
+    graph.connectors = once;
     Boxes { graph, cells }
 }

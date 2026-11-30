@@ -156,15 +156,29 @@ pub(crate) fn find(
                 ((b[1] + 3.0) as usize).min(regions.height - 1) * width
                     + ((b[0] + 3.0) as usize).min(width - 1),
             );
+            // The edge of the box itself, dark from top to bottom, is no
+            // stroke of a mark, and neither is what reaches the top, the
+            // bottom or the far side of the square: the next box.
             let mut past = 0;
             let mut dark = 0;
-            for y in y0..y1.min(regions.height) {
-                for x in (b[2] as usize + 1)..((b[2] + h) as usize).min(width) {
-                    past += 1;
-                    dark += usize::from(apart(regions.colour(y * width + x), fill) >= 150);
+            let mut apart_from_mark = false;
+            let rows = y0..y1.min(regions.height);
+            let columns = (b[2] as usize + 1)..((b[2] + h) as usize).min(width);
+            for x in columns.clone() {
+                let strokes: Vec<usize> = rows
+                    .clone()
+                    .filter(|y| apart(regions.colour(y * width + x), fill) >= 150)
+                    .collect();
+                past += rows.len();
+                if 10 * strokes.len() < 7 * rows.len() {
+                    dark += strokes.len();
+                    apart_from_mark |= (x + 1 == columns.end && !strokes.is_empty())
+                        || strokes
+                            .iter()
+                            .any(|y| *y < rows.start + 2 || *y + 2 >= rows.end);
                 }
             }
-            inside || (dark >= 4 && 100 * dark <= 30 * past)
+            inside || (dark >= 4 && 100 * dark <= 30 * past && !apart_from_mark)
         };
         // What is drawn in a box no word was read in: where its strokes
         // start and end. A button's words stand in its middle, read or not.

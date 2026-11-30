@@ -20,3 +20,12 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = true
+
+# For measuring a change against a corpus (build/structure_evaluation): as
+# fast as release where the time goes, in the dependencies, and rebuilt
+# in a minute or two after an edit, without the optimisation across crates.
+[profile.evaluation]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 256

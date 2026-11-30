@@ -133,6 +133,13 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
     let size = [read.width as usize, read.height as usize];
     let frame = [f64::from(read.width), f64::from(read.height)];
     let mut means = vec![];
+    // A picture whose text stands slanted is turned level before anything
+    // else is looked for in it: its lines, boxes and columns are then level
+    // too, as what finds them takes them to be.
+    let slant = levelled(&mut read);
+    if slant != 0.0 {
+        means.push(format!("turned level by {slant:.1} degrees"));
+    }
     // A metafile says what it writes: its strings take the place of the
     // words read where they stand.
     let written = match &read.records {
@@ -268,7 +275,10 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
                 ]
             })
         });
-    let (text, layout) = laid(&read, diagram);
+    let (text, layout, tables) = laid(&read, diagram);
+    if let Some(picture) = &mut picture {
+        tabled(picture, &tables);
+    }
     let mut reason = format!("Windows OCR ({}) executed on imported image", read.language);
     for mean in means {
         reason.push_str("; ");
@@ -278,7 +288,319 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
     if let Some(layout) = layout {
         result["layout"] = layout;
     }
+    // What was found in the picture turned level stands in the picture as
+    // it was given where it is turned back.
+    if slant != 0.0 {
+        if let Some(picture) = &mut picture {
+            stand_back(picture, slant, frame);
+        }
+        if let Some(layout) = result.get_mut("layout") {
+            stand_back(layout, slant, frame);
+        }
+    }
     (result, picture)
+}
+
+/// The tables a picture's words are laid out in ([`laid`]): where each
+/// lies in the picture, `[x0, y0, x1, y1]`, with whether rulings draw its
+/// cells; the middles of the cells the tables hold; and how many cells the
+/// layout has.
+#[derive(Default)]
+struct Tabled {
+    bounds: Vec<([f64; 4], bool)>,
+    held: Vec<[f64; 2]>,
+    cells: usize,
+}
+
+/// Brings what a picture's record tells into line with the tables its
+/// words are laid out in. A table is told one way: by its words standing in
+/// rows and columns, ruled or not. The cells of a ruled table, and a band
+/// across cells of any table (a shaded row), are then no shapes of a diagram
+/// and no fields of a screen, whatever their boxes look like one by one;
+/// the field of a screen holds one text beside its label, though the two
+/// stand in columns as cells do. A picture most of whose words stand in
+/// tables is a table, not a text, and a screen left without fields is none.
+/// A diagram keeps what it draws: its lines rule no table.
+fn tabled(picture: &mut Value, tables: &Tabled) {
+    if tables.bounds.is_empty() || picture["kind"] == "diagram" || picture["kind"] == "chart" {
+        return;
+    }
+    let within = |item: &Value| {
+        serde_json::from_value::<[f64; 4]>(item["box"].clone()).is_ok_and(|b| {
+            let centre = [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0];
+            let holds = tables
+                .held
+                .iter()
+                .filter(|at| {
+                    (b[0]..=b[0] + b[2]).contains(&at[0]) && (b[1]..=b[1] + b[3]).contains(&at[1])
+                })
+                .count();
+            tables.bounds.iter().any(|(t, ruled)| {
+                (t[0]..=t[2]).contains(&centre[0])
+                    && (t[1]..=t[3]).contains(&centre[1])
+                    && (*ruled || holds >= 2)
+            })
+        })
+    };
+    let Some(record) = picture.as_object_mut() else {
+        return;
+    };
+    for key in ["shapes", "controls"] {
+        if let Some(items) = record.get_mut(key).and_then(Value::as_array_mut) {
+            items.retain(|item| !within(item));
+        }
+    }
+    let most = tables.held.len() >= 4 && 2 * tables.held.len() >= tables.cells;
+    let fields = record
+        .get("controls")
+        .and_then(Value::as_array)
+        .is_some_and(|controls| {
+            controls
+                .iter()
+                .any(|control| matches!(control["kind"].as_str(), Some("input" | "select")))
+        });
+    let kind = record.get("kind").and_then(Value::as_str).unwrap_or("");
+    if (kind == "screen" && !fields) || (most && matches!(kind, "text" | "other")) {
+        record.insert("kind".into(), json!(if most { "table" } else { "text" }));
+    }
+    if record.get("kind").and_then(Value::as_str) != Some("screen") {
+        record.remove("controls");
+    }
+}
+
+/// The steepest slant, in degrees, a picture is turned level from: what
+/// stands further from level is drawn so, and a page turned on its side is
+/// no slant.
+const MAX_SLANT: f64 = 6.0;
+/// The least slant, in degrees, a picture is turned level from.
+const MIN_SLANT: f64 = 0.3;
+/// How much more the rows of a picture turned level must gather its dark
+/// pixels than its rows as it stands do, for it to be slanted.
+const SLANT_GAIN: f64 = 1.08;
+/// The longest side, in pixels, of the picture a slant is measured in, and
+/// the most dark pixels it is measured by.
+const SLANT_SIDE: usize = 1000;
+const SLANT_PIXELS: usize = 300_000;
+
+/// How far a picture of `width` by `height` opaque BGRA `pixels` is slanted,
+/// in degrees as [`turned`] turns: the angle about its middle at which its
+/// dark pixels gather in the fewest rows, as the lines of a text and the
+/// level lines of a table and of a diagram do where they are level. 0 when
+/// it gathers them little more than the picture as it stands, as a level
+/// picture and one without lines do, or within [`MIN_SLANT`].
+fn slant(width: usize, height: usize, pixels: &[u8]) -> f64 {
+    if width < 16 || height < 16 || pixels.len() < width * height * 4 {
+        return 0.0;
+    }
+    let step = width.max(height).div_ceil(SLANT_SIDE).max(1);
+    let (wide, high) = (width / step, height / step);
+    // The lightness of each block of pixels.
+    let mut light = vec![0u8; wide * high];
+    for y in 0..high {
+        for x in 0..wide {
+            let mut sum = 0usize;
+            for by in 0..step {
+                for bx in 0..step {
+                    let at = ((y * step + by) * width + x * step + bx) * 4;
+                    sum += (114 * usize::from(pixels[at])
+                        + 587 * usize::from(pixels[at + 1])
+                        + 299 * usize::from(pixels[at + 2]))
+                        / 1000;
+                }
+            }
+            light[y * wide + x] = (sum / (step * step)) as u8;
+        }
+    }
+    let mut shades = [0usize; 256];
+    for value in &light {
+        shades[usize::from(*value)] += 1;
+    }
+    let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as i32;
+    let dark = |value: u8| {
+        if ground >= 128 {
+            i32::from(value) < ground - 40
+        } else {
+            i32::from(value) > ground + 40
+        }
+    };
+    let total = light.iter().filter(|value| dark(**value)).count();
+    if total < 50 {
+        return 0.0;
+    }
+    let every = total.div_ceil(SLANT_PIXELS).max(1);
+    let centre = [wide as f64 / 2.0, high as f64 / 2.0];
+    let mut points: Vec<[f64; 2]> = Vec::with_capacity(total / every + 1);
+    let mut seen = 0;
+    for y in 0..high {
+        for x in 0..wide {
+            if dark(light[y * wide + x]) {
+                if seen % every == 0 {
+                    points.push([x as f64 - centre[0], y as f64 - centre[1]]);
+                }
+                seen += 1;
+            }
+        }
+    }
+    let reach = wide + high;
+    // How much the rows gather the pixels with the picture turned level
+    // from `angle`: each pixel shared between the two rows it lies in, the
+    // rows smoothed, so that a row is no sharper for lying on whole pixels.
+    let gathered = |angle: f64| -> f64 {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let mut rows = vec![0.0f64; 2 * reach + 3];
+        for [dx, dy] in &points {
+            let at = dy * cos - dx * sin + reach as f64;
+            let low = at.floor();
+            let part = at - low;
+            rows[low as usize] += 1.0 - part;
+            rows[low as usize + 1] += part;
+        }
+        rows.windows(3)
+            .map(|three| {
+                let smooth = 0.25 * three[0] + 0.5 * three[1] + 0.25 * three[2];
+                smooth * smooth
+            })
+            .sum()
+    };
+    let best = |angles: &mut dyn Iterator<Item = f64>| {
+        angles
+            .map(|angle| (gathered(angle), angle))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("an angle")
+    };
+    let quarters = (MAX_SLANT * 4.0) as i32;
+    let (_, coarse) = best(&mut (-quarters..=quarters).map(|quarter| f64::from(quarter) / 4.0));
+    let (most, angle) = best(&mut (-5..=5).map(|part| coarse + f64::from(part) / 20.0));
+    if angle.abs() < MIN_SLANT || most < SLANT_GAIN * gathered(0.0) {
+        return 0.0;
+    }
+    angle
+}
+
+/// Turns the picture `read` level where it is slanted ([`slant`]): the
+/// pixels are turned about the middle of the picture, what the turn brings
+/// in from beyond the picture is its ground, and the words stand in them
+/// where the engine read them. The angle it was slanted by, 0 when it is
+/// left as it is: a metafile, or a picture that is level.
+fn levelled(read: &mut Read) -> f64 {
+    let (width, height) = (read.width as usize, read.height as usize);
+    if read.records.is_some() {
+        return 0.0;
+    }
+    let angle = slant(width, height, &read.pixels);
+    if angle == 0.0 {
+        return 0.0;
+    }
+    let pixels = &read.pixels;
+    // The ground: the colour most of the picture's edge shows.
+    let mut edge: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
+    let mut count = |x: usize, y: usize| {
+        let at = (y * width + x) * 4;
+        *edge
+            .entry([
+                pixels[at] & 0xF0,
+                pixels[at + 1] & 0xF0,
+                pixels[at + 2] & 0xF0,
+            ])
+            .or_default() += 1;
+    };
+    for x in 0..width {
+        count(x, 0);
+        count(x, height - 1);
+    }
+    for y in 0..height {
+        count(0, y);
+        count(width - 1, y);
+    }
+    let ground = edge
+        .into_iter()
+        .max_by_key(|(colour, count)| (*count, *colour))
+        .map_or([255, 255, 255], |(colour, _)| {
+            [colour[0] | 0x0F, colour[1] | 0x0F, colour[2] | 0x0F]
+        });
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let centre = [width as f64 / 2.0, height as f64 / 2.0];
+    let mut out = vec![255u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f64 + 0.5 - centre[0], y as f64 + 0.5 - centre[1]);
+            // Where the pixel stands in the picture as it was given.
+            let from = [
+                centre[0] + dx * cos - dy * sin - 0.5,
+                centre[1] + dx * sin + dy * cos - 0.5,
+            ];
+            let (x0, y0) = (from[0].floor(), from[1].floor());
+            let (fx, fy) = (from[0] - x0, from[1] - y0);
+            let at = (y * width + x) * 4;
+            for channel in 0..3 {
+                let sample = |x: f64, y: f64| -> f64 {
+                    if x < 0.0 || y < 0.0 || x >= width as f64 || y >= height as f64 {
+                        f64::from(ground[channel])
+                    } else {
+                        f64::from(pixels[(y as usize * width + x as usize) * 4 + channel])
+                    }
+                };
+                let value = sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
+                    + sample(x0 + 1.0, y0) * fx * (1.0 - fy)
+                    + sample(x0, y0 + 1.0) * (1.0 - fx) * fy
+                    + sample(x0 + 1.0, y0 + 1.0) * fx * fy;
+                out[at + channel] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    // The words where they stand in the picture turned level: from where
+    // the engine gives them, in the picture as far as it turned it.
+    let frame = [width as f64, height as f64];
+    let given = read.angle;
+    for (_, rect) in read.lines.iter_mut().flatten() {
+        *rect = turned(&turned(rect, given, frame), -angle, frame);
+    }
+    read.pixels = out;
+    read.angle = 0.0;
+    angle
+}
+
+/// Turns the places a picture's record gives (the boxes of its shapes,
+/// marks, parts and emphasized words, the ends of its lines and the area
+/// its chart was read in) `angle` degrees about the middle of a picture of
+/// `size`, back to where they stand in the picture that was turned level
+/// by as much. A box keeps its size.
+fn stand_back(value: &mut Value, angle: f64, size: [f64; 2]) {
+    let numbers = |value: &Value| -> Option<Vec<f64>> {
+        value.as_array()?.iter().map(Value::as_f64).collect()
+    };
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                match (key.as_str(), numbers(item).as_deref()) {
+                    ("box" | "plot", Some([x, y, w, h])) => {
+                        let stood = turned(&[*x, *y, *w, *h], angle, size);
+                        *item = json!([
+                            stood[0].round() as i64,
+                            stood[1].round() as i64,
+                            stood[2].round() as i64,
+                            stood[3].round() as i64
+                        ]);
+                    }
+                    ("points", _) => {
+                        for point in item.as_array_mut().into_iter().flatten() {
+                            if let Some([x, y]) = numbers(point).as_deref() {
+                                let stood = turned(&[*x, *y, 0.0, 0.0], angle, size);
+                                *point = json!([stood[0].round() as i64, stood[1].round() as i64]);
+                            }
+                        }
+                    }
+                    _ => stand_back(item, angle, size),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                stand_back(item, angle, size);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What the picture `read` shows besides its words, with the words as
@@ -786,6 +1108,152 @@ impl Read {
     }
 }
 
+/// Marks an engine reads a line drawn down the picture as.
+const RULE_MARKS: [char; 6] = [':', '・', '|', '¦', '·', ';'];
+
+/// The `words` (each with its box, the bottom and the height of its line)
+/// with those an upright line of `rules` runs through parted there: an
+/// engine reads the texts of cells side by side as one word where the line
+/// between them is thin or dashed. The letters are taken to be as wide as
+/// each other, those of Latin script half as wide, and to stand where the
+/// word's box is `inked`: the space the cells leave beside the line holds
+/// none of them. A mark the line itself was read as is left out.
+fn parted<'a>(
+    words: Vec<(&'a str, [f64; 4], f64, f64)>,
+    rules: &[Rule],
+    em: f64,
+    inked: &dyn Fn(usize, usize) -> bool,
+) -> Vec<(&'a str, [f64; 4], f64, f64)> {
+    let mark = |c: char| c.is_whitespace() || RULE_MARKS.contains(&c);
+    let mut out = Vec::with_capacity(words.len());
+    for (text, rect, bottom, height) in words {
+        let middle = rect[1] + rect[3] / 2.0;
+        let through = |from: f64, to: f64| -> Vec<f64> {
+            let mut cuts: Vec<f64> = rules
+                .iter()
+                .filter(|rule| {
+                    !rule.level
+                        && rule.from <= middle
+                        && rule.to >= middle
+                        && rule.at > from
+                        && rule.at < to
+                })
+                .map(|rule| rule.at)
+                .collect();
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup_by(|b, a| *b - *a < 0.5 * em);
+            cuts
+        };
+        // A mark alone on a line is the line.
+        if !text.trim().is_empty()
+            && text.chars().all(mark)
+            && !through(rect[0] - 0.3 * em, rect[0] + rect[2] + 0.3 * em).is_empty()
+        {
+            continue;
+        }
+        let cuts = through(rect[0] + 0.25 * em, rect[0] + rect[2] - 0.25 * em);
+        if cuts.is_empty() || text.chars().count() < 2 {
+            out.push((text, rect, bottom, height));
+            continue;
+        }
+        // The columns of the box its letters stand in: those from the
+        // first inked to the last, without the gaps wider than letters
+        // leave and without the lines themselves.
+        let (left, right) = (
+            rect[0].max(0.0) as usize,
+            (rect[0] + rect[2]).max(0.0) as usize,
+        );
+        let (top, foot) = (
+            (rect[1] + 0.15 * rect[3]).max(0.0) as usize,
+            (rect[1] + 0.85 * rect[3]).max(0.0) as usize,
+        );
+        let drawn: Vec<bool> = (left..right)
+            .map(|x| {
+                !cuts.iter().any(|cut| (x as f64 - cut).abs() <= 2.5)
+                    && (top..=foot).any(|y| inked(x, y))
+            })
+            .collect();
+        let mut lettered: Vec<usize> = vec![];
+        let mut last: Option<usize> = None;
+        for (n, on) in drawn.iter().enumerate() {
+            if !on {
+                continue;
+            }
+            if let Some(last) = last
+                && ((n - last) as f64) <= 0.4 * em
+            {
+                lettered.extend(left + last + 1..left + n);
+            }
+            lettered.push(left + n);
+            last = Some(n);
+        }
+        let place = |share: f64| -> f64 {
+            if lettered.is_empty() {
+                return rect[0] + rect[2] * share;
+            }
+            let at = share * lettered.len() as f64;
+            match lettered.get(at as usize) {
+                Some(x) => *x as f64 + at.fract(),
+                None => lettered[lettered.len() - 1] as f64 + 1.0,
+            }
+        };
+        let wide = |c: char| if c.is_ascii() { 1.0 } else { 2.0 };
+        let total: f64 = text.chars().filter(|c| !c.is_whitespace()).map(wide).sum();
+        if total <= 0.0 {
+            out.push((text, rect, bottom, height));
+            continue;
+        }
+        // Where each letter begins, and where the text ends.
+        let mut starts: Vec<(usize, f64)> = vec![];
+        let mut along = 0.0;
+        for (at, c) in text.char_indices() {
+            starts.push((at, place(along / total)));
+            if !c.is_whitespace() {
+                along += wide(c);
+            }
+        }
+        starts.push((text.len(), place(1.0)));
+        let mut from = 0;
+        let mut pieces: Vec<(usize, usize)> = vec![];
+        for cut in cuts {
+            let nearest = (from + 1..starts.len() - 1).min_by(|a, b| {
+                (starts[*a].1 - cut)
+                    .abs()
+                    .total_cmp(&(starts[*b].1 - cut).abs())
+            });
+            if let Some(nearest) = nearest {
+                pieces.push((from, nearest));
+                from = nearest;
+            }
+        }
+        pieces.push((from, starts.len() - 1));
+        for (first, last) in pieces {
+            let piece = &text[starts[first].0..starts[last].0];
+            let kept = piece.trim_matches(mark);
+            if kept.is_empty() {
+                continue;
+            }
+            // The box of the letters kept.
+            let begin = starts[first].0 + (piece.len() - piece.trim_start_matches(mark).len());
+            let end = begin + kept.len();
+            let x = |byte: usize| {
+                starts
+                    .iter()
+                    .find(|(at, _)| *at >= byte)
+                    .map_or(rect[0] + rect[2], |(_, x)| *x)
+            };
+            let (x0, x1) = (x(begin), x(end));
+            out.push((
+                kept,
+                [x0, rect[1], (x1 - x0).max(1.0), rect[3]],
+                bottom,
+                height,
+            ));
+        }
+    }
+    out
+}
+
 /// The size of text the layout's measures are made for: a picture's words
 /// are laid out at the scale its lines of text are this high.
 const TEXT_SIZE: f64 = 10.0;
@@ -796,7 +1264,7 @@ const MAX_RULED_PIXELS: usize = 80_000_000;
 /// none when no word was made out. `diagram` is the box of the diagram the
 /// picture draws (`[x0, y0, x1, y1]` in its pixels), where it draws one:
 /// the lines in it rule no table.
-fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>) {
+fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Tabled) {
     // The words are laid out where the text is level: in the picture, or
     // in the picture as the engine turned it.
     let level = read.level();
@@ -839,46 +1307,107 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>) {
         }
     }
     if words.is_empty() {
-        return (String::new(), None);
+        return (String::new(), None, Tabled::default());
     }
     heights.sort_by(f64::total_cmp);
     let em = heights[heights.len() / 2].max(1.0);
     let scale = TEXT_SIZE / em;
-    let shown: Vec<Shown<'_>> = words
-        .iter()
-        .map(|(text, rect, bottom, height)| {
-            // A line of low marks alone, as a dash is, stands at mid-height.
-            let (size, baseline) = if *height < 0.6 * em {
-                (em, bottom - height / 2.0 + 0.4 * em)
-            } else {
-                (*height, *bottom)
-            };
-            Shown {
-                text,
-                x: rect[0] * scale,
-                y: baseline * scale,
-                width: rect[2] * scale,
-                size: size * scale,
-                upright: true,
-                invisible: false,
-                unit: None,
-            }
-        })
-        .collect();
     // The lines a picture rules are looked for where its text is level.
-    let rules = if level {
+    let ruled = if level {
         pixel_rules(read.width as usize, read.height as usize, &read.pixels, em)
-            .into_iter()
-            .map(|rule| Rule {
-                level: rule.level,
-                at: rule.at * scale,
-                from: rule.from * scale,
-                to: rule.to * scale,
-            })
-            .collect()
     } else {
         vec![]
     };
+    let words = if ruled.iter().any(|rule| !rule.level) {
+        // What is drawn: far from the shade most of the picture has.
+        let luma = |x: usize, y: usize| {
+            let p = &read.pixels[4 * (y * read.width as usize + x)..];
+            (114 * u32::from(p[0]) + 587 * u32::from(p[1]) + 299 * u32::from(p[2])) / 1000
+        };
+        let mut shades = [0usize; 256];
+        for y in (0..read.height as usize).step_by(7) {
+            for x in (0..read.width as usize).step_by(7) {
+                shades[luma(x, y) as usize] += 1;
+            }
+        }
+        let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as u32;
+        let inked = |x: usize, y: usize| {
+            x < read.width as usize && y < read.height as usize && luma(x, y).abs_diff(ground) >= 64
+        };
+        parted(words, &ruled, em, &inked)
+    } else {
+        words
+    };
+    // The words of one row of the picture stand on one line: the lines the
+    // engine reads side by side reach a little higher or lower each, by the
+    // letters they hold (a comma, a letter with a tail), which is no
+    // difference of the page. Lines that share half their height are of one
+    // row, as high as most of them are, and its words stand with its middle
+    // at theirs. A line of low marks alone, as
+    // a dash is, is as high as text is.
+    let middle = |(_, _, bottom, height): &(&str, [f64; 4], f64, f64)| bottom - height / 2.0;
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by(|a, b| middle(&words[*a]).total_cmp(&middle(&words[*b])));
+    let mut rows: Vec<Vec<usize>> = vec![];
+    // Where the row being gathered reaches from and to, as its lines do
+    // on average.
+    let mut reach = (f64::MIN, f64::MIN);
+    for i in order {
+        let (bottom, height) = (words[i].2, words[i].3.max(0.6 * em));
+        let top = bottom - height;
+        let shared = bottom.min(reach.1) - top.max(reach.0);
+        match rows.last_mut() {
+            Some(row) if shared >= 0.5 * height.min(reach.1 - reach.0) => {
+                let n = (row.len() + 1) as f64;
+                reach = (
+                    reach.0 + (top - reach.0) / n,
+                    reach.1 + (bottom - reach.1) / n,
+                );
+                row.push(i);
+            }
+            _ => {
+                reach = (top, bottom);
+                rows.push(vec![i]);
+            }
+        }
+    }
+    let mut placed_at = vec![(0.0, 0.0); words.len()];
+    for row in rows {
+        let mut high: Vec<f64> = row.iter().map(|i| words[*i].3.max(0.6 * em)).collect();
+        high.sort_by(f64::total_cmp);
+        let size = if high[0] < 0.61 * em && high[high.len() - 1] < 0.61 * em {
+            em
+        } else {
+            high[high.len() / 2]
+        };
+        let at = row.iter().map(|i| middle(&words[*i])).sum::<f64>() / row.len() as f64;
+        for i in row {
+            placed_at[i] = (size, at + 0.3 * size);
+        }
+    }
+    let shown: Vec<Shown<'_>> = words
+        .iter()
+        .zip(&placed_at)
+        .map(|((text, rect, ..), (size, baseline))| Shown {
+            text,
+            x: rect[0] * scale,
+            y: baseline * scale,
+            width: rect[2] * scale,
+            size: size * scale,
+            upright: true,
+            invisible: false,
+            unit: None,
+        })
+        .collect();
+    let rules = ruled
+        .into_iter()
+        .map(|rule| Rule {
+            level: rule.level,
+            at: rule.at * scale,
+            from: rule.from * scale,
+            to: rule.to * scale,
+        })
+        .collect();
     // The diagram is where the picture is, as the words are when level.
     let figures: Vec<([f64; 4], bool)> = diagram
         .filter(|_| level)
@@ -890,7 +1419,7 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>) {
         })
         .into_iter()
         .collect();
-    let layout = page_layout::ruled_layout(&shown, rules, &[], &[], &figures);
+    let layout = page_layout::ruled_layout(&shown, rules, &[], &[], &figures, None);
     // The lines of a cell are one text on its row.
     let flat = |text: &str| {
         let mut out = String::new();
@@ -952,13 +1481,48 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>) {
             ]
         }));
     }
+    // The tables where they lie in the picture, and the cells they hold.
+    let mut tabled = Tabled {
+        bounds: vec![],
+        held: vec![],
+        cells: layout.cells.len(),
+    };
+    if level {
+        for (table, bounds) in layout.tables.iter().zip(&layout.table_bounds) {
+            let rows = table["range"]
+                .as_str()
+                .and_then(|range| range.split_once(':'))
+                .and_then(|(first, last)| {
+                    let row = |address: &str| {
+                        address
+                            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                            .parse::<u32>()
+                            .ok()
+                    };
+                    Some(row(first)?..=row(last)?)
+                });
+            let Some(rows) = rows else {
+                continue;
+            };
+            let mut ruled = false;
+            for (cell, record) in layout.cells.iter().zip(&cells) {
+                if rows.contains(&cell.row)
+                    && let Ok(b) = serde_json::from_value::<[f64; 4]>(record["box"].clone())
+                {
+                    ruled |= cell.ruled;
+                    tabled.held.push([b[0] + b[2] / 2.0, b[1] + b[3] / 2.0]);
+                }
+            }
+            tabled.bounds.push((bounds.map(|n| n / scale), ruled));
+        }
+    }
     let layout = json!({
         "size":[read.width, read.height],
         "cells":cells,
         "merges":layout.merges,
         "tables":layout.tables
     });
-    (text, Some(layout))
+    (text, Some(layout), tabled)
 }
 
 /// The lines a picture of `width` by `height` opaque BGRA `pixels` rules:
@@ -1001,6 +1565,7 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
     /// How much darker than what it stands on a line is.
     const APART: i16 = 40;
     let inked = ground - APART.max(ground / 4);
+    let faint = ground - APART / 2;
     let least = (3.0 * em).max(24.0) as usize;
     // How far to each side of a run what it stands on is looked at.
     let beside = (0.35 * em).max(3.0).ceil() as usize + 1;
@@ -1011,6 +1576,113 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
         |level: bool, count: usize, length: usize, at: &dyn Fn(usize, usize) -> usize| {
             for line in 0..count {
                 let mut along = 0;
+                let mut short: Vec<(usize, usize)> = vec![];
+                // A dashed line: eight strokes or more as long as each
+                // other, as far apart as each other, longer than the line
+                // is thick, six lines of text long together and with
+                // nothing as dark beside them.
+                let dashed = |strokes: &[(usize, usize)], rules: &mut Vec<Rule>| {
+                    if strokes.len() < 8 {
+                        return;
+                    }
+                    // The line ends where its strokes do: one at its end
+                    // of another length, or further off, is of a letter
+                    // the line runs up to.
+                    let usual = |mut all: Vec<usize>| {
+                        all.sort_unstable();
+                        all[all.len() / 2]
+                    };
+                    let long = usual(strokes.iter().map(|(a, b)| b - a).collect());
+                    let apart = usual(strokes.windows(2).map(|w| w[1].0 - w[0].1).collect());
+                    let like = |n: usize, usual: usize| n.abs_diff(usual) <= 1 + usual / 4;
+                    let mut strokes = strokes;
+                    while let [first, second, ..] = strokes
+                        && (!like(first.1 - first.0, long) || !like(second.0 - first.1, apart))
+                    {
+                        strokes = &strokes[1..];
+                    }
+                    while let [.., before, last] = strokes
+                        && (!like(last.1 - last.0, long) || !like(last.0 - before.1, apart))
+                    {
+                        strokes = &strokes[..strokes.len() - 1];
+                    }
+                    let (Some(first), Some(last)) = (strokes.first(), strokes.last()) else {
+                        return;
+                    };
+                    let span = last.1 - first.0;
+                    if strokes.len() < 8 || span < 2 * least {
+                        return;
+                    }
+                    let mut long: Vec<usize> = strokes.iter().map(|(a, b)| b - a).collect();
+                    let mut gaps: Vec<usize> =
+                        strokes.windows(2).map(|w| w[1].0 - w[0].1).collect();
+                    long.sort_unstable();
+                    gaps.sort_unstable();
+                    let (stroke, gap) = (long[long.len() / 2], gaps[gaps.len() / 2]);
+                    let ink: usize = long.iter().sum();
+                    // Nearly all as long and as far apart: where dashed
+                    // lines cross, a stroke or a gap is another length.
+                    let alike = |all: &[usize], usual: usize| {
+                        let like = all
+                            .iter()
+                            .filter(|n| n.abs_diff(usual) <= 1 + usual / 4)
+                            .count();
+                        20 * like >= 17 * all.len()
+                    };
+                    if !alike(&long, stroke)
+                        || !alike(&gaps, gap)
+                        // The strokes a third of it or more: what crosses
+                        // the letters of lines of text is mostly gaps.
+                        || 3 * ink < span
+                        || 5 * ink > 4 * span
+                    {
+                        return;
+                    }
+                    let thick = {
+                        let (a, b) = strokes[strokes.len() / 2];
+                        let middle = (a + b) / 2;
+                        let run = |step: i64| {
+                            (1..=stroke as i64)
+                                .take_while(|n| {
+                                    let other = line as i64 + step * n;
+                                    other >= 0
+                                        && (other as usize) < count
+                                        && luma[at(other as usize, middle)] < faint
+                                })
+                                .count()
+                        };
+                        1 + run(-1) + run(1)
+                    };
+                    if stroke <= thick {
+                        return;
+                    }
+                    let clear = |other: Option<usize>, most: usize| {
+                        other.filter(|other| *other < count).is_none_or(|other| {
+                            let same = strokes
+                                .iter()
+                                .flat_map(|(a, b)| *a..*b)
+                                .filter(|i| luma[at(other, *i)] < luma[at(line, *i)] + APART)
+                                .count();
+                            most * same < ink
+                        })
+                    };
+                    // Right beside it too: the strokes of letters a line
+                    // of text is cut through at run on over and under it.
+                    if clear(line.checked_sub(beside), 2)
+                        && clear(Some(line + beside), 2)
+                        && clear(line.checked_sub(thick + 1), 5)
+                        && clear(Some(line + thick + 1), 5)
+                    {
+                        rules.push(Rule {
+                            level,
+                            at: line as f64 + 0.5,
+                            from: first.0 as f64,
+                            to: last.1 as f64,
+                        });
+                    }
+                };
+                let most = (0.8 * em).max(6.0) as usize;
+                let mut strokes: Vec<(usize, usize)> = vec![];
                 while along < length {
                     if luma[at(line, along)] >= inked {
                         along += 1;
@@ -1048,6 +1720,42 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                         });
                     }
                 }
+                // The strokes of the line, faint ones too: a thin dashed
+                // line a scan shows is grey. One that is no dash is
+                // recorded empty.
+                let mut along = 0;
+                while along < length {
+                    if luma[at(line, along)] >= faint {
+                        along += 1;
+                        continue;
+                    }
+                    let start = along;
+                    while along < length && luma[at(line, along)] < faint {
+                        along += 1;
+                    }
+                    if along - start >= 2 && along - start <= most {
+                        short.push((start, along));
+                    } else {
+                        short.push((start, start));
+                    }
+                }
+                // The strokes that follow each other closely; one that is
+                // no dash parts them.
+                for (a, b) in short {
+                    let follows = strokes
+                        .last()
+                        .is_some_and(|(_, end)| a > *end && a - end <= most);
+                    if b > a && follows {
+                        strokes.push((a, b));
+                        continue;
+                    }
+                    dashed(&strokes, &mut rules);
+                    strokes.clear();
+                    if b > a {
+                        strokes.push((a, b));
+                    }
+                }
+                dashed(&strokes, &mut rules);
             }
         };
     scan(true, height, width, &|row, column| row * width + column);
@@ -1508,9 +2216,53 @@ fn flatten(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Read, enlarged, flatten, known_text, laid, pixel_rules, recognize, reread, turned,
+        Read, enlarged, flatten, known_text, laid, pixel_rules, recognize, reread, slant,
+        stand_back, turned,
     };
     use serde_json::json;
+
+    /// A picture of level lines drawn `angle` degrees off level, as
+    /// [`turned`] turns.
+    fn slanted(angle: f64) -> (usize, usize, Vec<u8>) {
+        let (width, height) = (400usize, 300usize);
+        let mut pixels = vec![255u8; width * height * 4];
+        let (sin, cos) = angle.to_radians().sin_cos();
+        for y in 0..height {
+            for x in 0..width {
+                let (dx, dy) = (x as f64 - 200.0, y as f64 - 150.0);
+                // The row of the level picture this pixel shows.
+                let row = dy * cos - dx * sin + 150.0;
+                if (20.0..280.0).contains(&row) && row.rem_euclid(40.0) < 2.0 {
+                    pixels[(y * width + x) * 4..][..3].fill(0);
+                }
+            }
+        }
+        (width, height, pixels)
+    }
+
+    #[test]
+    fn a_slanted_picture_is_measured_and_a_level_one_left() {
+        let (width, height, pixels) = slanted(2.0);
+        assert!((slant(width, height, &pixels) - 2.0).abs() <= 0.1);
+        let (width, height, pixels) = slanted(-1.5);
+        assert!((slant(width, height, &pixels) + 1.5).abs() <= 0.1);
+        let (width, height, pixels) = slanted(0.0);
+        assert_eq!(slant(width, height, &pixels), 0.0);
+        // Without lines nothing tells a slant.
+        assert_eq!(slant(64, 64, &vec![255u8; 64 * 64 * 4]), 0.0);
+    }
+
+    #[test]
+    fn places_are_turned_back_to_the_picture_as_it_was_given() {
+        let mut record = json!({"shapes":[{"box":[90, 40, 20, 20]}],
+            "connectors":[{"points":[[100, 50],[100, 150]]}]});
+        stand_back(&mut record, 90.0, [200.0, 200.0]);
+        assert_eq!(record["shapes"][0]["box"], json!([140, 90, 20, 20]));
+        assert_eq!(
+            record["connectors"][0]["points"],
+            json!([[150, 100], [50, 100]])
+        );
+    }
 
     /// A white picture of `width` by `height` with the black lines `rules`
     /// (`[x0, y0, x1, y1]`, two pixels thick).
@@ -1579,7 +2331,7 @@ mod tests {
             );
             assert!((stood[1] - 90.0).abs() < 1e-6, "{stood:?}");
         }
-        let (text, layout) = laid(&read, None);
+        let (text, layout, _) = laid(&read, None);
         // Far apart on one row: a cell each.
         assert_eq!(text, "word	word	word	word	word	word");
         let layout = layout.unwrap();
@@ -1711,6 +2463,60 @@ mod tests {
     }
 
     #[test]
+    fn a_word_read_across_a_line_drawn_down_the_picture_is_parted_there() {
+        let rule = |at: f64, from: f64, to: f64| super::Rule {
+            level: false,
+            at,
+            from,
+            to,
+        };
+        let rules = [rule(50.0, 0.0, 200.0), rule(300.0, 0.0, 40.0)];
+        let words = vec![
+            // Read with the line as a mark between two cells.
+            ("AB:CD", [0.0, 100.0, 100.0, 20.0], 120.0, 20.0),
+            // The line read as a word of its own.
+            ("|", [47.0, 140.0, 6.0, 20.0], 160.0, 20.0),
+            // No line runs through these: one stands beside it, one under
+            // a line that ends above it.
+            ("EF", [60.0, 100.0, 40.0, 20.0], 120.0, 20.0),
+            ("GHIJ", [260.0, 100.0, 80.0, 20.0], 120.0, 20.0),
+        ];
+        let parted = super::parted(words, &rules, 20.0, &|_, _| true);
+        let texts: Vec<&str> = parted.iter().map(|word| word.0).collect();
+        assert_eq!(texts, ["AB", "CD", "EF", "GHIJ"]);
+        assert!(parted[0].1[0] + parted[0].1[2] <= 50.0);
+        assert!(parted[1].1[0] >= 50.0);
+    }
+
+    #[test]
+    fn a_dashed_line_rules_a_picture_and_a_row_of_dots_does_not() {
+        // Dashes seven pixels long, seven apart, along and down; dots as
+        // high as they are wide.
+        let mut rules = vec![];
+        for x in (20..370).step_by(14) {
+            rules.push([x, 40, x + 5, 40]);
+        }
+        for y in (60..250).step_by(14) {
+            rules.push([200, y, 200, y + 5]);
+        }
+        for x in (20..370).step_by(8) {
+            rules.push([x, 280, x, 280]);
+        }
+        let pixels = ruled(400, 300, &rules);
+        let found = pixel_rules(400, 300, &pixels, 20.0);
+        assert!(found.iter().any(|r| r.level) && found.iter().any(|r| !r.level));
+        for rule in &found {
+            if rule.level {
+                assert!((40.0..43.0).contains(&rule.at), "{rule:?}");
+                assert!(rule.from <= 21.0 && rule.to >= 360.0, "{rule:?}");
+            } else {
+                assert!((200.0..203.0).contains(&rule.at), "{rule:?}");
+                assert!(rule.from <= 61.0 && rule.to >= 240.0, "{rule:?}");
+            }
+        }
+    }
+
+    #[test]
     fn words_in_a_ruled_picture_are_read_as_the_cells_of_its_table() {
         // A table of three columns and rows under a heading, its words read
         // in another order than they stand.
@@ -1741,7 +2547,7 @@ mod tests {
             pixels: ruled(700, 300, &lines),
             records: None,
         };
-        let (text, layout) = laid(&read, None);
+        let (text, layout, _) = laid(&read, None);
         assert_eq!(
             text,
             "Parts\nCode\tName\tQty\nA-1\tHex bolt\t120\nB-2\t\t300"
@@ -1782,14 +2588,15 @@ mod tests {
             pixels: ruled(300, 100, &[]),
             records: None,
         };
-        let (text, layout) = laid(&read, None);
+        let (text, layout, _) = laid(&read, None);
         assert_eq!(text, "受注票\norder no.");
         assert_eq!(layout.unwrap()["tables"], json!([]));
         let none = Read {
             lines: vec![],
             ..read
         };
-        assert_eq!(laid(&none, None), (String::new(), None));
+        let (text, layout, _) = laid(&none, None);
+        assert_eq!((text, layout), (String::new(), None));
     }
 
     #[test]

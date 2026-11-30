@@ -310,6 +310,34 @@ impl Engine {
     }
 }
 
+/// Gives each letter the stretch of the line it is written on. The reader
+/// tells a letter at a step or two inside it, so the letters as told are
+/// slivers, and the last of a line ends about its middle: a word the engine
+/// of Windows read there would stand outside the line, and stay beside the
+/// reading that takes the line's place. A letter reaches to the next one,
+/// or as far as the letters of the line stand apart where the next is
+/// farther (after a space) or there is none, and no farther than `end`. A
+/// letter by itself is as wide as the line is `high`: what the detector
+/// boxes about a mark of the picture it takes for a letter is wider.
+fn spread(letters: &mut [(String, f64, f64)], end: f64, high: f64) {
+    let mut apart: Vec<f64> = letters
+        .windows(2)
+        .map(|pair| pair[1].1 - pair[0].1)
+        .collect();
+    apart.sort_by(f64::total_cmp);
+    let pitch = apart.get(apart.len() / 2).copied();
+    for i in 0..letters.len() {
+        let from = letters[i].1;
+        let next = letters.get(i + 1).map(|letter| letter.1);
+        let to = match (next, pitch) {
+            (Some(next), Some(pitch)) if next - from <= 1.6 * pitch => next,
+            (_, Some(pitch)) => (from + pitch).min(end),
+            (_, None) => (from + high).min(end),
+        };
+        letters[i].2 = letters[i].2.max(to);
+    }
+}
+
 /// Whether a letter is written without spaces, a word by itself as the
 /// engine of Windows gives Japanese.
 fn alone(letter: &str) -> bool {
@@ -356,10 +384,15 @@ pub(super) fn read(width: usize, height: usize, pixels: &[u8]) -> Result<Lines> 
         .map_err(|_| anyhow!("the models failed on another picture"))?;
     let mut lines = vec![];
     for b in engine.lines(width, height, pixels)? {
-        let letters = engine.letters(width, pixels, b)?;
+        let mut letters = engine.letters(width, pixels, b)?;
         // The box the detector gives is grown past the letters: a tenth
-        // of it above and below is no letter.
+        // of it above and below is no letter, nor at its ends.
         let margin = 0.1 * (b[3] - b[1]) as f64;
+        spread(
+            &mut letters,
+            b[2] as f64 - margin,
+            (b[3] - b[1]) as f64 - 2.0 * margin,
+        );
         let line = words(letters, b[1] as f64 + margin, b[3] as f64 - margin);
         if !line.is_empty() {
             lines.push(line);
@@ -370,7 +403,7 @@ pub(super) fn read(width: usize, height: usize, pixels: &[u8]) -> Result<Lines> 
 
 #[cfg(test)]
 mod tests {
-    use super::{planes, words};
+    use super::{planes, spread, words};
 
     #[test]
     fn letters_are_words_as_they_are_written() {
@@ -393,6 +426,35 @@ mod tests {
         assert_eq!(texts, ["受", "注", "DB", "v2", "版"]);
         assert_eq!(line[2].1, [20.0, 5.0, 20.0, 20.0]);
         assert_eq!(line[4].1, [70.0, 5.0, 10.0, 20.0]);
+    }
+
+    #[test]
+    fn letters_told_as_slivers_stand_as_wide_as_they_are_written() {
+        let letter = |text: &str, from: f64| (text.to_owned(), from, from + 5.0);
+        // Letters 20 apart, a space before the last word, the line ending at 150.
+        let mut line = vec![
+            letter("在", 10.0),
+            letter("庫", 30.0),
+            letter("確", 50.0),
+            letter("認", 70.0),
+            letter("済", 120.0),
+        ];
+        spread(&mut line, 150.0, 20.0);
+        let ends: Vec<f64> = line.iter().map(|(_, _, to)| *to).collect();
+        // Each to the next; before the gap and at the end as far as the
+        // letters stand apart.
+        assert_eq!(ends, [30.0, 50.0, 70.0, 90.0, 140.0]);
+        // No farther than the line, and a letter by itself to its end.
+        let mut short = vec![letter("可", 10.0), letter("否", 30.0)];
+        spread(&mut short, 42.0, 20.0);
+        assert_eq!(short[1].2, 42.0);
+        // A letter by itself as wide as the line is high, within the line.
+        let mut one = vec![letter("可", 10.0)];
+        spread(&mut one, 60.0, 20.0);
+        assert_eq!(one[0].2, 30.0);
+        let mut one = vec![letter("可", 10.0)];
+        spread(&mut one, 22.0, 20.0);
+        assert_eq!(one[0].2, 22.0);
     }
 
     #[test]
