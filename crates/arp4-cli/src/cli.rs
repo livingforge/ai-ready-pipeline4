@@ -1650,6 +1650,28 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// List the words of the adopted documents that arp4 knows no word for,
+    /// as candidates for .arp/ocr-words.yml; add them with --add.
+    ///
+    /// The file (the ocr-words schema) lists the words of the project the
+    /// text read from pictures is mended by, besides the words built into
+    /// arp4 and those the document itself writes. A letter read as one that looks like it
+    /// is taken for the other where that writes a word listed, and a text
+    /// written in a word listed is left as read. Each candidate is a stretch
+    /// of kanji or of katakana, with how often it is written (count) and in
+    /// how many documents; what pictures were read as is not counted. With
+    /// --add the candidates are added to the list; remove from the file the
+    /// ones that are no words. Import reads the list: originals already
+    /// imported keep their reading until imported again with --force.
+    OcrWords {
+        /// Leave out the words written fewer times than this in all documents.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..))]
+        min_count: u32,
+        /// Add the candidates to .arp/ocr-words.yml, making it where there is
+        /// none. The file is written anew in the order of its words.
+        #[arg(long)]
+        add: bool,
+    },
     /// Convert an original that import does not read for its format, or every
     /// one below a folder: a binary Office original to Open XML, a text
     /// original in another encoding than UTF-8 to UTF-8; import then reads

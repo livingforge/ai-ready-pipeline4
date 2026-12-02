@@ -2953,6 +2953,15 @@
 | <code>/properties/value_edits/items/properties/edits/items/allOf/1/anyOf/1</code> | <code>{"required":["font"]}</code> |
 | <code>/properties/value_edits/items/properties/reason</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 
+## ocr-words
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The words of the project in .arp/ocr-words.yml, which the text read from pictures is mended by besides the words built into arp4 and those the document itself writes: a letter read as one that looks like it (力 for カ, a large ユ for the small one) is taken for the other where that writes a word listed, and a text written in a word listed is left as read. Import reads the list; originals already imported keep their reading until imported again with --force. documents ocr-words lists the words the imported documents write that arp4 does not know, and adds them with --add.","required":["schema_version","words"],"type":"object"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+| <code>/properties/words</code> | <code>{"maxItems":50000,"type":"array","uniqueItems":true}</code> |
+| <code>/properties/words/items</code> | <code>{"description":"A word written in kanji alone or in katakana alone, 2 to 12 letters: the text of a picture is told word from word where its script changes, so a term of both (圧力センサー) is listed as its parts.","pattern":"^([一-鿿々]{2,12}&#124;[ァ-ヺー]{2,12})$","type":"string"}</code> |
+
 ## project-config
 
 | JSON Pointer | 制約 |

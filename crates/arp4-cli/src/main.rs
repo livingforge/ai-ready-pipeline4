@@ -643,6 +643,30 @@ fn run(cli: Cli) -> Result<bool> {
                     output.emit(result, true);
                     return Ok(true);
                 }
+                DocumentCommand::OcrWords { min_count, add } => {
+                    let mut found = store.ocr_word_candidates(min_count as usize, add)?;
+                    let candidates = found["candidates"].take();
+                    let mut result = output.page(serde_json::from_value(candidates)?);
+                    for key in ["file", "documents", "listed", "added"] {
+                        result[key] = found[key].take();
+                    }
+                    result["state"] = json!(if result["added"] != 0 {
+                        "added"
+                    } else {
+                        "unchanged"
+                    });
+                    if add && result["added"] != 0 {
+                        result["detail"] = json!(
+                            "The candidates were added, those of other pages too. Remove from the file the ones that are no words, then import the originals with pictures again with --force."
+                        );
+                    } else if result["page"]["total"] != 0 {
+                        result["detail"] = json!(
+                            "Changes nothing. --add lists these in the file; or write the words wanted there by hand (documents schema ocr-words)."
+                        );
+                    }
+                    output.emit(result, true);
+                    return Ok(true);
+                }
                 DocumentCommand::Unprotect {
                     source,
                     approved_by,

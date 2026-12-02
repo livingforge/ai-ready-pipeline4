@@ -14679,6 +14679,31 @@
       }
     }
   },
+  "ocr-words": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The words of the project in .arp/ocr-words.yml, which the text read from pictures is mended by besides the words built into arp4 and those the document itself writes: a letter read as one that looks like it (\u529b for \u30ab, a large \u30e6 for the small one) is taken for the other where that writes a word listed, and a text written in a word listed is left as read. Import reads the list; originals already imported keep their reading until imported again with --force. documents ocr-words lists the words the imported documents write that arp4 does not know, and adds them with --add.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "words"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "words": {
+        "type": "array",
+        "maxItems": 50000,
+        "uniqueItems": true,
+        "items": {
+          "description": "A word written in kanji alone or in katakana alone, 2 to 12 letters: the text of a picture is told word from word where its script changes, so a term of both (\u5727\u529b\u30bb\u30f3\u30b5\u30fc) is listed as its parts.",
+          "type": "string",
+          "pattern": "^([\u4e00-\u9fff\u3005]{2,12}|[\u30a1-\u30fa\u30fc]{2,12})$"
+        }
+      }
+    }
+  },
   "proposal": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,

@@ -418,12 +418,19 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
                     .is_some_and(|(reached, _)| open(reached))
             })
     };
+    // The lines between two frames close off the ground between them
+    // too, beside the pieces they part the insides of the frames into,
+    // which are no shapes: an area of the ground's colour beside any other
+    // is looked at the same way.
+    let ground = regions.ground_colour();
+    let bare = |i: usize| apart(regions.list[candidates[i].region].colour, ground) <= 12;
     let kept: Vec<usize> = (0..candidates.len())
         .filter(|i| {
-            shaped[*i] && !(beside[*i].iter().any(|(other, _)| shaped[*other]) && closed_off(*i))
+            let walled = beside[*i].iter().any(|(other, _)| shaped[*other])
+                || (bare(*i) && !beside[*i].is_empty());
+            shaped[*i] && !(walled && closed_off(*i))
         })
         .collect();
-    let ground = regions.ground_colour();
     let shapes: Vec<Shape> = kept
         .iter()
         .map(|i| {
@@ -702,8 +709,25 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
         if ends.len() > MAX_ENDS || length < em {
             continue;
         }
-        let step = (line.strokes.len() / 400).max(1);
-        let mut runs: Vec<usize> = line.strokes.iter().step_by(step).map(|i| run(*i)).collect();
+        // As thick as its strokes are in the middle half of its length:
+        // most strokes of a short line with a head at either end are those
+        // of the heads. Of all its strokes where none lie there.
+        let middle = |i: &&usize| {
+            let (at, from, to) = if x1 - x0 >= y1 - y0 {
+                (*i % width, x0, x1)
+            } else {
+                (*i / width, y0, y1)
+            };
+            4 * (at - from) >= to - from && 4 * (to - at) >= to - from
+        };
+        let within: Vec<usize> = line.strokes.iter().filter(middle).copied().collect();
+        let strokes = if within.is_empty() {
+            &line.strokes
+        } else {
+            &within
+        };
+        let step = (strokes.len() / 400).max(1);
+        let mut runs: Vec<usize> = strokes.iter().step_by(step).map(|i| run(*i)).collect();
         runs.sort_unstable();
         let thick = runs[runs.len() / 2].max(1) as f64;
         let point = |shape: usize| {
@@ -722,7 +746,10 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
         let headed = |by: usize, beyond: usize| {
             let plain = along as f64 * thick;
             let beyond = beyond as f64;
-            let plain = if beyond >= 0.5 * plain && !dashed {
+            // On a line a few times as long as an arrowhead only: the
+            // shape at the other end of a shorter one takes strokes from
+            // beyond, and what is left of them tells nothing.
+            let plain = if beyond >= 0.5 * plain && !dashed && length >= 4.0 * along as f64 {
                 beyond.min(1.5 * plain)
             } else {
                 plain

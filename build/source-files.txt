@@ -79,6 +79,7 @@ crates/arp4-cli/src/documents/mapping.rs
 crates/arp4-cli/src/documents/mod.rs
 crates/arp4-cli/src/documents/move_edit.rs
 crates/arp4-cli/src/documents/object_edit.rs
+crates/arp4-cli/src/documents/ocr_words.rs
 crates/arp4-cli/src/documents/operation_edit.rs
 crates/arp4-cli/src/documents/picture_edit.rs
 crates/arp4-cli/src/documents/reading.rs
@@ -150,6 +151,8 @@ crates/arp4-cli/src/ocr/forms.rs
 crates/arp4-cli/src/ocr/mend.rs
 crates/arp4-cli/src/ocr/model.rs
 crates/arp4-cli/src/ocr/signs.rs
+crates/arp4-cli/src/ocr/words.lex
+crates/arp4-cli/src/ocr/words.rs
 crates/arp4-cli/src/office_com.rs
 crates/arp4-cli/src/office_conversion.rs
 crates/arp4-cli/src/office_pdf.rs
@@ -301,5 +304,8 @@ third-party/ppocr/PP-OCRv6_small_rec.onnx
 third-party/ppocr/README.md
 third-party/ppocr/RapidOCR-LICENSE.txt
 third-party/ppocr/RapidOCR-MODEL_LICENSES.md
+third-party/sudachidict/LEGAL
+third-party/sudachidict/LICENSE-2.0.txt
+third-party/sudachidict/README.md
 third-party/unihan/LICENSE.txt
 third-party/unihan/README.md

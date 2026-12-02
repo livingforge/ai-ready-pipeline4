@@ -34,6 +34,7 @@ pub(crate) use layout::{
     metadata_value,
 };
 mod object_edit;
+mod ocr_words;
 mod operation_edit;
 mod reading;
 mod relocation;

@@ -49,9 +49,10 @@ fn capitals(given: &[char], i: usize) -> bool {
 /// the letters beside them: 工 among katakana is エ, a dash after katakana
 /// is the long mark and a long mark between the letters and digits of a code
 /// a hyphen, カ after kanji is 力, a small kana that starts a word
-/// is the large one, O among digits is 0 and 0 among capitals O, and the
-/// old form of a kanji is the form written today ([`super::forms`]). Letter for letter: as many
-/// letters as were given.
+/// is the large one, O among digits is 0 and 0 among capitals O, へ in
+/// katakana before kanji is the hiragana, and the old form of a kanji is the
+/// form written today ([`super::forms`]). Letter for letter: as many letters
+/// as were given.
 pub(super) fn told(text: &str) -> String {
     let given: Vec<char> = text.chars().collect();
     let mut out = given.clone();
@@ -84,6 +85,9 @@ pub(super) fn told(text: &str) -> String {
             'ぺ' if among(katakana) => 'ペ',
             'り' if among(katakana) => 'リ',
             'ヘ' if among(hiragana) => 'へ',
+            // After a word in katakana and before kanji it marks where to
+            // (ファイルへ出力): no word in katakana ends with it.
+            'ヘ' if is(before, katakana) && is(after, kanji) => 'へ',
             'ベ' if among(hiragana) => 'べ',
             'ペ' if among(hiragana) => 'ぺ',
             'リ' if among(hiragana) => 'り',
@@ -104,10 +108,36 @@ pub(super) fn told(text: &str) -> String {
     out.into_iter().map(super::forms::usual).collect()
 }
 
+/// Where the capitals that start a code end, in `given`, with the letter O
+/// or the digit 0 (`last`) before the hyphen and the digits of the code:
+/// the index of that last letter of SO-1250 or S0-1250, for each such code.
+fn code_starts(given: &[char], last: char) -> Vec<usize> {
+    (1..given.len())
+        .filter(|i| {
+            let from = (0..*i)
+                .rev()
+                .take_while(|n| given[*n].is_ascii_uppercase())
+                .last()
+                .unwrap_or(*i);
+            given[*i] == last
+                && from < *i
+                && (from == 0 || !given[from - 1].is_ascii_alphanumeric())
+                && given.get(i + 1) == Some(&'-')
+                && given.get(i + 2).is_some_and(char::is_ascii_digit)
+        })
+        .collect()
+}
+
 /// Tells the letters of each run of words that stand together on a line:
-/// the engine gives Japanese a letter a word.
-pub(super) fn tell(lines: &mut Lines) {
-    for line in lines {
+/// the engine gives Japanese a letter a word. The codes of one picture start
+/// alike: a 0 that ends the capitals before a code's hyphen is the letter O
+/// where another code there starts with the same capitals and the letter
+/// (S0-6201 beside SO-1403). A letter the letters beside it do not tell is
+/// told by the words it writes ([`super::words`]), those of `own` among
+/// them, the words of the document.
+pub(super) fn tell(lines: &mut Lines, own: &super::words::Own) {
+    let mut runs: Vec<(usize, usize, usize, Vec<char>)> = vec![];
+    for (n, line) in lines.iter_mut().enumerate() {
         line.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
         let mut from = 0;
         while from < line.len() {
@@ -122,11 +152,37 @@ pub(super) fn tell(lines: &mut Lines) {
                 .iter()
                 .map(|(text, _)| text.as_str())
                 .collect();
-            let mut letters = told(&run).chars().collect::<Vec<char>>().into_iter();
-            for (text, _) in &mut line[from..to] {
-                *text = letters.by_ref().take(text.chars().count()).collect();
-            }
+            let mut letters: Vec<char> = told(&run).chars().collect();
+            super::words::spell(&mut letters, own);
+            runs.push((n, from, to, letters));
             from = to;
+        }
+    }
+    let start = |letters: &[char], i: usize| -> String {
+        let from = (0..i)
+            .rev()
+            .take_while(|n| letters[*n].is_ascii_uppercase())
+            .last()
+            .unwrap_or(i);
+        letters[from..i].iter().collect()
+    };
+    let lettered: std::collections::BTreeSet<String> = runs
+        .iter()
+        .flat_map(|(_, _, _, letters)| {
+            code_starts(letters, 'O')
+                .into_iter()
+                .map(|i| start(letters, i))
+        })
+        .collect();
+    for (n, from, to, mut letters) in runs {
+        for i in code_starts(&letters, '0') {
+            if lettered.contains(&start(&letters, i)) {
+                letters[i] = 'O';
+            }
+        }
+        let mut letters = letters.into_iter();
+        for (text, _) in &mut lines[n][from..to] {
+            *text = letters.by_ref().take(text.chars().count()).collect();
         }
     }
 }
@@ -474,6 +530,8 @@ mod tests {
             ("一覽", "一覧"),
             ("龍馬", "龍馬"),
             ("カタログ", "カタログ"),
+            ("ファイルヘ出力する", "ファイルへ出力する"),
+            ("ユーザーヘルプ", "ユーザーヘルプ"),
         ] {
             assert_eq!(told(read), written, "{read}");
         }
@@ -489,10 +547,25 @@ mod tests {
             word("ー", 44.0),
             word("工", 200.0),
         ]];
-        tell(&mut lines);
+        tell(&mut lines, &Default::default());
         let texts: Vec<&str> = lines[0].iter().map(|(text, _)| text.as_str()).collect();
         assert_eq!(texts, ["エ", "ラ", "ー", "工"]);
         assert_eq!(text_of(&lines), "エラー工");
+    }
+
+    #[test]
+    fn a_nought_before_the_hyphen_of_a_code_is_the_letter_another_code_starts_with() {
+        let word = |text: &str| (text.to_owned(), [0.0, 10.0, 80.0, 20.0]);
+        let mut lines = vec![
+            vec![word("S0-1250")],
+            vec![word("SO-1403")],
+            vec![word("P0-2001")],
+            vec![word("S0")],
+        ];
+        tell(&mut lines, &Default::default());
+        let texts: Vec<&str> = lines.iter().map(|line| line[0].0.as_str()).collect();
+        // No code starts with PO there, and S0 alone is no code.
+        assert_eq!(texts, ["SO-1250", "SO-1403", "P0-2001", "S0"]);
     }
 
     #[test]

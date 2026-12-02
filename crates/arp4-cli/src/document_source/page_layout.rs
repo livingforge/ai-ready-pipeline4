@@ -1713,7 +1713,7 @@ impl Free<'_> {
             // the run is one with it. A line that follows as closely as
             // the lines of the run follow one another runs a column on:
             // texts of different lengths side by side, which three rows
-            // or fewer do not show to be a table.
+            // or fewer of two columns do not show to be a table.
             let mut taken = None;
             let mut tail = end - at;
             let mut on = false;
@@ -1723,7 +1723,7 @@ impl Free<'_> {
                 };
                 match unruled(columns.clone(), self.shown, None, &[]) {
                     Columns::Table(table) => {
-                        if !(on && table.rows <= 3) {
+                        if !(on && table.rows <= 3 && table.columns < 3) {
                             taken = Some((tail, Ok(table)));
                         }
                         break;
@@ -2312,10 +2312,24 @@ fn unruled(
     // The lines that stand between two others closer than the lines of one
     // text follow one another, about as far from each, with no such line
     // before or after the three.
-    // Or, where the rows stand far apart, much closer than most rows do.
-    let mut apart: Vec<f64> = rows.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
-    apart.sort_by(f64::total_cmp);
-    let pitch = apart[apart.len() / 2];
+    // Or, where the rows stand far apart, much closer than most rows do:
+    // than the lines of the column that holds most, where that is further.
+    // Labels set at the middle of two rows each put a line between every
+    // two, and most lines of all the columns are then half a row apart.
+    let step = |lines: &[(f64, f64)]| -> Option<f64> {
+        let mut apart: Vec<f64> = lines.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+        apart.sort_by(f64::total_cmp);
+        apart.get(apart.len() / 2).copied()
+    };
+    let fullest = columns
+        .iter()
+        .map(|column| baselines(&mut column.iter()))
+        .max_by_key(Vec::len)
+        .unwrap_or_default();
+    let pitch = step(&rows)
+        .into_iter()
+        .chain(step(&fullest))
+        .fold(0.0, f64::max);
     let near = |a: usize, b: usize| {
         let gap = rows[b].0 - rows[a].0;
         gap < 0.95 * rows[a].1.max(rows[b].1) || gap <= 0.62 * pitch
@@ -2826,19 +2840,23 @@ fn widened(
             .any(|piece| shown[piece.string].text.chars().any(|c| c.is_ascii_digit()));
         // In the last row, with nothing but numbers after it, it is the
         // label of the totals wherever the texts of its column start: a
-        // label and numbers both set to the right start at one place.
+        // label and numbers both set to the right start at one place. A
+        // number is told by all that its cell holds: what reads a picture
+        // gives the separators of a number as words of their own.
         let totals = row + 1 == depth
             && last + 1 < width
             && cells
                 .range((row, last + 1)..(row + 1, 0))
                 .all(|(_, (_, texts))| {
-                    texts.iter().flat_map(|text| &text.pieces).all(|piece| {
-                        let written = shown[piece.string].text.trim();
-                        written.chars().any(|c| c.is_ascii_digit())
-                            && written
-                                .chars()
-                                .all(|c| c.is_ascii_digit() || ",.%-+()¥$ ".contains(c))
-                    })
+                    let written: String = texts
+                        .iter()
+                        .flat_map(|text| &text.pieces)
+                        .map(|piece| shown[piece.string].text)
+                        .collect();
+                    written.chars().any(|c| c.is_ascii_digit())
+                        && written.chars().all(|c| {
+                            c.is_ascii_digit() || c.is_whitespace() || ",.%-+()¥$".contains(c)
+                        })
                 });
         if first > 0
             && before == first
@@ -2847,6 +2865,19 @@ fn widened(
             && words
             && (0..depth).all(|other| other == row || covered[other][0])
         {
+            // It covers the cells left empty after it too, up to the
+            // first of the row's other cells: a label set at the middle of
+            // the columns it covers leaves some empty on either side.
+            let last = last + after;
+            let (_, texts) = cells.remove(&(row, first)).expect("the cell");
+            covered[row][..=last].fill(true);
+            cells.insert((row, 0), (last, texts));
+            continue;
+        }
+        // The label of the totals that starts the last row covers the
+        // cells left empty after it as well, however it is set in its own.
+        if first == 0 && after > 0 && depth >= 3 && totals && words {
+            let last = last + after;
             let (_, texts) = cells.remove(&(row, first)).expect("the cell");
             covered[row][..=last].fill(true);
             cells.insert((row, 0), (last, texts));

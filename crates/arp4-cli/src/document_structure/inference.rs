@@ -933,9 +933,10 @@ fn counts(texts: &[&str]) -> bool {
 /// count on from one another, as years and months, are headings, and may
 /// start again once, as the months of a year that begins in April (12月 and
 /// then 1月). A text its column holds again tells nothing: a heading as 必須
-/// stands over that mark. A number, a date or a code over words is a value
-/// beside its label, as in the rows of a form, and the row a record too,
-/// unless the numbers of the row count on from one another.
+/// stands over that mark. A number or a date over words, over a code or over
+/// one number alone, and a code, is a value beside its label, as in the rows
+/// of a form, and the row a record too, unless the numbers of the row count
+/// on from one another.
 fn assumed_header_rows(
     group: &[&Cell<'_>],
     (left, top, right, bottom): Extent,
@@ -986,19 +987,23 @@ fn assumed_header_rows(
     let heads = valued(in_rows(group, top, end).to_vec());
     let body = valued(group.iter().copied().filter(|c| c.top > end).collect());
     let (mut contrast, mut counted) = (false, vec![]);
-    // The numbers and the codes of the row that stand over words.
+    // The numbers of the row that stand over no column of numbers, and
+    // whether it holds a code.
     let (mut over_words, mut codes) = (vec![], false);
     let code =
         |c: &Cell<'_>| identifier(c) && c.text().chars().filter(char::is_ascii_digit).count() >= 3;
     for h in &heads {
         let under: Vec<_> = body.iter().filter(|c| c.span() == h.span()).collect();
         let numbers = under.len() >= 2 && under.iter().all(|c| number_like(c));
-        let words = under.iter().any(|c| !number_like(c) && !identifier(c));
         match (number_like(h), numbers) {
             (false, true) => contrast = true,
             (true, true) => counted.push(h.text().trim()),
-            (true, false) if words => over_words.push(h.text().trim()),
-            (false, false) if words && code(h) => codes = true,
+            // Over words, over a code or over one number: no column of
+            // numbers stands under it.
+            (true, false) if !under.is_empty() => over_words.push(h.text().trim()),
+            // A code is a value whatever stands under it: a date, a
+            // number or another code as well as words.
+            (false, false) if code(h) => codes = true,
             _ => {}
         }
     }
@@ -4518,6 +4523,21 @@ mod tests {
             &["みかん", "80", "20円"],
         ]);
         assert_eq!(header_rows(mixed, &[], table("A1:C3")), 1);
+        // The two rows of a form: a date over one number and a number over
+        // a code are values beside their labels, as a number over words is.
+        let dated = grid(&[
+            &["承認者", "加藤 真理", "作成日", "2026/01/17"],
+            &["件名", "月次報告書", "版数", "1.7"],
+        ]);
+        assert_eq!(header_rows(dated, &[], table("A1:D2")), 0);
+        let coded = grid(&[
+            &["作成者", "加藤 真理", "版数", "2.0"],
+            &["件名", "基本設計書", "文書番号", "DOC-1864"],
+        ]);
+        assert_eq!(header_rows(coded, &[], table("A1:D2")), 0);
+        // Years over one record count on, and head it.
+        let record = grid(&[&["項目", "2023", "2024"], &["売上", "1,200", "1,350"]]);
+        assert_eq!(header_rows(record, &[], table("A1:C2")), 1);
         // A heading merged across its subheadings takes their row.
         let layered = grid(&[
             &["分類", "売上", "", "備考"],

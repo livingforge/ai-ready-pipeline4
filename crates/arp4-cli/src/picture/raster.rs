@@ -620,6 +620,16 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
     };
     // Each shape by the span it covers at the height `t` of its box.
     type Span<'a> = &'a dyn Fn(f64) -> Option<(f64, f64)>;
+    // How far a parallelogram leans: as far in as its first or its last
+    // row begins, whichever begins further in, a fifth of its width where
+    // neither tells (a shape of another kind).
+    let begins = |row: Option<(f64, f64)>| row.map_or(0.0, |(a, _)| a);
+    let lean = begins(grid[0]).max(begins(grid[GRID - 1]));
+    let lean = if (0.05..=0.45).contains(&lean) {
+        lean
+    } else {
+        0.2
+    };
     let shapes: [(&'static str, Span<'_>); 9] = [
         ("rect", &|_| Some((0.0, 1.0))),
         ("ellipse", &|t| {
@@ -632,8 +642,12 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
         }),
         ("triangle", &|t| Some((0.5 - t / 2.0, 0.5 + t / 2.0))),
         ("triangle", &|t| Some((t / 2.0, 1.0 - t / 2.0))),
-        ("parallelogram", &|t| Some((0.2 * (1.0 - t), 1.0 - 0.2 * t))),
-        ("parallelogram", &|t| Some((0.2 * t, 0.8 + 0.2 * t))),
+        ("parallelogram", &|t| {
+            Some((lean * (1.0 - t), 1.0 - lean * t))
+        }),
+        ("parallelogram", &|t| {
+            Some((lean * t, 1.0 - lean + lean * t))
+        }),
         ("hexagon", &|t| {
             let cut = 0.4 * (0.5 - t).abs();
             Some((cut, 1.0 - cut))
@@ -655,7 +669,11 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
             let cut = |row: Option<(f64, f64)>| row.map_or(1.0, |(a, b)| a.max(1.0 - b));
             let ends = cut(grid[0]).min(cut(grid[GRID - 1]));
             let middle = cut(grid[GRID / 2]);
-            if best >= 0.86 && ends >= 0.008 && middle < 0.02 {
+            // As far in as a twentieth of its height: a picture saved
+            // with loss, or looked through without its grain, wears the
+            // corners of a rectangle a pixel or two.
+            let worn = ends * width < 0.05 * rows.len() as f64;
+            if best >= 0.86 && ends >= 0.008 && middle < 0.02 && !worn {
                 "roundRect"
             } else if best >= 0.93 {
                 "rect"
@@ -670,7 +688,40 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Regions, calmed, grain};
+    use super::{Regions, calmed, geometry, grain};
+
+    #[test]
+    fn worn_corners_are_no_rounding_and_a_parallelogram_leans_as_it_is_drawn() {
+        // A box 200 by 60 whose rows begin and end as `cut` tells of each.
+        let rows = |cut: &dyn Fn(usize) -> f64| -> Vec<Option<(f64, f64)>> {
+            (0..60).map(|y| Some((cut(y), 200.0 - cut(y)))).collect()
+        };
+        // Corners worn two pixels, as a picture saved with loss leaves them.
+        let worn = rows(&|y| match y.min(59 - y) {
+            0 => 2.0,
+            1 => 1.0,
+            _ => 0.0,
+        });
+        assert_eq!(geometry(&worn), "rect");
+        // Corners rounded ten pixels deep.
+        let round = rows(&|y| {
+            let in_from_end = y.min(59 - y) as f64;
+            if in_from_end < 10.0 {
+                10.0 - (100.0 - (10.0 - in_from_end - 0.5).powi(2)).max(0.0).sqrt()
+            } else {
+                0.0
+            }
+        });
+        assert_eq!(geometry(&round), "roundRect");
+        // A parallelogram that leans a third of its height and more.
+        let leaning: Vec<Option<(f64, f64)>> = (0..60)
+            .map(|y| {
+                let off = 0.35 * (59 - y) as f64;
+                Some((off, 180.0 + off))
+            })
+            .collect();
+        assert_eq!(geometry(&leaning), "parallelogram");
+    }
 
     /// A picture of `width` by `height` grey pixels, each as `shade` gives.
     fn picture(width: usize, height: usize, shade: impl Fn(usize, usize) -> u8) -> Vec<u8> {

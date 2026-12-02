@@ -1771,6 +1771,7 @@ Commands:
   import               Import an original, or every original below a folder, as proposals. The document ID is the original's path below the sources folder. Unchanged originals are skipped. Originals matching exclude of .arp/config.yml are left out of a folder unlisted and refused when named. An original that opens only with its protection removed (an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document) is not imported: a folder lists it under skipped with its protection, and it is refused when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder lists it under skipped, and it is refused when named. See convert. Where binary_originals of .arp/config.yml is convert, it is converted to Open XML first as convert does. See protected and unprotect. Where protected_originals of .arp/config.yml is unprotect, an encrypted Office original is decrypted and saved over without its encryption first: a password with --password-stdin, IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights
   protected            List the originals that import does not read because they open only with their protection removed: Office files encrypted with a password (removal: password), by IRM or by a sensitivity label (removal: office), both removed by unprotect, and PDFs that need a password or wrap an encrypted document (removal: manual), which are replaced with a copy unprotected outside ARP. Changes nothing
   unprotect            Remove the encryption of an Office original, or of every protected Office original below a folder, and save each over without it; import then reads them. Run only after the user approved removing the protection of these originals: the encrypted file is not kept. A password is read with --password-stdin; IRM and sensitivity labels are removed by desktop Office on Windows with the signed-in account's rights (owner or export). An original whose protection cannot be removed stays as it was
+  ocr-words            List the words of the adopted documents that arp4 knows no word for, as candidates for .arp/ocr-words.yml; add them with --add
   convert              Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept
   move                 Move or rename an original, or a folder of originals, with its records
   remove               Remove the documents and proposals at or below an ID
@@ -2005,6 +2006,43 @@ Options:
 
   -h, --help
           Print help
+```
+
+## `arp4 documents ocr-words`
+
+```text
+List the words of the adopted documents that arp4 knows no word for, as candidates for .arp/ocr-words.yml; add them with --add.
+
+The file (the ocr-words schema) lists the words of the project the text read from pictures is mended by, besides the words built into arp4 and those the document itself writes. A letter read as one that looks like it is taken for the other where that writes a word listed, and a text written in a word listed is left as read. Each candidate is a stretch of kanji or of katakana, with how often it is written (count) and in how many documents; what pictures were read as is not counted. With --add the candidates are added to the list; remove from the file the ones that are no words. Import reads the list: originals already imported keep their reading until imported again with --force.
+
+Usage: arp4 documents ocr-words [OPTIONS]
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --min-count <MIN_COUNT>
+          Leave out the words written fewer times than this in all documents
+
+          [default: 2]
+
+      --root <ROOT>
+
+
+      --add
+          Add the candidates to .arp/ocr-words.yml, making it where there is none. The file is written anew in the order of its words
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents convert`

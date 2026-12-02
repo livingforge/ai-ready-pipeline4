@@ -18,6 +18,7 @@ mod forms;
 mod mend;
 mod model;
 mod signs;
+mod words;
 
 use crate::document_source::page_layout::{self, Rule, Shown};
 use anyhow::Result;
@@ -50,7 +51,31 @@ fn svg_reading(bytes: &[u8]) -> Value {
 /// image shows besides them ([`crate::picture`]): none where nothing was
 /// looked for.
 pub fn read(name: &str, bytes: &[u8]) -> (Value, Option<Value>) {
-    read_in(name, bytes, "", Engine::default())
+    read_in(name, bytes, &Known::default(), Engine::default())
+}
+
+/// What a document writes, for the words of its pictures to be read by: its
+/// text ([`known_text`]) and the words of it, with the words the project
+/// lists ([`crate::project::ocr_words`]).
+#[derive(Default)]
+pub struct Known {
+    text: String,
+    words: words::Own,
+}
+
+impl Known {
+    /// The `text` of a document in a project that lists the words `listed`.
+    pub fn of(text: String, listed: &[String]) -> Self {
+        let words = words::Own::of(&text, listed);
+        Self { text, words }
+    }
+}
+
+/// The words `text` writes that are in no word of the lexicon the text of a
+/// picture is mended by: its stretches of kanji and of katakana, each as
+/// often as it is written. What a project may list for its pictures.
+pub fn unwritten_words(text: &str) -> Vec<String> {
+    words::unwritten(text)
 }
 
 /// What reads the words of a picture: `ocr_engine` of the project
@@ -114,11 +139,14 @@ pub fn known_text(sheets: &[Value]) -> String {
 
 /// [`read`], for an image of a document that writes `known`: its text, as
 /// much of it as is at hand. Where the engine reads a label of the image
-/// several ways, the way the document writes elsewhere is taken.
-pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value, Option<Value>) {
+/// several ways, the way the document writes elsewhere is taken; and a
+/// letter taken for one that looks like it is told by the words it writes,
+/// those of the document among them.
+pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Value, Option<Value>) {
     if svg(name, bytes) {
         return (svg_reading(bytes), crate::picture::of_svg(bytes));
     }
+    let (known, own) = (known.text.as_str(), &known.words);
     let mut read = match run(bytes) {
         Ok(read) => read,
         Err(error) => {
@@ -200,7 +228,7 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
                 modelled = true;
             }
             Ok(lines) => {
-                let taken = with_model(&mut read, lines);
+                let taken = with_model(&mut read, lines, own);
                 means.push(format!(
                     "read by the PP-OCRv6 models too, {taken} of its lines as they read them"
                 ));
@@ -212,14 +240,14 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
             Err(_) => {}
         }
     }
-    mend::tell(&mut read.lines);
+    mend::tell(&mut read.lines, own);
     let mut picture = shown(&read);
     // The labels of a busy picture are read again each by itself, where
     // the engine of Windows alone read it.
     if written.is_empty()
         && !modelled
         && let Some(found) = &picture
-        && let Some(mended) = reread_parts(&mut read, found, known)
+        && let Some(mended) = reread_parts(&mut read, found, known, own)
     {
         means.push(format!("{mended} of its labels read again by themselves"));
         picture = shown(&read);
@@ -277,7 +305,7 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
                 ]
             })
         });
-    if let Some(parted) = reread_cells(&mut read) {
+    if let Some(parted) = reread_cells(&mut read, own) {
         means.push(format!(
             "{parted} of its words, read across the lines of a table, read again cell by cell"
         ));
@@ -381,7 +409,28 @@ fn tabled(picture: &mut Value, tables: &Tabled) {
             items.retain(|item| !within(item));
         }
     }
-    let most = tables.held.len() >= 4 && 2 * tables.held.len() >= tables.cells;
+    // The choices of boxes to tick stand in rows and columns as cells do,
+    // each beside its box: where half the cells the tables hold stand on
+    // the lines of such boxes, the words are choices and no table.
+    let marks: Vec<[f64; 4]> = record
+        .get("marks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|mark| serde_json::from_value(mark["box"].clone()).ok())
+        .collect();
+    let chosen = tables
+        .held
+        .iter()
+        .filter(|at| {
+            marks
+                .iter()
+                .any(|mark: &[f64; 4]| (at[1] - mark[1] - mark[3] / 2.0).abs() <= mark[3])
+        })
+        .count();
+    let most = tables.held.len() >= 4
+        && 2 * tables.held.len() >= tables.cells
+        && 2 * chosen < tables.held.len();
     let fields = record
         .get("controls")
         .and_then(Value::as_array)
@@ -683,7 +732,7 @@ const STROKES: &str = "Il1|!-_=.,'`~•・ー一〇O0o口ロ■□●○◆4";
 /// models read it, from where to where Windows placed it: the models tell
 /// a letter about its middle, and their words stand half a letter along.
 /// Gives how many lines are taken as the models read them.
-fn with_model(read: &mut Read, lines: Lines) -> usize {
+fn with_model(read: &mut Read, lines: Lines, own: &words::Own) -> usize {
     let size = [read.width as usize, read.height as usize];
     let frame = [f64::from(read.width), f64::from(read.height)];
     let within = |b: &[f64; 4], rect: &[f64; 4]| {
@@ -761,9 +810,9 @@ fn with_model(read: &mut Read, lines: Lines) -> usize {
                 ]
             });
         let mut theirs = vec![std::mem::take(&mut line)];
-        mend::tell(&mut theirs);
+        mend::tell(&mut theirs, own);
         let mut ours = first(&read.lines, read.angle, &b);
-        mend::tell(&mut ours);
+        mend::tell(&mut ours, own);
         let (theirs_text, ours_text) = (mend::text_of(&theirs), mend::text_of(&ours));
         let line = theirs.pop().unwrap_or_default();
         if ours.is_empty() {
@@ -883,7 +932,7 @@ fn with_model(read: &mut Read, lines: Lines) -> usize {
 /// ways ([`mend`]), and takes for each the reading most ways agree on in
 /// place of the words first read there. Gives how many labels were read
 /// otherwise than at first; none where none was, or the engine failed.
-fn reread_parts(read: &mut Read, picture: &Value, known: &str) -> Option<usize> {
+fn reread_parts(read: &mut Read, picture: &Value, known: &str, own: &words::Own) -> Option<usize> {
     let size = [read.width as usize, read.height as usize];
     let frame = [f64::from(read.width), f64::from(read.height)];
     let stood: Vec<[f64; 4]> = read
@@ -942,7 +991,7 @@ fn reread_parts(read: &mut Read, picture: &Value, known: &str) -> Option<usize> 
                 let (shown, by) = scales[n * WAYS.len() + way];
                 let mut lines =
                     mend::placed(lines.clone(), *angle, shown, [region[0], region[1]], by);
-                mend::tell(&mut lines);
+                mend::tell(&mut lines, own);
                 lines
             })
             .collect();
@@ -1224,6 +1273,8 @@ impl Read {
 
 /// Marks an engine reads a line drawn down the picture as.
 const RULE_MARKS: [char; 6] = [':', '・', '|', '¦', '·', ';'];
+/// Marks an engine reads the strokes of a dashed line down the picture as.
+const DASH_MARKS: [char; 7] = ['.', '!', '。', '\'', '`', ',', '、'];
 
 /// Whether a pixel of what was `read` is drawn on: far from the shade most
 /// of the picture has.
@@ -1276,7 +1327,7 @@ const MAX_CELLS: usize = 160;
 /// a part it reads nothing like of keeps those letters. How many words
 /// were read so; none where the text is not level in the picture, where a
 /// metafile wrote the words or where no word crosses a line.
-fn reread_cells(read: &mut Read) -> Option<usize> {
+fn reread_cells(read: &mut Read, own: &words::Own) -> Option<usize> {
     if read.records.is_some() || !read.level() {
         return None;
     }
@@ -1370,7 +1421,7 @@ fn reread_cells(read: &mut Read) -> Option<usize> {
             let (size, by) = scales[at];
             at += 1;
             let mut lines = mend::placed(lines.clone(), *angle, size, [region[0], region[1]], by);
-            mend::tell(&mut lines);
+            mend::tell(&mut lines, own);
             let alone: Vec<(String, [f64; 4])> = lines.into_iter().flatten().collect();
             let there: Vec<(String, [f64; 4])> = told
                 .iter()
@@ -1531,16 +1582,43 @@ fn parted<'a>(
     inked: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<(&'a str, [f64; 4], f64, f64)> {
     let mark = |c: char| c.is_whitespace() || RULE_MARKS.contains(&c);
+    // The strokes of a dashed line are read as smaller marks too, alone
+    // or at the end of the word beside the line.
+    let stroke = |c: char| mark(c) || DASH_MARKS.contains(&c);
     let mut out = Vec::with_capacity(words.len());
     for (text, rect, bottom, height) in words {
         let middle = rect[1] + rect[3] / 2.0;
         let through = |from: f64, to: f64| upright_between(rules, middle, [from, to], em);
         // A mark alone on a line is the line.
         if !text.trim().is_empty()
-            && text.chars().all(mark)
+            && text.chars().all(stroke)
             && !through(rect[0] - 0.3 * em, rect[0] + rect[2] + 0.3 * em).is_empty()
         {
             continue;
+        }
+        // A mark at the end of a word that a line runs by is the line.
+        let letters = text.chars().count().max(1) as f64;
+        let (mut text, mut rect) = (text, rect);
+        if !through(rect[0] - 0.3 * em, rect[0] + 0.3 * em).is_empty() {
+            let kept = text.trim_start_matches(stroke);
+            if !kept.is_empty() && kept.len() < text.len() {
+                let gone = (text.chars().count() - kept.chars().count()) as f64 / letters;
+                rect = [
+                    rect[0] + rect[2] * gone,
+                    rect[1],
+                    rect[2] * (1.0 - gone),
+                    rect[3],
+                ];
+                text = kept;
+            }
+        }
+        if !through(rect[0] + rect[2] - 0.3 * em, rect[0] + rect[2] + 0.3 * em).is_empty() {
+            let kept = text.trim_end_matches(stroke);
+            if !kept.is_empty() && kept.len() < text.len() {
+                let gone = (text.chars().count() - kept.chars().count()) as f64 / letters;
+                rect = [rect[0], rect[1], rect[2] * (1.0 - gone), rect[3]];
+                text = kept;
+            }
         }
         let cuts = through(rect[0] + 0.25 * em, rect[0] + rect[2] - 0.25 * em);
         if cuts.is_empty() || text.chars().count() < 2 {
@@ -2017,8 +2095,11 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                     {
                         return;
                     }
-                    let thick = {
-                        let (a, b) = strokes[strokes.len() / 2];
+                    // As thick as the thinnest of three of its strokes: one
+                    // may stand where a line crosses it, and is as thick
+                    // there as that line is long.
+                    let thick = |which: usize| {
+                        let (a, b) = strokes[which];
                         let middle = (a + b) / 2;
                         let run = |step: i64| {
                             (1..=stroke as i64)
@@ -2032,15 +2113,24 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                         };
                         1 + run(-1) + run(1)
                     };
+                    let thick = [strokes.len() / 4, strokes.len() / 2, 3 * strokes.len() / 4]
+                        .into_iter()
+                        .map(thick)
+                        .min()
+                        .unwrap_or(1);
                     if stroke <= thick {
                         return;
                     }
+                    // As dark is darker than the ground too: beside a faint
+                    // stroke the ground itself is within that of it.
                     let clear = |other: Option<usize>, most: usize| {
                         other.filter(|other| *other < count).is_none_or(|other| {
                             let same = strokes
                                 .iter()
                                 .flat_map(|(a, b)| *a..*b)
-                                .filter(|i| luma[at(other, *i)] < luma[at(line, *i)] + APART)
+                                .filter(|i| {
+                                    luma[at(other, *i)] < (luma[at(line, *i)] + APART).min(faint)
+                                })
                                 .count();
                             most * same < ink
                         })
@@ -2101,7 +2191,8 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                 }
                 // The strokes of the line, faint ones too: a thin dashed
                 // line a scan shows is grey. One that is no dash is
-                // recorded empty.
+                // recorded empty; a speck of one pixel is none at all, as a
+                // lossy picture leaves between the strokes.
                 let mut along = 0;
                 while along < length {
                     if luma[at(line, along)] >= faint {
@@ -2114,7 +2205,7 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                     }
                     if along - start >= 2 && along - start <= most {
                         short.push((start, along));
-                    } else {
+                    } else if along - start > 1 {
                         short.push((start, start));
                     }
                 }

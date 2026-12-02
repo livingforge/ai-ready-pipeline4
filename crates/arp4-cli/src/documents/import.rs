@@ -844,9 +844,12 @@ impl Store {
         // What the document writes, for the words of its pictures to be
         // read by: a picture labels what the text about it names.
         let known = if assets.is_empty() {
-            String::new()
+            crate::ocr::Known::default()
         } else {
-            crate::ocr::known_text(&book.sheets())
+            crate::ocr::Known::of(
+                crate::ocr::known_text(&book.sheets()),
+                &crate::project::ocr_words(&self.root)?,
+            )
         };
         let engine = crate::ocr::Engine::of(&read(
             &under(&self.root, ".arp/config.yml")?,

@@ -177,6 +177,21 @@ impl AssetLimits {
     }
 }
 
+/// The words the project at `root` lists for the text of its pictures to be
+/// mended by (`.arp/ocr-words.yml`, the `ocr-words` contract); none where it
+/// has no list.
+pub fn ocr_words(root: &Path) -> Result<Vec<String>> {
+    let path = under(root, OCR_WORDS)?;
+    if !path.is_file() {
+        return Ok(vec![]);
+    }
+    let list = read(&path, Some("ocr-words"))?;
+    Ok(serde_json::from_value(list["words"].clone())?)
+}
+
+/// Where a project lists the words of [`ocr_words`], from its root.
+pub const OCR_WORDS: &str = ".arp/ocr-words.yml";
+
 /// The `picture_folders` of the project configuration `config`, which stay
 /// inside the project at `root`.
 fn project_picture_folders(root: &Path, config: &Value) -> Result<Vec<PathBuf>> {
@@ -409,6 +424,25 @@ mod tests {
         assert!(crate::ocr::Engine::of(&json!({"ocr_engine": "other"})).is_err());
         assert_eq!(config["agent_read_format"], json!(AgentFormat::default()));
         assert!(Exclusion::of(&config).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn the_words_of_a_project_are_those_of_its_list() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(ocr_words(root.path()).unwrap().is_empty());
+        let path = root.path().join(OCR_WORDS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(
+            &path,
+            &json!({"schema_version":"1","words":["ロゴガード","受注締"]}),
+        )
+        .unwrap();
+        assert_eq!(ocr_words(root.path()).unwrap(), ["ロゴガード", "受注締"]);
+        // A word is of one script, two letters or more.
+        for word in ["圧力センサー", "締", "取り込み", "ABC"] {
+            write(&path, &json!({"schema_version":"1","words":[word]})).unwrap();
+            assert!(ocr_words(root.path()).is_err(), "{word}");
+        }
     }
 
     #[test]
