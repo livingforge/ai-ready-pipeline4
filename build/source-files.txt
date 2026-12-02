@@ -196,6 +196,12 @@ crates/arp4-cli/src/specifications/mod.rs
 crates/arp4-cli/src/specifications/render.rs
 crates/arp4-cli/src/specifications/validation.rs
 crates/arp4-cli/src/text_conversion.rs
+crates/arp4-cli/src/transform.rs
+crates/arp4-cli/src/transform/markdown.rs
+crates/arp4-cli/src/transform/package.rs
+crates/arp4-cli/src/transform/sheet.rs
+crates/arp4-cli/src/transform/slides.rs
+crates/arp4-cli/src/transform/word.rs
 crates/arp4-cli/src/view/drawings.rs
 crates/arp4-cli/src/view/geometry.rs
 crates/arp4-cli/src/view/mod.rs

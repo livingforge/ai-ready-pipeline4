@@ -43,6 +43,7 @@ mod shape_edit;
 mod slide_edit;
 mod value_edit;
 mod view;
+pub use view::ViewFormat;
 mod visual_elements;
 mod visual_readings;
 pub use cell_edit::CellRequest;

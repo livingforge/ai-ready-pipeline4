@@ -268,6 +268,31 @@ pub(crate) enum RegistryCommand {
     /// Render the current registry into .arp/cache/registry.
     Render,
 }
+/// What a view is written as.
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum ViewFormat {
+    Html,
+    Md,
+}
+/// The formats a document is transformed to.
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum TransformFormat {
+    Md,
+    Docx,
+    Xlsx,
+    Pptx,
+}
+impl TransformFormat {
+    /// The format as its extension.
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Md => "md",
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+        }
+    }
+}
 #[derive(Clone, ValueEnum)]
 pub(crate) enum Format {
     Json,
@@ -1865,7 +1890,12 @@ pub(crate) enum DocumentCommand {
     /// .arp/view/proposal/<document>.html), which is not tracked; the
     /// content and the original are not changed. Several documents are
     /// viewed at once, each listed under views or, with the reason, failed.
-    /// A document not adopted yet is shown by its proposal.
+    /// A document not adopted yet is shown by its proposal. With --format md
+    /// the view is Markdown (.arp/view/<document>.md) and holds the content
+    /// in reading order instead: each page a section, its texts, tables (the
+    /// value of a category written in every record it heads), diagrams,
+    /// check boxes and what is read of its pictures, then the values the
+    /// content changes with the original's.
     View {
         /// Document IDs, or folder IDs for every document below them; the
         /// path of an original or of a folder of originals is taken as its ID.
@@ -1875,6 +1905,36 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         all: bool,
         /// Show the proposals alone, also of documents already adopted.
+        #[arg(long)]
+        proposal: bool,
+        /// What the view is written as: html, the content drawn as the
+        /// original lays it out, or md, the content in reading order.
+        #[arg(long, value_enum, default_value = "html")]
+        format: ViewFormat,
+    },
+    /// Write the content of a document as a new file of another format: a
+    /// Word document (docx), an Excel workbook (xlsx), a PowerPoint
+    /// presentation (pptx) or Markdown (md), whatever format the original
+    /// has. What the content says and how it is arranged is written, in the
+    /// order of the content, not how the original looks: each page a
+    /// section, worksheet or run of slides, tables with their headings and
+    /// records (the value of a category merged down the records it heads),
+    /// pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and
+    /// diagrams as lists of their shapes and lines. left_out names what the
+    /// format did not take, such as formulas written as text. The document,
+    /// its content and its original are not changed, and the new file is no
+    /// document of the project until it is imported.
+    Transform {
+        /// The document ID.
+        document: String,
+        /// The format of the new file; that of the extension of --out when
+        /// left out.
+        #[arg(long, value_enum)]
+        to: Option<TransformFormat>,
+        /// The new file. Refused when it exists.
+        #[arg(long)]
+        out: PathBuf,
+        /// Read the proposal instead of the adopted document.
         #[arg(long)]
         proposal: bool,
     },

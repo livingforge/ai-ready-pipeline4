@@ -763,8 +763,13 @@ fn run(cli: Cli) -> Result<bool> {
                     documents,
                     all: _,
                     proposal,
+                    format,
                 } => {
-                    let mut result = store.views(&documents, proposal)?;
+                    let format = match format {
+                        ViewFormat::Html => arp4_cli::documents::ViewFormat::Html,
+                        ViewFormat::Md => arp4_cli::documents::ViewFormat::Markdown,
+                    };
+                    let mut result = store.views(&documents, proposal, format)?;
                     for view in result["views"].as_array_mut().into_iter().flatten() {
                         view["view"] = relative(&root, &view["view"])?;
                     }
@@ -780,6 +785,31 @@ fn run(cli: Cli) -> Result<bool> {
                         }});
                         output.emit(result, false);
                         return Ok(false);
+                    }
+                    result
+                }
+                DocumentCommand::Transform {
+                    document,
+                    to,
+                    out,
+                    proposal,
+                } => {
+                    let format = match to {
+                        Some(format) => format.extension().to_owned(),
+                        None => out
+                            .extension()
+                            .map(|extension| extension.to_string_lossy().to_lowercase())
+                            .unwrap_or_default(),
+                    };
+                    ensure!(
+                        arp4_cli::transform::FORMATS.contains(&format.as_str()),
+                        "name the format with --to, or give --out the extension of one: {}",
+                        arp4_cli::transform::FORMATS.join(", ")
+                    );
+                    ensure!(!out.exists(), "transform output already exists");
+                    let mut result = store.transform(&document, proposal, &format, &out)?;
+                    if proposal {
+                        result["proposal"] = json!(true);
                     }
                     result
                 }

@@ -1782,7 +1782,8 @@ Commands:
   search-refresh       Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
   structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction
   elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML
-  view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal
+  view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
+  transform            Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
   extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value
   structure-save       Save structure corrections; remove a managed work/structure view on success
   rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows. The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check
@@ -2437,7 +2438,7 @@ Options:
 ## `arp4 documents view`
 
 ```text
-Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal
+Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
 
 Usage: arp4 documents view [OPTIONS] [DOCUMENTS]...
 
@@ -2464,8 +2465,56 @@ Options:
       --proposal
           Show the proposals alone, also of documents already adopted
 
+      --format <FORMAT>
+          What the view is written as: html, the content drawn as the original lays it out, or md, the content in reading order
+
+          [default: html]
+          [possible values: html, md]
+
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents transform`
+
+```text
+Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
+
+Usage: arp4 documents transform [OPTIONS] --out <OUT> <DOCUMENT>
+
+Arguments:
+  <DOCUMENT>
+          The document ID
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+
+
+      --to <TO>
+          The format of the new file; that of the extension of --out when left out
+
+          [possible values: md, docx, xlsx, pptx]
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --out <OUT>
+          The new file. Refused when it exists
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --proposal
+          Read the proposal instead of the adopted document
 
   -h, --help
           Print help

@@ -3,6 +3,9 @@
 //! the content holds is drawn where the original shows it, and a value or
 //! font the content changes is marked with the original's. The page is
 //! written to `.arp/view/`, which is not tracked; nothing else changes.
+//! In Markdown the view is the content as a reader goes through it instead:
+//! its pages in order, their texts, tables and pictures as the content
+//! holds them, and the values it changes listed after them.
 use super::*;
 use crate::data::{YamlNode, YamlReader};
 use crate::view::{
@@ -10,13 +13,36 @@ use crate::view::{
     TableStructure,
 };
 
+/// What a view is written as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewFormat {
+    /// A page drawing the content as the original lays it out.
+    Html,
+    /// The content in reading order.
+    Markdown,
+}
+
+impl ViewFormat {
+    const ALL: [Self; 2] = [Self::Html, Self::Markdown];
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Markdown => "md",
+        }
+    }
+}
+
 impl Store {
-    /// Writes the view of the adopted document `id`, or of its proposal, and
-    /// returns where it is, with the number of its pages and of the values
-    /// and fonts the content changes.
-    pub fn view(&self, id: &str, proposal: bool) -> Result<Value> {
+    /// Writes the view of the adopted document `id`, or of its proposal, as
+    /// `format`, and returns where it is, with the number of its pages and
+    /// of the values and fonts the content changes.
+    pub fn view(&self, id: &str, proposal: bool, format: ViewFormat) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false)?;
+        if format == ViewFormat::Markdown {
+            return self.view_markdown(id, proposal, &dir, &inspected);
+        }
         let source_path = string(&inspected.meta["source"]["path"])?;
         ensure!(
             inspected.source_current,
@@ -39,12 +65,146 @@ impl Store {
                 .unwrap_or(0),
             structure: &structure,
         })?;
-        let out = self.view_path(id, proposal)?;
+        let out = self.view_path(id, proposal, format)?;
         // A project made before views had their own folder ignores it from here on.
         crate::project::ensure_lines(&under(&self.arp, ".gitignore")?, &["/view/"])?;
         replace_cache(&out, page.html.as_bytes())?;
         Ok(json!({"state":"saved","document_id":id,"view":out,
             "pages":inspected.extraction.sheets.len(),"differences":page.differences}))
+    }
+
+    /// The Markdown view of the document in `dir`: its content in reading
+    /// order, the images named by their files among its records, and the
+    /// values and fonts the content changes listed after its pages.
+    fn view_markdown(
+        &self,
+        id: &str,
+        proposal: bool,
+        dir: &Path,
+        inspected: &Inspection,
+    ) -> Result<Value> {
+        let document = self.read_through(id, dir, inspected)?;
+        let content = shown(inspected)?;
+        let note = |shown: &Shown| {
+            let mut note = vec![];
+            if let Some(original) = &shown.original {
+                note.push(format!("原本: {}", crate::transform::plain(original)));
+            }
+            if shown.font_changed {
+                note.push("フォントを変更".to_owned());
+            }
+            note.join(" / ")
+        };
+        let changes: Vec<crate::transform::Change> = content
+            .cells
+            .iter()
+            .chain(&content.shapes)
+            .filter(|(_, shown)| shown.original.is_some() || shown.font_changed)
+            .map(|((sheet, place), shown)| crate::transform::Change {
+                place: format!("{sheet} {place}"),
+                value: crate::transform::plain(&shown.value),
+                note: note(shown),
+            })
+            .collect();
+        let out = self.view_path(id, proposal, ViewFormat::Markdown)?;
+        // From the folder of the view up to `.arp`, then down to the records.
+        let depth = out
+            .strip_prefix(&self.arp)
+            .map_or(1, |path| path.components().count().saturating_sub(1));
+        let records = format!(
+            "{}{}",
+            "../".repeat(depth),
+            dir.strip_prefix(&self.arp)
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        let text = crate::transform::markdown(
+            &document,
+            Some(&crate::transform::Options {
+                records: Some(&records),
+                changes: &changes,
+            }),
+        );
+        crate::project::ensure_lines(&under(&self.arp, ".gitignore")?, &["/view/"])?;
+        replace_cache(&out, text.as_bytes())?;
+        Ok(json!({"state":"saved","document_id":id,"view":out,
+            "pages":document.pages.len(),"differences":changes.len()}))
+    }
+
+    /// The document in `dir` as its content pages give it, in the order a
+    /// reader goes through them.
+    pub(super) fn read_through(
+        &self,
+        id: &str,
+        dir: &Path,
+        inspected: &Inspection,
+    ) -> Result<crate::transform::Document> {
+        let source = string(&inspected.meta["source"]["path"])?;
+        let format = source
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_lowercase())
+            .unwrap_or_default();
+        // The sheets of the extraction by name: their order and state.
+        let mut sheets: HashMap<&str, (usize, bool)> = HashMap::default();
+        for (n, sheet) in inspected.extraction.sheets.iter().enumerate() {
+            sheets.insert(string(&sheet["name"])?, (n, sheet["state"] == "hidden"));
+        }
+        let mut pages = vec![];
+        for file in inspected.page_files.values() {
+            let text = fs::read_to_string(dir.join(file))
+                .with_context(|| format!("read the content page {file}"))?;
+            let content = crate::document_body::Content::read(&text)
+                .with_context(|| format!("content page {file}"))?;
+            let name = content
+                .fields
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let (place, hidden) = sheets
+                .get(name.as_str())
+                .copied()
+                .unwrap_or((usize::MAX, false));
+            pages.push((place, hidden, name, content));
+        }
+        pages.sort_by_key(|(place, ..)| *place);
+        let names: Vec<&str> = pages.iter().map(|(_, _, name, _)| name.as_str()).collect();
+        let order = crate::transform::page_order(&format, &names);
+        let mut read: Vec<Option<_>> = pages.into_iter().map(Some).collect();
+        let mut ordered = Vec::with_capacity(read.len());
+        for place in order {
+            let (_, hidden, name, content) = read[place].take().context("page placed twice")?;
+            ordered.push(crate::transform::page(
+                crate::transform::page_label(&format, &name),
+                hidden,
+                content,
+            )?);
+        }
+        Ok(crate::transform::Document {
+            id: id.to_owned(),
+            source: source.to_owned(),
+            pages: ordered,
+        })
+    }
+
+    /// Writes the content of the adopted document `id`, or of its proposal,
+    /// as a new file `out` of `format` (one of [`crate::transform::FORMATS`]),
+    /// and returns what the format left out. Nothing else is written.
+    pub fn transform(&self, id: &str, proposal: bool, format: &str, out: &Path) -> Result<Value> {
+        let dir = self.structure_dir(id, proposal)?;
+        let inspected = self.inspect(&dir, false)?;
+        let document = self.read_through(id, &dir, &inspected)?;
+        let written = crate::transform::write(&document, format, &dir)?;
+        if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("make the folder {}", parent.display()))?;
+        }
+        replace_cache(out, &written.bytes)?;
+        Ok(
+            json!({"state":"saved","document_id":id,"format":format,"out":out,
+            "pages":document.pages.len(),"left_out":written.losses.to_value()}),
+        )
     }
 
     /// Writes the view of every document `named` names, or of every document
@@ -56,7 +216,7 @@ impl Store {
     /// (`pending_proposal` when a proposal awaits beside it), and one not
     /// adopted yet by its proposal (`proposal`); with `proposal`, the
     /// proposals alone are shown.
-    pub fn views(&self, named: &[String], proposal: bool) -> Result<Value> {
+    pub fn views(&self, named: &[String], proposal: bool, format: ViewFormat) -> Result<Value> {
         let adopted: BTreeSet<String> = self.ids("documents", None)?.into_iter().collect();
         let proposed: BTreeSet<String> = self.ids("changes", None)?.into_iter().collect();
         let known: BTreeSet<&String> = adopted.union(&proposed).collect();
@@ -159,7 +319,7 @@ impl Store {
             if !seen.insert(id) {
                 continue;
             }
-            match self.view(id, proposal) {
+            match self.view(id, proposal, format) {
                 Ok(mut view) => {
                     view.as_object_mut().unwrap().remove("state");
                     if proposal {
@@ -182,22 +342,29 @@ impl Store {
     /// leave empty.
     pub(super) fn remove_views(&self, id: &str, adopted: bool) -> Result<()> {
         for proposal in [true, false].into_iter().filter(|p| *p || adopted) {
-            let path = self.view_path(id, proposal)?;
-            match fs::remove_file(&path) {
-                Ok(()) => remove_empty_directories(path.parent().unwrap(), &self.arp),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_context(|| format!("remove the view {}", path.display()));
+            for format in ViewFormat::ALL {
+                let path = self.view_path(id, proposal, format)?;
+                match fs::remove_file(&path) {
+                    Ok(()) => remove_empty_directories(path.parent().unwrap(), &self.arp),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("remove the view {}", path.display()));
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn view_path(&self, id: &str, proposal: bool) -> Result<PathBuf> {
+    fn view_path(&self, id: &str, proposal: bool, format: ViewFormat) -> Result<PathBuf> {
         under(
             &self.arp,
-            &format!("view/{}{id}.html", if proposal { "proposal/" } else { "" }),
+            &format!(
+                "view/{}{id}.{}",
+                if proposal { "proposal/" } else { "" },
+                format.extension()
+            ),
         )
     }
 }
