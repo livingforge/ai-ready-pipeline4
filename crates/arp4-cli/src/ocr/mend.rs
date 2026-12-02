@@ -28,11 +28,29 @@ fn kanji(c: char) -> bool {
     matches!(c, '一'..='鿿' | '々')
 }
 
+/// Whether the letters and digits written together about the 0 at `i` are
+/// capitals but for it, two at the least: the word of a code (ORD-6020,
+/// DOC-8612), which the models read with a 0. With another digit beside
+/// them they are a number of the code, and the 0 stays.
+fn capitals(given: &[char], i: usize) -> bool {
+    let from = (0..i)
+        .rev()
+        .take_while(|n| given[*n].is_ascii_alphanumeric())
+        .last()
+        .unwrap_or(i);
+    let to = (i + 1..given.len())
+        .take_while(|n| given[*n].is_ascii_alphanumeric())
+        .last()
+        .unwrap_or(i);
+    to - from >= 2 && (from..=to).all(|n| n == i || given[n].is_ascii_uppercase())
+}
+
 /// A text with the letters the engine takes for others like them told by
 /// the letters beside them: 工 among katakana is エ, a dash after katakana
 /// is the long mark and a long mark between the letters and digits of a code
 /// a hyphen, カ after kanji is 力, a small kana that starts a word
-/// is the large one, O among digits is 0. Letter for letter: as many
+/// is the large one, O among digits is 0 and 0 among capitals O, and the
+/// old form of a kanji is the form written today ([`super::forms`]). Letter for letter: as many
 /// letters as were given.
 pub(super) fn told(text: &str) -> String {
     let given: Vec<char> = text.chars().collect();
@@ -78,10 +96,12 @@ pub(super) fn told(text: &str) -> String {
             'O' | 'o' if digit(before) && (digit(after) || after.is_none()) => '0',
             'O' if digit(after) && before.is_none() => '0',
             'l' | 'I' if digit(before) && digit(after) => '1',
+            '0' if capitals(&given, i) => 'O',
             other => other,
         };
     }
-    out.into_iter().collect()
+    // An old form of a kanji is read as the form written today.
+    out.into_iter().map(super::forms::usual).collect()
 }
 
 /// Tells the letters of each run of words that stand together on a line:
@@ -413,6 +433,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_nought_among_capitals_is_the_letter() {
+        for (given, meant) in [
+            ("0RD-6020", "ORD-6020"),
+            ("D0C-8612", "DOC-8612"),
+            ("PR0", "PRO"),
+            // A number, a code of letters and digits, one capital alone.
+            ("2024", "2024"),
+            ("A10B", "A10B"),
+            ("X0", "X0"),
+            ("0A12", "0A12"),
+            ("C-10482", "C-10482"),
+            ("v0x", "v0x"),
+        ] {
+            assert_eq!(told(given), meant, "{given}");
+        }
+    }
+
+    #[test]
     fn letters_taken_for_others_are_told_by_the_letters_beside_them() {
         for (read, written) in [
             ("工ラー表示", "エラー表示"),
@@ -432,6 +470,9 @@ mod tests {
             ("C一3790", "C-3790"),
             ("コーA", "コーA"),
             ("工事", "工事"),
+            ("渡辺惠", "渡辺恵"),
+            ("一覽", "一覧"),
+            ("龍馬", "龍馬"),
             ("カタログ", "カタログ"),
         ] {
             assert_eq!(told(read), written, "{read}");

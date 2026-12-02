@@ -272,11 +272,12 @@ fn copy_archive<R: Read + std::io::Seek, W: Write + std::io::Seek>(
     let mut copied = BTreeSet::new();
     for i in 0..source.len() {
         let entry = source.by_index(i)?;
-        copied.insert(entry.name().to_owned());
-        if removed.contains(entry.name()) {
+        let name = entry.name()?.into_owned();
+        copied.insert(name.clone());
+        if removed.contains(name.as_str()) {
             continue;
         }
-        if let Some(bytes) = patched.get(entry.name()) {
+        if let Some(bytes) = patched.get(name.as_str()) {
             let mut options = SimpleFileOptions::default().compression_method(entry.compression());
             if let Some(time) = entry.last_modified() {
                 options = options.last_modified_time(time)
@@ -284,7 +285,7 @@ fn copy_archive<R: Read + std::io::Seek, W: Write + std::io::Seek>(
             if let Some(mode) = entry.unix_mode() {
                 options = options.unix_permissions(mode)
             }
-            output.start_file(entry.name(), options)?;
+            output.start_file(name, options)?;
             output.write_all(bytes)?;
         } else {
             output.raw_copy_file(entry)?;
@@ -324,7 +325,8 @@ pub(crate) fn write_archive_without(
     let mut written = ZipArchive::new(fs::File::open(destination)?)?;
     for index in 0..source.len() {
         let original = source.by_index(index)?;
-        let name = original.name();
+        let name = original.name()?;
+        let name = name.as_ref();
         if patched.contains_key(name) || removed.contains(name) {
             continue;
         }

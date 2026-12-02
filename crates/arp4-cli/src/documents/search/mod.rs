@@ -402,6 +402,7 @@ impl Store {
             return Ok(false);
         };
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        distrust_schema(&db)?;
         let saved = db
             .query_row("SELECT signature,files FROM metadata", [], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -439,6 +440,7 @@ impl Store {
         let mut db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .context("search index unavailable; run documents search-refresh --rebuild")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        distrust_schema(&db)?;
         let tx = db.transaction()?;
         let (_, failed, indexed_at_unix, indexed_documents) = snapshot(&tx, &signature())?;
         let rows = tx
@@ -545,6 +547,7 @@ impl Store {
         };
         // Searches can refresh at once: a refresh waits for the one before it
         // rather than failing, and then finds the documents it indexed.
+        distrust_schema(&db)?;
         db.busy_timeout(if refresh {
             std::time::Duration::from_secs(600)
         } else {
@@ -968,6 +971,17 @@ fn search_state(inspected: &Inspection) -> Result<Value> {
         "source_missing":inspected.source_missing,"reviewed":inspected.reviewed,"content_differs_from_extraction":edited,
         "content_sha256":inspected.fingerprint}),
     )
+}
+
+/// Has `db` take the schema of the index file as data. The index is a file
+/// of the workspace, which another hand may have written: its views and
+/// triggers may then call no function or virtual table that reaches beyond
+/// the query, and the tables SQLite keeps for itself are not written.
+fn distrust_schema(db: &Connection) -> Result<()> {
+    use rusqlite::config::DbConfig;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    Ok(())
 }
 
 #[cfg(test)]

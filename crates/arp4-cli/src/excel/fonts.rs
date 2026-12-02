@@ -1,6 +1,8 @@
 //! The fonts of cells and shape text as Excel shows them, and font edits.
 use super::*;
-use crate::fonts::{Color, ColorContext, Emphasis, FontEdit, RunFont, TextRun, Theme, tinted};
+use crate::fonts::{
+    Color, ColorContext, Emphasis, FontEdit, RunFont, TextRun, Theme, argb_rgb, tinted,
+};
 
 /// Excel's default colour palette (`indexed` 0–63); 64 is the automatic
 /// (system) text colour.
@@ -67,7 +69,8 @@ impl Palette {
                 list.children()
                     .filter(|n| n.has_tag_name((NS, "rgbColor")))
                     .filter_map(|n| n.attribute("rgb"))
-                    .map(|argb| argb[argb.len().saturating_sub(6)..].to_ascii_uppercase())
+                    // One that is not a colour keeps its place in the list.
+                    .map(|argb| argb_rgb(argb).unwrap_or_else(|| "000000".to_owned()))
                     .collect()
             })
             .unwrap_or_default();
@@ -91,8 +94,7 @@ impl Palette {
             .and_then(|t| t.parse::<f64>().ok())
             .unwrap_or(0.0);
         if let Some(argb) = node.attribute("rgb") {
-            let rgb = &argb[argb.len().saturating_sub(6)..];
-            return Some(Color::rgb(tinted(rgb, tint)));
+            return Some(Color::rgb(tinted(&argb_rgb(argb)?, tint)));
         }
         if let Some(index) = node
             .attribute("theme")
@@ -362,6 +364,13 @@ impl Workbook {
             &structural,
             &objects,
         )?);
+        // Pictures are named by their IDs, wherever the edits before put them.
+        let pictures = super::parse_picture_operations(operations, &self.sheets)?;
+        formatted.extend(super::pictures::apply_picture_operations(
+            destination,
+            &pictures,
+            assets,
+        )?);
         if !formatted.is_empty() {
             let mut parts: BTreeSet<String> = report["changed_parts"]
                 .as_array()
@@ -421,6 +430,26 @@ impl Workbook {
     /// the font `after` sets) written: a cell gets a format with the new font,
     /// and the runs of its rich text and of shape text get the new properties.
     fn with_fonts(&self, fonts: &[Value]) -> Result<(Workbook, Vec<String>)> {
+        // The fonts of whole cells and shapes go in first; the ranges of
+        // their characters are parted from the runs those leave.
+        let (ranged, fonts): (Vec<Value>, Vec<Value>) = fonts
+            .iter()
+            .cloned()
+            .partition(|change| change.get("range").is_some());
+        if !ranged.is_empty() {
+            let (whole, mut parts) = if fonts.is_empty() {
+                (None, vec![])
+            } else {
+                let (written, parts) = self.with_fonts(&fonts)?;
+                (Some(written), parts)
+            };
+            let (written, more) = whole.as_ref().unwrap_or(self).with_font_ranges(&ranged)?;
+            parts.extend(more);
+            parts.sort();
+            parts.dedup();
+            return Ok((written, parts));
+        }
+        let fonts = fonts.as_slice();
         let mut cell_edits: BTreeMap<String, BTreeMap<String, FontEdit>> = BTreeMap::new();
         let mut shape_edits: BTreeMap<String, BTreeMap<String, FontEdit>> = BTreeMap::new();
         for change in fonts {
@@ -947,6 +976,22 @@ impl<'a> StyleFormats<'a> {
     }
 
     /// The index of a format like `format` with its font edited by `edit`.
+    /// The font of the cell format `format`, as the styles part writes it.
+    pub(super) fn font_of(&self, format: usize) -> Result<&str> {
+        let xf = self
+            .formats
+            .get(format)
+            .with_context(|| format!("cell format {format} is missing"))?;
+        let (opening, _) = xml_opening(xf)?;
+        let font: usize = xml_attribute_value(opening, "fontId")?
+            .unwrap_or("0")
+            .parse()?;
+        self.fonts
+            .get(font)
+            .map(String::as_str)
+            .with_context(|| format!("font {font} is missing"))
+    }
+
     fn with_font(&mut self, format: usize, edit: &FontEdit) -> Result<String> {
         let xf = self
             .formats

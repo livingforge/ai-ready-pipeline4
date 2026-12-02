@@ -116,6 +116,9 @@ fn recovery(stage: Option<&str>, hresult: Option<&str>) -> &'static str {
         (Some("copy_picture" | "paste"), Some("0x800A03EC")) => {
             "Another program kept the clipboard open through every try: close clipboard history, sync or monitoring tools, then retry."
         }
+        (Some("paste"), None) => {
+            "Another program copied to the clipboard before the range was pasted; copy nothing while a render runs, then retry."
+        }
         (Some("clipboard_lock"), _) => {
             "Another ARP render holds the clipboard; retry after it finishes."
         }
@@ -141,17 +144,45 @@ fn recovery(stage: Option<&str>, hresult: Option<&str>) -> &'static str {
     }
 }
 
+/// The bytes of the workbook at `source`, which Excel may open: one with
+/// Excel 4.0 macro sheets or data connections is refused, as these can run
+/// or refresh on opening whatever is set for VBA and events. Excel finds
+/// such parts by the content types and relationships of the package, not by
+/// their names, so those are what is read; the usual names are refused too.
 pub(super) fn validate_source(source: &Path) -> Result<Vec<u8>> {
+    const REFUSED: &str =
+        "opening workbooks with Excel 4.0 macros or data connections in Excel is unsupported";
     let original = fs::read(source)?;
     let mut archive = crate::document_source::office_archive(&original)?;
-    // These can execute or refresh on open independently of VBA event suppression.
     for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let name = entry.name().to_ascii_lowercase();
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name()?.to_ascii_lowercase();
         ensure!(
             !name.starts_with("xl/macrosheets/") && name != "xl/connections.xml",
-            "opening workbooks with Excel 4.0 macros or data connections in Excel is unsupported"
+            REFUSED
         );
+        let marks: &[&str] = if name == "[content_types].xml" {
+            &[
+                "ms-excel.macrosheet",
+                "ms-excel.intlmacrosheet",
+                "spreadsheetml.connections+xml",
+            ]
+        } else if name.ends_with(".rels") {
+            &[
+                "relationships/xlmacrosheet",
+                "relationships/xlintlmacrosheet",
+                "relationships/connections",
+            ]
+        } else {
+            continue;
+        };
+        ensure!(
+            entry.size() <= 16 * 1024 * 1024,
+            "Office part exceeds size budget"
+        );
+        let text = crate::document_source::read_entry(&mut entry)?;
+        let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+        ensure!(!marks.iter().any(|mark| text.contains(mark)), REFUSED);
     }
     Ok(original)
 }
@@ -189,5 +220,69 @@ mod tests {
                 .contains("no request")
         );
         assert_eq!(rejection["stage"], Value::Null);
+    }
+
+    #[test]
+    fn macro_sheets_and_connections_are_refused_whatever_their_parts_are_named() {
+        use std::io::Write;
+        let package = |types: &str, relationships: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, content) in [
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/>{types}</Types>"#
+                    ),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>"#
+                    ),
+                ),
+                ("xl/workbook.xml", "<workbook/>".to_owned()),
+                ("xl/m/s1.xml", "<xm:macrosheet/>".to_owned()),
+                ("xl/c.xml", "<connections/>".to_owned()),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            fs::write(temp.path(), zip.finish().unwrap().into_inner()).unwrap();
+            temp
+        };
+        let sheet = r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>"#;
+        assert!(validate_source(package("", sheet).path()).is_ok());
+        for (types, relationships) in [
+            (
+                r#"<Override PartName="/xl/m/s1.xml" ContentType="application/vnd.ms-excel.macrosheet+xml"/>"#,
+                sheet,
+            ),
+            (
+                r#"<Override PartName="/xl/m/s1.xml" ContentType="application/vnd.ms-excel.intlmacrosheet+xml"/>"#,
+                sheet,
+            ),
+            (
+                r#"<Override PartName="/xl/c.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"/>"#,
+                sheet,
+            ),
+            (
+                "",
+                r#"<Relationship Id="r2" Type="http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet" Target="m/s1.xml"/>"#,
+            ),
+            (
+                "",
+                r#"<Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections" Target="c.xml"/>"#,
+            ),
+        ] {
+            let error = validate_source(package(types, relationships).path()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Excel 4.0 macros or data connections"),
+                "{types}{relationships}: {error}"
+            );
+        }
     }
 }

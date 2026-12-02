@@ -141,6 +141,9 @@ fn place(text: &str, operation: &PlaceOperation) -> Result<String> {
         .map(|(prefix, _)| format!("{prefix}:"))
         .unwrap_or_default();
     let two_cell = anchor.has_tag_name((XDR, "twoCellAnchor"));
+    if let Some((width, height)) = operation.size {
+        return sized(text, anchor, &prefix, operation, (emu(width), emu(height)));
+    }
     let mut edits = vec![];
     if let Some(placement) = &operation.placement {
         ensure!(
@@ -184,6 +187,84 @@ fn place(text: &str, operation: &PlaceOperation) -> Result<String> {
     splice(text, edits, "placement")
 }
 
+/// The drawing `text` holding the one anchor `anchor`, anchored at its top
+/// left cell (the one `operation` gives, else where it is) with the width
+/// and height `size` (EMU), which it keeps: the object's own extent, where
+/// it states one, is that size too.
+fn sized(
+    text: &str,
+    anchor: Node<'_, '_>,
+    prefix: &str,
+    operation: &PlaceOperation,
+    (width, height): (u64, u64),
+) -> Result<String> {
+    ensure!(
+        !anchor.has_tag_name((XDR, "absoluteAnchor")),
+        "drawing {} is anchored to the sheet, not to a cell; size it in Excel",
+        operation.drawing
+    );
+    let from = match operation.from {
+        Some((column, row)) => {
+            let [(column_offset, row_offset), _] = operation.offsets.unwrap_or_default();
+            format!(
+                "<{prefix}from><{prefix}col>{}</{prefix}col><{prefix}colOff>{column_offset}</{prefix}colOff><{prefix}row>{}</{prefix}row><{prefix}rowOff>{row_offset}</{prefix}rowOff></{prefix}from>",
+                column - 1,
+                row - 1
+            )
+        }
+        None => {
+            let marker = anchor
+                .children()
+                .find(|n| n.has_tag_name((XDR, "from")))
+                .context("anchor without from")?;
+            text[marker.range()].to_owned()
+        }
+    };
+    let opening = opening_range(text, anchor)?;
+    let tag = remove_xml_attribute(&text[opening.clone()], "editAs")?;
+    let old_name = element_tag(&text[anchor.range()])?.to_owned();
+    let name = format!("{prefix}oneCellAnchor");
+    let tag = tag.replacen(&format!("<{old_name}"), &format!("<{name}"), 1);
+    // The object and what follows it; its own extent takes the size when
+    // the anchor takes the place of the one the other edits wrote.
+    let rest: String = anchor
+        .children()
+        .filter(|child| {
+            child.is_element()
+                && !(child.tag_name().namespace() == Some(XDR)
+                    && ["from", "to", "ext"].contains(&child.tag_name().name()))
+        })
+        .map(|child| &text[child.range()])
+        .collect();
+    let (start, end) = (anchor.range().start, anchor.range().end);
+    Ok(format!(
+        "{}{tag}{from}<{prefix}ext cx=\"{width}\" cy=\"{height}\"/>{rest}</{name}>{}",
+        &text[..start],
+        &text[end..]
+    ))
+}
+
+/// `raw`, the object `object` of an anchor as written, with the extent it
+/// states of itself (not of an object a group holds) the width and height
+/// given, as text.
+fn with_extent(raw: &str, object: Node<'_, '_>, size: (&str, &str)) -> Result<String> {
+    let extent = object
+        .descendants()
+        .find(|n| n.has_tag_name((DRAWING, "xfrm")))
+        .filter(|xfrm| xfrm.ancestors().nth(2) == Some(object))
+        .and_then(|xfrm| xfrm.children().find(|n| n.has_tag_name((DRAWING, "ext"))));
+    let Some(extent) = extent else {
+        return Ok(raw.to_owned());
+    };
+    let at = extent.range().start - object.range().start..extent.range().end - object.range().start;
+    let edited = set_xml_attribute(
+        &set_xml_attribute(&raw[at.clone()], "cx", size.0)?,
+        "cy",
+        size.1,
+    )?;
+    Ok(format!("{}{edited}{}", &raw[..at.start], &raw[at.end..]))
+}
+
 /// The drawing `target` without the anchor of object `number`.
 fn remove_anchor(target: &str, number: &str, id: &str) -> Result<String> {
     let doc = xml(target.as_bytes())?;
@@ -201,6 +282,41 @@ fn replace_anchor(target: &str, placed: &str, number: &str, id: &str) -> Result<
         .root_element()
         .first_element_child()
         .context("anchor")?;
+    // An anchor sized by its width and height is of another kind: it takes
+    // the place of the target's, with the object the other edits wrote.
+    if new.tag_name().name() != anchor.tag_name().name() {
+        let markers = |node: Node<'_, '_>| {
+            node.tag_name().namespace() == Some(XDR)
+                && ["from", "to", "ext", "pos"].contains(&node.tag_name().name())
+        };
+        let opening = &placed[opening_range(placed, new)?];
+        let placed_markers: String = new
+            .children()
+            .filter(|n| n.is_element() && markers(*n))
+            .map(|n| &placed[n.range()])
+            .collect();
+        let size = new
+            .children()
+            .find(|n| n.has_tag_name((XDR, "ext")))
+            .and_then(|ext| Some((ext.attribute("cx")?, ext.attribute("cy")?)));
+        let mut kept = String::new();
+        for object in anchor.children().filter(|n| n.is_element() && !markers(*n)) {
+            let raw = &target[object.range()];
+            match size {
+                Some(size) => kept.push_str(&with_extent(raw, object, size)?),
+                None => kept.push_str(raw),
+            }
+        }
+        let name = element_tag(&placed[new.range()])?;
+        return splice(
+            target,
+            vec![(
+                anchor.range(),
+                format!("{opening}{placed_markers}{kept}</{name}>"),
+            )],
+            "anchor",
+        );
+    }
     let mut edits = vec![];
     let opening = opening_range(target, anchor)?;
     let mut tag = target[opening.clone()].to_owned();
@@ -209,7 +325,7 @@ fn replace_anchor(target: &str, placed: &str, number: &str, id: &str) -> Result<
         None => remove_xml_attribute(&tag, "editAs")?,
     };
     edits.push((opening, tag));
-    for name in ["from", "to"] {
+    for name in ["from", "to", "ext"] {
         let (Some(old), Some(marker)) = (
             anchor.children().find(|n| n.has_tag_name((XDR, name))),
             new.children().find(|n| n.has_tag_name((XDR, name))),

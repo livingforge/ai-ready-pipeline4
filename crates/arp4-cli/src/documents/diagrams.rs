@@ -39,14 +39,6 @@ fn vocabulary() -> &'static Value {
     })
 }
 
-/// The name a diagram gives a shape of the preset geometry `geometry`.
-pub(super) fn shape_name(geometry: &str) -> String {
-    vocabulary()["names"][geometry]
-        .as_str()
-        .unwrap_or(geometry)
-        .to_owned()
-}
-
 /// How far from a shape a line's end may lie and meet it, in points.
 fn attach_distance() -> f64 {
     crate::document_structure::requirement_policy()["diagram_attach_distance_pt"]
@@ -564,7 +556,6 @@ pub(super) fn derive(
     visuals: &Value,
     typed: &LayoutSheet,
     operations: &[excel::StructuralOperation],
-    alone: &mut Vec<(String, crate::document_body::Ordered<'static>)>,
 ) -> Result<Vec<Diagram<String>>> {
     // The drawings the page shows: not those deleted with their cells.
     let list: Vec<&Value> = sheet["drawings"]
@@ -1155,22 +1146,6 @@ pub(super) fn derive(
             }),
             members: vec![drawing.visual.clone()],
         });
-    }
-    // A shape written apart is written with what it is and where: its text,
-    // an element of its own, follows it.
-    for (index, drawing) in drawings.iter().enumerate() {
-        if drawing.role != Role::Shape
-            || joined.contains(&index)
-            || !drawing.value["control"].is_null()
-        {
-            continue;
-        }
-        use crate::document_body::Ordered;
-        let mut members = vec![("shape", Ordered::Text(name_of(drawing)?))];
-        if let Some(at) = place_of(index)? {
-            members.push(("at", Ordered::Text(at)));
-        }
-        alone.push((drawing.visual.clone(), Ordered::Map(members)));
     }
     Ok(diagrams)
 }

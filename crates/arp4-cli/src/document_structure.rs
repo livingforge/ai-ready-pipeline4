@@ -18,6 +18,7 @@ mod edit;
 mod grid;
 mod inference;
 mod model;
+pub(crate) mod picture_text;
 mod policy;
 mod rebase;
 mod relations;

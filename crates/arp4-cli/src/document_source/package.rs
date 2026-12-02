@@ -73,7 +73,7 @@ pub(crate) fn read_entry<R: Read>(entry: &mut ZipFile<'_, R>) -> Result<Vec<u8>>
     ensure!(
         bytes.len() as u64 <= size,
         "ZIP entry {} inflates past its declared size",
-        entry.name()
+        entry.name()?
     );
     Ok(bytes)
 }
@@ -331,7 +331,7 @@ mod tests {
         let mut parts = BTreeMap::new();
         for index in 0..archive.len() {
             let mut file = archive.by_index(index)?;
-            parts.insert(file.name().to_owned(), read_entry(&mut file)?);
+            parts.insert(file.name()?.into_owned(), read_entry(&mut file)?);
         }
         Ok(parts)
     }
@@ -382,7 +382,11 @@ mod tests {
             assert_eq!(parts["ppt/slides/slide3.xml"], b"<sld>3</sld>");
             let mut archive = office_archive(&raw).unwrap();
             let types = archive.by_name("[Content_Types].xml").unwrap();
-            assert_eq!(types.extra_data(), Some(&field(0xCAFE, b"kept")[..]));
+            // The field kept comes first; the zip crate gives the ZIP64
+            // sizes of the entry after it.
+            let extra = types.extra_data().unwrap();
+            assert!(extra.starts_with(&field(0xCAFE, b"kept")), "{extra:?}");
+            assert!(zip64 || extra.len() == 8, "{extra:?}");
         }
     }
 
@@ -428,7 +432,12 @@ mod tests {
         let error = entries_read(&package(&parts, false))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("inflates past its declared size"), "{error}");
+        // The zip crate refuses it as it reads; `read_entry` would otherwise.
+        assert!(
+            error.contains("larger than its declared uncompressed size")
+                || error.contains("inflates past its declared size"),
+            "{error}"
+        );
     }
 
     #[test]

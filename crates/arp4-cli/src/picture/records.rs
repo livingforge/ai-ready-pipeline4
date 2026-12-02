@@ -195,9 +195,56 @@ pub(crate) fn graph(drawn: &Drawn, em: f64) -> (Graph, usize) {
         let dy = (b[1] - p[1]).max(p[1] - b[3]).max(0.0);
         dx.hypot(dy)
     };
-    // The lines whose ends meet are one line.
+    // A cylinder may be drawn as the ellipse of its lid and, hung from
+    // the two sides of the lid, an open line down and around its body: one
+    // shape.
+    for shape in shapes
+        .iter_mut()
+        .filter(|shape| shape.geometry == "ellipse")
+    {
+        let lid = shape.bounds;
+        let middle = (lid[1] + lid[3]) / 2.0;
+        let body = strokes.iter().position(|stroke| {
+            let (a, b) = (stroke.points[0], *stroke.points.last().expect("points"));
+            let (left, right) = if a[0] <= b[0] { (a, b) } else { (b, a) };
+            let around = bounds(&stroke.points);
+            stroke.points.len() >= 4
+                && apart(left, [lid[0], middle]) <= near
+                && apart(right, [lid[2], middle]) <= near
+                && around[0] >= lid[0] - near
+                && around[2] <= lid[2] + near
+                && around[1] >= middle - near
+                && around[3] - lid[3] >= lid[3] - lid[1]
+        });
+        if let Some(body) = body {
+            shape.geometry = "can";
+            shape.bounds[3] = bounds(&strokes[body].points)[3];
+            strokes.remove(body);
+        }
+    }
+    // The lines whose ends meet are one line; not where they meet on the
+    // side of a shape or where three do, lines that part there for a shape
+    // each, as those from a box of a tree to the boxes under it.
     if strokes.len() <= MAX_STROKES {
         let meet = 0.05 * em;
+        let parts = |strokes: &[Stroke], p: [f64; 2]| {
+            let ends = strokes
+                .iter()
+                .flat_map(|s| [s.points[0], *s.points.last().expect("points")])
+                .filter(|end| apart(*end, p) <= meet)
+                .count();
+            ends >= 3
+                || shapes.iter().any(|shape| {
+                    let b = &shape.bounds;
+                    let inside = (p[0] - b[0])
+                        .min(b[2] - p[0])
+                        .min(p[1] - b[1])
+                        .min(b[3] - p[1]);
+                    (b[2] - b[0]).max(b[3] - b[1]) > HEAD * em
+                        && away(b, p) <= meet
+                        && inside <= meet
+                })
+        };
         let mut n = 0;
         while n < strokes.len() {
             let mut joined = false;
@@ -217,6 +264,7 @@ pub(crate) fn graph(drawn: &Drawn, em: f64) -> (Graph, usize) {
                 } else {
                     None
                 };
+                let turn = turn.filter(|(first, _)| !parts(&strokes, if *first { a0 } else { a1 }));
                 if let Some((first, second)) = turn {
                     let mut b = strokes.remove(m);
                     let a = &mut strokes[n];

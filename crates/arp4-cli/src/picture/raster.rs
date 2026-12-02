@@ -10,6 +10,65 @@ const ALIKE: i32 = 8;
 /// be and still be the ground.
 const GROUND_ALIKE: i32 = 12;
 
+/// How grainy a picture of opaque BGRA `pixels` is: the difference between
+/// two pixels side by side that half of its pairs reach. A drawing is flat
+/// between its lines, whatever it was saved as, and gives 0; grain over
+/// all of it gives its own measure.
+pub(crate) fn grain(width: usize, height: usize, pixels: &[u8]) -> i32 {
+    let at = |i: usize| [pixels[4 * i + 2], pixels[4 * i + 1], pixels[4 * i]];
+    let mut counts = [0usize; 256];
+    let mut pairs = 0usize;
+    for y in (0..height).step_by(2) {
+        for x in 1..width {
+            let i = y * width + x;
+            counts[apart(at(i), at(i - 1)) as usize] += 1;
+            pairs += 1;
+        }
+    }
+    let mut below = 0;
+    for (difference, count) in counts.iter().enumerate() {
+        below += count;
+        if 2 * below >= pairs {
+            return difference as i32;
+        }
+    }
+    0
+}
+
+/// The picture without its grain: each pixel takes, of each channel, the
+/// middle value of the five by five about it, twice over, which leaves the
+/// edge between two colours where it is. A pixel far from that value is a
+/// stroke of a line or a letter, thinner than the square, and stays as it
+/// is.
+pub(crate) fn calmed(width: usize, height: usize, pixels: &[u8], grain: i32) -> Vec<u8> {
+    let keep = (6 * grain).max(40);
+    let mut out = pixels.to_vec();
+    for _ in 0..2 {
+        let from = out.clone();
+        for y in 0..height {
+            for x in 0..width {
+                let i = 4 * (y * width + x);
+                let mut middle = [0u8; 3];
+                for (c, middle) in middle.iter_mut().enumerate() {
+                    let mut near = [0u8; 25];
+                    for (n, value) in near.iter_mut().enumerate() {
+                        let nx = (x + n % 5).saturating_sub(2).min(width - 1);
+                        let ny = (y + n / 5).saturating_sub(2).min(height - 1);
+                        *value = from[4 * (ny * width + nx) + c];
+                    }
+                    *middle = *near.select_nth_unstable(12).1;
+                }
+                let stroke =
+                    (0..3).any(|c| (i32::from(pixels[i + c]) - i32::from(middle[c])).abs() > keep);
+                if !stroke {
+                    out[i..i + 3].copy_from_slice(&middle);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The largest difference between the channels of two colours.
 pub(crate) fn apart(a: [u8; 3], b: [u8; 3]) -> i32 {
     (0..3)
@@ -55,9 +114,147 @@ pub(crate) struct Regions<'a> {
 }
 
 impl<'a> Regions<'a> {
-    /// The areas of opaque BGRA `pixels`, measured with `reach`.
+    /// The areas of opaque BGRA `pixels`, measured with `reach`. Pixels
+    /// side by side are joined step by step, and across a soft edge the
+    /// steps from one colour to another may each be small: a wide area
+    /// that so runs into flat areas of other colours is parted from them
+    /// ([`Self::leaks`]).
     pub fn of(width: usize, height: usize, pixels: &'a [u8], reach: usize) -> Self {
+        let joined = Self::parted(width, height, pixels, reach, None);
+        let Some(off) = joined.leaks() else {
+            return joined;
+        };
+        // Only what is wide by itself is parted: the specks and the soft
+        // edges of another colour stay of the area they lie in.
+        let parts = Self::parted(width, height, pixels, reach, Some(&off));
+        let wide: Vec<bool> = off
+            .iter()
+            .zip(&parts.label)
+            .map(|(off, part)| *off && parts.wide(*part as usize))
+            .collect();
+        if !wide.contains(&true) {
+            joined
+        } else if wide == off {
+            parts
+        } else {
+            Self::parted(width, height, pixels, reach, Some(&wide))
+        }
+    }
+
+    /// The pixels of wide areas that are of another colour than their
+    /// area, where an area holds flat areas of other colours: none where
+    /// no area does. The colour of an area is the one most of it has. A
+    /// flat area run into shows as many pixels all as far from that
+    /// colour; a colour that changes evenly across an area, as a shaded
+    /// fill does, shows pixels at every distance and parts nothing.
+    fn leaks(&self) -> Option<Vec<bool>> {
+        let wide: Vec<usize> = (0..self.list.len()).filter(|r| self.wide(*r)).collect();
+        if wide.is_empty() {
+            return None;
+        }
+        let mut slot = vec![usize::MAX; self.list.len()];
+        for (n, r) in wide.iter().enumerate() {
+            slot[*r] = n;
+        }
+        let key = |c: [u8; 3]| {
+            (usize::from(c[0] >> 4) << 8) | (usize::from(c[1] >> 4) << 4) | usize::from(c[2] >> 4)
+        };
+        // The shade most of each wide area has, and the mean colour of
+        // its pixels about that shade.
+        let mut shades = vec![0u32; 4096 * wide.len()];
+        for (i, label) in self.label.iter().enumerate() {
+            let n = slot[*label as usize];
+            if n != usize::MAX {
+                shades[4096 * n + key(self.colour(i))] += 1;
+            }
+        }
+        let most: Vec<[u8; 3]> = (0..wide.len())
+            .map(|n| {
+                let shade = (0..4096)
+                    .max_by_key(|shade| shades[4096 * n + shade])
+                    .unwrap_or(0);
+                [
+                    ((shade >> 8) << 4 | 8) as u8,
+                    (((shade >> 4) & 15) << 4 | 8) as u8,
+                    ((shade & 15) << 4 | 8) as u8,
+                ]
+            })
+            .collect();
+        let mut sums = vec![([0u64; 3], 0u64); wide.len()];
+        for (i, label) in self.label.iter().enumerate() {
+            let n = slot[*label as usize];
+            if n != usize::MAX {
+                let colour = self.colour(i);
+                if apart(colour, most[n]) <= ALIKE {
+                    for (sum, value) in sums[n].0.iter_mut().zip(colour) {
+                        *sum += u64::from(value);
+                    }
+                    sums[n].1 += 1;
+                }
+            }
+        }
+        let own: Vec<[u8; 3]> = sums
+            .iter()
+            .zip(&most)
+            .map(|((sum, count), most)| match count {
+                0 => *most,
+                count => [0, 1, 2].map(|c| ((sum[c] + count / 2) / count) as u8),
+            })
+            .collect();
+        // How many pixels of each area are how far from its colour.
+        let mut away = vec![0u32; 256 * wide.len()];
+        for (i, label) in self.label.iter().enumerate() {
+            let n = slot[*label as usize];
+            if n != usize::MAX {
+                away[256 * n + apart(self.colour(i), own[n]) as usize] += 1;
+            }
+        }
+        const FLAT: usize = 8;
+        let least = (4 * self.reach * self.reach) as u32;
+        let leaky: Vec<bool> = (0..wide.len())
+            .map(|n| {
+                let mut far = away[256 * n..256 * (n + 1)].to_vec();
+                far[..=GROUND_ALIKE as usize].fill(0);
+                let off: u32 = far.iter().sum();
+                // The three stretches of distances that hold most.
+                let mut flat = 0;
+                for _ in 0..3 {
+                    let (from, held) = (0..=256 - FLAT)
+                        .map(|from| (from, far[from..from + FLAT].iter().sum::<u32>()))
+                        .max_by_key(|(_, held)| *held)
+                        .unwrap_or((0, 0));
+                    flat += held;
+                    far[from..from + FLAT].fill(0);
+                }
+                off >= least && 10 * flat >= 6 * off
+            })
+            .collect();
+        if !leaky.contains(&true) {
+            return None;
+        }
+        Some(
+            self.label
+                .iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    let n = slot[*label as usize];
+                    n != usize::MAX && leaky[n] && apart(self.colour(i), own[n]) > GROUND_ALIKE
+                })
+                .collect(),
+        )
+    }
+
+    /// The areas of [`Self::of`]: no two pixels are joined of which one
+    /// is `off` its area and the other is not.
+    fn parted(
+        width: usize,
+        height: usize,
+        pixels: &'a [u8],
+        reach: usize,
+        off: Option<&[bool]>,
+    ) -> Self {
         let count = width * height;
+        let same = |i: usize, j: usize| off.is_none_or(|off| off[i] == off[j]);
         let at = |i: usize| [pixels[4 * i + 2], pixels[4 * i + 1], pixels[4 * i]];
         let mut parent: Vec<u32> = vec![];
         let mut label = vec![0u32; count];
@@ -72,8 +269,10 @@ impl<'a> Regions<'a> {
             for x in 0..width {
                 let i = y * width + x;
                 let colour = at(i);
-                let left = (x > 0 && apart(colour, at(i - 1)) <= ALIKE).then(|| label[i - 1]);
-                let up = (y > 0 && apart(colour, at(i - width)) <= ALIKE).then(|| label[i - width]);
+                let left = (x > 0 && apart(colour, at(i - 1)) <= ALIKE && same(i, i - 1))
+                    .then(|| label[i - 1]);
+                let up = (y > 0 && apart(colour, at(i - width)) <= ALIKE && same(i, i - width))
+                    .then(|| label[i - width]);
                 label[i] = match (left, up) {
                     (None, None) => {
                         parent.push(parent.len() as u32);
@@ -466,5 +665,72 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
         }
         _ if best >= 0.88 => name,
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Regions, calmed, grain};
+
+    /// A picture of `width` by `height` grey pixels, each as `shade` gives.
+    fn picture(width: usize, height: usize, shade: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| {
+                let value = shade(i % width, i / width);
+                [value, value, value, 255]
+            })
+            .collect()
+    }
+
+    /// A square of 30 from (20, 10), filled 225 on a ground of 255.
+    fn square(x: usize, y: usize) -> bool {
+        (20..50).contains(&x) && (10..40).contains(&y)
+    }
+
+    #[test]
+    fn a_flat_area_a_soft_edge_runs_into_is_an_area_by_itself() {
+        // The edge of the square steps to the ground by 6 a pixel: each
+        // step joins, and the square is of the ground but for its colour.
+        let soft = |x: usize, y: usize| {
+            let out =
+                |at: usize, from: usize, to: usize| from.saturating_sub(at) + at.saturating_sub(to);
+            let away = out(x, 20, 49).max(out(y, 10, 39));
+            (225 + 6 * away.min(5)) as u8
+        };
+        let pixels = picture(80, 50, soft);
+        let regions = Regions::of(80, 50, &pixels, 3);
+        let (inside, outside) = (regions.label[25 * 80 + 35], regions.label[0]);
+        assert_ne!(inside, outside);
+        assert_eq!(outside as usize, regions.ground);
+        assert_eq!(regions.list[inside as usize].colour, [225; 3]);
+        assert_eq!(regions.ground_colour(), [255; 3]);
+        // A fill shaded evenly from one side to the other is one area.
+        let pixels = picture(100, 40, |x, _| 150 + x as u8);
+        let regions = Regions::of(100, 40, &pixels, 3);
+        assert_eq!(regions.list.len(), 1);
+    }
+
+    #[test]
+    fn a_grainy_picture_is_calmed_to_its_areas_and_keeps_its_lines() {
+        // Grain of up to 7 either way over a square on white, and a black
+        // line a pixel thick down the picture at x = 60.
+        let grainy = |x: usize, y: usize| {
+            if x == 60 {
+                return 0;
+            }
+            let noise = ((x * 7919 + y * 104_729 + (x * y) % 13) % 15) as i32 - 7;
+            (if square(x, y) { 225 } else { 248 } + noise) as u8
+        };
+        let pixels = picture(80, 50, grainy);
+        let flat = picture(80, 50, |x, y| if square(x, y) { 225 } else { 248 });
+        assert_eq!(grain(80, 50, &flat), 0);
+        let found = grain(80, 50, &pixels);
+        assert!(found >= 3, "{found}");
+        let calm = calmed(80, 50, &pixels, found);
+        let regions = Regions::of(80, 50, &calm, 3);
+        let (inside, outside) = (regions.label[25 * 80 + 35], regions.label[0]);
+        assert_ne!(inside, outside);
+        assert!(regions.wide(inside as usize) && regions.wide(outside as usize));
+        assert!((0..50).all(|y| calm[4 * (y * 80 + 60)] == 0));
     }
 }

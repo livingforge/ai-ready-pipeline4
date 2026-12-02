@@ -10,7 +10,8 @@ use crate::document_source::{is_presentation_operation, slide_order};
 /// The kinds of operation that place rows, columns, pictures, formats,
 /// links, notes and rules on a sheet by positions the operations before them
 /// leave.
-const POSITIONED: [&str; 19] = [
+const POSITIONED: [&str; 21] = [
+    "make_table",
     "copy_cells",
     "set_link",
     "clear_links",
@@ -28,6 +29,7 @@ const POSITIONED: [&str; 19] = [
     "delete_columns",
     "move_columns",
     "add_image",
+    "add_drawing",
     "format_cells",
     "place_drawing",
 ];
@@ -488,12 +490,20 @@ impl Store {
                     // The texts of the drawings it deleted with their cells.
                     let placed_with = excel::parse_place_operations(&recorded, &before.sheets)?;
                     let placed_without = excel::parse_place_operations(&remaining, &after.sheets)?;
-                    let deleted_with =
-                        super::visual_elements::deleted_drawings(source, &with, &placed_with)?;
+                    let pictures_with = excel::parse_picture_operations(&recorded, &before.sheets)?;
+                    let pictures_without =
+                        excel::parse_picture_operations(&remaining, &after.sheets)?;
+                    let deleted_with = super::visual_elements::deleted_drawings(
+                        source,
+                        &with,
+                        &placed_with,
+                        &pictures_with,
+                    )?;
                     let deleted_without = super::visual_elements::deleted_drawings(
                         source,
                         &without,
                         &placed_without,
+                        &pictures_without,
                     )?;
                     for (key, drawing) in super::mapping::shape_texts(&source.fields)? {
                         let id = string(&drawing["id"])?;
@@ -640,6 +650,72 @@ impl Store {
                         slots: None,
                     });
                     pages.insert(file, super::import::initial_page(source, page, &note)?);
+                }
+            }
+            // The pictures of the sheet are written again as they are
+            // without it: one it took away comes back, and one it gave
+            // another image shows the image it had.
+            "replace_image" | "delete_drawing" => {
+                let sheet = string(&removed["sheet"])?;
+                if let Some((_, page)) = page_of(&before, sheet)?
+                    && let Some(file) = inspected.page_files.get(&page)
+                {
+                    page_groups.insert(
+                        page.clone(),
+                        elements::metadata_groups(&layout.sheet(&page)?.metadata)?,
+                    );
+                    let mut content = self.read_content(&dir, file, extraction)?;
+                    // The texts of the shapes it took away come back.
+                    let source = before
+                        .sheets
+                        .iter()
+                        .find(|s| s["name"] == sheet)
+                        .context("operation sheet missing")?;
+                    let structural = excel::parse_operations(&recorded, &before.sheets)?;
+                    let placed = excel::parse_place_operations(&recorded, &before.sheets)?;
+                    let deleted_with = super::visual_elements::deleted_drawings(
+                        source,
+                        &structural,
+                        &placed,
+                        &excel::parse_picture_operations(&recorded, &before.sheets)?,
+                    )?;
+                    let deleted_without = super::visual_elements::deleted_drawings(
+                        source,
+                        &structural,
+                        &placed,
+                        &excel::parse_picture_operations(&remaining, &before.sheets)?,
+                    )?;
+                    let mut slots = BTreeSet::new();
+                    for (key, drawing) in super::mapping::shape_texts(&source.fields)? {
+                        let id = string(&drawing["id"])?;
+                        if !deleted_with.contains(id) || deleted_without.contains(id) {
+                            continue;
+                        }
+                        content["blocks"]["shapes"]["rows"][&key]["text"] = drawing["text"].clone();
+                        if content["blocks"]["shapes"]["title"].is_null() {
+                            content["blocks"]["shapes"]["title"] = json!("図形の文字");
+                        }
+                        if let Some(font) = drawing.get("font") {
+                            elements::set_grid_font(
+                                &mut content,
+                                "shapes",
+                                &key,
+                                "text",
+                                font.clone(),
+                            );
+                        }
+                        slots.insert(("shapes".to_owned(), key, "text".to_owned()));
+                        restored_values += 1;
+                    }
+                    if !slots.is_empty() {
+                        restored.push(Restored {
+                            file: file.clone(),
+                            sheet: sheet.to_owned(),
+                            page: page.clone(),
+                            slots: Some(slots),
+                        });
+                    }
+                    pages.insert(file.clone(), content);
                 }
             }
             // The other operations change the original alone.
@@ -1031,6 +1107,45 @@ fn reapply(
             if matches && !present.is_null() {
                 let change = crate::fonts::FontEdit::parse(&font["after"])?;
                 elements::set_grid_font(page, &block, &row, &column, change.applied(&present));
+                made = true;
+            }
+            // A range is given its font again where the text holds its
+            // characters as the edit named them.
+            let text = page["blocks"][&block]["rows"][&row][&column]
+                .as_str()
+                .map(str::to_owned);
+            if let (Some(wanted), Some(text), false) =
+                (font["range"]["text"].as_str(), text, present.is_null())
+            {
+                let length = wanted.chars().count();
+                let total = text.chars().count();
+                let starts: Vec<usize> = (0..(total + 1).saturating_sub(length))
+                    .filter(|&at| crate::fonts::characters(&text, &(at..at + length)) == wanted)
+                    .collect();
+                let start = match font["range"]["start"].as_u64() {
+                    Some(start) => starts.iter().copied().find(|at| *at as u64 == start),
+                    None => match starts.as_slice() {
+                        [start] => Some(*start),
+                        _ => None,
+                    },
+                };
+                if let Some(start) = start {
+                    let mut range = crate::fonts::FontEdit::parse_ranged(&font["after"])?.json();
+                    range["start"] = json!(start);
+                    range["end"] = json!(start + length);
+                    let mut applied = present.clone();
+                    let mut ranges = applied["ranges"].as_array().cloned().unwrap_or_default();
+                    ranges.push(range);
+                    applied["ranges"] = Value::Array(ranges);
+                    elements::set_grid_font(page, &block, &row, &column, applied);
+                    made = true;
+                }
+            }
+            if font["clear_ranges"] == true
+                && let Some(mut applied) = present.as_object().cloned()
+                && applied.remove("ranges").is_some()
+            {
+                elements::set_grid_font(page, &block, &row, &column, Value::Object(applied));
                 made = true;
             }
         }

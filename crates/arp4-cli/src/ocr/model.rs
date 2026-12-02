@@ -1,4 +1,4 @@
-//! Reading the text of a picture with the PP-OCRv5 models: one finds the
+//! Reading the text of a picture with the PP-OCRv6 models: one finds the
 //! lines of text, the other reads each line and tells where along it each
 //! letter stands. The models are two files kept beside the executable
 //! (`third-party/ppocr` in the source); where they are missing there is no
@@ -21,8 +21,8 @@ use tract_onnx::prelude::{
 /// The folder of the models beside the executable.
 const FOLDER: &str = "ocr";
 /// The files in it.
-const DETECTOR: &str = "PP-OCRv5_mobile_det.onnx";
-const READER: &str = "PP-OCRv5_mobile_rec.onnx";
+const DETECTOR: &str = "PP-OCRv6_small_det.onnx";
+const READER: &str = "PP-OCRv6_small_rec.onnx";
 
 /// The shorter side a picture is shown the detector at, at least, and the
 /// longer at most; both sides in multiples of this step.
@@ -40,8 +40,18 @@ const WIDEST: usize = 3200;
 const WIDTHS: usize = 32;
 /// How sure the reader is of a line's letters, at least.
 const SURE: f32 = 0.5;
+/// How sure it is of a line of one letter: it reads the head of an arrow,
+/// a box to tick or the mark of a list as a letter (V, A, K, 中), less sure
+/// of it than of a letter written, of which it is all but certain. A digit
+/// and a letter a sign is read as (O, x) stay as lines of more letters do:
+/// the scale of a chart begins at a faint 0, and a sign is told by its
+/// shape ([`super::signs`]).
+const ALONE: f32 = 0.9;
 /// The most sizes each model is kept ready for.
 const READY: [usize; 2] = [4, 96];
+/// How many kanji that Japanese does not write a picture holds at least,
+/// and what share of its kanji, to be read as it is: a picture of Chinese.
+const FOREIGN: (usize, f64) = (3, 0.15);
 
 /// A model as its file gives it, and ready to run for each size of picture
 /// it has been shown.
@@ -104,6 +114,74 @@ struct Engine {
     reader: Model,
     /// The letter of each class the reader tells: none for the first.
     letters: Vec<String>,
+    /// How much each class counts in a picture of Japanese ([`japanese`]),
+    /// and the letter it is there.
+    japanese: Vec<f32>,
+    written: Vec<String>,
+}
+
+/// A line as the reader tells it: its letters as they are, and as they are
+/// where the picture is Japanese. Each letter with where it starts and ends
+/// along the line.
+type Told = [Vec<(String, f64, f64)>; 2];
+
+fn kanji(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+fn kana(c: char) -> bool {
+    matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ')
+}
+
+/// Whether a letter by itself is taken as surely as the letters of a longer
+/// line are ([`ALONE`]): a digit, or what a circle or a cross is read as.
+fn kept_alone(letter: &str) -> bool {
+    letter.chars().all(|c| c.is_numeric())
+        || ["○", "×"]
+            .iter()
+            .any(|sign| super::signs::read_as(sign).contains(letter))
+}
+
+/// Whether a kanji is one no Japanese character set holds (JIS X 0208 with
+/// the additions of Windows).
+fn foreign(c: char) -> bool {
+    let mut written = [0u8; 4];
+    let (written, _, unknown) = encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut written));
+    kanji(c) && (unknown || written.len() != 2)
+}
+
+/// The letter a class of the reader is in a picture of Japanese, and how
+/// much it counts there. The reader was taught Chinese as well and tells the
+/// Chinese form of a kanji for the Japanese one that looks like it (单 for
+/// 単, 內 for 内, 额 for 額): such a form is the Japanese kanji it stands
+/// for, and an old form the form written today ([`super::forms`]). A kanji
+/// no Japanese character set holds that stands for no one Japanese kanji
+/// counts nothing, so the next letter the reader is sure of is taken.
+fn japanese(letter: &str) -> (String, f32) {
+    let mut letters = letter.chars();
+    let (Some(c), None) = (letters.next(), letters.next()) else {
+        return (letter.to_owned(), 1.0);
+    };
+    let c = super::forms::japanese(c);
+    (c.to_string(), if foreign(c) { 0.0 } else { 1.0 })
+}
+
+/// Which of the two tellings of a picture's lines is its reading: the one
+/// for Japanese, unless the picture is Chinese — it holds no kana, and
+/// kanji Japanese does not write are a share of its kanji.
+fn reading(lines: &[Told]) -> usize {
+    let letters = || {
+        lines
+            .iter()
+            .flat_map(|line| &line[0])
+            .flat_map(|(letter, ..)| letter.chars())
+    };
+    if letters().any(kana) {
+        return 1;
+    }
+    let all = letters().filter(|c| kanji(*c)).count();
+    let foreign = letters().filter(|c| foreign(*c)).count();
+    usize::from(!(foreign >= FOREIGN.0 && foreign as f64 >= FOREIGN.1 * all as f64))
 }
 
 /// Where the models are kept: the folder `ARP4_OCR_DIR` names, else the
@@ -144,10 +222,13 @@ fn engine() -> &'static Result<Mutex<Engine>, String> {
             let mut letters = vec![String::new()];
             letters.extend(written.value.split('\n').map(str::to_owned));
             letters.push(" ".to_owned());
+            let (written, japanese) = letters.iter().map(|letter| japanese(letter)).unzip();
             Ok(Engine {
                 detector,
                 reader,
                 letters,
+                japanese,
+                written,
             })
         };
         load().map(Mutex::new).map_err(|error| format!("{error:#}"))
@@ -254,13 +335,9 @@ impl Engine {
 
     /// The letters of the line of text in the box `b` of a picture, each
     /// with where it starts and ends along the line; none where the reader
-    /// is not sure of them.
-    fn letters(
-        &mut self,
-        width: usize,
-        pixels: &[u8],
-        b: [usize; 4],
-    ) -> Result<Vec<(String, f64, f64)>> {
+    /// is not sure of them. Told both ways: as they are, and as the letters
+    /// of Japanese.
+    fn letters(&mut self, width: usize, pixels: &[u8], b: [usize; 4]) -> Result<Told> {
         let (w, h) = (b[2] - b[0], b[3] - b[1]);
         let wide = ((HIGH as f32 * w as f32 / h as f32).ceil() as usize).clamp(16, WIDEST);
         // As wide as the next step, the rest of it nothing: the reader is
@@ -286,27 +363,53 @@ impl Engine {
         // At each step along the line the reader tells a letter or none;
         // a letter told at steps one after the other is one letter.
         let at = |step: usize| b[0] as f64 + step as f64 / steps as f64 * w as f64;
-        let mut found: Vec<(String, f64, f64)> = vec![];
-        let (mut last, mut sure) = (0, 0.0);
-        for step in 0..steps {
-            let row = &values[step * classes..(step + 1) * classes];
-            let (class, most) = row.iter().enumerate().fold((0, f32::MIN), |best, (i, v)| {
-                if *v > best.1 { (i, *v) } else { best }
-            });
-            if class != 0 && class != last {
-                found.push((self.letters[class].clone(), at(step), at(step + 1)));
-                sure += most;
-            } else if class != 0
-                && let Some(letter) = found.last_mut()
-            {
-                letter.2 = at(step + 1);
+        let told = |counts: Option<&[f32]>| {
+            // The letters as the reader names them, or as Japanese writes
+            // them: there two classes may be one letter.
+            let names = if counts.is_some() {
+                &self.written
+            } else {
+                &self.letters
+            };
+            let mut found: Vec<(String, f64, f64)> = vec![];
+            let (mut last, mut sure) = (0, 0.0);
+            for step in 0..steps {
+                let row = &values[step * classes..(step + 1) * classes];
+                let most = |from: usize, counts: Option<&[f32]>| {
+                    let told = row.iter().enumerate().skip(from);
+                    told.fold((0, f32::MIN), |best, (i, v)| {
+                        let v = counts.map_or(*v, |counts| *v * counts[i]);
+                        if v > best.1 { (i, v) } else { best }
+                    })
+                    .0
+                };
+                // Where the reader tells a letter, the letter of Japanese
+                // it is most sure of is taken, not no letter in its place.
+                let class = match most(0, None) {
+                    0 => 0,
+                    _ if counts.is_some() => most(1, counts),
+                    class => class,
+                };
+                if class != 0 && names[class] != names[last] {
+                    found.push((names[class].clone(), at(step), at(step + 1)));
+                    sure += row[class];
+                } else if class != 0
+                    && let Some(letter) = found.last_mut()
+                {
+                    letter.2 = at(step + 1);
+                }
+                last = class;
             }
-            last = class;
-        }
-        if found.is_empty() || sure / (found.len() as f32) < SURE {
-            return Ok(vec![]);
-        }
-        Ok(found)
+            let least = match found.as_slice() {
+                [(letter, ..)] if !kept_alone(letter) => ALONE,
+                _ => SURE,
+            };
+            if found.is_empty() || sure / (found.len() as f32) < least {
+                found.clear();
+            }
+            found
+        };
+        Ok([told(None), told(Some(&self.japanese))])
     }
 }
 
@@ -318,8 +421,13 @@ impl Engine {
 /// or as far as the letters of the line stand apart where the next is
 /// farther (after a space) or there is none, and no farther than `end`. A
 /// letter by itself is as wide as the line is `high`: what the detector
-/// boxes about a mark of the picture it takes for a letter is wider.
-fn spread(letters: &mut [(String, f64, f64)], end: f64, high: f64) {
+/// boxes about a mark of the picture it takes for a letter is wider. The
+/// first of a line begins half as far before where it is told, and no
+/// farther back than `start`, which may lie on a box to tick the detector
+/// took into the line: the PP-OCRv6 reader tells a letter about its middle,
+/// and the first letter the engine of Windows read would stand before the
+/// line as its last would after it.
+fn spread(letters: &mut [(String, f64, f64)], start: f64, end: f64, high: f64) {
     let mut apart: Vec<f64> = letters
         .windows(2)
         .map(|pair| pair[1].1 - pair[0].1)
@@ -335,6 +443,10 @@ fn spread(letters: &mut [(String, f64, f64)], end: f64, high: f64) {
             (_, None) => (from + high).min(end),
         };
         letters[i].2 = letters[i].2.max(to);
+    }
+    if let Some(first) = letters.first_mut() {
+        let before = pitch.unwrap_or(high) / 2.0;
+        first.1 = first.1.min((first.1 - before).max(start));
     }
 }
 
@@ -382,14 +494,21 @@ pub(super) fn read(width: usize, height: usize, pixels: &[u8]) -> Result<Lines> 
     let mut engine = engine
         .lock()
         .map_err(|_| anyhow!("the models failed on another picture"))?;
+    let boxes = engine.lines(width, height, pixels)?;
+    let told = boxes
+        .iter()
+        .map(|b| engine.letters(width, pixels, *b))
+        .collect::<Result<Vec<Told>>>()?;
+    let which = reading(&told);
     let mut lines = vec![];
-    for b in engine.lines(width, height, pixels)? {
-        let mut letters = engine.letters(width, pixels, b)?;
+    for (b, mut told) in boxes.into_iter().zip(told) {
+        let mut letters = std::mem::take(&mut told[which]);
         // The box the detector gives is grown past the letters: a tenth
         // of it above and below is no letter, nor at its ends.
         let margin = 0.1 * (b[3] - b[1]) as f64;
         spread(
             &mut letters,
+            b[0] as f64 + margin,
             b[2] as f64 - margin,
             (b[3] - b[1]) as f64 - 2.0 * margin,
         );
@@ -403,7 +522,52 @@ pub(super) fn read(width: usize, height: usize, pixels: &[u8]) -> Result<Lines> 
 
 #[cfg(test)]
 mod tests {
-    use super::{planes, spread, words};
+    use super::{japanese, kept_alone, planes, reading, spread, words};
+
+    #[test]
+    fn a_letter_of_the_reader_is_the_letter_japanese_writes() {
+        // The Chinese forms of 単, 内, 額 and 説, and old forms.
+        for (told, written) in [
+            ("单", "単"),
+            ("內", "内"),
+            ("额", "額"),
+            ("说", "説"),
+            ("惠", "恵"),
+            ("單", "単"),
+        ] {
+            assert_eq!(japanese(told), (written.to_owned(), 1.0), "{told}");
+        }
+        // A foreign form that stands for several kanji counts nothing.
+        assert_eq!(japanese("发"), ("发".to_owned(), 0.0));
+        // Japanese kanji and letters that are no kanji, as they are.
+        for letter in ["単", "恵", "机", "カ", "A", "①", "✓", "…", "", "ab"] {
+            assert_eq!(japanese(letter), (letter.to_owned(), 1.0), "{letter}");
+        }
+    }
+
+    #[test]
+    fn digits_and_what_signs_are_read_as_are_taken_alone_as_other_lines_are() {
+        for letter in ["0", "7", "９", "O", "x", "×", "○"] {
+            assert!(kept_alone(letter), "{letter}");
+        }
+        for letter in ["V", "A", "K", "中", "区", "√", "あ"] {
+            assert!(!kept_alone(letter), "{letter}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_japanese_unless_it_holds_no_kana_and_kanji_japanese_lacks() {
+        let line = |text: &str| {
+            let letters: Vec<_> = text.chars().map(|c| (c.to_string(), 0.0, 1.0)).collect();
+            [letters.clone(), letters]
+        };
+        // One Chinese form in a label of kanji alone is a misreading.
+        assert_eq!(reading(&[line("金额")]), 1);
+        assert_eq!(reading(&[line("单价"), line("りんご")]), 1);
+        // Chinese: several such kanji, a share of all, and no kana.
+        assert_eq!(reading(&[line("这个说明书的内容"), line("单价金额")]), 0);
+        assert_eq!(reading(&[]), 1);
+    }
 
     #[test]
     fn letters_are_words_as_they_are_written() {
@@ -439,22 +603,27 @@ mod tests {
             letter("認", 70.0),
             letter("済", 120.0),
         ];
-        spread(&mut line, 150.0, 20.0);
+        spread(&mut line, 4.0, 150.0, 20.0);
         let ends: Vec<f64> = line.iter().map(|(_, _, to)| *to).collect();
         // Each to the next; before the gap and at the end as far as the
         // letters stand apart.
         assert_eq!(ends, [30.0, 50.0, 70.0, 90.0, 140.0]);
+        // The first from where the line begins, the others as told.
+        let starts: Vec<f64> = line.iter().map(|(_, from, _)| *from).collect();
+        assert_eq!(starts, [4.0, 30.0, 50.0, 70.0, 120.0]);
         // No farther than the line, and a letter by itself to its end.
         let mut short = vec![letter("可", 10.0), letter("否", 30.0)];
-        spread(&mut short, 42.0, 20.0);
+        spread(&mut short, -40.0, 42.0, 20.0);
         assert_eq!(short[1].2, 42.0);
+        // No farther back than half as far as the letters stand apart.
+        assert_eq!(short[0].1, 0.0);
         // A letter by itself as wide as the line is high, within the line.
         let mut one = vec![letter("可", 10.0)];
-        spread(&mut one, 60.0, 20.0);
-        assert_eq!(one[0].2, 30.0);
+        spread(&mut one, 0.0, 60.0, 20.0);
+        assert_eq!((one[0].1, one[0].2), (0.0, 30.0));
         let mut one = vec![letter("可", 10.0)];
-        spread(&mut one, 22.0, 20.0);
-        assert_eq!(one[0].2, 22.0);
+        spread(&mut one, 12.0, 22.0, 20.0);
+        assert_eq!((one[0].1, one[0].2), (10.0, 22.0));
     }
 
     #[test]

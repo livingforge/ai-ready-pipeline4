@@ -325,6 +325,13 @@ pub(super) fn execute(
                 .find(|element| element["id"] == id)
                 .with_context(|| format!("unknown patch target: {collection}/{id}"))?
                 .clone();
+            // A patch of a visual changes cells of the tables of its
+            // picture's text, which is held whole.
+            if collection == "visuals" {
+                picture_text::patch(&ext, &mut element, patch)?;
+                upserts.push(element);
+                continue;
+            }
             compact_element(&ext, &mut element);
             let cells = element["cells"]
                 .as_array_mut()

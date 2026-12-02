@@ -2069,15 +2069,13 @@ pub fn split_json(elements: Value) -> Result<(Value, Value)> {
 
 /// [`join`] of element metadata given as JSON, the elements given as JSON,
 /// as a page holds them or as it writes them: what a page writes of a
-/// picture or of a shape apart is read of it and no value, and is left out.
+/// picture is read of it and no value, and is left out.
 pub fn join_json(body: &Value, metadata: &Value) -> Result<Value> {
     let metadata = crate::documents::metadata_from(metadata.clone())?;
     let mut body = body.clone();
     for element in body.as_array_mut().into_iter().flatten() {
-        for kind in ["image", "drawing"] {
-            if let Some(read) = element.get_mut(kind).filter(|read| read.is_object()) {
-                *read = Value::Null;
-            }
+        if let Some(read) = element.get_mut("image").filter(|read| read.is_object()) {
+            *read = Value::Null;
         }
     }
     Ok(crate::documents::metadata_value(&join(&body, &metadata)?))

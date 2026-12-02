@@ -8,16 +8,25 @@ use super::{
     raster::{Regions, apart, chroma, hex},
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How far from the ground's colour what a chart draws is.
 const INKED: i32 = 30;
 /// How far apart the colours of one series may be.
 const SAME: i32 = 28;
+/// How far apart, in each of its channels, the colour of an area and that
+/// of the lot of strokes it is of may be: two series may be drawn in two
+/// blues.
+const CLOSE: i32 = 16;
+/// How far apart the colours of two lines across a plot may be that are
+/// one line.
+const NEARLY: i32 = 20;
 /// How much of its box a bar fills.
 const FILLED: f64 = 0.85;
 /// How far from even, as a share of the axis, its numbers may be.
 const EVEN: f64 = 0.03;
+/// How far from even its numbers are at most where each is read as written.
+const EXACT: f64 = 0.012;
 
 /// The number a word writes: digits with separators, a sign, a point, and
 /// a unit sign before or after.
@@ -243,7 +252,7 @@ fn read(
     }
     // The value at each height: the line that fits the numbers, which lie
     // evenly along it: the mean height and value, and the value a pixel.
-    let fitted = |numbers: &[(&Word, f64)]| -> Option<(f64, f64, f64)> {
+    let fitted = |numbers: &[(&Word, f64)], close: f64| -> Option<(f64, f64, f64)> {
         let n = numbers.len() as f64;
         let (sy, sv) = numbers.iter().fold((0.0, 0.0), |(sy, sv), (word, value)| {
             (sy + middle(word), sv + value)
@@ -264,18 +273,27 @@ fn read(
             values.fold(f64::MIN, f64::max),
         );
         let even = numbers.iter().all(|(word, value)| {
-            (mv + per_pixel * (middle(word) - my) - value).abs() <= EVEN * (high - low)
+            (mv + per_pixel * (middle(word) - my) - value).abs() <= close * (high - low)
         });
-        (high > low && even).then_some((my, mv, per_pixel))
+        // The numbers of an axis grow up the picture: those of a column
+        // of a table that happen to lie evenly grow either way.
+        (high > low && even && per_pixel < 0.0).then_some((my, mv, per_pixel))
     };
     // One number misread among four or more is left out: the rest lie
-    // evenly without it.
-    let mut fit = fitted(&scale_numbers);
-    if fit.is_none() && scale_numbers.len() >= 4 {
-        for without in 0..scale_numbers.len() {
-            let mut rest = scale_numbers.clone();
-            rest.remove(without);
-            if let Some(found) = fitted(&rest) {
+    // evenly without it, and closely so where the misread one was near
+    // enough to what is written (0 read as 9) for all to pass as even.
+    let mut fit = fitted(&scale_numbers, EVEN);
+    if scale_numbers.len() >= 4 && fitted(&scale_numbers, EXACT).is_none() {
+        for close in [EXACT, EVEN] {
+            if close == EVEN && fit.is_some() {
+                break;
+            }
+            let rest = (0..scale_numbers.len()).find_map(|without| {
+                let mut rest = scale_numbers.clone();
+                rest.remove(without);
+                fitted(&rest, close).map(|found| (found, rest))
+            });
+            if let Some((found, rest)) = rest {
                 fit = Some(found);
                 scale_numbers = rest;
                 break;
@@ -403,7 +421,8 @@ fn read(
             .flat_map(|x| (axis_top..=axis_y).map(move |y| y * width + x))
             .filter(|i| of_axis(regions.colour(*i)))
             .map(|i| regions.label[i] as usize)
-            .filter(|r| !regions.grounded(*r))
+            // A line is thin: a grey bar standing on the axis is none of it.
+            .filter(|r| !regions.grounded(*r) && !regions.wide(*r))
             .collect();
         let plot = [
             left as f64,
@@ -429,6 +448,9 @@ fn read(
             on: Option<[usize; 4]>,
         }
         let mut bars: Vec<Bar> = vec![];
+        // How far over the axis the foot of a bar may end: a soft edge
+        // lies between the two.
+        let foot_gap = ((0.35 * em) as usize).max(5);
         // A bar a line crosses aslant is cut short on one side: what is
         // left of it under the line stands on the axis as wide as its box
         // and fills half of the box or more.
@@ -439,7 +461,7 @@ fn read(
             let foot = (b[0]..=b[2])
                 .filter(|x| regions.label[b[3].saturating_sub(1) * regions.width + x] as usize == r)
                 .count();
-            b[3] + 5 >= axis_top && 2 * region.area >= w * h && 10 * foot >= 9 * w
+            b[3] + foot_gap >= axis_top && 2 * region.area >= w * h && 10 * foot >= 9 * w
         };
         // The filled boxes in the plot, and those of them on the axis.
         let mut boxes: Vec<([usize; 4], [u8; 3])> = vec![];
@@ -456,13 +478,13 @@ fn read(
                 || (b[2] as f64) > plot[2] + 2.0
                 // A bar on the axis may stand higher than the highest
                 // number read along it: that number may not have been read.
-                || ((b[1] as f64) < plot[1] - em && b[3] + 5 < axis_top)
+                || ((b[1] as f64) < plot[1] - em && b[3] + foot_gap < axis_top)
                 || b[3] > axis_y + 2
                 || lettered(&b)
             {
                 continue;
             }
-            if b[3] + 5 < axis_top {
+            if b[3] + foot_gap < axis_top {
                 boxes.push((b, region.colour));
             } else {
                 bars.push(Bar {
@@ -502,6 +524,7 @@ fn read(
         }
         // A box of another colour that stands on a bar, as wide as it, is
         // a bar stacked on it.
+        let seam_gap = ((0.6 * em) as usize).max(4);
         let mut from = 0;
         while from < bars.len() {
             let under = bars[from].bounds;
@@ -510,7 +533,7 @@ fn read(
                 b[0].abs_diff(under[0]) <= 2
                     && b[2].abs_diff(under[2]) <= 2
                     && b[3] < under[1]
-                    && under[1] - b[3] <= 4
+                    && under[1] - b[3] <= seam_gap
                     && apart(*other, colour) > SAME
             });
             if let Some(stacked) = stacked {
@@ -731,9 +754,7 @@ fn read(
         // plot, the marks at their values among them. The soft edge of a line
         // is of a colour between the line's and the ground's: no line.
         let plot_width = plot[2] - plot[0];
-        let mut strokes: Vec<([u8; 3], Vec<usize>, usize)> = vec![];
-        // The colour of strokes is that of the largest of their areas.
-
+        let mut drawn: Vec<usize> = vec![];
         for (r, region) in regions.list.iter().enumerate() {
             let b = region.bounds;
             let (w, h) = ((b[2] - b[0] + 1) as f64, (b[3] - b[1] + 1) as f64);
@@ -767,9 +788,20 @@ fn read(
             if lying.is_some() {
                 continue;
             }
+            drawn.push(r);
+        }
+        // Strokes of one colour are one lot. The colour of a lot is that
+        // of the largest of its areas, and an area is of the lot whose
+        // colour its own is close to: taken one after another as they are
+        // met, the soft edges between two lines of colours alike would
+        // join the two.
+        drawn.sort_by_key(|r| std::cmp::Reverse(regions.list[*r].area));
+        let mut strokes: Vec<([u8; 3], Vec<usize>, usize)> = vec![];
+        for r in drawn {
+            let region = &regions.list[r];
             match strokes
                 .iter_mut()
-                .find(|(colour, ..)| apart(*colour, region.colour) <= SAME)
+                .find(|(colour, ..)| apart(*colour, region.colour) <= CLOSE)
             {
                 Some((_, of, area)) => {
                     of.push(r);
@@ -778,32 +810,6 @@ fn read(
                 None => strokes.push((region.colour, vec![r], region.area)),
             }
         }
-        for (colour, of, _) in &mut strokes {
-            let most = of
-                .iter()
-                .max_by_key(|r| regions.list[**r].area)
-                .expect("an area");
-            *colour = regions.list[*most].colour;
-        }
-        // Strokes whose colours turn out alike are one lot: the first of a
-        // lot met may have been an edge between two colours.
-        let mut n = 0;
-        while n < strokes.len() {
-            let mut m = n + 1;
-            while m < strokes.len() {
-                if apart(strokes[n].0, strokes[m].0) <= SAME {
-                    let (colour, of, area) = strokes.remove(m);
-                    if area > strokes[n].2 {
-                        strokes[n].0 = colour;
-                    }
-                    strokes[n].1.extend(of);
-                    strokes[n].2 += area;
-                } else {
-                    m += 1;
-                }
-            }
-            n += 1;
-        }
         let between = |colour: [u8; 3], other: [u8; 3]| {
             (0..3).all(|i| {
                 let (low, high) = (other[i].min(ground[i]), other[i].max(ground[i]));
@@ -811,6 +817,156 @@ fn read(
                     && i32::from(colour[i]) <= i32::from(high) + 8
             })
         };
+        // How far across the plot the areas `of` a lot reach.
+        let across = |of: &[usize]| {
+            let (x0, x1) = of.iter().fold((usize::MAX, 0), |(x0, x1), r| {
+                let b = regions.list[*r].bounds;
+                (x0.min(b[0]), x1.max(b[2]))
+            });
+            x1.saturating_sub(x0) as f64
+        };
+        // The soft edge of a line, and what a blurred line fades through,
+        // is of a colour between the line's and the ground's, or close to
+        // the line's, and lies along the line: an area so coloured that
+        // the line's own areas lie along a quarter of its outline is of the
+        // line. A line of a lighter colour that crosses it touches it only
+        // there. The lines with most pixels take theirs first.
+        let mut lot: Vec<usize> = vec![usize::MAX; regions.list.len()];
+        for (n, (_, of, _)) in strokes.iter().enumerate() {
+            for r in of {
+                lot[*r] = n;
+            }
+        }
+        let mut touching: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut outline = vec![0usize; regions.list.len()];
+        let rows = ((plot[1] - em).max(0.0) as usize)..axis_y.min(height - 1);
+        let columns = (plot[0] as usize)..(plot[2] as usize).min(width - 1);
+        for y in rows {
+            for x in columns.clone() {
+                let i = y * width + x;
+                let a = regions.label[i] as usize;
+                for j in [i + 1, i + width] {
+                    let b = regions.label[j] as usize;
+                    if a != b && (lot[a] != usize::MAX || lot[b] != usize::MAX) {
+                        *touching.entry((a, b)).or_default() += 1;
+                        *touching.entry((b, a)).or_default() += 1;
+                        outline[a] += 1;
+                        outline[b] += 1;
+                    }
+                }
+            }
+        }
+        let mut long: Vec<usize> = (0..strokes.len())
+            .filter(|n| across(&strokes[*n].1) >= 0.5 * plot_width)
+            .collect();
+        long.sort_by_key(|n| std::cmp::Reverse(strokes[*n].2));
+        let mut taken = vec![false; regions.list.len()];
+        for line in long {
+            let colour = strokes[line].0;
+            loop {
+                let edges: Vec<usize> = (0..regions.list.len())
+                    .filter(|r| {
+                        lot[*r] != usize::MAX
+                            && lot[*r] != line
+                            && !taken[*r]
+                            && (between(regions.list[*r].colour, colour)
+                                || apart(regions.list[*r].colour, colour) <= SAME)
+                            && 4 * touching
+                                .range((*r, 0)..=(*r, usize::MAX))
+                                .filter(|((_, other), _)| lot[*other] == line)
+                                .map(|(_, count)| *count)
+                                .sum::<usize>()
+                                >= outline[*r]
+                    })
+                    .collect();
+                if edges.is_empty() {
+                    break;
+                }
+                for r in edges {
+                    lot[r] = line;
+                    taken[r] = true;
+                }
+            }
+        }
+        for (_, of, area) in &mut strokes {
+            of.clear();
+            *area = 0;
+        }
+        for (r, n) in lot.iter().enumerate() {
+            if *n != usize::MAX {
+                strokes[*n].1.push(r);
+                strokes[*n].2 += regions.list[r].area;
+            }
+        }
+        strokes.retain(|(_, of, _)| !of.is_empty());
+        // A stretch of a line whose colour the picture's grain has moved
+        // is of the line of the nearest colour, and so is a line across
+        // the plot of nearly the colour of another: one line, saved in
+        // two shades.
+        let mut n = 0;
+        while n < strokes.len() {
+            let long = |m: usize| across(&strokes[m].1) >= 0.5 * plot_width;
+            let mut near: Vec<(i32, usize)> = (0..strokes.len())
+                .filter(|m| *m != n && long(*m))
+                .map(|m| (apart(strokes[n].0, strokes[m].0), m))
+                .collect();
+            near.sort_unstable();
+            // Where the lot stands over the middle of each category.
+            let over = |m: usize| -> Vec<Option<f64>> {
+                let mut member = vec![false; regions.list.len()];
+                for r in &strokes[m].1 {
+                    member[*r] = true;
+                }
+                categories
+                    .iter()
+                    .map(|(x0, x1, _)| {
+                        let x = (((x0 + x1) / 2.0) as usize).min(width - 1);
+                        let rows: Vec<usize> = (0..axis_y.min(height))
+                            .filter(|y| member[regions.label[y * width + x] as usize])
+                            .collect();
+                        (!rows.is_empty())
+                            .then(|| rows.iter().sum::<usize>() as f64 / rows.len() as f64)
+                    })
+                    .collect()
+            };
+            // Two lines of colours alike that run as one are one.
+            let together = |m: usize| {
+                let pairs: Vec<(f64, f64)> = over(n)
+                    .into_iter()
+                    .zip(over(m))
+                    .filter_map(|(a, b)| a.zip(b))
+                    .collect();
+                pairs.len() >= 2 && pairs.iter().all(|(a, b)| (a - b).abs() <= 0.4 * em)
+            };
+            let larger = near
+                .iter()
+                .find(|(far, m)| {
+                    (strokes[*m].2, *m) > (strokes[n].2, n)
+                        && (*far <= NEARLY || (long(n) && *far <= SAME + 8 && together(*m)))
+                })
+                .map(|(_, m)| *m);
+            let nearest = match near.as_slice() {
+                [(nearest, m), rest @ ..]
+                    if !long(n)
+                        && *nearest <= SAME
+                        && rest.first().is_none_or(|(next, _)| *next > nearest + 8) =>
+                {
+                    Some(*m)
+                }
+                _ => None,
+            };
+            match larger.or(nearest) {
+                Some(m) => {
+                    let (_, of, area) = strokes.remove(n);
+                    let m = if m > n { m - 1 } else { m };
+                    strokes[m].1.extend(of);
+                    strokes[m].2 += area;
+                }
+                None => n += 1,
+            }
+        }
+        // The lots in the order the picture shows them, from the top down.
+        strokes.sort_by_key(|(_, of, _)| of.iter().copied().min());
         // Where two bars touch, side by side or one on the other, where a
         // bar stands on the axis and where a line crosses a bar, the pixels
         // between them are of a colour between theirs: slivers, thin one
@@ -854,15 +1010,8 @@ fn read(
         let lines: Vec<&([u8; 3], Vec<usize>, usize)> = strokes
             .iter()
             .filter(|(colour, of, area)| {
-                let (x0, x1) = of.iter().fold((usize::MAX, 0), |(x0, x1), r| {
-                    let b = regions.list[*r].bounds;
-                    (x0.min(b[0]), x1.max(b[2]))
-                });
                 // Nor is the edge of a bar a line.
-                (x1.saturating_sub(x0)) as f64 >= 0.5 * plot_width
-                    && !strokes
-                        .iter()
-                        .any(|(other, _, more)| more > area && between(*colour, *other))
+                across(of) >= 0.5 * plot_width
                     && !colours
                         .iter()
                         .any(|bar| apart(*colour, *bar) <= SAME || between(*colour, *bar))
@@ -870,6 +1019,7 @@ fn read(
                     && !lettering(*colour, of)
             })
             .collect();
+        let of_area = |of: &[usize]| of.iter().map(|r| regions.list[*r].area).sum::<usize>();
         for (colour, of, _) in lines {
             let top = of
                 .iter()
@@ -881,28 +1031,105 @@ fn read(
                 .map(|r| regions.list[*r].bounds[3])
                 .max()
                 .unwrap_or(0);
+            let mut member = vec![false; regions.list.len()];
+            for r in of {
+                member[*r] = true;
+            }
+            // How high the line stands in a column: the middle of the
+            // longest run of its pixels there, which leaves out a mark of
+            // its colour that stands over or under it.
+            let stands = |x: usize| -> Option<f64> {
+                let mut best: Option<(usize, f64)> = None;
+                let mut run: Option<(usize, usize)> = None;
+                for y in top..=bottom + 1 {
+                    let on = y <= bottom && member[regions.label[y * width + x] as usize];
+                    match (on, run) {
+                        (true, Some((from, _))) => run = Some((from, y)),
+                        (true, None) => run = Some((y, y)),
+                        (false, Some((from, to))) => {
+                            if best.is_none_or(|(length, _)| to - from + 1 > length) {
+                                best = Some((to - from + 1, (from + to + 1) as f64 / 2.0));
+                            }
+                            run = None;
+                        }
+                        (false, None) => {}
+                    }
+                }
+                best.map(|(_, middle)| middle)
+            };
             let values: Vec<Value> = categories
                 .iter()
                 .map(|(x0, x1, _)| {
-                    let x = ((x0 + x1) / 2.0) as usize;
-                    let (mut sum, mut count) = (0.0, 0.0);
-                    for x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                        for y in top..=bottom {
-                            if of.contains(&(regions.label[y * width + x] as usize)) {
-                                sum += y as f64 + 0.5;
-                                count += 1.0;
+                    let x = (((x0 + x1) / 2.0) as usize).min(width - 1);
+                    let near: Vec<f64> = (x.saturating_sub(1)..=(x + 1).min(width - 1))
+                        .filter_map(&stands)
+                        .collect();
+                    // Where another line or its mark hides this one, or the
+                    // name under the axis stands a little off the end of
+                    // the line, the line is where it runs to from the
+                    // columns beside: from both sides, or from the one it
+                    // has at its end.
+                    // Each side tells where the line runs to as it goes
+                    // there: from its nearest column and one as far again.
+                    let beside = |far: usize, right: bool| {
+                        let at = |step: usize| {
+                            if right {
+                                (x + step < width).then_some(x + step)
+                            } else {
+                                x.checked_sub(step)
                             }
+                        };
+                        (2..=far).find_map(|step| {
+                            let y = stands(at(step)?)?;
+                            let more = step.max(3);
+                            let on = at(step + more)
+                                .and_then(&stands)
+                                .map_or(y, |further| y + (y - further) * step as f64 / more as f64);
+                            Some((step as f64, on))
+                        })
+                    };
+                    let y = if near.is_empty() {
+                        let far = (0.45 * slot) as usize;
+                        match (beside(far, false), beside(far, true)) {
+                            (Some((_, before)), Some((_, after))) => Some((before + after) / 2.0),
+                            (Some((_, y)), None) | (None, Some((_, y))) => Some(y),
+                            _ => None,
                         }
-                    }
-                    if count > 0.0 {
-                        json!(rounded(value_at(sum / count), per_pixel))
                     } else {
-                        Value::Null
-                    }
+                        Some(near.iter().sum::<f64>() / near.len() as f64)
+                    };
+                    y.map_or(Value::Null, |y| json!(rounded(value_at(y), per_pixel)))
                 })
                 .collect();
-            // What crosses no category is no series: a line of the grid.
-            if values.iter().all(Value::is_null) {
+            // A line runs on across the plot: what stands in fewer than
+            // half of the columns it reaches across is no series but the
+            // pieces of a line of the grid, parted where the lines of the
+            // chart cross it. Nor is a grey lot whose pieces are all level.
+            let (x0, x1) = of.iter().fold((usize::MAX, 0), |(x0, x1), r| {
+                let b = regions.list[*r].bounds;
+                (x0.min(b[0]), x1.max(b[2]))
+            });
+            let stood = (x0..=x1).filter(|x| stands(*x).is_some()).count();
+            let level: usize = of
+                .iter()
+                .map(|r| &regions.list[*r])
+                .filter(|region| ((region.bounds[3] - region.bounds[1] + 1) as f64) < 0.3 * em)
+                .map(|region| region.area)
+                .sum();
+            let grid = chroma(*colour) < 60 && 10 * level >= 9 * of_area(of);
+            // Nor what reaches down to the axis and lies level along it
+            // at every category: the axis, where the bars on it tint its
+            // line.
+            let heights: Vec<f64> = categories
+                .iter()
+                .filter_map(|(x0, x1, _)| stands((((x0 + x1) / 2.0) as usize).min(width - 1)))
+                .collect();
+            let axis = bottom + foot_gap >= axis_top
+                && !heights.is_empty()
+                && heights
+                    .iter()
+                    .all(|y| (y - heights[0]).abs() <= 2.0 && axis_top as f64 - y <= em);
+            if values.iter().all(Value::is_null) || 2 * stood < x1 - x0 + 1 || grid || axis {
                 continue;
             }
             let mut record = Map::new();

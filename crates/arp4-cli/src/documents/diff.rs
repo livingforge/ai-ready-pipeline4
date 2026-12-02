@@ -377,10 +377,9 @@ impl Store {
                     .args(args)
                     .output()
                     .context("Git is required for document history")?;
-                ensure!(
-                    output.status.success(),
-                    "Git baseline unavailable; commit the document before diff"
-                );
+                if !output.status.success() {
+                    return Err(Rejection(json!({"code":"no_git_baseline","message":"documents diff --document compares the document with the last Git commit, and the project folder is no Git repository or holds no commit of the document. Without Git, see what is pending with documents operations list <document> and documents export <document> (the plan, without --out), then go on to documents review; to compare later, commit the .arp folder to Git before editing"})).into());
+                }
                 Ok(output.stdout)
             };
             let mut before = BTreeMap::new();

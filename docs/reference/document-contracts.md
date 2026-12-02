@@ -22,7 +22,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. A shape written apart is written with what it is and where (shape, at), and shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (OCR, tables, shapes and lines, marks, emphasis, chart, controls) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. Shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (its text or tables, the lines joining its shapes and the shapes holding others, marks, text struck through, chart values) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
 | <code>/properties/elements</code> | <code>{"type":"array"}</code> |
 | <code>/properties/elements/items</code> | <code>{}</code> |
 | <code>/properties/elements/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["text"],"type":"object"}</code> |
@@ -51,11 +51,7 @@
 | <code>/properties/elements/items/oneOf/5</code> | <code>{"additionalProperties":false,"required":["chart"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/5/properties/chart</code> | <code>{"type":"null"}</code> |
 | <code>/properties/elements/items/oneOf/6</code> | <code>{"additionalProperties":false,"required":["drawing"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing</code> | <code>{}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/0</code> | <code>{"type":"null"}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1</code> | <code>{"additionalProperties":false,"required":["shape"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1/properties/at</code> | <code>{"type":"string"}</code> |
-| <code>/properties/elements/items/oneOf/6/properties/drawing/anyOf/1/properties/shape</code> | <code>{"type":"string"}</code> |
+| <code>/properties/elements/items/oneOf/6/properties/drawing</code> | <code>{"type":"null"}</code> |
 | <code>/properties/elements/items/oneOf/7</code> | <code>{"additionalProperties":false,"required":["diagram"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/7/properties/diagram</code> | <code>{"additionalProperties":false,"description":"図形のまとまり。線でつながった図形、同じグループの図形、図形に囲まれた図形を1つにまとめる（線のないまとまりは図形が2つ以上のとき）。図形・位置・線の両端は原本の図形から決まり、編集できるのは text だけ。線の両端は原本に記録された接続先、記録がなければ端が接する・載る図形（構造ポリシーの距離以内）、Excelでは文字のあるセルとし、推定した端は注記する","minProperties":1,"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/7/properties/diagram/properties/at</code> | <code>{"description":"Excel: まとまりが占めるセル範囲","type":"string"}</code> |
@@ -95,18 +91,15 @@
 | <code>/properties/visuals/items/oneOf/1/properties/diagram</code> | <code>{"$ref":"#/$defs/diagram_reading"}</code> |
 | <code>/$defs/diagram_reading</code> | <code>{"additionalProperties":false,"description":"シートの図形のまとまり（図表候補）について構造解釈が記録した内容。誰かが読み取るまでは書かない","type":"object"}</code> |
 | <code>/$defs/diagram_reading/properties/description</code> | <code>{"description":"構造解釈が記録した説明","type":"string"}</code> |
-| <code>/$defs/diagram_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く","required":["nodes"],"type":"object"}</code> |
+| <code>/$defs/diagram_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ lines・contains の代わりにこれを書く","type":"object"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges</code> | <code>{"description":"関係。「from → to」。端はノードの label（空か重なるときは id を添える）。文字を持つ関係は line と text の組","minItems":1,"type":"array"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges/items</code> | <code>{}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/0</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/edges/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
-| <code>/$defs/diagram_reading/properties/graph/properties/nodes</code> | <code>{"minItems":1,"type":"array"}</code> |
-| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items</code> | <code>{"additionalProperties":false,"required":["id","label"],"type":"object"}</code> |
-| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items/properties/id</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items/properties/label</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/diagram_reading/properties/graph/properties/read_by</code> | <code>{"description":"関係を読み取った方法","enum":["parser","vision","human"]}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes</code> | <code>{"description":"どの関係にも現れないノードの label","minItems":1,"type":"array"}</code> |
+| <code>/$defs/diagram_reading/properties/graph/properties/nodes/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/diagram_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
 | <code>/$defs/node</code> | <code>{"description":"表の1記録、または区分。記録のキーは列の見出しの文字（見出しのない列、見出しが空の列は列名。1つの記録で同じ見出しの列が2つあるときは「見出し(列名)」）。区分は、縦に結合するか先頭の記録の行だけに書いて複数の記録の見出しとなるセルで、記録と同じ規則のキーでその値を持ち、範囲の記録を children に持つ。区分のセルは先頭の記録のノードに置かず、区分の下の空のセルはどのノードにも置かない。値はセルの値で、キーと木の形は編集しない","type":"object"}</code> |
 | <code>/$defs/node/properties/blank_records</code> | <code>{"description":"何も書かないノード（値が上のノードの fill_down の数式だけの記録など）が同じ並びで続く数。このメンバーだけを持つノードは、その数の空のノード {} を表す。2ノード以上続くときに使う","minimum":2,"type":"integer"}</code> |
@@ -117,47 +110,34 @@
 | <code>/$defs/node/properties/marks</code> | <code>{"description":"見出しを持たず何の見出しにもならない記録のセル（木を描く「+」など）の値。列の順","minItems":1,"type":"array"}</code> |
 | <code>/$defs/node/properties/marks/items</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/$defs/node/additionalProperties</code> | <code>{"type":["string","number","boolean","null"]}</code> |
-| <code>/$defs/picture_reading</code> | <code>{"additionalProperties":false,"description":"画像から読み取った内容。取込時の読み（抽出結果の assets の ocr・picture）に、構造解釈（mappings.yml の interpretation）の変更を反映したもの。本文では編集できず、変更は spec structure edit と documents structure-save で行う","type":"object"}</code> |
+| <code>/$defs/picture_reading</code> | <code>{"additionalProperties":false,"description":"画像から読み取った内容のうち、画像が示すものの大枠（文字とつながり）。取込時の読み（抽出結果の assets の ocr・picture）に、構造解釈（mappings.yml の interpretation）の変更を反映したもの。位置・色・図形や部品の種類は抽出結果にある。本文では編集できず、変更は spec structure edit と documents structure-save で行う","type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/asset</code> | <code>{"description":"画像ファイル（文書フォルダからの相対パス）","type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/chart</code> | <code>{"additionalProperties":false,"description":"グラフから読んだ値","required":["type","categories","series"],"type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/categories</code> | <code>{"type":"array"}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/categories/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/horizontal</code> | <code>{"const":true}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/series</code> | <code>{"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/chart/properties/series/items</code> | <code>{"additionalProperties":false,"required":["type","values"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/chart/properties/series/items</code> | <code>{"additionalProperties":false,"required":["values"],"type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/name</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/type</code> | <code>{"enum":["bar","line"]}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/values</code> | <code>{"type":"array"}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/series/items/properties/values/items</code> | <code>{"type":["number","null"]}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/stacked</code> | <code>{"const":true}</code> |
 | <code>/$defs/picture_reading/properties/chart/properties/type</code> | <code>{"enum":["bar","line","combo"]}</code> |
-| <code>/$defs/picture_reading/properties/chart/properties/value_step</code> | <code>{"description":"値を読み取れる細かさ（1画素あたりの値）","type":"number"}</code> |
-| <code>/$defs/picture_reading/properties/controls</code> | <code>{"description":"画面の部品","minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/controls/items</code> | <code>{"additionalProperties":false,"required":["kind"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/controls/items/properties/in</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/controls/items/properties/kind</code> | <code>{"enum":["input","select","button"]}</code> |
-| <code>/$defs/picture_reading/properties/controls/items/properties/label</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/controls/items/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/contains</code> | <code>{"description":"ほかの図形を囲む図形と、その直接の中の図形","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/contains/items</code> | <code>{"additionalProperties":false,"required":["in","shapes"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/contains/items/properties/in</code> | <code>{"description":"囲む図形の文字（なければ id）","type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/contains/items/properties/shapes</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/contains/items/properties/shapes/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/description</code> | <code>{"description":"構造解釈が記録した説明","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis</code> | <code>{"description":"強調された文字","minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items</code> | <code>{"additionalProperties":false,"required":["text"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items/properties/color</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items/properties/highlight</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items/properties/strike</code> | <code>{"const":true}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items/properties/text</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/emphasis/items/properties/underline</code> | <code>{"const":true}</code> |
-| <code>/$defs/picture_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く","required":["nodes"],"type":"object"}</code> |
+| <code>/$defs/picture_reading/properties/graph</code> | <code>{"additionalProperties":false,"description":"構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ lines・contains の代わりにこれを書く","type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges</code> | <code>{"description":"関係。「from → to」。端はノードの label（空か重なるときは id を添える）。文字を持つ関係は line と text の組","minItems":1,"type":"array"}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges/items</code> | <code>{}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/0</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/graph/properties/edges/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/graph/properties/nodes</code> | <code>{"minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/graph/properties/nodes/items</code> | <code>{"additionalProperties":false,"required":["id","label"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/graph/properties/nodes/items/properties/id</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/graph/properties/nodes/items/properties/label</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/graph/properties/read_by</code> | <code>{"description":"関係を読み取った方法","enum":["parser","vision","human"]}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes</code> | <code>{"description":"どの関係にも現れないノードの label","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/graph/properties/nodes/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/kind</code> | <code>{"description":"画像の種類（抽出結果の picture.kind）","enum":["diagram","chart","screen","table","text","photo","blank","other"]}</code> |
 | <code>/$defs/picture_reading/properties/lines</code> | <code>{"description":"図形をつなぐ線。「A → B」（矢じりの向き）、「A ↔ B」、「A — B」（矢じりなし）。端は図形の文字（文字がないか重なる図形は id）、図形に届かない端は「未接続」。文字を持つ線は line と text の組","minItems":1,"type":"array"}</code> |
 | <code>/$defs/picture_reading/properties/lines/items</code> | <code>{}</code> |
@@ -165,26 +145,16 @@
 | <code>/$defs/picture_reading/properties/lines/items/anyOf/1</code> | <code>{"additionalProperties":false,"required":["line","text"],"type":"object"}</code> |
 | <code>/$defs/picture_reading/properties/lines/items/anyOf/1/properties/line</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/lines/items/anyOf/1/properties/text</code> | <code>{"description":"線のそばに書かれた文字","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/marks</code> | <code>{"description":"チェック欄","minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/marks/items</code> | <code>{"additionalProperties":false,"required":["kind","checked"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/marks/items/properties/checked</code> | <code>{"type":"boolean"}</code> |
-| <code>/$defs/picture_reading/properties/marks/items/properties/kind</code> | <code>{"enum":["checkbox","radio"]}</code> |
-| <code>/$defs/picture_reading/properties/marks/items/properties/text</code> | <code>{"description":"枠の右に続く文字","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/shapes</code> | <code>{"description":"画像の中の図形。上から、左から順","minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/shapes/items</code> | <code>{"additionalProperties":false,"required":["id","shape"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/shapes/items/properties/id</code> | <code>{"type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/shapes/items/properties/in</code> | <code>{"description":"この図形を囲む最も小さい図形の id","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/shapes/items/properties/shape</code> | <code>{"description":"図形の種類。名前は contracts/diagram-shapes.json","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/shapes/items/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/marks</code> | <code>{"description":"チェック欄と右に続く文字。☑ は印のある四角、☐ は印のない四角、◉ は印のある丸、○ は印のない丸","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/marks/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
-| <code>/$defs/picture_reading/properties/tables</code> | <code>{"description":"画像の中の表。text と同じ文字を行・列に並べたもの","minItems":1,"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/tables/items</code> | <code>{"additionalProperties":false,"required":["rows"],"type":"object"}</code> |
-| <code>/$defs/picture_reading/properties/tables/items/properties/header_rows</code> | <code>{"description":"網掛けが示す見出し行の数","minimum":1,"type":"integer"}</code> |
-| <code>/$defs/picture_reading/properties/tables/items/properties/rows</code> | <code>{"description":"行ごとのセルの文字（左から）。空のセルは空文字、結合に覆われたセルは null","type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/tables/items/properties/rows/items</code> | <code>{"type":"array"}</code> |
-| <code>/$defs/picture_reading/properties/tables/items/properties/rows/items/items</code> | <code>{"type":["string","null"]}</code> |
-| <code>/$defs/picture_reading/properties/text</code> | <code>{"description":"画像の文字。行を改行、行内のセルをタブで区切る。構造解釈が補正した場合は補正後の文字","type":"string"}</code> |
-| <code>/$defs/picture_reading/properties/text_corrected</code> | <code>{"const":true,"description":"text が構造解釈で補正されている。このとき tables は書かない"}</code> |
+| <code>/$defs/picture_reading/properties/struck</code> | <code>{"description":"取り消し線のある文字（OCRの読み。取り消し線の下の文字は誤読しやすい）","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/struck/items</code> | <code>{"type":"string"}</code> |
+| <code>/$defs/picture_reading/properties/tables</code> | <code>{"description":"画像の中の表。表ごとに行のリストで、行はセルの文字（左から）。空のセルは空文字、結合に覆われたセルは null。構造解釈が文字を補正した画像では、補正後の文字のうちタブを含む行が2行以上続く範囲を表とし、タブで列に分ける（結合の情報はない）","minItems":1,"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/items</code> | <code>{"type":"array"}</code> |
+| <code>/$defs/picture_reading/properties/tables/items/items/items</code> | <code>{"type":["string","null"]}</code> |
+| <code>/$defs/picture_reading/properties/text</code> | <code>{"description":"画像の文字。行を改行、行内のセルをタブで区切る。tables がある画像では表の外の文字だけ。構造解釈が補正した場合は補正後の文字","type":"string"}</code> |
 | <code>/$defs/picture_reading/properties/unread</code> | <code>{"description":"OCRを実行できなかった理由","type":"string"}</code> |
 
 ## document
@@ -214,6 +184,18 @@
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/color_theme</code> | <code>{"description":"テーマ色に由来する場合のテーマの色枠（dk1・lt1・accent1など）。colorは濃淡を適用した値","minLength":1,"type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/east_asian</code> | <code>{"description":"日本語など東アジア文字用のフォント名。Excelはフォント名が1つのためlatinと同じ","minLength":1,"type":["string","null"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/latin</code> | <code>{"description":"英数字用のフォント名。\"mixed\"はrunごとに異なることを示す","minLength":1,"type":["string","null"]}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges</code> | <code>{"description":"文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる","minItems":1,"type":"array"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/east_asian</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/end</code> | <code>{"description":"runの最後の文字の次の位置","minimum":1,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/latin</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/size</code> | <code>{"exclusiveMinimum":0,"type":"number"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/start</code> | <code>{"description":"runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_font/properties/ranges/items/properties/underline</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/runs</code> | <code>{"description":"\"mixed\"の項目について、各runがその文字に示す値（文字の順、解決できない値と位置を特定できない文字は含まない）。隣り合うrunで値が同じものは1つにまとめる。検索の書式の条件はこの値に文字ごとに一致する。フォント編集で1つの値にした項目は持たない","minItems":1,"type":"array"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/runs/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_font/properties/runs/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
@@ -238,6 +220,18 @@
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/color_theme</code> | <code>{"description":"テーマ色に由来する場合のテーマの色枠（dk1・lt1・accent1など）。colorは濃淡を適用した値","minLength":1,"type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/east_asian</code> | <code>{"description":"日本語など東アジア文字用のフォント名。Excelはフォント名が1つのためlatinと同じ","minLength":1,"type":["string","null"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/latin</code> | <code>{"description":"英数字用のフォント名。\"mixed\"はrunごとに異なることを示す","minLength":1,"type":["string","null"]}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges</code> | <code>{"description":"文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる","minItems":1,"type":"array"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/east_asian</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/end</code> | <code>{"description":"runの最後の文字の次の位置","minimum":1,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/latin</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/size</code> | <code>{"exclusiveMinimum":0,"type":"number"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/start</code> | <code>{"description":"runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/ranges/items/properties/underline</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/runs</code> | <code>{"description":"\"mixed\"の項目について、各runがその文字に示す値（文字の順、解決できない値と位置を特定できない文字は含まない）。隣り合うrunで値が同じものは1つにまとめる。検索の書式の条件はこの値に文字ごとに一致する。フォント編集で1つの値にした項目は持たない","minItems":1,"type":"array"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/runs/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/0/properties/runs/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
@@ -264,6 +258,18 @@
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/color_theme</code> | <code>{"description":"テーマ色に由来する場合のテーマの色枠（dk1・lt1・accent1など）。colorは濃淡を適用した値","minLength":1,"type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/east_asian</code> | <code>{"description":"日本語など東アジア文字用のフォント名。Excelはフォント名が1つのためlatinと同じ","minLength":1,"type":["string","null"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/latin</code> | <code>{"description":"英数字用のフォント名。\"mixed\"はrunごとに異なることを示す","minLength":1,"type":["string","null"]}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges</code> | <code>{"description":"文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる","minItems":1,"type":"array"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/east_asian</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/end</code> | <code>{"description":"runの最後の文字の次の位置","minimum":1,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/latin</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/size</code> | <code>{"exclusiveMinimum":0,"type":"number"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/start</code> | <code>{"description":"runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/ranges/items/properties/underline</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/runs</code> | <code>{"description":"\"mixed\"の項目について、各runがその文字に示す値（文字の順、解決できない値と位置を特定できない文字は含まない）。隣り合うrunで値が同じものは1つにまとめる。検索の書式の条件はこの値に文字ごとに一致する。フォント編集で1つの値にした項目は持たない","minItems":1,"type":"array"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/runs/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font/anyOf/0/properties/runs/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
@@ -311,6 +317,18 @@
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/color_theme</code> | <code>{"description":"テーマ色に由来する場合のテーマの色枠（dk1・lt1・accent1など）。colorは濃淡を適用した値","minLength":1,"type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/east_asian</code> | <code>{"description":"日本語など東アジア文字用のフォント名。Excelはフォント名が1つのためlatinと同じ","minLength":1,"type":["string","null"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/latin</code> | <code>{"description":"英数字用のフォント名。\"mixed\"はrunごとに異なることを示す","minLength":1,"type":["string","null"]}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges</code> | <code>{"description":"文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる","minItems":1,"type":"array"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/east_asian</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/end</code> | <code>{"description":"runの最後の文字の次の位置","minimum":1,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/latin</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/size</code> | <code>{"exclusiveMinimum":0,"type":"number"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/start</code> | <code>{"description":"runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/ranges/items/properties/underline</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/runs</code> | <code>{"description":"\"mixed\"の項目について、各runがその文字に示す値（文字の順、解決できない値と位置を特定できない文字は含まない）。隣り合うrunで値が同じものは1つにまとめる。検索の書式の条件はこの値に文字ごとに一致する。フォント編集で1つの値にした項目は持たない","minItems":1,"type":"array"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/runs/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/font/anyOf/0/properties/runs/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
@@ -465,6 +483,18 @@
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/color_theme</code> | <code>{"description":"テーマ色に由来する場合のテーマの色枠（dk1・lt1・accent1など）。colorは濃淡を適用した値","minLength":1,"type":"string"}</code> |
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/east_asian</code> | <code>{"description":"日本語など東アジア文字用のフォント名。Excelはフォント名が1つのためlatinと同じ","minLength":1,"type":["string","null"]}</code> |
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/latin</code> | <code>{"description":"英数字用のフォント名。\"mixed\"はrunごとに異なることを示す","minLength":1,"type":["string","null"]}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges</code> | <code>{"description":"文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる","minItems":1,"type":"array"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/east_asian</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/end</code> | <code>{"description":"runの最後の文字の次の位置","minimum":1,"type":"integer"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/latin</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/size</code> | <code>{"exclusiveMinimum":0,"type":"number"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/start</code> | <code>{"description":"runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/ranges/items/properties/underline</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/runs</code> | <code>{"description":"\"mixed\"の項目について、各runがその文字に示す値（文字の順、解決できない値と位置を特定できない文字は含まない）。隣り合うrunで値が同じものは1つにまとめる。検索の書式の条件はこの値に文字ごとに一致する。フォント編集で1つの値にした項目は持たない","minItems":1,"type":"array"}</code> |
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/runs/items</code> | <code>{"additionalProperties":false,"minProperties":3,"required":["start","end"],"type":"object"}</code> |
 | <code>/properties/sheets/additionalProperties/properties/fonts/items/properties/runs/items/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
@@ -1361,6 +1391,18 @@
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 | <code>/properties/unresolved</code> | <code>{"type":"array"}</code> |
 | <code>/properties/unresolved/items</code> | <code>{"type":"object"}</code> |
+
+## edit-steps
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"1つの文書への編集コマンドを順に実行する手順。すべての手順が通ったときだけ記録し、途中で拒否されたら何も残さない","required":["steps"],"title":"documents edit --steps の手順書","type":"object"}</code> |
+| <code>/properties/steps</code> | <code>{"description":"上から順に実行する手順","maxItems":100,"minItems":1,"type":"array"}</code> |
+| <code>/properties/steps/items</code> | <code>{"description":"1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・dry_run・base は手順に書かない。値に $&lt;手順の番号&gt;.&lt;応答のメンバー&gt;（$1.table.range など）と書くと、前の手順の応答の値に置き換わる","required":["command"],"type":"object"}</code> |
+| <code>/properties/steps/items/properties/actor</code> | <code>{"description":"command が values のときの編集者名。省略時は documents edit","minLength":1,"type":"string"}</code> |
+| <code>/properties/steps/items/properties/command</code> | <code>{"description":"documents の後に続くコマンド名。rows insert、format、drawings add、tables add、values など","minLength":1,"type":"string"}</code> |
+| <code>/properties/steps/items/properties/edits</code> | <code>{"description":"command が values のときの編集。documents values の要求の edits と同じ形。base と source_sha256 は、前の手順までを反映した文書から自動で入る","minItems":1,"type":"array"}</code> |
+| <code>/properties/steps/items/properties/reason</code> | <code>{"description":"この手順の理由","minLength":1,"type":"string"}</code> |
 
 ## export-confirmation
 
@@ -2481,288 +2523,286 @@
 | <code>/properties/operations/items/oneOf/0/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/1</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲を挿入・削除し、他のセルをずらす（documents cells insert&#124;delete）。下・上へずらすときは範囲の列の中で行を、右・左へずらすときは範囲の行の中で列を挿入・削除したことになる。範囲は、それより前に記録した行・列の操作の後の番地","required":["id","sheet","reason","kind","range","shift"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1</code> | <code>{"additionalProperties":false,"description":"Excelのシートにテキストボックス・図形を追加する（documents drawings add）。角のセルは、これより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作では左上のセルと一緒に移動し、大きさを保つ。追加した画像の上に、記録順に描く。export後に再importするまで本文には現れない","required":["id","sheet","reason","kind","geometry","anchor"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor</code> | <code>{"additionalProperties":false,"required":["from","to"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/from</code> | <code>{"additionalProperties":false,"required":["cell"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/from/properties/cell</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/from/properties/col_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/from/properties/row_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/to</code> | <code>{"additionalProperties":false,"required":["cell"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/to/properties/cell</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/to/properties/col_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/anchor/properties/to/properties/row_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/fill</code> | <code>{"description":"塗りつぶしの色（RRGGBB）。省略・noneは塗りなし","pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font</code> | <code>{"additionalProperties":false,"description":"文字のフォント。省いた項目はブックの既定。色を省くと黒","minProperties":1,"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/bold</code> | <code>{"const":true}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/color</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/italic</code> | <code>{"const":true}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/size</code> | <code>{"maximum":409,"minimum":1,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/strike</code> | <code>{"const":true}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/font/properties/underline</code> | <code>{"const":true}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/geometry</code> | <code>{"description":"textBoxはテキストボックス、ほかは図形","enum":["textBox","rect","roundRect","ellipse"]}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/horizontal</code> | <code>{"description":"文字の横位置。省略はleft","enum":["left","center","right"]}</code> |
 | <code>/properties/operations/items/oneOf/1/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/1/properties/kind</code> | <code>{"enum":["insert_cells","delete_cells"]}</code> |
-| <code>/properties/operations/items/oneOf/1/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/kind</code> | <code>{"const":"add_drawing"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/line</code> | <code>{"description":"枠線の色（RRGGBB）。省略・noneは枠線なし","pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/1/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/1/properties/shift</code> | <code>{"description":"insert_cellsはdown・right、delete_cellsはup・left","enum":["down","right","up","left"]}</code> |
-| <code>/properties/operations/items/oneOf/1/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した"}</code> |
-| <code>/properties/operations/items/oneOf/2</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲の書式（書式のコピー、配置、フォントの太字・斜体・下線・取り消し線、塗りつぶし、罫線、表示形式、行の高さ・列幅、結合）を変える（documents format）。範囲と書式元のセルは、それより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/bold</code> | <code>{"description":"太字にする（true）か外す（false）","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/borders</code> | <code>{"description":"罫線。記録順に範囲へ当てる。edgesのallは外枠と内側、outlineは外枠、insideは内側の縦横、horizontal・verticalは内側の横・縦、top・bottom・left・rightは範囲の上下左右の辺。styleのnoneは線を消す","minItems":1,"type":"array"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/borders/items</code> | <code>{"additionalProperties":false,"required":["edges","style"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/borders/items/properties/color</code> | <code>{"description":"線の色（RRGGBB）。省略は自動","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/borders/items/properties/edges</code> | <code>{"enum":["all","outline","inside","horizontal","vertical","top","bottom","left","right"]}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/borders/items/properties/style</code> | <code>{"enum":["none","thin","medium","thick","dashed","dotted","double","hair","mediumDashed","dashDot","mediumDashDot","dashDotDot","mediumDashDotDot","slantDashDot"]}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/column_width</code> | <code>{"description":"範囲の列の幅（標準フォントの文字数、Excelの列幅と同じ単位）","maximum":255,"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/fill</code> | <code>{"description":"塗りつぶしの色（RRGGBB、単色の塗り）。noneは塗りつぶしなし"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/fill/oneOf/0</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/fill/oneOf/1</code> | <code>{"const":"none"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/from</code> | <code>{"description":"書式（罫線・塗り・表示形式・フォント・配置・保護）をそのまま写す元のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/horizontal</code> | <code>{"enum":["general","left","center","right","fill","justify","centerContinuous","distributed"]}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/text</code> | <code>{"description":"文字。改行で段落を分ける","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/1/properties/vertical</code> | <code>{"description":"文字の縦位置。省略はtop","enum":["top","middle","bottom"]}</code> |
+| <code>/properties/operations/items/oneOf/2</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲を挿入・削除し、他のセルをずらす（documents cells insert&#124;delete）。下・上へずらすときは範囲の列の中で行を、右・左へずらすときは範囲の行の中で列を挿入・削除したことになる。範囲は、それより前に記録した行・列の操作の後の番地","required":["id","sheet","reason","kind","range","shift"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/2/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/italic</code> | <code>{"description":"斜体にする（true）か外す（false）","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/kind</code> | <code>{"const":"format_cells"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/merge</code> | <code>{"description":"trueは範囲を1つに結合する（左上以外のセルが空のとき）。falseは範囲の内側の結合を解除する","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/number_format</code> | <code>{"description":"表示形式の書式記号（General、0.00、yyyy/mm/dd、@ など）","maxLength":255,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/2/properties/kind</code> | <code>{"enum":["insert_cells","delete_cells"]}</code> |
 | <code>/properties/operations/items/oneOf/2/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/2/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/row_height</code> | <code>{"description":"範囲の行の高さ（ポイント）。autoは高さの指定を外し、Excelが開くときに文字に合わせる"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/row_height/oneOf/0</code> | <code>{"exclusiveMinimum":0,"maximum":409,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/row_height/oneOf/1</code> | <code>{"const":"auto"}</code> |
 | <code>/properties/operations/items/oneOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/shrink</code> | <code>{"description":"縮小して全体を表示する","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/strike</code> | <code>{"description":"取り消し線を引く（true）か外す（false）","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/underline</code> | <code>{"description":"下線","enum":["none","single","double"]}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/vertical</code> | <code>{"enum":["top","center","bottom","justify","distributed"]}</code> |
-| <code>/properties/operations/items/oneOf/2/properties/wrap</code> | <code>{"description":"折り返して全体を表示する","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/0</code> | <code>{"required":["from"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/1</code> | <code>{"required":["wrap"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/2</code> | <code>{"required":["shrink"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/3</code> | <code>{"required":["horizontal"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/4</code> | <code>{"required":["vertical"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/5</code> | <code>{"required":["row_height"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/6</code> | <code>{"required":["column_width"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/7</code> | <code>{"required":["merge"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/8</code> | <code>{"required":["bold"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/9</code> | <code>{"required":["italic"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/10</code> | <code>{"required":["strike"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/11</code> | <code>{"required":["underline"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/12</code> | <code>{"required":["fill"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/13</code> | <code>{"required":["number_format"]}</code> |
-| <code>/properties/operations/items/oneOf/2/anyOf/14</code> | <code>{"required":["borders"]}</code> |
-| <code>/properties/operations/items/oneOf/3</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲の書式と結合を、同じシートの別の場所へ写す（documents cells copy。値と数式は同時に記録するvalue_editsが写す）。範囲と写し先の左上のセルは、それより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","to"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/2/properties/shift</code> | <code>{"description":"insert_cellsはdown・right、delete_cellsはup・left","enum":["down","right","up","left"]}</code> |
+| <code>/properties/operations/items/oneOf/2/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した"}</code> |
+| <code>/properties/operations/items/oneOf/3</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲の書式（書式のコピー、配置、フォントの太字・斜体・下線・取り消し線、塗りつぶし、罫線、表示形式、行の高さ・列幅、結合）を変える（documents format）。範囲と書式元のセルは、それより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/bold</code> | <code>{"description":"太字にする（true）か外す（false）","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/borders</code> | <code>{"description":"罫線。記録順に範囲へ当てる。edgesのallは外枠と内側、outlineは外枠、insideは内側の縦横、horizontal・verticalは内側の横・縦、top・bottom・left・rightは範囲の上下左右の辺。styleのnoneは線を消す","minItems":1,"type":"array"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/borders/items</code> | <code>{"additionalProperties":false,"required":["edges","style"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/borders/items/properties/color</code> | <code>{"description":"線の色（RRGGBB）。省略は自動","pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/borders/items/properties/edges</code> | <code>{"enum":["all","outline","inside","horizontal","vertical","top","bottom","left","right"]}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/borders/items/properties/style</code> | <code>{"enum":["none","thin","medium","thick","dashed","dotted","double","hair","mediumDashed","dashDot","mediumDashDot","dashDotDot","mediumDashDotDot","slantDashDot"]}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/column_width</code> | <code>{"description":"範囲の列の幅（標準フォントの文字数、Excelの列幅と同じ単位）","maximum":255,"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/fill</code> | <code>{"description":"塗りつぶしの色（RRGGBB、単色の塗り）。noneは塗りつぶしなし"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/fill/oneOf/0</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/fill/oneOf/1</code> | <code>{"const":"none"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/from</code> | <code>{"description":"書式（罫線・塗り・表示形式・フォント・配置・保護）をそのまま写す元のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/horizontal</code> | <code>{"enum":["general","left","center","right","fill","justify","centerContinuous","distributed"]}</code> |
 | <code>/properties/operations/items/oneOf/3/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/3/properties/kind</code> | <code>{"const":"copy_cells"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/italic</code> | <code>{"description":"斜体にする（true）か外す（false）","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/kind</code> | <code>{"const":"format_cells"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/merge</code> | <code>{"description":"trueは範囲を1つに結合する（左上以外のセルが空のとき）。falseは範囲の内側の結合を解除する","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/number_format</code> | <code>{"description":"表示形式の書式記号（General、0.00、yyyy/mm/dd、@ など）","maxLength":255,"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/3/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/3/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/row_height</code> | <code>{"description":"範囲の行の高さ（ポイント）。autoは高さの指定を外し、Excelが開くときに文字に合わせる"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/row_height/oneOf/0</code> | <code>{"exclusiveMinimum":0,"maximum":409,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/row_height/oneOf/1</code> | <code>{"const":"auto"}</code> |
 | <code>/properties/operations/items/oneOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/3/properties/to</code> | <code>{"description":"写し先の左上のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"description":"セル範囲にリンクを付ける（documents links set）。範囲のリンクは置き換える。locationはブック内の場所（シート!セルまたは名前）、urlは外部のURL。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/shrink</code> | <code>{"description":"縮小して全体を表示する","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/strike</code> | <code>{"description":"取り消し線を引く（true）か外す（false）","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/underline</code> | <code>{"description":"下線","enum":["none","single","double"]}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/vertical</code> | <code>{"enum":["top","center","bottom","justify","distributed"]}</code> |
+| <code>/properties/operations/items/oneOf/3/properties/wrap</code> | <code>{"description":"折り返して全体を表示する","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/0</code> | <code>{"required":["from"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/1</code> | <code>{"required":["wrap"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/2</code> | <code>{"required":["shrink"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/3</code> | <code>{"required":["horizontal"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/4</code> | <code>{"required":["vertical"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/5</code> | <code>{"required":["row_height"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/6</code> | <code>{"required":["column_width"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/7</code> | <code>{"required":["merge"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/8</code> | <code>{"required":["bold"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/9</code> | <code>{"required":["italic"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/10</code> | <code>{"required":["strike"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/11</code> | <code>{"required":["underline"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/12</code> | <code>{"required":["fill"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/13</code> | <code>{"required":["number_format"]}</code> |
+| <code>/properties/operations/items/oneOf/3/anyOf/14</code> | <code>{"required":["borders"]}</code> |
+| <code>/properties/operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲の書式と結合を、同じシートの別の場所へ写す（documents cells copy。値と数式は同時に記録するvalue_editsが写す）。範囲と写し先の左上のセルは、それより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","to"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/4/properties/keep_format</code> | <code>{"description":"trueはセルの書式を変えない（リンクの青い下線を付けない。documents rows move が記録する）","type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/4/properties/kind</code> | <code>{"const":"set_link"}</code> |
-| <code>/properties/operations/items/oneOf/4/properties/location</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/4/properties/kind</code> | <code>{"const":"copy_cells"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/4/properties/tooltip</code> | <code>{"maxLength":255,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/4/properties/url</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/4/oneOf/0</code> | <code>{"required":["location"]}</code> |
-| <code>/properties/operations/items/oneOf/4/oneOf/1</code> | <code>{"required":["url"]}</code> |
-| <code>/properties/operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"description":"セル範囲にかかるリンクを外す（documents links clear）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/4/properties/to</code> | <code>{"description":"写し先の左上のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"description":"セル範囲にリンクを付ける（documents links set）。範囲のリンクは置き換える。locationはブック内の場所（シート!セルまたは名前）、urlは外部のURL。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/5/properties/kind</code> | <code>{"const":"clear_links"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/keep_format</code> | <code>{"description":"trueはセルの書式を変えない（リンクの青い下線を付けない。documents rows move が記録する）","type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/kind</code> | <code>{"const":"set_link"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/location</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/6</code> | <code>{"additionalProperties":false,"description":"範囲の左上のセルにメモを付ける、またはメモの文字を変える（documents notes set）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","text"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/6/properties/author</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/tooltip</code> | <code>{"maxLength":255,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/url</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/5/oneOf/0</code> | <code>{"required":["location"]}</code> |
+| <code>/properties/operations/items/oneOf/5/oneOf/1</code> | <code>{"required":["url"]}</code> |
+| <code>/properties/operations/items/oneOf/6</code> | <code>{"additionalProperties":false,"description":"セル範囲にかかるリンクを外す（documents links clear）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/6/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/6/properties/kind</code> | <code>{"const":"set_note"}</code> |
+| <code>/properties/operations/items/oneOf/6/properties/kind</code> | <code>{"const":"clear_links"}</code> |
 | <code>/properties/operations/items/oneOf/6/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/6/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/6/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/6/properties/text</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/7</code> | <code>{"additionalProperties":false,"description":"セル範囲のメモを削除する（documents notes clear）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/7</code> | <code>{"additionalProperties":false,"description":"範囲の左上のセルにメモを付ける、またはメモの文字を変える（documents notes set）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","text"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/7/properties/author</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/7/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/7/properties/kind</code> | <code>{"const":"clear_notes"}</code> |
+| <code>/properties/operations/items/oneOf/7/properties/kind</code> | <code>{"const":"set_note"}</code> |
 | <code>/properties/operations/items/oneOf/7/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/7/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/7/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8</code> | <code>{"additionalProperties":false,"description":"セル範囲に入力規則を付ける（documents validations set）。範囲の既存の入力規則は範囲から外す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","rule"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/7/properties/text</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/8</code> | <code>{"additionalProperties":false,"description":"セル範囲のメモを削除する（documents notes clear）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/8/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/kind</code> | <code>{"const":"set_validation"}</code> |
+| <code>/properties/operations/items/oneOf/8/properties/kind</code> | <code>{"const":"clear_notes"}</code> |
 | <code>/properties/operations/items/oneOf/8/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/8/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule</code> | <code>{"additionalProperties":false,"required":["type","formula1"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/allow_blank</code> | <code>{"type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/error</code> | <code>{"maxLength":255,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/error_style</code> | <code>{"enum":["stop","warning","information"]}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/error_title</code> | <code>{"maxLength":32,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/formula1</code> | <code>{"description":"数式（=を付けない）。リストは\"a,b\"のように引用符で囲んだ値の並び、またはセル範囲","maxLength":255,"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/formula2</code> | <code>{"maxLength":255,"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/operator</code> | <code>{"enum":["between","notBetween","equal","notEqual","greaterThan","lessThan","greaterThanOrEqual","lessThanOrEqual"]}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/prompt</code> | <code>{"maxLength":255,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/prompt_title</code> | <code>{"maxLength":32,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/8/properties/rule/properties/type</code> | <code>{"enum":["list","whole","decimal","date","time","textLength","custom"]}</code> |
 | <code>/properties/operations/items/oneOf/8/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/9</code> | <code>{"additionalProperties":false,"description":"セル範囲の入力規則を外す（documents validations clear）。範囲の外のセルの規則は残す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/9</code> | <code>{"additionalProperties":false,"description":"セル範囲をExcelのテーブルにする（documents tables convert）。範囲の1行目が見出し（1行の文字列、重複なし）で、その下がデータ。フィルターとテーブルスタイルが付き、セルの値と書式は変わらない。結合セル、別のテーブルと重なる範囲は拒否する。範囲はこれより前に記録した行・列の操作の後の番地で、後に範囲の内側へ挿入した行・列を含むように広がる。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/9/properties/kind</code> | <code>{"const":"clear_validations"}</code> |
+| <code>/properties/operations/items/oneOf/9/properties/kind</code> | <code>{"const":"make_table"}</code> |
+| <code>/properties/operations/items/oneOf/9/properties/name</code> | <code>{"description":"テーブル名。省略時は空いている Table&lt;n&gt;","maxLength":255,"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10</code> | <code>{"additionalProperties":false,"description":"セル範囲に条件付き書式を、ほかの規則より先に評価する規則として足す（documents conditional-formats add）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","rule"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/9/properties/style</code> | <code>{"description":"Excelのテーブルスタイル名（TableStyleMedium2 など）、または none。省略時は TableStyleMedium2","pattern":"^(none&#124;TableStyle(Light&#124;Medium&#124;Dark)[0-9]+)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10</code> | <code>{"additionalProperties":false,"description":"セル範囲に入力規則を付ける（documents validations set）。範囲の既存の入力規則は範囲から外す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","rule"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/kind</code> | <code>{"const":"add_conditional_format"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/kind</code> | <code>{"const":"set_validation"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule</code> | <code>{"additionalProperties":false,"required":["type","formulas","format"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format</code> | <code>{"additionalProperties":false,"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/bold</code> | <code>{"type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/fill</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/font_color</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/italic</code> | <code>{"type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/number_format</code> | <code>{"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/format/properties/strike</code> | <code>{"type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/formulas</code> | <code>{"maxItems":2,"minItems":1,"type":"array"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/formulas/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule</code> | <code>{"additionalProperties":false,"required":["type","formula1"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/allow_blank</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/error</code> | <code>{"maxLength":255,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/error_style</code> | <code>{"enum":["stop","warning","information"]}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/error_title</code> | <code>{"maxLength":32,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/formula1</code> | <code>{"description":"数式（=を付けない）。リストは\"a,b\"のように引用符で囲んだ値の並び、またはセル範囲","maxLength":255,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/formula2</code> | <code>{"maxLength":255,"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/rule/properties/operator</code> | <code>{"enum":["between","notBetween","equal","notEqual","greaterThan","lessThan","greaterThanOrEqual","lessThanOrEqual"]}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/stop</code> | <code>{"type":"boolean"}</code> |
-| <code>/properties/operations/items/oneOf/10/properties/rule/properties/type</code> | <code>{"enum":["expression","cellIs"]}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/prompt</code> | <code>{"maxLength":255,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/prompt_title</code> | <code>{"maxLength":32,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/10/properties/rule/properties/type</code> | <code>{"enum":["list","whole","decimal","date","time","textLength","custom"]}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/11</code> | <code>{"additionalProperties":false,"description":"セル範囲の条件付き書式を外す（documents conditional-formats clear）。範囲の外のセルの規則は残す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/11</code> | <code>{"additionalProperties":false,"description":"セル範囲の入力規則を外す（documents validations clear）。範囲の外のセルの規則は残す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/11/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/11/properties/kind</code> | <code>{"const":"clear_conditional_formats"}</code> |
+| <code>/properties/operations/items/oneOf/11/properties/kind</code> | <code>{"const":"clear_validations"}</code> |
 | <code>/properties/operations/items/oneOf/11/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/11/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/11/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12</code> | <code>{"additionalProperties":false,"dependentRequired":{"from":["to"],"to":["from"]},"description":"Excelの図形・画像・グループ・グラフ（グループの外のもの）の位置・大きさ・配置設定を変える（documents drawings place）。セルはそれより前に記録した行・列の操作の後の番地。配置設定は、その後に記録した行・列の操作での動き方を決める","required":["id","sheet","reason","kind","drawing"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/drawing</code> | <code>{"description":"抽出のdrawingsのID（&lt;Drawing部品&gt;#&lt;cNvPr id&gt;）","pattern":"^xl/drawings/[^#]+#[0-9]+$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/from</code> | <code>{"description":"新しい左上の角のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/from_offset</code> | <code>{"additionalProperties":false,"description":"fromの角のセルの中での位置（EMU。col は横、row は縦）。省くとセルの左上","required":["col","row"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/from_offset/properties/col</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/from_offset/properties/row</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/12</code> | <code>{"additionalProperties":false,"description":"セル範囲に条件付き書式を、ほかの規則より先に評価する規則として足す（documents conditional-formats add）。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","rule"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/12/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/kind</code> | <code>{"const":"place_drawing"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/placement</code> | <code>{"description":"twoCellはセルに合わせて移動とサイズ変更、oneCellは移動のみ、absoluteは固定","enum":["twoCell","oneCell","absolute"]}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/kind</code> | <code>{"const":"add_conditional_format"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/12/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule</code> | <code>{"additionalProperties":false,"required":["type","formulas","format"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format</code> | <code>{"additionalProperties":false,"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/fill</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/font_color</code> | <code>{"pattern":"^[0-9A-F]{6}$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/italic</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/number_format</code> | <code>{"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/format/properties/strike</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/formulas</code> | <code>{"maxItems":2,"minItems":1,"type":"array"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/formulas/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/operator</code> | <code>{"enum":["between","notBetween","equal","notEqual","greaterThan","lessThan","greaterThanOrEqual","lessThanOrEqual"]}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/stop</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/12/properties/rule/properties/type</code> | <code>{"enum":["expression","cellIs"]}</code> |
 | <code>/properties/operations/items/oneOf/12/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/to</code> | <code>{"description":"新しい右下の角のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/to_offset</code> | <code>{"additionalProperties":false,"description":"toの角のセルの中での位置（EMU。col は横、row は縦）。省くとセルの左上","required":["col","row"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/to_offset/properties/col</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/12/properties/to_offset/properties/row</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/12/anyOf/0</code> | <code>{"required":["from"]}</code> |
-| <code>/properties/operations/items/oneOf/12/anyOf/1</code> | <code>{"required":["placement"]}</code> |
-| <code>/properties/operations/items/oneOf/13</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/13</code> | <code>{"additionalProperties":false,"description":"セル範囲の条件付き書式を外す（documents conditional-formats clear）。範囲の外のセルの規則は残す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/13/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
+| <code>/properties/operations/items/oneOf/13/properties/kind</code> | <code>{"const":"clear_conditional_formats"}</code> |
+| <code>/properties/operations/items/oneOf/13/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/13/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/13/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/style_from</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/13/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/operations/items/oneOf/14</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","from"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/14/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/14/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/14/properties/from</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14</code> | <code>{"additionalProperties":false,"description":"Excelの図形・画像・グループ・グラフ（グループの外のもの）の位置・大きさ・配置設定を変える（documents drawings place）。セルはそれより前に記録した行・列の操作の後の番地。配置設定は、その後に記録した行・列の操作での動き方を決める","required":["id","sheet","reason","kind","drawing"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/drawing</code> | <code>{"description":"抽出のdrawingsのID（&lt;Drawing部品&gt;#&lt;cNvPr id&gt;）","pattern":"^xl/drawings/[^#]+#[0-9]+$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/from</code> | <code>{"description":"新しい左上の角のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/from_offset</code> | <code>{"additionalProperties":false,"description":"fromの角のセルの中での位置（EMU。col は横、row は縦）。省くとセルの左上","required":["col","row"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/from_offset/properties/col</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/from_offset/properties/row</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/14/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/14/properties/kind</code> | <code>{"const":"insert_slide"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/kind</code> | <code>{"const":"place_drawing"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/placement</code> | <code>{"description":"twoCellはセルに合わせて移動とサイズ変更、oneCellは移動のみ、absoluteは固定","enum":["twoCell","oneCell","absolute"]}</code> |
 | <code>/properties/operations/items/oneOf/14/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/14/oneOf/0</code> | <code>{"required":["after"]}</code> |
-| <code>/properties/operations/items/oneOf/14/oneOf/1</code> | <code>{"required":["before"]}</code> |
-| <code>/properties/operations/items/oneOf/15</code> | <code>{"additionalProperties":false,"description":"スライドレイアウトから新しいスライドを作り、別のスライドの前後へ置く。日付・フッター・スライド番号以外のプレースホルダーを空で持ち、その文字は操作IDの本文ページに書く","required":["id","reason","kind","layout"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/15/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/15/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/size</code> | <code>{"additionalProperties":false,"description":"幅と高さ（ポイント）。左上の角（from、省略時は今の位置）からこの大きさを保ち、その角のセルと一緒に移動する（列幅・行の高さに左右されない）。to・placement とは併用しない","required":["width","height"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/size/properties/height</code> | <code>{"exclusiveMinimum":0,"maximum":20000,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/size/properties/width</code> | <code>{"exclusiveMinimum":0,"maximum":20000,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/to</code> | <code>{"description":"新しい右下の角のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/to_offset</code> | <code>{"additionalProperties":false,"description":"toの角のセルの中での位置（EMU。col は横、row は縦）。省くとセルの左上","required":["col","row"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/to_offset/properties/col</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/14/properties/to_offset/properties/row</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/14/anyOf/0</code> | <code>{"required":["from"]}</code> |
+| <code>/properties/operations/items/oneOf/14/anyOf/1</code> | <code>{"required":["placement"]}</code> |
+| <code>/properties/operations/items/oneOf/14/anyOf/2</code> | <code>{"required":["size"]}</code> |
+| <code>/properties/operations/items/oneOf/15</code> | <code>{"additionalProperties":false,"description":"Excelの原本の画像が表示する画像を差し替える（documents images replace）。位置・大きさ・トリミング・回転は保ち、差し替え前の画像の読み取りは本文から除く。画像はIDで指すので、前後に記録した行・列の操作で変わらない。行・列の削除と一緒に削除された画像には書き込まない","required":["id","sheet","reason","kind","drawing","asset"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/15/properties/asset</code> | <code>{"description":"画像が新しく表示するPNG（文書フォルダのassets/）","pattern":"^assets/[A-Za-z0-9._/-]+$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/15/properties/drawing</code> | <code>{"description":"抽出のdrawingsにある図形・画像のID（&lt;drawing part&gt;#&lt;cNvPr id&gt;）","pattern":"^xl/drawings/[^#]+#[0-9]+$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/15/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/15/properties/kind</code> | <code>{"const":"add_slide"}</code> |
-| <code>/properties/operations/items/oneOf/15/properties/layout</code> | <code>{"description":"新しいスライドの元にするスライドレイアウトの部品（抽出のslide_layoutsのpart）","pattern":"^ppt/slideLayouts/[^/]+\\.xml$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/15/properties/kind</code> | <code>{"const":"replace_image"}</code> |
 | <code>/properties/operations/items/oneOf/15/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/15/oneOf/0</code> | <code>{"required":["after"]}</code> |
-| <code>/properties/operations/items/oneOf/15/oneOf/1</code> | <code>{"required":["before"]}</code> |
-| <code>/properties/operations/items/oneOf/16</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","slide"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/15/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/16</code> | <code>{"additionalProperties":false,"description":"Excelの原本の画像・図形・コネクタ・グループを削除する（documents drawings delete）。要素と図形の文字、画像の読み取りは本文から除く。グループは中の図形ごと削除する。コネクタがつながる図形、グラフ、フォームコントロールは拒否する","required":["id","sheet","reason","kind","drawing"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/16/properties/drawing</code> | <code>{"description":"抽出のdrawingsにある図形・画像のID（&lt;drawing part&gt;#&lt;cNvPr id&gt;）","pattern":"^xl/drawings/[^#]+#[0-9]+$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/16/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/16/properties/kind</code> | <code>{"const":"delete_slide"}</code> |
+| <code>/properties/operations/items/oneOf/16/properties/kind</code> | <code>{"const":"delete_drawing"}</code> |
 | <code>/properties/operations/items/oneOf/16/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/16/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/17</code> | <code>{"additionalProperties":false,"description":"スライドとそのノートを、別のスライドの前後へ移動する。セクションのある文書では移動先のスライドのセクションに入る。目的別スライドショーの順序は変えない","required":["id","reason","kind","slide"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/17/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/17/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/16/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/17</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/17/properties/kind</code> | <code>{"const":"move_slide"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/17/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/17/oneOf/0</code> | <code>{"not":{"required":["before"]},"required":["after"]}</code> |
-| <code>/properties/operations/items/oneOf/17/oneOf/1</code> | <code>{"not":{"required":["after"]},"required":["before"]}</code> |
-| <code>/properties/operations/items/oneOf/18</code> | <code>{"additionalProperties":false,"description":"スライドショーでスライドを非表示にする（hidden: true）、または表示に戻す（hidden: false）","required":["id","reason","kind","slide","hidden"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/18/properties/hidden</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/style_from</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
+| <code>/properties/operations/items/oneOf/18</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","from"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/18/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/18/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/18/properties/from</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/18/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/18/properties/kind</code> | <code>{"const":"set_slide_visibility"}</code> |
+| <code>/properties/operations/items/oneOf/18/properties/kind</code> | <code>{"const":"insert_slide"}</code> |
 | <code>/properties/operations/items/oneOf/18/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/18/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19</code> | <code>{"additionalProperties":false,"description":"スライドの図形・画像・コネクター・グループ・表の枠の位置・大きさ・回転・塗り・線・名前を変える","required":["id","kind","slide","reason","shape","properties"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/18/oneOf/0</code> | <code>{"required":["after"]}</code> |
+| <code>/properties/operations/items/oneOf/18/oneOf/1</code> | <code>{"required":["before"]}</code> |
+| <code>/properties/operations/items/oneOf/19</code> | <code>{"additionalProperties":false,"description":"スライドレイアウトから新しいスライドを作り、別のスライドの前後へ置く。日付・フッター・スライド番号以外のプレースホルダーを空で持ち、その文字は操作IDの本文ページに書く","required":["id","reason","kind","layout"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/19/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/19/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/19/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/kind</code> | <code>{"const":"update_shape"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","minProperties":1,"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/19/properties/kind</code> | <code>{"const":"add_slide"}</code> |
+| <code>/properties/operations/items/oneOf/19/properties/layout</code> | <code>{"description":"新しいスライドの元にするスライドレイアウトの部品（抽出のslide_layoutsのpart）","pattern":"^ppt/slideLayouts/[^/]+\\.xml$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/19/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/19/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20</code> | <code>{"additionalProperties":false,"description":"四角形・角丸四角形・楕円・テキストボックス・線を追加する。文字は適用後に本文で編集できる","required":["id","kind","slide","reason","name","shape_type","properties"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/19/oneOf/0</code> | <code>{"required":["after"]}</code> |
+| <code>/properties/operations/items/oneOf/19/oneOf/1</code> | <code>{"required":["before"]}</code> |
+| <code>/properties/operations/items/oneOf/20</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","slide"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/20/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/kind</code> | <code>{"const":"add_shape"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","required":["left","top","width","height"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/20/properties/kind</code> | <code>{"const":"delete_slide"}</code> |
 | <code>/properties/operations/items/oneOf/20/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/shape_type</code> | <code>{"enum":["rectangle","rounded_rectangle","ellipse","textbox","line"]}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/20/properties/text</code> | <code>{"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/21</code> | <code>{"additionalProperties":false,"description":"スライドの本文の文字を持たない図形・画像・コネクター・グループを削除する","required":["id","kind","slide","reason","shape"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/20/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/21</code> | <code>{"additionalProperties":false,"description":"スライドとそのノートを、別のスライドの前後へ移動する。セクションのある文書では移動先のスライドのセクションに入る。目的別スライドショーの順序は変えない","required":["id","reason","kind","slide"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/21/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/21/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/21/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/21/properties/kind</code> | <code>{"const":"delete_shape"}</code> |
+| <code>/properties/operations/items/oneOf/21/properties/kind</code> | <code>{"const":"move_slide"}</code> |
 | <code>/properties/operations/items/oneOf/21/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/21/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/21/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22</code> | <code>{"additionalProperties":false,"description":"文書フォルダのassetsのPNG画像を追加する","required":["id","kind","slide","reason","name","asset","properties"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/description</code> | <code>{"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/21/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/21/oneOf/0</code> | <code>{"not":{"required":["before"]},"required":["after"]}</code> |
+| <code>/properties/operations/items/oneOf/21/oneOf/1</code> | <code>{"not":{"required":["after"]},"required":["before"]}</code> |
+| <code>/properties/operations/items/oneOf/22</code> | <code>{"additionalProperties":false,"description":"スライドショーでスライドを非表示にする（hidden: true）、または表示に戻す（hidden: false）","required":["id","reason","kind","slide","hidden"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/22/properties/hidden</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/operations/items/oneOf/22/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/kind</code> | <code>{"const":"add_picture"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","required":["left","top","width","height"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/22/properties/kind</code> | <code>{"const":"set_slide_visibility"}</code> |
 | <code>/properties/operations/items/oneOf/22/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/22/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/23</code> | <code>{"additionalProperties":false,"description":"画像の位置・大きさを保ったまま別のPNG画像にする","required":["id","kind","slide","reason","shape","asset"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/23/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/22/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/23</code> | <code>{"additionalProperties":false,"description":"スライドの図形・画像・コネクター・グループ・表の枠の位置・大きさ・回転・塗り・線・名前を変える","required":["id","kind","slide","reason","shape","properties"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/23/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/23/properties/kind</code> | <code>{"const":"replace_picture"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/kind</code> | <code>{"const":"update_shape"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","minProperties":1,"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/23/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/23/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/23/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/23/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/24</code> | <code>{"additionalProperties":false,"description":"2つの図形の接続点を結ぶコネクターを追加する","required":["id","kind","slide","reason","name","connector_type","begin","end"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/begin</code> | <code>{"additionalProperties":false,"required":["shape","site"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/begin/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/begin/properties/site</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/connector_type</code> | <code>{"enum":["straight","elbow","curve"]}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/end</code> | <code>{"additionalProperties":false,"required":["shape","site"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/end/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/end/properties/site</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/24</code> | <code>{"additionalProperties":false,"description":"四角形・角丸四角形・楕円・テキストボックス・線を追加する。文字は適用後に本文で編集できる","required":["id","kind","slide","reason","name","shape_type","properties"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/kind</code> | <code>{"const":"add_connector"}</code> |
+| <code>/properties/operations/items/oneOf/24/properties/kind</code> | <code>{"const":"add_shape"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/24/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/24/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","required":["left","top","width","height"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
@@ -2773,42 +2813,98 @@
 | <code>/properties/operations/items/oneOf/24/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/24/properties/shape_type</code> | <code>{"enum":["rectangle","rounded_rectangle","ellipse","textbox","line"]}</code> |
 | <code>/properties/operations/items/oneOf/24/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/25</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/24/properties/text</code> | <code>{"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/25</code> | <code>{"additionalProperties":false,"description":"スライドの本文の文字を持たない図形・画像・コネクター・グループを削除する","required":["id","kind","slide","reason","shape"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/25/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/kind</code> | <code>{"const":"move_columns"}</code> |
+| <code>/properties/operations/items/oneOf/25/properties/kind</code> | <code>{"const":"delete_shape"}</code> |
 | <code>/properties/operations/items/oneOf/25/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/to</code> | <code>{"maximum":16384,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/25/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/operations/items/oneOf/26</code> | <code>{"additionalProperties":false,"description":"Excelの空のワークシートを追加する（documents sheets add）。after・beforeがなければ最後に置く","not":{"required":["after","before"]},"required":["id","reason","kind","name"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/26/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/26/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/25/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/25/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26</code> | <code>{"additionalProperties":false,"description":"文書フォルダのassetsのPNG画像を追加する","required":["id","kind","slide","reason","name","asset","properties"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/description</code> | <code>{"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/26/properties/kind</code> | <code>{"const":"add_sheet"}</code> |
-| <code>/properties/operations/items/oneOf/26/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/kind</code> | <code>{"const":"add_picture"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","required":["left","top","width","height"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/27</code> | <code>{"additionalProperties":false,"description":"Excelのワークシートを複製する（documents sheets copy）。コピー元を指す数式・入力規則・条件付き書式・名前はコピーを指す","not":{"required":["after","before"]},"required":["id","reason","kind","name","from"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/from</code> | <code>{"description":"コピー元の原本のワークシート","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/27</code> | <code>{"additionalProperties":false,"description":"画像の位置・大きさを保ったまま別のPNG画像にする","required":["id","kind","slide","reason","shape","asset"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/27/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/27/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/kind</code> | <code>{"const":"copy_sheet"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/27/properties/kind</code> | <code>{"const":"replace_picture"}</code> |
 | <code>/properties/operations/items/oneOf/27/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/28</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートを削除する（documents sheets delete）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は #REF! になる","required":["id","reason","kind","sheet"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/27/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/27/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28</code> | <code>{"additionalProperties":false,"description":"2つの図形の接続点を結ぶコネクターを追加する","required":["id","kind","slide","reason","name","connector_type","begin","end"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/begin</code> | <code>{"additionalProperties":false,"required":["shape","site"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/begin/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/begin/properties/site</code> | <code>{"minimum":0,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/connector_type</code> | <code>{"enum":["straight","elbow","curve"]}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/end</code> | <code>{"additionalProperties":false,"required":["shape","site"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/end/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/end/properties/site</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/28/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/28/properties/kind</code> | <code>{"const":"delete_sheet"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/kind</code> | <code>{"const":"add_connector"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties</code> | <code>{"additionalProperties":false,"description":"スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前","type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/fill</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/height</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/left</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/line</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;none)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/line_weight</code> | <code>{"minimum":0,"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/rotation</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/top</code> | <code>{"type":"number"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/properties/properties/width</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/operations/items/oneOf/28/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/28/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/29</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートの名前を変える（documents sheets rename）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は新しい名前を指す。ほかの操作は原本の名前でシートを指す","required":["id","reason","kind","sheet","name"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/28/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/29</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/29/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/29/properties/kind</code> | <code>{"const":"rename_sheet"}</code> |
-| <code>/properties/operations/items/oneOf/29/properties/name</code> | <code>{"description":"新しい名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートや操作が付ける名前と重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/kind</code> | <code>{"const":"move_columns"}</code> |
 | <code>/properties/operations/items/oneOf/29/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/29/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/to</code> | <code>{"maximum":16384,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/29/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
+| <code>/properties/operations/items/oneOf/30</code> | <code>{"additionalProperties":false,"description":"Excelの空のワークシートを追加する（documents sheets add）。after・beforeがなければ最後に置く","not":{"required":["after","before"]},"required":["id","reason","kind","name"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/kind</code> | <code>{"const":"add_sheet"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/30/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31</code> | <code>{"additionalProperties":false,"description":"Excelのワークシートを複製する（documents sheets copy）。コピー元を指す数式・入力規則・条件付き書式・名前はコピーを指す","not":{"required":["after","before"]},"required":["id","reason","kind","name","from"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/from</code> | <code>{"description":"コピー元の原本のワークシート","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/kind</code> | <code>{"const":"copy_sheet"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/31/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/32</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートを削除する（documents sheets delete）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は #REF! になる","required":["id","reason","kind","sheet"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/32/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/32/properties/kind</code> | <code>{"const":"delete_sheet"}</code> |
+| <code>/properties/operations/items/oneOf/32/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/32/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/33</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートの名前を変える（documents sheets rename）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は新しい名前を指す。ほかの操作は原本の名前でシートを指す","required":["id","reason","kind","sheet","name"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/33/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/33/properties/kind</code> | <code>{"const":"rename_sheet"}</code> |
+| <code>/properties/operations/items/oneOf/33/properties/name</code> | <code>{"description":"新しい名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートや操作が付ける名前と重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/33/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/33/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 | <code>/properties/value_edits</code> | <code>{"description":"documents valuesで保存した値・フォントの編集要求の記録。保存順に、要求のactor・reasonと、値かフォントを変えたeditを持つ。現在と同じ値・フォントを与えるeditは記録しない。原本へ反映（apply）すると新しい版には引き継がない。Left out when empty.","type":"array"}</code> |
 | <code>/properties/value_edits/items</code> | <code>{"additionalProperties":false,"required":["actor","reason","edits"],"type":"object"}</code> |
@@ -2819,12 +2915,16 @@
 | <code>/properties/value_edits/items/properties/edits/items/properties/before</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/cell</code> | <code>{"description":"原本の抽出のセル番地（extraction-readのaddress）。Excelでは値のない原本のセルも指定できる","pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/element</code> | <code>{"description":"documents elements-readのelement_metadataにある要素ID（cell_r4_B、cell_&lt;操作ID&gt;-1_C、shape_…）。同じIDの規則で、Excelの表の空のセルや挿入した行の未入力のセルも指定できる","minLength":1,"type":"string"}</code> |
-| <code>/properties/value_edits/items/properties/edits/items/properties/font</code> | <code>{"additionalProperties":false,"required":["before","after"],"type":"object"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font</code> | <code>{"additionalProperties":false,"description":"フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する","required":[],"type":"object"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after</code> | <code>{"additionalProperties":false,"description":"変える項目だけを1つの値で指定する。色を指定するとテーマ色の参照は外れる","minProperties":1,"type":"object"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/bold</code> | <code>{"description":"太字。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/east_asian</code> | <code>{"minLength":1,"not":{"const":"mixed"},"type":"string"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/italic</code> | <code>{"description":"斜体。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/latin</code> | <code>{"minLength":1,"not":{"const":"mixed"},"type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/size</code> | <code>{"maximum":4000,"minimum":1,"type":"number"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/strike</code> | <code>{"description":"取り消し線。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/after/properties/underline</code> | <code>{"description":"下線。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before</code> | <code>{"additionalProperties":false,"description":"afterで変える項目の現在値。抽出・layoutのfontと同じ表記（\"mixed\"・nullを含む）","minProperties":1,"type":"object"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before/properties/color</code> | <code>{}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before/properties/color/anyOf/0</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto&#124;mixed)$","type":"string"}</code> |
@@ -2835,6 +2935,11 @@
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before/properties/size/anyOf/0</code> | <code>{"type":"number"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before/properties/size/anyOf/1</code> | <code>{"const":"mixed"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/before/properties/size/anyOf/2</code> | <code>{"type":"null"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/clear_ranges</code> | <code>{"const":true,"description":"この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変える前に指定する"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/range</code> | <code>{"additionalProperties":false,"description":"書式を変える文字の範囲。text にその文字列を書く。本文に1か所だけあれば位置は省ける。複数あるときは start を指定する","required":["text"],"type":"object"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/range/properties/end</code> | <code>{"description":"範囲の最後の文字の次の位置。省略可（start と text の長さから決まる）","minimum":1,"type":"integer"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/range/properties/start</code> | <code>{"description":"範囲の最初の文字の位置。文字列の先頭からの文字数（0始まり、Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/value_edits/items/properties/edits/items/properties/font/properties/range/properties/text</code> | <code>{"description":"範囲の文字列そのもの。本文の文字列と照合する","minLength":1,"type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/formula</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/shape</code> | <code>{"description":"Excel図形の抽出ID（&lt;図形部品&gt;#&lt;cNvPr id&gt;）。図形の文字とフォントを編集する","minLength":1,"type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/properties/sheet</code> | <code>{"description":"シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）","minLength":1,"type":"string"}</code> |
@@ -2859,7 +2964,7 @@
 | <code>/properties/binary_originals</code> | <code>{"default":"skip","description":"What import does with a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), which ARP does not read. skip leaves it as it is and lists it under skipped; documents convert converts it once the user approves. convert lets import convert it as documents convert does: desktop Office on Windows saves it as Open XML under the same name (the macro-enabled format when it holds macros), the binary file is deleted and the Open XML file is imported.","enum":["skip","convert"],"type":"string"}</code> |
 | <code>/properties/exclude</code> | <code>{"default":[],"description":"Regular expressions (Rust regex syntax) of the files and folders below sources that are not documents. Each is searched for anywhere in a path relative to sources, with / between names; a folder's path ends with /, and a folder that matches excludes everything below it. Folder import leaves excluded originals out without listing them, and importing or moving a document to an excluded path is refused.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/exclude/items</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/ocr_engine</code> | <code>{"default":"auto","description":"What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv5 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.","enum":["auto","windows","ppocr"],"type":"string"}</code> |
+| <code>/properties/ocr_engine</code> | <code>{"default":"auto","description":"What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv6 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.","enum":["auto","windows","ppocr"],"type":"string"}</code> |
 | <code>/properties/picture_folders</code> | <code>{"default":[],"description":"Folders besides sources whose picture files HTML pages may read as assets when they name them by a relative path, relative to the project root and inside it. Folders outside the project go in .arp/local.yml.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/picture_folders/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/protected_originals</code> | <code>{"default":"skip","description":"What import does with an original that opens only with its protection removed: an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document. skip leaves it as it is and lists it under skipped; documents protected lists such originals and documents unprotect removes the protection of an Office original once the user approves. unprotect lets import remove the protection of an Office original, save it over unprotected and import it. A protected PDF is skipped under both.","enum":["skip","unprotect"],"type":"string"}</code> |
@@ -3045,15 +3150,20 @@
 | <code>/properties/edits</code> | <code>{"minItems":1,"type":"array"}</code> |
 | <code>/properties/edits/items</code> | <code>{"additionalProperties":false,"dependentRequired":{"after":["before"],"before":["after"]},"required":["sheet"],"type":"object"}</code> |
 | <code>/properties/edits/items/properties/after</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/properties/edits/items/properties/at</code> | <code>{"description":"Excelのセルの、いま表示されている番地（未適用の行・列・セルの操作の後の番地。documents format や tables add の番地、描画した画像の番地と同じ）。CLIが原本の番地か挿入した行・列の要素に読み替えて記録する。行・列の操作を記録した後は cell より at を使う","pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/edits/items/properties/before</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/properties/edits/items/properties/cell</code> | <code>{"description":"原本の抽出のセル番地（extraction-readのaddress）。Excelでは値のない原本のセルも指定できる","pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/edits/items/properties/element</code> | <code>{"description":"documents elements-readのelement_metadataにある要素ID（cell_r4_B、cell_&lt;操作ID&gt;-1_C、shape_…）。同じIDの規則で、Excelの表の空のセルや挿入した行の未入力のセルも指定できる","minLength":1,"type":"string"}</code> |
-| <code>/properties/edits/items/properties/font</code> | <code>{"additionalProperties":false,"required":["before","after"],"type":"object"}</code> |
+| <code>/properties/edits/items/properties/font</code> | <code>{"additionalProperties":false,"description":"フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する","required":[],"type":"object"}</code> |
 | <code>/properties/edits/items/properties/font/properties/after</code> | <code>{"additionalProperties":false,"description":"変える項目だけを1つの値で指定する。色を指定するとテーマ色の参照は外れる","minProperties":1,"type":"object"}</code> |
+| <code>/properties/edits/items/properties/font/properties/after/properties/bold</code> | <code>{"description":"太字。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/edits/items/properties/font/properties/after/properties/color</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto)$","type":"string"}</code> |
 | <code>/properties/edits/items/properties/font/properties/after/properties/east_asian</code> | <code>{"minLength":1,"not":{"const":"mixed"},"type":"string"}</code> |
+| <code>/properties/edits/items/properties/font/properties/after/properties/italic</code> | <code>{"description":"斜体。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/edits/items/properties/font/properties/after/properties/latin</code> | <code>{"minLength":1,"not":{"const":"mixed"},"type":"string"}</code> |
 | <code>/properties/edits/items/properties/font/properties/after/properties/size</code> | <code>{"maximum":4000,"minimum":1,"type":"number"}</code> |
+| <code>/properties/edits/items/properties/font/properties/after/properties/strike</code> | <code>{"description":"取り消し線。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
+| <code>/properties/edits/items/properties/font/properties/after/properties/underline</code> | <code>{"description":"下線。range を指定した編集だけで使える（要素全体は documents format）","type":"boolean"}</code> |
 | <code>/properties/edits/items/properties/font/properties/before</code> | <code>{"additionalProperties":false,"description":"afterで変える項目の現在値。抽出・layoutのfontと同じ表記（\"mixed\"・nullを含む）","minProperties":1,"type":"object"}</code> |
 | <code>/properties/edits/items/properties/font/properties/before/properties/color</code> | <code>{}</code> |
 | <code>/properties/edits/items/properties/font/properties/before/properties/color/anyOf/0</code> | <code>{"pattern":"^([0-9A-F]{6}&#124;auto&#124;mixed)$","type":"string"}</code> |
@@ -3064,6 +3174,11 @@
 | <code>/properties/edits/items/properties/font/properties/before/properties/size/anyOf/0</code> | <code>{"type":"number"}</code> |
 | <code>/properties/edits/items/properties/font/properties/before/properties/size/anyOf/1</code> | <code>{"const":"mixed"}</code> |
 | <code>/properties/edits/items/properties/font/properties/before/properties/size/anyOf/2</code> | <code>{"type":"null"}</code> |
+| <code>/properties/edits/items/properties/font/properties/clear_ranges</code> | <code>{"const":true,"description":"この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変える前に指定する"}</code> |
+| <code>/properties/edits/items/properties/font/properties/range</code> | <code>{"additionalProperties":false,"description":"書式を変える文字の範囲。text にその文字列を書く。本文に1か所だけあれば位置は省ける。複数あるときは start を指定する","required":["text"],"type":"object"}</code> |
+| <code>/properties/edits/items/properties/font/properties/range/properties/end</code> | <code>{"description":"範囲の最後の文字の次の位置。省略可（start と text の長さから決まる）","minimum":1,"type":"integer"}</code> |
+| <code>/properties/edits/items/properties/font/properties/range/properties/start</code> | <code>{"description":"範囲の最初の文字の位置。文字列の先頭からの文字数（0始まり、Unicodeのスカラー値）","minimum":0,"type":"integer"}</code> |
+| <code>/properties/edits/items/properties/font/properties/range/properties/text</code> | <code>{"description":"範囲の文字列そのもの。本文の文字列と照合する","minLength":1,"type":"string"}</code> |
 | <code>/properties/edits/items/properties/formula</code> | <code>{"description":"trueは、Excelの原本で空のセル・挿入した行列のセル・新しく入れた数式のセルに、afterの数式（=から始まる原文）を数式として入れる。値のあるセル・数式の既存セルには使えない（既存の数式はformulaなしで編集する）","type":"boolean"}</code> |
 | <code>/properties/edits/items/properties/shape</code> | <code>{"description":"Excel図形の抽出ID（&lt;図形部品&gt;#&lt;cNvPr id&gt;）。図形の文字とフォントを編集する","minLength":1,"type":"string"}</code> |
 | <code>/properties/edits/items/properties/sheet</code> | <code>{"description":"シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）","minLength":1,"type":"string"}</code> |
@@ -3072,6 +3187,7 @@
 | <code>/properties/edits/items/allOf/0/oneOf/0</code> | <code>{"required":["cell"]}</code> |
 | <code>/properties/edits/items/allOf/0/oneOf/1</code> | <code>{"required":["shape"]}</code> |
 | <code>/properties/edits/items/allOf/0/oneOf/2</code> | <code>{"required":["element"]}</code> |
+| <code>/properties/edits/items/allOf/0/oneOf/3</code> | <code>{"required":["at"]}</code> |
 | <code>/properties/edits/items/allOf/1</code> | <code>{}</code> |
 | <code>/properties/edits/items/allOf/1/anyOf/0</code> | <code>{"required":["before","after"]}</code> |
 | <code>/properties/edits/items/allOf/1/anyOf/1</code> | <code>{"required":["font"]}</code> |

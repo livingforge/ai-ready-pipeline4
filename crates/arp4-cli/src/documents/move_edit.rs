@@ -67,7 +67,7 @@ fn moved_range(range: &str, first: u32, to: u32) -> Result<String> {
 }
 
 /// The files of the document folder `dir`, by name, to bring back.
-fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     crate::data::files(dir)?
         .into_iter()
         .map(|(name, path)| Ok((name, fs::read(path)?)))
@@ -75,7 +75,7 @@ fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 }
 
 /// Brings the document folder `dir` back to `files`.
-fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+pub(super) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     for (name, path) in crate::data::files(dir)? {
         if !files.contains_key(&name) {
             fs::remove_file(path)?;
@@ -311,6 +311,48 @@ fn carried_with(
 }
 
 impl Store {
+    /// The files of the adopted document `id`, or of its proposal, as they
+    /// stand: what [`Store::restore_files`] brings back.
+    pub fn snapshot_files(&self, id: &str, proposal: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+        let dir = if proposal {
+            self.proposal(id)?
+        } else {
+            self.document(id)?
+        };
+        snapshot(&dir)
+    }
+
+    /// Brings the files of the document back to `files`, taken before
+    /// edits that are written together or not at all.
+    pub fn restore_files(
+        &self,
+        id: &str,
+        proposal: bool,
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        let dir = if proposal {
+            self.proposal(id)?
+        } else {
+            self.document(id)?
+        };
+        restore(&dir, files)
+    }
+
+    /// The content fingerprint and the hash of the original a value edit of
+    /// the document is based on now.
+    pub fn edit_bases(&self, id: &str, proposal: bool) -> Result<(String, Value)> {
+        let dir = if proposal {
+            self.proposal(id)?
+        } else {
+            self.document(id)?
+        };
+        let inspected = self.inspect(&dir, false)?;
+        Ok((
+            inspected.fingerprint.clone(),
+            inspected.meta["source"]["sha256"].clone(),
+        ))
+    }
+
     /// Moves rows of a sheet of an adopted workbook, or of the proposal of
     /// `id`, recording the insertion, copy and deletion that make the move.
     pub fn move_rows(&self, id: &str, proposal: bool, edit: &MoveRequest) -> Result<Value> {
@@ -450,7 +492,11 @@ impl Store {
     }
 
     /// The workbook export writes from the document folder `dir` now.
-    fn written_workbook(&self, dir: &Path, inspected: &Inspection) -> Result<excel::Workbook> {
+    pub(super) fn written_workbook(
+        &self,
+        dir: &Path,
+        inspected: &Inspection,
+    ) -> Result<excel::Workbook> {
         let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         let book = Source::open(&source)?;
         let writeback = self.writeback(dir, inspected, &book)?;
@@ -826,6 +872,7 @@ impl Store {
                     to: Some(cell(b)?),
                     offsets: Some([(a.2, a.3), (b.2, b.3)]),
                     placement: None,
+                    size: None,
                     id: Some(place_id.clone()),
                     reason: edit.reason.clone(),
                     base: None,

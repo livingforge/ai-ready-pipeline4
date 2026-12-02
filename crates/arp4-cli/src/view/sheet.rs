@@ -768,7 +768,7 @@ fn grid(
         };
         let text = emboldened(&text, bold);
         // The end of the drawing's ID names the shape in a diagram (`s3`).
-        let number = id.rsplit_once('#').map_or("", |(_, n)| n);
+        let number = escape(id.rsplit_once('#').map_or("", |(_, n)| n));
         let mark = format!(
             r##"{} data-shape="#{number}""##,
             out.mark(shown, name, drawing["name"].as_str().unwrap_or(id))

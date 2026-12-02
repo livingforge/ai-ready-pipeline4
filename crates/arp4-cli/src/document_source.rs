@@ -258,10 +258,10 @@ impl Source {
         let mut images = BTreeMap::new();
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
-            let name = entry.name();
+            let name = entry.name()?.into_owned();
             if entry.is_dir()
-                || drawn_twice.contains(name)
-                || !(name.starts_with("word/media/") || wanted.contains(name))
+                || drawn_twice.contains(name.as_str())
+                || !(name.starts_with("word/media/") || wanted.contains(name.as_str()))
             {
                 continue;
             }
@@ -270,7 +270,7 @@ impl Source {
                 "Word image exceeds size budget"
             );
             let bytes = read_entry(&mut entry)?;
-            images.insert(entry.name().to_owned(), bytes);
+            images.insert(name, bytes);
         }
         // Word keeps a copy of a picture for older readers (the VML of an
         // `mc:Fallback`): the same bytes are one picture.
@@ -524,9 +524,9 @@ impl Source {
         let raw = fs::read(path)?;
         let package = office_package(&raw)?;
         let archive = zip::ZipArchive::new(std::io::Cursor::new(&*package))?;
-        Ok(archive
-            .file_names()
-            .any(|name| name.to_ascii_lowercase().ends_with("vbaproject.bin")))
+        Ok(archive.file_names().any(|name| {
+            name.is_ok_and(|name| name.to_ascii_lowercase().ends_with("vbaproject.bin"))
+        }))
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -1271,7 +1271,7 @@ fn office_parts(raw: &[u8], include_binary: bool) -> Result<BTreeMap<String, Vec
     let mut parts = BTreeMap::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         ensure!(
             entry.enclosed_name().is_some() && !name.contains('\\'),
             "invalid Office part path"
@@ -1322,7 +1322,7 @@ fn validate_office_binary(raw: &[u8]) -> Result<()> {
     let mut zip = office_archive(raw)?;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        if office_binary(entry.name()) {
+        if office_binary(&entry.name()?) {
             std::io::copy(&mut entry, &mut std::io::sink())?;
         }
     }
@@ -2573,6 +2573,58 @@ pub fn edit_shape_fonts(
     Ok(result)
 }
 
+/// `drawing`, an Excel drawing part, with the ranges of `edits` (by the
+/// `cNvPr` id of their shape) given their fonts: the runs of the shape's
+/// text are parted where a range ends inside one.
+pub fn edit_shape_font_ranges(
+    drawing: &str,
+    edits: &BTreeMap<String, Vec<crate::fonts::RangeEdit>>,
+) -> Result<String> {
+    const SPREADSHEET_DRAWING: &str =
+        "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let doc = Document::parse(drawing)?;
+    let mut splices = vec![];
+    let mut found = BTreeSet::new();
+    for body in doc
+        .descendants()
+        .filter(|n| n.has_tag_name((SPREADSHEET_DRAWING, "txBody")))
+    {
+        // A copy for older readers holds the text again: its runs are not
+        // parted, and the shape is left to Office.
+        let Some(id) = body
+            .parent_element()
+            .into_iter()
+            .flat_map(|shape| shape.children())
+            .filter(Node::is_element)
+            .flat_map(|properties| properties.children())
+            .find(|n| n.is_element() && n.tag_name().name() == "cNvPr")
+            .and_then(|n| n.attribute("id"))
+        else {
+            continue;
+        };
+        let Some(ranges) = edits.get(id) else {
+            continue;
+        };
+        ensure!(
+            found.insert(id.to_owned()),
+            "shape {id} is written twice in the drawing, once for older readers; set the font of a range of its text in Excel"
+        );
+        let runs = crate::fonts::body_runs(body);
+        let length = runs.iter().map(|(_, chars)| chars.end).max().unwrap_or(0);
+        ensure!(
+            ranges.iter().all(|range| range.chars.end <= length),
+            "a font range of shape {id} ends past its text"
+        );
+        crate::fonts::ranged_drawing_runs(drawing, &runs, ranges, &mut splices)?;
+    }
+    if let Some(missing) = edits.keys().find(|id| !found.contains(*id)) {
+        bail!("shape {missing} has no text in the drawing; re-import the workbook");
+    }
+    let result = splice(drawing, splices, "shape font range")?;
+    Document::parse(&result)?;
+    Ok(result)
+}
+
 /// The edits giving every run of the DrawingML text `body` the font of `edit`,
 /// with the paragraph ends that set their own properties.
 fn drawing_run_edits(
@@ -2663,6 +2715,98 @@ impl TextSource {
         })
     }
 
+    /// The document with the fonts of `fonts` (each a `sheet`, a `cell`, a
+    /// `range` of the characters of its text and the properties and marks
+    /// `after` sets) written to those characters, the runs parted where a
+    /// range ends inside one; the texts are read back unchanged.
+    fn with_font_ranges(&self, fonts: &[Value]) -> Result<TextSource> {
+        let TextBackend::Office(parts) = &self.backend else {
+            bail!("font edits are written back to Excel, Word and PowerPoint documents only");
+        };
+        let mut by_part: BTreeMap<&str, BTreeMap<usize, Vec<crate::fonts::RangeEdit>>> =
+            BTreeMap::new();
+        for change in fonts {
+            let name = string(&change["sheet"])?;
+            let address = string(&change["cell"])?;
+            let sheet = self
+                .sheets()
+                .iter()
+                .find(|s| s["name"] == name)
+                .with_context(|| format!("font edit page {name} is missing"))?;
+            let index = array(&sheet["cells"])?
+                .iter()
+                .position(|cell| cell["address"] == address)
+                .with_context(|| format!("font edit target {name}!{address} is missing"))?;
+            let chars = (|| {
+                Some(
+                    usize::try_from(change["range"][0].as_u64()?).ok()?
+                        ..usize::try_from(change["range"][1].as_u64()?).ok()?,
+                )
+            })()
+            .context("font range")?;
+            let edit = crate::fonts::FontEdit::parse_ranged(&change["after"])?;
+            if word(&self.format) {
+                word_fonts::ensure_word_edit(&edit)?;
+            }
+            by_part
+                .entry(string(&sheet["part"])?)
+                .or_default()
+                .entry(index)
+                .or_default()
+                .push(crate::fonts::RangeEdit { chars, edit });
+        }
+        let mut patched = BTreeMap::new();
+        for (part, edits) in by_part {
+            let (text, encoding) = part_text(parts.get(part).context("missing document part")?)?;
+            let xml = Document::parse(&text)?;
+            let drawn = word_drawn_texts(parts, part);
+            let blocks = if word(&self.format) {
+                word::layout(&xml, &drawn)?.blocks
+            } else {
+                slide_text::layout(&xml)?.blocks
+            };
+            let mut cache = BTreeMap::new();
+            let mut splices = vec![];
+            for (index, ranges) in edits {
+                let block = blocks.get(index).context("text block disappeared")?;
+                splices.extend(if word(&self.format) {
+                    word_fonts::ranged_run_edits(&text, block, &ranges, &self.format, &mut cache)?
+                } else {
+                    slide_fonts::ranged_run_edits(&text, block, &ranges, &mut cache)?
+                });
+            }
+            let result = splice(&text, splices, "font range")?;
+            Document::parse(&result)?;
+            patched.insert(part.to_owned(), encode_part(&result, encoding));
+        }
+        let raw = crate::excel::archive_bytes(&self.raw, &patched)?;
+        let Source::Text(written) =
+            Source::from_bytes(Path::new(&format!("document.{}", self.format)), raw)?
+        else {
+            bail!("font edit changed the document format");
+        };
+        ensure!(
+            written.sheets().len() == self.sheets().len(),
+            "font edit changed the pages of the document"
+        );
+        for (old, new) in self.sheets().iter().zip(written.sheets()) {
+            let name = string(&old["name"])?;
+            let (old_cells, new_cells) = (array(&old["cells"])?, array(&new["cells"])?);
+            ensure!(
+                old_cells.len() == new_cells.len(),
+                "font edit changed the text of {name}"
+            );
+            for (before, after) in old_cells.iter().zip(new_cells) {
+                ensure!(
+                    after["value"] == before["value"] && after["address"] == before["address"],
+                    "a font range changed the text of {name}!{}",
+                    string(&before["address"])?
+                );
+            }
+        }
+        Ok(written)
+    }
+
     /// The document with `fonts` (each a `sheet` and `cell` of the original
     /// and the font properties `after` sets) written to the runs of the text,
     /// checked by reading it back; None without font edits.
@@ -2670,6 +2814,19 @@ impl TextSource {
         if fonts.is_empty() {
             return Ok(None);
         }
+        // The fonts of whole paragraphs and cells go in first; the ranges of
+        // their characters are parted from the runs those leave.
+        let (ranged, fonts): (Vec<Value>, Vec<Value>) = fonts
+            .iter()
+            .cloned()
+            .partition(|change| change.get("range").is_some());
+        if !ranged.is_empty() {
+            let whole = self.with_fonts(&fonts)?;
+            return Ok(Some(
+                whole.as_ref().unwrap_or(self).with_font_ranges(&ranged)?,
+            ));
+        }
+        let fonts = fonts.as_slice();
         let TextBackend::Office(parts) = &self.backend else {
             bail!("font edits are written back to Excel, Word and PowerPoint documents only");
         };
@@ -3708,12 +3865,20 @@ fn pdf_encrypted_payload(doc: &Pdf) -> Option<String> {
 /// PDF readers read it: its objects found by reading it through, and its
 /// trailer's entries kept.
 fn pdf_load(raw: &[u8]) -> Result<(Pdf, bool)> {
-    let loaded = Pdf::load_mem(raw);
+    // Object and cross-reference streams are inflated as the file is loaded:
+    // each within what a page's content may take.
+    let load = |raw: &[u8]| {
+        Pdf::load_mem_with_options(
+            raw,
+            lopdf::LoadOptions::with_max_decompressed_size(MAX_PAGE),
+        )
+    };
+    let loaded = load(raw);
     if loaded.as_ref().is_ok_and(|doc| !doc.get_pages().is_empty()) {
         return Ok((loaded?, false));
     }
     if let Some(rebuilt) = pdf_rebuilt(raw)
-        && let Ok(doc) = Pdf::load_mem(&rebuilt)
+        && let Ok(doc) = load(&rebuilt)
         && !doc.get_pages().is_empty()
     {
         return Ok((doc, true));
@@ -5268,6 +5433,7 @@ fn pdf_text<'a>(
         read,
         values: vec![],
         open: BTreeSet::new(),
+        forms: PdfFormBudget::default(),
         refused: None,
     };
     texts.content(
@@ -5339,12 +5505,41 @@ struct PdfTexts<'a, 'b> {
     values: Vec<PdfString>,
     /// The forms being read, which may not draw themselves.
     open: BTreeSet<lopdf::ObjectId>,
+    /// The forms read for the page and the bytes of their content.
+    forms: PdfFormBudget,
     /// Why a change to a string outside the page's content is refused.
     refused: Option<anyhow::Error>,
 }
 
 /// How deep Form XObjects may draw one another for their text.
 const MAX_TEXT_FORM_DEPTH: usize = 16;
+
+/// What reading the forms of one page may take. Forms that each draw the
+/// next several times are read once for every way down to them, which a few
+/// short forms make more than any page draws; past these the forms left are
+/// not read, the same whenever the page is read.
+#[derive(Default)]
+pub(crate) struct PdfFormBudget {
+    forms: usize,
+    bytes: usize,
+}
+
+impl PdfFormBudget {
+    const FORMS: usize = 65_536;
+    const BYTES: usize = 1024 * 1024 * 1024;
+
+    /// Whether another form may be read, which is then counted.
+    pub(crate) fn take(&mut self) -> bool {
+        let within = self.forms < Self::FORMS && self.bytes < Self::BYTES;
+        self.forms += usize::from(within);
+        within
+    }
+
+    /// Counts the `bytes` of content a form read holds.
+    pub(crate) fn read(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
 
 impl<'a> PdfTexts<'a, '_> {
     /// The strings of the Form XObject (or appearance) `id`, drawn in
@@ -5364,13 +5559,17 @@ impl<'a> PdfTexts<'a, '_> {
         let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
             return;
         };
-        if depth >= MAX_TEXT_FORM_DEPTH || !self.open.insert(id) {
+        if depth >= MAX_TEXT_FORM_DEPTH || self.open.contains(&id) || !self.forms.take() {
             return;
         }
+        self.open.insert(id);
         let read = stream
             .decompressed_content_with_limit(MAX_PAGE)
             .ok()
-            .and_then(|raw| pdf_content(&raw).ok());
+            .and_then(|raw| {
+                self.forms.read(raw.len());
+                pdf_content(&raw).ok()
+            });
         if let Some((mut content, _)) = read {
             // A form without resources of its own uses those of what draws it.
             let own = stream.dict.get(b"Resources").ok().and_then(|r| match r {

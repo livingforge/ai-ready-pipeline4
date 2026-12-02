@@ -848,11 +848,16 @@ fn written_bold(run: Node<'_, '_>) -> bool {
         .is_some_and(|properties| matches!(properties.attribute("b"), Some("1" | "true")))
 }
 
+/// A count of grid columns: Word's tables have 63 at most, and the columns
+/// are named as a sheet's, which has 16,384. A value beyond is not one.
 fn number(node: Option<Node<'_, '_>>, default: usize) -> Result<usize> {
-    node.and_then(value)
-        .map(|v| v.parse().context("invalid Word table grid value"))
-        .transpose()
-        .map(|v| v.unwrap_or(default))
+    let number = node
+        .and_then(value)
+        .map(|v| v.parse::<usize>().context("invalid Word table grid value"))
+        .transpose()?
+        .unwrap_or(default);
+    ensure!(number <= 16_384, "invalid Word table grid value");
+    Ok(number)
 }
 
 struct Text<'a, 'input, 'f> {
@@ -1080,12 +1085,28 @@ fn push_text<'a, 'input>(
     }
 }
 
+/// How deep tables may lie one within another.
+const MAX_TABLE_DEPTH: usize = 32;
+
 fn measure<'a, 'input>(
     table: Node<'a, 'input>,
     instructions: &BTreeSet<usize>,
     hidden: &HiddenBranches,
     drawn: &BTreeMap<String, String>,
 ) -> Result<Measured<'a, 'input>> {
+    // Each table is read with all it holds, the tables within it again for
+    // themselves: tables one within another far deeper than documents nest
+    // them would be read over and over.
+    ensure!(
+        table
+            .ancestors()
+            .skip(1)
+            .filter(|n| word_element(*n, "tbl"))
+            .take(MAX_TABLE_DEPTH)
+            .count()
+            < MAX_TABLE_DEPTH,
+        "Word tables are nested deeper than {MAX_TABLE_DEPTH}"
+    );
     let rows: Vec<_> = table
         .descendants()
         .filter(|n| word_element(*n, "tr") && nearest(*n, "tbl") == Some(table))

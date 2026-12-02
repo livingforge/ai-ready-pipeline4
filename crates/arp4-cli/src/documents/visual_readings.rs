@@ -51,11 +51,6 @@ fn shown(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The name a diagram gives a shape of the geometry `geometry`.
-fn shape_name(geometry: &str) -> String {
-    super::diagrams::shape_name(geometry)
-}
-
 impl Readings {
     /// The readings of the visuals of `extraction` under the correction
     /// `journal` of its structure interpretation (null for none).
@@ -149,6 +144,18 @@ impl Readings {
                     )])));
                 continue;
             }
+            // A sheet an operation adds is not of the original the
+            // interpretation reads: its pictures are read as their images
+            // are, whether or not the extraction given holds the sheet.
+            let added = pointer
+                .strip_prefix("/sheets/")
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| extraction.sheets.get(index))
+                .is_some_and(|sheet| sheet["page"].is_string());
+            if added {
+                continue;
+            }
             let Some(drawing) = extraction.pointer(pointer) else {
                 continue;
             };
@@ -191,10 +198,22 @@ impl Readings {
     }
 
     /// The readings of the page of the sheet named `sheet` whose elements
-    /// refer to the visuals `visuals` of its layout.
-    pub(crate) fn page(&self, sheet: &str, visuals: &Value) -> PageReadings {
+    /// refer to the visuals `visuals` of its layout. A picture among
+    /// `replaced`, the IDs of the drawings showing another image than the
+    /// original's, is read as its new image is, not as the interpretation
+    /// read the one it replaces.
+    pub(crate) fn page(
+        &self,
+        sheet: &str,
+        visuals: &Value,
+        replaced: &BTreeSet<&str>,
+    ) -> PageReadings {
         let mut page = PageReadings::default();
-        if self.drawings.is_empty() && self.assets.is_empty() && self.pages.is_empty() {
+        if self.drawings.is_empty()
+            && self.assets.is_empty()
+            && self.pages.is_empty()
+            && replaced.is_empty()
+        {
             return page;
         }
         for (reference, visual) in visuals.as_object().into_iter().flatten() {
@@ -203,6 +222,7 @@ impl Readings {
             }
             let reading = visual["drawing_id"]
                 .as_str()
+                .filter(|id| !replaced.contains(id))
                 .and_then(|id| self.drawings.get(id))
                 .or_else(|| {
                     visual["asset"]
@@ -212,6 +232,17 @@ impl Readings {
                 });
             if let Some(reading) = reading {
                 page.of.insert(reference.clone(), reading.clone());
+            } else if let Some(asset) = visual["asset"].as_str()
+                && visual["drawing_id"]
+                    .as_str()
+                    .is_some_and(|id| replaced.contains(id))
+            {
+                // An image given to the picture that the import did not
+                // read: the page names it.
+                page.of.insert(
+                    reference.clone(),
+                    Arc::new(Ordered::Map(vec![("asset", text(asset))])),
+                );
             }
         }
         if let Some(visuals) = self.pages.get(sheet) {
@@ -222,7 +253,10 @@ impl Readings {
 }
 
 /// What is read of the picture `asset` of an extraction, under the visual
-/// `visual` of the structure interpretation reading it, if any.
+/// `visual` of the structure interpretation reading it, if any: what a
+/// reader of the page needs to tell what the picture shows, its text and
+/// how its parts are joined. The places, colours and kinds of its parts
+/// stay with the extraction.
 fn image(asset: &Value, visual: Option<&Value>) -> Ordered<'static> {
     let mut members = vec![];
     if let Some(path) = asset["path"].as_str() {
@@ -246,9 +280,22 @@ fn image(asset: &Value, visual: Option<&Value>) -> Ordered<'static> {
         || (ocr["status"] == "available" && ocr["text"] != read["text"]);
     match ocr["status"].as_str() {
         Some("available") => {
-            members.push(("text", text(ocr["text"].as_str().unwrap_or(""))));
-            if corrected {
-                members.push(("text_corrected", Ordered::Flag(Some(true))));
+            // The words of a table are written in the table alone: as the
+            // import laid them out, or, of a text a reader corrected, as
+            // its tabs and lines part them.
+            let tables = if corrected {
+                tabbed(ocr["text"].as_str().unwrap_or(""))
+            } else {
+                tables(&read["layout"])
+            };
+            match tables {
+                Some((tables, outside)) => {
+                    if !outside.is_empty() {
+                        members.push(("text", text(outside)));
+                    }
+                    members.push(("tables", tables));
+                }
+                None => members.push(("text", text(ocr["text"].as_str().unwrap_or("")))),
             }
         }
         Some("unavailable") => {
@@ -256,69 +303,41 @@ fn image(asset: &Value, visual: Option<&Value>) -> Ordered<'static> {
         }
         _ => {}
     }
-    // The tables hold the words as the import read them: a corrected text
-    // stands alone.
-    if !corrected && let Some(tables) = tables(&read["layout"]) {
-        members.push(("tables", tables));
-    }
-    let graph = visual
-        .map(|visual| &visual["graph"])
-        .filter(|g| g.is_object());
-    // The relations a reader recorded stand in place of the shapes and
-    // lines read off the picture.
-    if graph.is_none() {
-        let (shapes, lines) = shapes_and_lines(picture);
-        if let Some(shapes) = shapes {
-            members.push(("shapes", shapes));
-        }
+    // The relations a reader recorded stand in place of the lines read off
+    // the picture.
+    if !visual.is_some_and(|visual| visual["graph"].is_object()) {
+        let (lines, contains) = lines_and_frames(picture);
         if let Some(lines) = lines {
             members.push(("lines", lines));
         }
+        if let Some(contains) = contains {
+            members.push(("contains", contains));
+        }
     }
     if let Some(marks) = list(&picture["marks"], |mark| {
-        let mut members = vec![
-            ("kind", text(mark["kind"].as_str().unwrap_or(""))),
-            ("checked", Ordered::Flag(mark["checked"].as_bool())),
-        ];
-        if let Some(label) = mark["text"].as_str() {
-            members.push(("text", text(label)));
-        }
-        Ordered::Map(members)
+        let sign = match (mark["kind"].as_str(), mark["checked"] == true) {
+            (Some("radio"), true) => "◉",
+            (Some("radio"), false) => "○",
+            (_, true) => "☑",
+            (_, false) => "☐",
+        };
+        text(format!("{sign} {}", shown(mark["text"].as_str().unwrap_or(""))).trim_end())
     }) {
         members.push(("marks", marks));
     }
-    if let Some(emphasis) = list(&picture["emphasis"], |part| {
-        let mut members = vec![("text", text(part["text"].as_str().unwrap_or("")))];
-        for key in ["color", "highlight"] {
-            if let Some(color) = part[key].as_str() {
-                members.push((key, text(color)));
-            }
-        }
-        for key in ["strike", "underline"] {
-            if part[key] == true {
-                members.push((key, Ordered::Flag(Some(true))));
-            }
-        }
-        Ordered::Map(members)
-    }) {
-        members.push(("emphasis", emphasis));
+    // Text struck through is taken back, which its words do not tell.
+    let struck: Vec<_> = picture["emphasis"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["strike"] == true)
+        .map(|part| text(part["text"].as_str().unwrap_or("")))
+        .collect();
+    if !struck.is_empty() {
+        members.push(("struck", Ordered::List(struck)));
     }
     if picture["chart"].is_object() {
         members.push(("chart", chart(&picture["chart"])));
-    }
-    if let Some(controls) = list(&picture["controls"], |control| {
-        let mut members = vec![("kind", text(control["kind"].as_str().unwrap_or("")))];
-        for key in ["label", "text"] {
-            if let Some(value) = control[key].as_str() {
-                members.push((key, text(value)));
-            }
-        }
-        if let Some(inside) = control["inside"].as_str() {
-            members.push(("in", text(inside)));
-        }
-        Ordered::Map(members)
-    }) {
-        members.push(("controls", controls));
     }
     if let Some(visual) = visual {
         interpretation(visual, &mut members);
@@ -332,7 +351,8 @@ fn list(value: &Value, item: impl Fn(&Value) -> Ordered<'static>) -> Option<Orde
     Some(Ordered::List(items.iter().map(item).collect()))
 }
 
-/// What a reader recorded of `visual`: its description and its relations.
+/// What a reader recorded of `visual`: its description and its relations,
+/// each as a line from one node to another, and the nodes no relation joins.
 fn interpretation(visual: &Value, members: &mut Vec<(&'static str, Ordered<'static>)>) {
     if let Some(description) = nonempty(&visual["description"]) {
         members.push(("description", text(description)));
@@ -351,20 +371,7 @@ fn interpretation(visual: &Value, members: &mut Vec<(&'static str, Ordered<'stat
             node["label"].as_str().unwrap_or(""),
         )
     }));
-    let mut inner = vec![(
-        "nodes",
-        Ordered::List(
-            nodes
-                .iter()
-                .map(|node| {
-                    Ordered::Map(vec![
-                        ("id", text(node["id"].as_str().unwrap_or(""))),
-                        ("label", text(node["label"].as_str().unwrap_or(""))),
-                    ])
-                })
-                .collect(),
-        ),
-    )];
+    let mut inner = vec![];
     if let Some(edges) = list(&graph["edges"], |edge| {
         let line = format!(
             "{} → {}",
@@ -378,8 +385,21 @@ fn interpretation(visual: &Value, members: &mut Vec<(&'static str, Ordered<'stat
     }) {
         inner.push(("edges", edges));
     }
-    if let Some(method) = graph["reading"]["method"].as_str() {
-        inner.push(("read_by", text(method)));
+    let joined: BTreeSet<&str> = graph["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|edge| [edge["from"].as_str(), edge["to"].as_str()])
+        .flatten()
+        .collect();
+    let alone: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| node["id"].as_str())
+        .filter(|id| !joined.contains(id))
+        .map(|id| text(labels.of(Some(id))))
+        .collect();
+    if !alone.is_empty() {
+        inner.push(("nodes", Ordered::List(alone)));
     }
     members.push(("graph", Ordered::Map(inner)));
 }
@@ -434,8 +454,9 @@ impl<'a> Labels<'a> {
     }
 }
 
-/// The shapes and the lines of `picture`, written as a diagram's are.
-fn shapes_and_lines(picture: &Value) -> (Option<Ordered<'static>>, Option<Ordered<'static>>) {
+/// The lines of `picture`, written as a diagram's are, each end a shape by
+/// its text; and the shapes holding others, each with those it holds.
+fn lines_and_frames(picture: &Value) -> (Option<Ordered<'static>>, Option<Ordered<'static>>) {
     let shapes = picture["shapes"]
         .as_array()
         .map(Vec::as_slice)
@@ -446,22 +467,6 @@ fn shapes_and_lines(picture: &Value) -> (Option<Ordered<'static>>, Option<Ordere
             shape["text"].as_str().unwrap_or(""),
         )
     }));
-    let written = list(&picture["shapes"], |shape| {
-        let mut members = vec![
-            ("id", text(shape["id"].as_str().unwrap_or(""))),
-            (
-                "shape",
-                text(shape_name(shape["geometry"].as_str().unwrap_or("other"))),
-            ),
-        ];
-        if let Some(inside) = shape["inside"].as_str() {
-            members.push(("in", text(inside)));
-        }
-        if let Some(label) = shape["text"].as_str() {
-            members.push(("text", text(label)));
-        }
-        Ordered::Map(members)
-    });
     let lines = list(&picture["connectors"], |line| {
         let mark = match line["arrow"].as_str() {
             Some("to") => "→",
@@ -478,10 +483,37 @@ fn shapes_and_lines(picture: &Value) -> (Option<Ordered<'static>>, Option<Ordere
             None => text(written),
         }
     });
-    (written, lines)
+    // The frames in the order of the picture's shapes, each with the
+    // shapes directly in it.
+    let mut frames: Vec<(&str, Vec<Ordered<'static>>)> = vec![];
+    for shape in shapes {
+        let Some(frame) = shape["inside"].as_str() else {
+            continue;
+        };
+        let held = text(labels.of(shape["id"].as_str()));
+        match frames.iter_mut().find(|(key, _)| *key == frame) {
+            Some((_, list)) => list.push(held),
+            None => frames.push((frame, vec![held])),
+        }
+    }
+    let contains = (!frames.is_empty()).then(|| {
+        Ordered::List(
+            frames
+                .into_iter()
+                .map(|(frame, held)| {
+                    Ordered::Map(vec![
+                        ("in", text(labels.of(Some(frame)))),
+                        ("shapes", Ordered::Row(held)),
+                    ])
+                })
+                .collect(),
+        )
+    });
+    (lines, contains)
 }
 
-/// The values of the chart `chart` of a picture.
+/// The values of the chart `chart` of a picture: its categories and the
+/// values of each series.
 fn chart(chart: &Value) -> Ordered<'static> {
     let mut members = vec![("type", text(chart["type"].as_str().unwrap_or("")))];
     for key in ["horizontal", "stacked"] {
@@ -512,7 +544,6 @@ fn chart(chart: &Value) -> Ordered<'static> {
                     if let Some(name) = series["name"].as_str() {
                         members.push(("name", text(name)));
                     }
-                    members.push(("type", text(series["type"].as_str().unwrap_or(""))));
                     members.push((
                         "values",
                         Ordered::Row(
@@ -529,32 +560,81 @@ fn chart(chart: &Value) -> Ordered<'static> {
                 .collect(),
         ),
     ));
-    // How finely the values are read off the picture.
-    if chart["value_axis"]["per_pixel"].is_number() {
-        members.push((
-            "value_step",
-            Ordered::Held(chart["value_axis"]["per_pixel"].clone()),
-        ));
-    }
     Ordered::Map(members)
 }
 
-/// The tables of the OCR layout `layout`: each by its rows, a row the texts
-/// of its cells from the left, an empty cell empty and a cell a merge
-/// covers null.
-fn tables(layout: &Value) -> Option<Ordered<'static>> {
+/// The tables of the text `text` a reader corrected, whose lines are rows
+/// and whose tabs part the cells of a row
+/// ([`crate::document_structure::picture_text`]): lines with tabs that
+/// follow one another, two or more, are a table, its rows filled to the
+/// widest with empty cells; with the other lines, the text outside the
+/// tables. None for a text without tables.
+fn tabbed(text: &str) -> Option<(Ordered<'static>, String)> {
+    let lines = crate::document_structure::picture_text::Lines::of_text(text);
+    if lines.tables.is_empty() {
+        return None;
+    }
+    let tables = lines
+        .tables
+        .iter()
+        .map(|table| {
+            Ordered::List(
+                lines.lines[table.clone()]
+                    .iter()
+                    .map(|row| {
+                        Ordered::Row(row.iter().map(|cell| self::text(cell.as_str())).collect())
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let outside: Vec<String> = lines
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !lines.tables.iter().any(|table| table.contains(index)))
+        .map(|(_, line)| line.join("\t"))
+        .collect();
+    Some((Ordered::List(tables), outside.join("\n")))
+}
+
+/// The tables of the OCR layout `layout`, each the list of its rows, a row
+/// the texts of its cells from the left, an empty cell empty and a cell a
+/// merge covers null; with the text outside them, its rows on lines and the
+/// cells of a row parted by tabs. None for a layout without tables.
+fn tables(layout: &Value) -> Option<(Ordered<'static>, String)> {
     let area = |range: &str| -> Option<(u32, u32, u32, u32)> {
         let (from, to) = range.split_once(':').unwrap_or((range, range));
         let (left, top) = excel::coordinate(from).ok()?;
         let (right, bottom) = excel::coordinate(to).ok()?;
         Some((left, top, right, bottom))
     };
+    let areas: Vec<(u32, u32, u32, u32)> = layout["tables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|table| area(table["range"].as_str()?))
+        .collect();
+    if areas.is_empty() {
+        return None;
+    }
+    let within = |areas: &[(u32, u32, u32, u32)], (column, row): (u32, u32)| {
+        areas
+            .iter()
+            .any(|&(l, t, r, b)| (l..=r).contains(&column) && (t..=b).contains(&row))
+    };
     let mut texts: HashMap<(u32, u32), &str> = HashMap::default();
+    // The cells outside the tables by row, then column.
+    let mut outside: BTreeMap<(u32, u32), &str> = BTreeMap::new();
     for cell in layout["cells"].as_array().into_iter().flatten() {
         if let (Some(address), Some(text)) = (cell["address"].as_str(), cell["text"].as_str())
-            && let Ok(at) = excel::coordinate(address)
+            && let Ok((column, row)) = excel::coordinate(address)
         {
-            texts.insert(at, text);
+            if within(&areas, (column, row)) {
+                texts.insert((column, row), text);
+            } else {
+                outside.insert((row, column), text);
+            }
         }
     }
     let merges: Vec<(u32, u32, u32, u32)> = layout["merges"]
@@ -563,35 +643,46 @@ fn tables(layout: &Value) -> Option<Ordered<'static>> {
         .flatten()
         .filter_map(|merge| area(merge.as_str()?))
         .collect();
-    list(&layout["tables"], |table| {
-        let mut members = vec![];
-        if let Some(rows) = table["header_rows"].as_u64().filter(|rows| *rows > 0) {
-            members.push(("header_rows", Ordered::Held(json!(rows))));
+    let tables = areas
+        .iter()
+        .map(|&(left, top, right, bottom)| {
+            Ordered::List(
+                (top..=bottom)
+                    .map(|row| {
+                        Ordered::Row(
+                            (left..=right)
+                                .map(|column| {
+                                    let covered = merges.iter().any(|&(l, t, r, b)| {
+                                        (l..=r).contains(&column)
+                                            && (t..=b).contains(&row)
+                                            && (column, row) != (l, t)
+                                    });
+                                    if covered {
+                                        Ordered::Flag(None)
+                                    } else {
+                                        text(texts.get(&(column, row)).copied().unwrap_or(""))
+                                    }
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut lines: Vec<String> = vec![];
+    let mut last = None;
+    for ((row, _), text) in outside {
+        if last == Some(row) {
+            let line = lines.last_mut().expect("a row has a line");
+            line.push('\t');
+            line.push_str(text);
+        } else {
+            lines.push(text.to_owned());
+            last = Some(row);
         }
-        let mut rows = vec![];
-        if let Some((left, top, right, bottom)) = table["range"].as_str().and_then(area) {
-            for row in top..=bottom {
-                rows.push(Ordered::Row(
-                    (left..=right)
-                        .map(|column| {
-                            let covered = merges.iter().any(|&(l, t, r, b)| {
-                                (l..=r).contains(&column)
-                                    && (t..=b).contains(&row)
-                                    && (column, row) != (l, t)
-                            });
-                            if covered {
-                                Ordered::Flag(None)
-                            } else {
-                                text(texts.get(&(column, row)).copied().unwrap_or(""))
-                            }
-                        })
-                        .collect(),
-                ));
-            }
-        }
-        members.push(("rows", Ordered::List(rows)));
-        Ordered::Map(members)
-    })
+    }
+    Some((Ordered::List(tables), lines.join("\n")))
 }
 
 #[cfg(test)]
@@ -615,22 +706,45 @@ mod tests {
                         "tables":[{"name":"table-1","range":"A2:B3","header_rows":1,"totals_rows":0}]}},
                 "picture":{"basis":"pixels","kind":"diagram","size":[10,10],
                     "shapes":[{"id":"s1","geometry":"rect","box":[0,0,1,1],"text":"開始"},
-                        {"id":"s2","geometry":"diamond","box":[0,0,1,1],"text":"確認"}],
+                        {"id":"s2","geometry":"diamond","box":[0,0,1,1],"text":"確認","inside":"s1"}],
+                    "marks":[{"kind":"checkbox","checked":true,"box":[0,0,1,1],"text":"承認済み"}],
+                    "emphasis":[{"text":"旧版","box":[0,0,1,1],"strike":true},
+                        {"text":"重要","box":[0,0,1,1],"color":"FF0000"}],
                     "connectors":[{"id":"c1","from":"s1","to":"s2","arrow":"to","points":[[0,0],[1,1]],"text":"Yes"},
                         {"id":"c2","from":"s2","arrow":"none","points":[[0,0],[1,1]]}]}}],
             "sheets":[{"name":"S","merges":[],"cells":[],"drawings":[
                 {"id":"d#1","kind":"picture","image":{"asset":"image-001.png","sha256":"a"}}]}]}));
         let readings = Readings::of(&extraction, &Value::Null).unwrap();
         let visuals = json!({"visual_d#1":{"kind":"image","drawing_id":"d#1","asset":"assets/image-001.png"}});
-        let page = readings.page("S", &visuals);
+        let page = readings.page("S", &visuals, &BTreeSet::new());
         assert_eq!(
             page.of["visual_d#1"].to_json(),
             json!({"asset":"assets/image-001.png","state":"not_examined","kind":"diagram",
-                "text":"表\nNo\t名前\n1\t画面",
-                "tables":[{"header_rows":1,"rows":[["No","名前"],["合計",null]]}],
-                "shapes":[{"id":"s1","shape":"四角形","text":"開始"},{"id":"s2","shape":"ひし形","text":"確認"}],
-                "lines":[{"line":"開始 → 確認","text":"Yes"},"確認 — 未接続"]})
+                "text":"表",
+                "tables":[[["No","名前"],["合計",null]]],
+                "lines":[{"line":"開始 → 確認","text":"Yes"},"確認 — 未接続"],
+                "contains":[{"in":"開始","shapes":["確認"]}],
+                "marks":["☑ 承認済み"],
+                "struck":["旧版"]})
         );
         assert!(page.visuals.is_empty());
+    }
+
+    #[test]
+    fn a_corrected_text_is_parted_into_tables_by_its_tabs_and_lines() {
+        let (tables, outside) = tabbed(
+            "画面一覧\nNo\t画面ID\t金額\n1\tSC-2318\n合計\t\t198,419\n※月末時点\n受付\t審査",
+        )
+        .unwrap();
+        assert_eq!(
+            tables.to_json(),
+            json!([[
+                ["No", "画面ID", "金額"],
+                ["1", "SC-2318", ""],
+                ["合計", "", "198,419"]
+            ]])
+        );
+        assert_eq!(outside, "画面一覧\n※月末時点\n受付\t審査");
+        assert!(tabbed("開始\n受付\t審査\n終了").is_none());
     }
 }

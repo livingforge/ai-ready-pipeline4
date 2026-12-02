@@ -193,32 +193,26 @@ fn classes(out: &Out) -> String {
     css
 }
 
-/// Writes `value` to `html` as the JSON of a script element, `</` written
-/// `<\/` so that it closes no element; nothing when it cannot be written.
+/// Writes `value` to `html` as the JSON of a script element, each `<` written
+/// `\u003c` so that it closes no element and opens no comment or script within
+/// it, which would take the scripts after it for its text; nothing when it
+/// cannot be written.
 /// It is written straight to the page: the JSON of a large sheet's reading
-/// and its copy with `</` replaced took twice its room besides the page.
+/// and its copy with `<` replaced took twice its room besides the page.
 fn script_json(html: &mut String, value: &impl serde::Serialize) {
     struct Script<'a> {
         html: &'a mut String,
-        /// The last byte written was `<`, which `/` may follow.
-        open: bool,
     }
     impl std::io::Write for Script<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             let text = std::str::from_utf8(bytes)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let mut rest = text;
-            if self.open && rest.starts_with('/') {
-                self.html.push_str("\\/");
-                rest = &rest[1..];
-            }
-            let mut parts = rest.split("</");
+            let mut parts = text.split('<');
             self.html.push_str(parts.next().unwrap_or_default());
             for part in parts {
-                self.html.push_str("<\\/");
+                self.html.push_str("\\u003c");
                 self.html.push_str(part);
             }
-            self.open = text.ends_with('<');
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -226,7 +220,7 @@ fn script_json(html: &mut String, value: &impl serde::Serialize) {
         }
     }
     let start = html.len();
-    let script = Script { html, open: false };
+    let script = Script { html };
     if serde_json::to_writer(script, value).is_err() {
         html.truncate(start);
     }
@@ -907,3 +901,17 @@ const SCRIPT: &str = r#"
   apply();
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_json_of_a_script_element_writes_no_tag_comment_or_script_open() {
+        let value = serde_json::json!({"text": "a</script><!--<script>b", "less": "1 < 2"});
+        let mut html = String::new();
+        script_json(&mut html, &value);
+        assert!(!html.contains('<'));
+        assert_eq!(serde_json::from_str::<Value>(&html).unwrap(), value);
+    }
+}

@@ -77,7 +77,7 @@ mod office {
         };
         let (application, job) = isolated_application(prog_id, executable)?;
         let outcome =
-            open(&application, request.application, &request.source).and_then(|document| {
+            open(&application, request.application, &request.source, true).and_then(|document| {
                 let output = Arg::Text(&request.output);
                 let saved = match request.application {
                     // wdExportFormatPDF

@@ -18,6 +18,8 @@ pub struct DrawingRequest {
     pub offsets: Option<[(u64, u64); 2]>,
     /// `twoCell`, `oneCell` or `absolute`.
     pub placement: Option<String>,
+    /// Its width and height in points, kept from its top left corner.
+    pub size: Option<(f64, f64)>,
     pub id: Option<String>,
     pub reason: String,
     pub base: Option<String>,
@@ -61,10 +63,19 @@ impl Store {
                     array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
                     &inspected.extraction.sheets,
                 )?;
-                if super::visual_elements::deleted_drawings(source, &recorded, &placements)?
-                    .contains(edit.drawing.as_str())
+                let pictures = excel::parse_picture_operations(
+                    array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
+                    &inspected.extraction.sheets,
+                )?;
+                if super::visual_elements::deleted_drawings(
+                    source,
+                    &recorded,
+                    &placements,
+                    &pictures,
+                )?
+                .contains(edit.drawing.as_str())
                 {
-                    return Err(Rejection(json!({"code":"target_not_found","message":format!("drawing {} goes with the rows or columns a recorded deletion takes, as Excel deletes an object that moves and sizes with its cells; take the deletion back (documents operations remove) to place it",edit.drawing)})).into());
+                    return Err(Rejection(json!({"code":"target_not_found","message":format!("drawing {} is deleted by a recorded operation: it goes with the rows or columns a deletion takes, as Excel deletes an object that moves and sizes with its cells, or documents drawings delete took it; take that operation back (documents operations remove) to place it",edit.drawing)})).into());
                 }
             }
             if let Some(group) = drawing["group"].as_str() {
@@ -90,7 +101,7 @@ impl Store {
                     }
                 }
             }
-            if edit.from.is_some() {
+            if edit.from.is_some() || edit.size.is_some() {
                 for connector in drawings {
                     let ends = connector["connections"].as_array().into_iter().flatten();
                     if ends
@@ -112,6 +123,9 @@ impl Store {
                 if let Some(value) = value {
                     operation[key] = json!(value);
                 }
+            }
+            if let Some((width, height)) = edit.size {
+                operation["size"] = json!({"width":width,"height":height});
             }
             if let Some([a, b]) = edit.offsets {
                 operation["from_offset"] = json!({"col":a.0,"row":a.1});

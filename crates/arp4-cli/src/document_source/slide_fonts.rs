@@ -568,6 +568,50 @@ impl SlideFonts {
     }
 }
 
+/// The edits giving the ranges of `ranges` of the text of `block` their
+/// fonts, its runs parted where a range ends inside one. A run written
+/// again for older readers is not parted.
+pub(super) fn ranged_run_edits<'a, 'input>(
+    source: &str,
+    block: &Block<'a, 'input>,
+    ranges: &[crate::fonts::RangeEdit],
+    cache: &mut BTreeMap<(usize, bool), BranchTexts<'a, 'input>>,
+) -> Result<Vec<(std::ops::Range<usize>, String)>> {
+    let placed: Vec<(Node<'a, 'input>, std::ops::Range<usize>)> = block
+        .placed_runs()
+        .into_iter()
+        .filter(|(_, _, chars)| !chars.is_empty())
+        .map(|(run, _, chars)| (run, chars))
+        .collect();
+    let length = placed.iter().map(|(_, chars)| chars.end).max().unwrap_or(0);
+    anyhow::ensure!(
+        ranges.iter().all(|range| range.chars.end <= length),
+        "a font range ends past the text"
+    );
+    let mut seen = BTreeSet::new();
+    for (run, chars) in &placed {
+        if !ranges
+            .iter()
+            .any(|range| range.chars.start < chars.end && chars.start < range.chars.end)
+        {
+            continue;
+        }
+        anyhow::ensure!(
+            seen.insert(run.range().start),
+            "a run of the text shows it in more than one place; set the font of a range of it in PowerPoint"
+        );
+        if let Some(text) = drawing_child(*run, "t") {
+            anyhow::ensure!(
+                hidden_copies(text, "pptx", cache)?.is_empty(),
+                "the text is written again for older readers; set the font of a range of it in PowerPoint"
+            );
+        }
+    }
+    let mut edits = vec![];
+    crate::fonts::ranged_drawing_runs(source, &placed, ranges, &mut edits)?;
+    Ok(edits)
+}
+
 /// The edits giving the runs of `block` (and their copies for older readers)
 /// the font of `edit`, with the ends of the paragraphs they belong to.
 pub(super) fn run_edits<'a, 'input>(

@@ -7,12 +7,15 @@ use arp4_cli::{
     data::*,
     document_source::SlidePosition,
     documents::{
-        Axis, Batch, CellRequest, CopyRequest, DrawingRequest, EditKind, FormatRequest,
-        ImageRequest, ObjectRequest, Position, ShapeRequest, SheetEdit, SlideEdit, SlideEditKind,
-        Store, invalid_rule, list_formula, rule_formula,
+        Axis, Batch, CellRequest, CopyRequest, DrawingAddRequest, DrawingRequest, EditKind,
+        FormatRequest, ImageRequest, ObjectRequest, PictureRequest, Position, RecordsRequest,
+        ShapeRequest, SheetEdit, SlideEdit, SlideEditKind, Store, TableRequest, invalid_rule,
+        list_formula, rule_formula,
     },
 };
 mod cli;
+mod edit_steps;
+mod next_steps;
 mod spec_command;
 use cli::*;
 use response::{Output, omit_hashes};
@@ -188,6 +191,7 @@ fn run(cli: Cli) -> Result<bool> {
                     | DocumentCommand::Apply { .. }
                     | DocumentCommand::ConfirmExport { .. }
                     | DocumentCommand::Values { .. }
+                    | DocumentCommand::Edit { .. }
                     | DocumentCommand::Operations {
                         command: OperationCommand::Remove { .. }
                     }
@@ -201,6 +205,7 @@ fn run(cli: Cli) -> Result<bool> {
                     | DocumentCommand::Images { .. }
                     | DocumentCommand::Format(_)
                     | DocumentCommand::Drawings { .. }
+                    | DocumentCommand::Tables { .. }
                     | DocumentCommand::Links { .. }
                     | DocumentCommand::Notes { .. }
                     | DocumentCommand::Validations { .. }
@@ -952,43 +957,33 @@ fn run(cli: Cli) -> Result<bool> {
                     };
                     return Ok(true);
                 }
-                DocumentCommand::Rows { command } => {
-                    let (target, edit) = row_edit(command)?;
-                    edit_sheet(&store, target, edit, include_hashes)?
-                }
-                DocumentCommand::Columns { command } => {
-                    let (target, edit) = column_edit(command)?;
-                    edit_sheet(&store, target, edit, include_hashes)?
-                }
-                DocumentCommand::Sheets { command } => add_sheet(&store, command, include_hashes)?,
-                DocumentCommand::Slides { command } => {
-                    edit_slides(&store, command, include_hashes)?
-                }
-                DocumentCommand::Shapes { command } => {
-                    edit_shapes(&store, command, include_hashes)?
-                }
-                DocumentCommand::Images { command } => add_image(&store, command, include_hashes)?,
-                DocumentCommand::Format(args) => format_cells(&store, args, include_hashes)?,
-                DocumentCommand::Cells { command } => shift_cells(&store, command, include_hashes)?,
-                DocumentCommand::Links { command } => {
-                    let (cells, kind, settings) = link_settings(*command);
-                    edit_cell_objects(&store, cells, kind, settings, include_hashes)?
-                }
-                DocumentCommand::Notes { command } => {
-                    let (cells, kind, settings) = note_settings(*command);
-                    edit_cell_objects(&store, cells, kind, settings, include_hashes)?
-                }
-                DocumentCommand::Validations { command } => {
-                    let (cells, kind, settings) = validation_settings(*command)?;
-                    edit_cell_objects(&store, cells, kind, settings, include_hashes)?
-                }
-                DocumentCommand::ConditionalFormats { command } => {
-                    let (cells, kind, settings) = conditional_format_settings(*command)?;
-                    edit_cell_objects(&store, cells, kind, settings, include_hashes)?
-                }
-                DocumentCommand::Drawings { command } => {
-                    place_drawing(&store, command, include_hashes)?
-                }
+                command @ (DocumentCommand::Rows { .. }
+                | DocumentCommand::Columns { .. }
+                | DocumentCommand::Sheets { .. }
+                | DocumentCommand::Slides { .. }
+                | DocumentCommand::Shapes { .. }
+                | DocumentCommand::Images { .. }
+                | DocumentCommand::Format(_)
+                | DocumentCommand::Cells { .. }
+                | DocumentCommand::Links { .. }
+                | DocumentCommand::Notes { .. }
+                | DocumentCommand::Validations { .. }
+                | DocumentCommand::ConditionalFormats { .. }
+                | DocumentCommand::Drawings { .. }
+                | DocumentCommand::Tables { .. }) => edit_result(&store, command, include_hashes)?,
+                DocumentCommand::Edit {
+                    document,
+                    proposal,
+                    steps,
+                    dry_run,
+                } => run_steps(
+                    &store,
+                    &document,
+                    &proposal,
+                    &steps,
+                    dry_run,
+                    include_hashes,
+                )?,
                 DocumentCommand::Check {
                     document,
                     proposal,
@@ -1543,19 +1538,48 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
 }
 
 fn add_image(store: &Store, command: ImageCommand, include_hashes: bool) -> Result<Value> {
-    let ImageCommand::Add {
-        document,
-        proposal,
-        sheet,
-        from,
-        to,
-        asset,
-        name,
-        id,
-        reason,
-        base,
-        dry_run,
-    } = command;
+    let (document, proposal, sheet, from, to, asset, name, id, reason, base, dry_run) =
+        match command {
+            ImageCommand::Add {
+                document,
+                proposal,
+                sheet,
+                from,
+                to,
+                asset,
+                name,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => (
+                document, proposal, sheet, from, to, asset, name, id, reason, base, dry_run,
+            ),
+            ImageCommand::Replace {
+                document,
+                proposal,
+                sheet,
+                drawing,
+                asset,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => {
+                let request = PictureRequest {
+                    sheet,
+                    drawing,
+                    asset: Some(asset),
+                    id,
+                    reason,
+                    base,
+                    dry_run,
+                };
+                let (id, proposal) = edited_document(&document, &proposal);
+                let result = store.edit_picture(id, proposal, &request)?;
+                return edit_report(store, id, proposal, result, include_hashes);
+            }
+        };
     let request = ImageRequest {
         sheet,
         from,
@@ -1867,20 +1891,377 @@ fn shift_cells(store: &Store, command: CellCommand, include_hashes: bool) -> Res
     edit_report(store, id, proposal, result, include_hashes)
 }
 
-fn place_drawing(store: &Store, command: DrawingCommand, include_hashes: bool) -> Result<Value> {
-    let DrawingCommand::Place {
-        document,
-        proposal,
+/// The result of a command that edits the layout, the formats or the
+/// objects of one document.
+fn edit_result(store: &Store, command: DocumentCommand, include_hashes: bool) -> Result<Value> {
+    Ok(match command {
+        DocumentCommand::Rows { command } => {
+            let (target, edit) = row_edit(command)?;
+            edit_sheet(store, target, edit, include_hashes)?
+        }
+        DocumentCommand::Columns { command } => {
+            let (target, edit) = column_edit(command)?;
+            edit_sheet(store, target, edit, include_hashes)?
+        }
+        DocumentCommand::Sheets { command } => add_sheet(store, command, include_hashes)?,
+        DocumentCommand::Slides { command } => edit_slides(store, command, include_hashes)?,
+        DocumentCommand::Shapes { command } => edit_shapes(store, command, include_hashes)?,
+        DocumentCommand::Images { command } => add_image(store, command, include_hashes)?,
+        DocumentCommand::Format(args) => format_cells(store, args, include_hashes)?,
+        DocumentCommand::Cells { command } => shift_cells(store, command, include_hashes)?,
+        DocumentCommand::Links { command } => {
+            let (cells, kind, settings) = link_settings(*command);
+            edit_cell_objects(store, cells, kind, settings, include_hashes)?
+        }
+        DocumentCommand::Notes { command } => {
+            let (cells, kind, settings) = note_settings(*command);
+            edit_cell_objects(store, cells, kind, settings, include_hashes)?
+        }
+        DocumentCommand::Validations { command } => {
+            let (cells, kind, settings) = validation_settings(*command)?;
+            edit_cell_objects(store, cells, kind, settings, include_hashes)?
+        }
+        DocumentCommand::ConditionalFormats { command } => {
+            let (cells, kind, settings) = conditional_format_settings(*command)?;
+            edit_cell_objects(store, cells, kind, settings, include_hashes)?
+        }
+        DocumentCommand::Drawings { command } => place_drawing(store, command, include_hashes)?,
+        DocumentCommand::Tables { command } => add_table(store, command, include_hashes)?,
+        _ => anyhow::bail!("the command edits no layout, format or object of a document"),
+    })
+}
+
+/// The most steps one plan runs.
+const MOST_STEPS: usize = 100;
+
+/// Runs the steps of the file `path` on one document, each an edit command
+/// of it, and writes them together: a step refused brings the document back
+/// to what it was before the first.
+fn run_steps(
+    store: &Store,
+    document: &Option<String>,
+    proposal: &Option<String>,
+    path: &std::path::Path,
+    dry_run: bool,
+    include_hashes: bool,
+) -> Result<Value> {
+    let (id, is_proposal) = edited_document(document, proposal);
+    let plan = request_file(path)?;
+    let invalid = |message: &str| {
+        anyhow::Error::new(Rejection(json!({"code":"invalid_steps","message":message})))
+    };
+    validate("edit-steps", &plan).map_err(|error| {
+        invalid(&format!(
+            "the steps do not follow documents schema edit-steps: {error:#}"
+        ))
+    })?;
+    let steps = array(&plan["steps"])?;
+    if steps.len() > MOST_STEPS {
+        return Err(invalid(&format!(
+            "a plan runs at most {MOST_STEPS} steps; give the rest in another"
+        )));
+    }
+    let named: Vec<String> = if is_proposal {
+        vec!["--proposal".into(), id.to_owned()]
+    } else {
+        vec![id.to_owned()]
+    };
+    let before = store.snapshot_files(id, is_proposal)?;
+    let mut results: Vec<Value> = vec![];
+    for (index, step) in steps.iter().enumerate() {
+        let name = step["command"].as_str().unwrap_or_default().to_owned();
+        let outcome = (|| -> Result<Value> {
+            // Values take their edits here, based on the document as the
+            // steps before leave it.
+            if name.split_whitespace().next_back() == Some("values") {
+                let (base, source) = store.edit_bases(id, is_proposal)?;
+                let request = json!({"schema_version":"1","base":base,"source_sha256":source,
+                    "actor":step["actor"].as_str().unwrap_or("documents edit"),
+                    "reason":step["reason"],"edits":step["edits"]});
+                return store.edit_values(id, is_proposal, &request, false);
+            }
+            let (_, arguments) = edit_steps::command_line(step, &named, &results)?;
+            let cli = <Cli as clap::Parser>::try_parse_from(&arguments).map_err(|error| {
+                let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+                let (message, mut details) = arguments::invalid(&error, &given);
+                details["code"] = json!("invalid_arguments");
+                details["message"] = json!(message);
+                anyhow::Error::new(Rejection(details))
+            })?;
+            let Command::Documents { command, .. } = cli.command else {
+                anyhow::bail!("a step is a documents command");
+            };
+            edit_result(store, command, false)
+        })();
+        match outcome {
+            Ok(mut result) => {
+                if let Some(members) = result.as_object_mut() {
+                    for key in ["check", "next_actions", "content", "document_id", "ok"] {
+                        members.remove(key);
+                    }
+                }
+                result["step"] = json!(index + 1);
+                result["command"] = json!(name);
+                results.push(result);
+            }
+            Err(error) => {
+                store.restore_files(id, is_proposal, &before)?;
+                let refused = rejection(&error).cloned().unwrap_or_else(
+                    || json!({"code":"operation_failed","message":format!("{error:#}")}),
+                );
+                return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":refused,"completed":index})).into());
+            }
+        }
+    }
+    if dry_run {
+        store.restore_files(id, is_proposal, &before)?;
+        // The steps ran and were taken back: none is written.
+        for result in &mut results {
+            if result["state"] == "written" {
+                result["state"] = json!("planned");
+            }
+        }
+    }
+    let result = json!({"state":if dry_run {"planned"} else {"written"},"steps":results});
+    edit_report(store, id, is_proposal, result, include_hashes)
+}
+
+fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Result<Value> {
+    let (document, proposal, sheet, at, values, like, make_room, id, reason, base, dry_run) =
+        match command {
+            TableCommand::Add {
+                document,
+                proposal,
+                sheet,
+                at,
+                values,
+                like,
+                make_room,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => (
+                document, proposal, sheet, at, values, like, make_room, id, reason, base, dry_run,
+            ),
+            TableCommand::Append {
+                document,
+                proposal,
+                sheet,
+                header,
+                values,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => {
+                let given =
+                    request_file(std::path::Path::new(&values)).map_err(
+                        |error| match rejection(&error) {
+                            Some(payload) => {
+                                let mut payload = payload.clone();
+                                payload["code"] = json!("invalid_values");
+                                anyhow::Error::new(Rejection(payload))
+                            }
+                            None => error,
+                        },
+                    )?;
+                let records = given
+                    .get("records")
+                    .unwrap_or(&given)
+                    .as_array()
+                    .map(|records| {
+                        records
+                            .iter()
+                            .map(|record| record.as_object().cloned())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .unwrap_or_default()
+                    .ok_or_else(|| {
+                        anyhow::Error::new(Rejection(json!({"code":"invalid_values","message":"--values gives a list of records, each a mapping of the table's headings to values, such as [{品名: ぶどう, 数量: 1}]"})))
+                    })?;
+                let request = RecordsRequest {
+                    sheet,
+                    header,
+                    records,
+                    id,
+                    reason,
+                    base,
+                    dry_run,
+                };
+                let (id, proposal) = edited_document(&document, &proposal);
+                let result = store.add_records(id, proposal, &request)?;
+                return edit_report(store, id, proposal, result, include_hashes);
+            }
+            TableCommand::Convert { cells, name, style } => {
+                let mut settings = json!({});
+                if let Some(name) = name {
+                    settings["name"] = json!(name);
+                }
+                if let Some(style) = style {
+                    settings["style"] = json!(style);
+                }
+                return edit_cell_objects(store, cells, "make_table", settings, include_hashes);
+            }
+        };
+    let invalid = |message: String| {
+        anyhow::Error::new(Rejection(
+            json!({"code":"invalid_values","message":message}),
+        ))
+    };
+    let (text, json) = if values == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        (text, false)
+    } else {
+        let text = fs::read_to_string(&values).with_context(|| format!("read {values}"))?;
+        (text, values.ends_with(".json"))
+    };
+    // Windows PowerShell 5.1 writes UTF-8 files with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let table = parse(text, json)
+        .map_err(|error| invalid(format!("--values is not valid YAML or JSON: {error:#}")))?;
+    let shape = "--values gives {columns: [heading, ..], rows: [[value, ..], ..]}, a value for each heading in every row";
+    let columns = table["columns"]
+        .as_array()
+        .ok_or_else(|| invalid(shape.into()))?
+        .iter()
+        .map(|name| match name {
+            Value::String(name) => Ok(name.clone()),
+            Value::Number(number) => Ok(number.to_string()),
+            _ => Err(invalid(shape.into())),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows = table["rows"]
+        .as_array()
+        .ok_or_else(|| invalid(shape.into()))?
+        .iter()
+        .map(|row| row.as_array().cloned().ok_or_else(|| invalid(shape.into())))
+        .collect::<Result<Vec<_>>>()?;
+    let request = TableRequest {
         sheet,
-        drawing,
-        from,
-        to,
-        placement,
+        at,
+        columns,
+        rows,
+        like,
+        make_room,
         id,
         reason,
         base,
         dry_run,
-    } = command;
+    };
+    let (id, proposal) = edited_document(&document, &proposal);
+    let result = store.add_table(id, proposal, &request)?;
+    edit_report(store, id, proposal, result, include_hashes)
+}
+
+fn place_drawing(store: &Store, command: DrawingCommand, include_hashes: bool) -> Result<Value> {
+    let (document, proposal, sheet, drawing, from, to, size, placement, id, reason, base, dry_run) =
+        match command {
+            DrawingCommand::Place {
+                document,
+                proposal,
+                sheet,
+                drawing,
+                from,
+                to,
+                width,
+                height,
+                placement,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => (
+                document,
+                proposal,
+                sheet,
+                drawing,
+                from,
+                to,
+                width.zip(height),
+                placement,
+                id,
+                reason,
+                base,
+                dry_run,
+            ),
+            DrawingCommand::Add {
+                document,
+                proposal,
+                sheet,
+                from,
+                to,
+                geometry,
+                text,
+                name,
+                fill,
+                line,
+                font_name,
+                font_size,
+                font_color,
+                bold,
+                italic,
+                underline,
+                strike,
+                horizontal,
+                vertical,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => {
+                let request = DrawingAddRequest {
+                    sheet,
+                    geometry,
+                    from,
+                    to,
+                    name,
+                    text,
+                    fill,
+                    line,
+                    font_name,
+                    font_size,
+                    font_color,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    horizontal,
+                    vertical,
+                    id,
+                    reason,
+                    base,
+                    dry_run,
+                };
+                let (id, proposal) = edited_document(&document, &proposal);
+                let result = store.add_drawing(id, proposal, &request)?;
+                return edit_report(store, id, proposal, result, include_hashes);
+            }
+            DrawingCommand::Delete {
+                document,
+                proposal,
+                sheet,
+                drawing,
+                id,
+                reason,
+                base,
+                dry_run,
+            } => {
+                let request = PictureRequest {
+                    sheet,
+                    drawing,
+                    asset: None,
+                    id,
+                    reason,
+                    base,
+                    dry_run,
+                };
+                let (id, proposal) = edited_document(&document, &proposal);
+                let result = store.edit_picture(id, proposal, &request)?;
+                return edit_report(store, id, proposal, result, include_hashes);
+            }
+        };
     let request = DrawingRequest {
         sheet,
         drawing,
@@ -1888,6 +2269,7 @@ fn place_drawing(store: &Store, command: DrawingCommand, include_hashes: bool) -
         to,
         offsets: None,
         placement,
+        size,
         id,
         reason,
         base,
@@ -1950,9 +2332,20 @@ fn edit_report(
                     "arp4 documents record {id} --model <model> --actor <actor> --prompt <file>"
                 ),
             ]
-        } else {
+        } else if store
+            .root
+            .ancestors()
+            .any(|folder| folder.join(".git").exists())
+        {
             vec![
                 format!("arp4 documents diff --document {id}"),
+                format!("arp4 documents review {id} --reviewer <reviewer>"),
+            ]
+        } else {
+            // Without Git there is no commit to compare with: the pending
+            // edits are listed instead.
+            vec![
+                format!("arp4 documents operations list {id}"),
                 format!("arp4 documents review {id} --reviewer <reviewer>"),
             ]
         });
@@ -2461,8 +2854,18 @@ fn command_line() -> std::process::ExitCode {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::from(2),
         Err(e) => {
+            // The commands a refusal calls for are written out with the
+            // arguments of this one.
+            let given: Vec<String> = args
+                .iter()
+                .skip(1)
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
             match rejection(&e) {
-                Some(payload) => response::reject(payload, &ignored),
+                Some(payload) => response::reject(
+                    &next_steps::after_refusal(payload.clone(), &given),
+                    &ignored,
+                ),
                 None => {
                     response::error("operation_failed", &format!("{e:#}"), Value::Null, &ignored)
                 }

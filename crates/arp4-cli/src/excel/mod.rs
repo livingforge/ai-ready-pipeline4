@@ -8,8 +8,8 @@ pub(crate) use coordinates::axis_deleted;
 pub(crate) use coordinates::copied_merges;
 use coordinates::*;
 pub use operations::{
-    parse_format_operations, parse_image_operations, parse_operations, parse_place_operations,
-    recorded_on_rows,
+    parse_format_operations, parse_image_operations, parse_operations, parse_picture_operations,
+    parse_place_operations, parse_shape_additions, recorded_on_rows,
 };
 pub(crate) use references::{
     moved_row, moved_rows_formula, referenced, rename_sheet, rename_tables, rewrite_formula,
@@ -30,6 +30,7 @@ use drawings::*;
 pub use formula_edit::check_formula;
 mod formula_edit;
 use formula_edit::*;
+mod font_ranges;
 mod fonts;
 mod import;
 pub(crate) use import::SheetData;
@@ -65,6 +66,7 @@ pub use overlays::{ConditionalLook, DifferentialLook, Rule, Span, TableLook, Tes
 mod cell_objects;
 mod column_move;
 mod formatting;
+mod pictures;
 mod placing;
 mod render;
 #[cfg(windows)]
@@ -419,8 +421,68 @@ pub struct PlaceOperation {
     /// How later row and column changes move it: `twoCell` (move and
     /// size), `oneCell` (move) or `absolute` (stay).
     pub placement: Option<String>,
+    /// Its width and height in points from its top left corner: it keeps
+    /// them, moving with the cell of that corner.
+    pub size: Option<(f64, f64)>,
     /// How many row and column operations were recorded before it.
     pub preceding: usize,
+}
+
+/// A shape or text box added to a worksheet over a cell range
+/// (`add_drawing`), in the cells the row and column operations recorded
+/// before it leave; the ones recorded after it move it by its top left cell.
+#[derive(Clone, Debug)]
+pub struct ShapeAddition {
+    pub id: String,
+    pub sheet: String,
+    /// `rect`, `roundRect`, `ellipse` or `textBox`.
+    pub geometry: String,
+    pub name: Option<String>,
+    pub from: AnchorPoint,
+    pub to: AnchorPoint,
+    /// The text, its lines paragraphs.
+    pub text: String,
+    /// `RRGGBB`; none for no fill.
+    pub fill: Option<String>,
+    /// `RRGGBB`; none for no outline.
+    pub line: Option<String>,
+    pub font: ShapeFont,
+    /// `left`, `center` or `right`.
+    pub horizontal: String,
+    /// `top`, `middle` or `bottom`.
+    pub vertical: String,
+    /// How many row and column operations were recorded before the shape.
+    pub preceding: usize,
+}
+
+/// The font the text of an added shape is written in; what is none is left
+/// to the workbook's defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeFont {
+    pub name: Option<String>,
+    /// Points.
+    pub size: Option<f64>,
+    /// `RRGGBB`.
+    pub color: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+/// A picture of the original showing another image (`replace_image`), or a
+/// picture of the original taken away (`delete_drawing`). It names its
+/// object, so the row and column operations around it do not change it; an
+/// object those delete with its cells is gone before it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureOperation {
+    pub id: String,
+    pub sheet: String,
+    /// The extraction ID of the picture: `<drawing part>#<cNvPr id>`.
+    pub drawing: String,
+    /// The image the picture shows from now on, `assets/<file>.png`; none
+    /// for a picture taken away.
+    pub asset: Option<String>,
 }
 
 /// Alignment settings a format operation changes; unset ones stay.

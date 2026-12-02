@@ -35,6 +35,7 @@ impl Store {
             "set_link" | "clear_links" => "link",
             "set_note" | "clear_notes" => "note",
             "set_validation" | "clear_validations" => "validation",
+            "make_table" => "make-table",
             _ => "conditional",
         };
         let header = SheetOperation {

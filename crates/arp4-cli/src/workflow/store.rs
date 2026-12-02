@@ -124,13 +124,7 @@ impl Store {
                     self.managed("archive.zip")?,
                 )?)?);
             }
-            let mut data = Vec::new();
-            archive
-                .as_mut()
-                .unwrap()
-                .by_name(digest)?
-                .read_to_end(&mut data)?;
-            data
+            archived_bytes(&mut archive.as_mut().unwrap().by_name(digest)?)?
         };
         ensure!(hash(&data) == digest, "corrupted artifact: {digest}");
         Ok(data)
@@ -156,8 +150,8 @@ impl Store {
             *archived = Some(if archive.exists() {
                 zip::ZipArchive::new(File::open(archive)?)?
                     .file_names()
-                    .map(str::to_owned)
-                    .collect()
+                    .map(|name| name.map(std::borrow::Cow::into_owned))
+                    .collect::<zip::result::ZipResult<_>>()?
             } else {
                 Default::default()
             });
@@ -230,15 +224,14 @@ impl Store {
             let mut old = zip::ZipArchive::new(File::open(&path)?)?;
             for i in 0..old.len() {
                 let mut entry = old.by_index(i)?;
-                let digest = entry.name().to_owned();
+                let digest = entry.name()?.into_owned();
                 self.path(&digest)?;
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes)?;
+                let bytes = archived_bytes(&mut entry)?;
                 ensure!(
                     hash(&bytes) == digest && known.insert(digest.clone()),
                     "corrupted archive"
                 );
-                writer.start_file(digest, options)?;
+                writer.start_file(&digest, options)?;
                 writer.write_all(&bytes)?;
             }
         }
@@ -270,6 +263,17 @@ impl Store {
         crate::data::remove_empty_directories(&objects, &self.root);
         Ok(json!({"archived_objects":candidates.len(), "archive_bytes":fs::metadata(path)?.len()}))
     }
+}
+
+/// The bytes of an archived artifact, within the size it declares and what
+/// a document may take: an archive is not inflated past either before its
+/// hash is checked.
+fn archived_bytes<R: Read>(entry: &mut zip::read::ZipFile<'_, R>) -> Result<Vec<u8>> {
+    ensure!(
+        entry.size() <= 512 * 1024 * 1024,
+        "archived artifact exceeds size budget"
+    );
+    crate::document_source::read_entry(entry)
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@
 //! without rulings. The text of the result is read in that order, a row a
 //! line and its cells a tab apart; the layout records each cell with where
 //! it stands.
+mod forms;
 mod mend;
 mod model;
 mod signs;
@@ -57,15 +58,15 @@ pub fn read(name: &str, bytes: &[u8]) -> (Value, Option<Value>) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
-    /// The engine of Windows and the PP-OCRv5 models, each where it reads
-    /// better: the models where both are at hand and read a line
-    /// otherwise, unless Windows reads it the same way three times; the
-    /// engine of Windows alone where the models are not at hand.
+    /// The engine of Windows and the PP-OCRv6 models, each where it reads
+    /// better: the words of Windows where both read a line alike, the
+    /// models' reading where they read it otherwise; the engine of Windows
+    /// alone where the models are not at hand.
     #[default]
     Auto,
     /// The engine of Windows alone.
     Windows,
-    /// The PP-OCRv5 models alone, where they are at hand.
+    /// The PP-OCRv6 models alone, where they are at hand.
     Ppocr,
 }
 
@@ -195,18 +196,18 @@ pub fn read_in(name: &str, bytes: &[u8], known: &str, engine: Engine) -> (Value,
                             .collect()
                     })
                     .collect();
-                means.push("read by the PP-OCRv5 models alone".to_owned());
+                means.push("read by the PP-OCRv6 models alone".to_owned());
                 modelled = true;
             }
             Ok(lines) => {
-                let taken = with_model(&mut read, lines, known);
+                let taken = with_model(&mut read, lines);
                 means.push(format!(
-                    "read by the PP-OCRv5 models too, {taken} of its lines as they read them"
+                    "read by the PP-OCRv6 models too, {taken} of its lines as they read them"
                 ));
                 modelled = true;
             }
             Err(error) if engine == Engine::Ppocr => {
-                means.push(format!("the PP-OCRv5 models were not used: {error:#}"));
+                means.push(format!("the PP-OCRv6 models were not used: {error:#}"));
             }
             Err(_) => {}
         }
@@ -339,6 +340,17 @@ fn tabled(picture: &mut Value, tables: &Tabled) {
     if tables.bounds.is_empty() || picture["kind"] == "diagram" || picture["kind"] == "chart" {
         return;
     }
+    // How far the rows of the tables stand one under another: the step
+    // between the heights their cells stand at that half of them take.
+    let mut heights: Vec<f64> = tables.held.iter().map(|at| at[1]).collect();
+    heights.sort_by(f64::total_cmp);
+    let mut steps: Vec<f64> = heights
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|step| *step > 4.0)
+        .collect();
+    steps.sort_by(f64::total_cmp);
+    let pitch = steps.get(steps.len() / 2).copied();
     let within = |item: &Value| {
         serde_json::from_value::<[f64; 4]>(item["box"].clone()).is_ok_and(|b| {
             let centre = [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0];
@@ -352,7 +364,12 @@ fn tabled(picture: &mut Value, tables: &Tabled) {
             tables.bounds.iter().any(|(t, ruled)| {
                 (t[0]..=t[2]).contains(&centre[0])
                     && (t[1]..=t[3]).contains(&centre[1])
-                    && (*ruled || holds >= 2)
+                    // A box as high as a row holding a cell is the shade of
+                    // that row; a field of a screen leaves room about it.
+                    && (*ruled
+                        || holds >= 2
+                        || (holds == 1
+                            && pitch.is_some_and(|pitch| (b[3] - pitch).abs() <= 0.15 * pitch)))
             })
         })
     };
@@ -648,18 +665,25 @@ fn shown(read: &Read) -> Option<Value> {
 }
 
 /// A line read as one letter that is as likely a line, a box or a dot of
-/// the picture: the models read a stroke beside a label as a letter.
-const STROKES: &str = "Il1|!-_=.,'`~•・ー一〇O0o口ロ■□●○◆";
+/// the picture: the models read a stroke beside a label as a letter, and
+/// the head of an arrow as 4. A head or a mark they read as another letter
+/// (V, A, D, 中) is told by what is drawn there, which is filled in
+/// ([`signs::filled`]).
+const STROKES: &str = "Il1|!-_=.,'`~•・ー一〇O0o口ロ■□●○◆4";
 
-/// Joins what the PP-OCRv5 models read (`lines`, each word where it stands
+/// Joins what the PP-OCRv6 models read (`lines`, each word where it stands
 /// in the picture) to what the engine of Windows read. A line both read
 /// alike stays as Windows gave it, its words where the engine placed them.
 /// A line only the models read is added. A line they read otherwise is
-/// read again by the engine of Windows by itself, three ways
-/// ([`mend`]): the models' reading counts twice, as they misread less, and
-/// is taken unless more readings agree on another. Gives how many lines
-/// are taken as the models read them.
-fn with_model(read: &mut Read, lines: Lines, known: &str) -> usize {
+/// taken as the models read it, in place of the words of Windows there:
+/// the models misread a letter where the engine misreads four, and the
+/// engine misreads the same way however a line is shown to it (0 as e, 1
+/// as I), so that its readings agreeing tells nothing. Where both read the
+/// same words on one row but for their letters, each word is taken as the
+/// models read it, from where to where Windows placed it: the models tell
+/// a letter about its middle, and their words stand half a letter along.
+/// Gives how many lines are taken as the models read them.
+fn with_model(read: &mut Read, lines: Lines) -> usize {
     let size = [read.width as usize, read.height as usize];
     let frame = [f64::from(read.width), f64::from(read.height)];
     let within = |b: &[f64; 4], rect: &[f64; 4]| {
@@ -679,11 +703,52 @@ fn with_model(read: &mut Read, lines: Lines, known: &str) -> usize {
             .filter(|line| !line.is_empty())
             .collect()
     };
+    // Where numbers stand written, each by itself: those Windows read, and
+    // those of the models that are no letter a stroke is read as.
+    let digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    let numbers: Vec<[f64; 4]> = read
+        .lines
+        .iter()
+        .flatten()
+        .map(|(text, rect)| (text, turned(rect, read.angle, frame)))
+        .chain(
+            lines
+                .iter()
+                .flatten()
+                .filter(|(text, _)| !STROKES.contains(text.as_str()))
+                .map(|(text, rect)| (text, *rect)),
+        )
+        .filter(|(text, _)| digits(text))
+        .map(|(_, rect)| rect)
+        .collect();
+    // Whether a digit stands in a column of numbers: two others stand over
+    // or under it, on lines of their own, their middles or a side in line
+    // with its own. The numbers of the rows of a table stand so, and the
+    // heads of arrows one under another, all read as 4, do not.
+    let numbered = |rect: &[f64; 4]| {
+        let near = 0.5 * rect[3];
+        let mut rows: Vec<f64> = numbers
+            .iter()
+            .filter(|n| {
+                (n[0] - rect[0]).abs() <= near
+                    || (n[0] + n[2] - rect[0] - rect[2]).abs() <= near
+                    || (n[0] + n[2] / 2.0 - rect[0] - rect[2] / 2.0).abs() <= near
+            })
+            .map(|n| n[1] + n[3] / 2.0)
+            .filter(|y| (y - rect[1] - rect[3] / 2.0).abs() > rect[3])
+            .collect();
+        rows.sort_by(f64::total_cmp);
+        rows.dedup_by(|b, a| *b - *a <= rect[3]);
+        rows.len() >= 2
+    };
     let mut taken = 0;
     // The lines read otherwise, each with its box.
     type Unlike = ([f64; 4], Vec<(String, [f64; 4])>);
     let mut unlike: Vec<Unlike> = vec![];
     let mut added: Lines = vec![];
+    // The words of Windows that take the letters of the models, by the
+    // line and place Windows gave each, a line of the models a list.
+    let mut moved: Vec<Vec<(usize, usize)>> = vec![];
     for mut line in lines {
         let b = line
             .iter()
@@ -702,73 +767,108 @@ fn with_model(read: &mut Read, lines: Lines, known: &str) -> usize {
         let (theirs_text, ours_text) = (mend::text_of(&theirs), mend::text_of(&ours));
         let line = theirs.pop().unwrap_or_default();
         if ours.is_empty() {
-            let stroke = theirs_text.chars().count() == 1 && STROKES.contains(&theirs_text);
+            let filled = || {
+                line.iter()
+                    .all(|(_, rect)| signs::filled(size[0], size[1], &read.pixels, rect))
+            };
+            let stroke = theirs_text.chars().count() == 1
+                && (filled()
+                    || STROKES.contains(&theirs_text)
+                        && !(digits(&theirs_text) && line.iter().all(|(_, r)| numbered(r))));
             if !stroke && !theirs_text.is_empty() {
                 added.push(line);
                 taken += 1;
             }
         } else if theirs_text != ours_text {
-            unlike.push((b, line));
-        }
-    }
-    // The lines read otherwise, each shown to the engine of Windows by
-    // itself.
-    const WAYS: [mend::Shown; 3] = [mend::Shown::Plain, mend::Shown::Twice, mend::Shown::Inked];
-    let regions: Vec<[usize; 4]> = unlike
-        .iter()
-        .map(|(b, _)| {
-            [
-                (b[0] - 3.0).max(0.0) as usize,
-                (b[1] - 3.0).max(0.0) as usize,
-                ((b[2] + 3.0).ceil().max(0.0) as usize).min(size[0]),
-                ((b[3] + 3.0).ceil().max(0.0) as usize).min(size[1]),
-            ]
-        })
-        .collect();
-    let mut shown = vec![];
-    let mut scales = vec![];
-    for region in &regions {
-        for way in WAYS {
-            let (wide, high, pixels, by) = mend::part(size[0], size[1], &read.pixels, *region, way);
-            scales.push(([wide, high], by));
-            shown.push((wide as u32, high as u32, pixels));
-        }
-    }
-    let readings = if shown.is_empty() {
-        Ok(vec![])
-    } else {
-        read_parts(shown)
-    };
-    for (n, (b, line)) in unlike.into_iter().enumerate() {
-        let theirs = vec![line];
-        let mut ours = first(&read.lines, read.angle, &b);
-        mend::tell(&mut ours);
-        // The models' reading twice, the three ways, and Windows' first.
-        let mut ways: Vec<Lines> = vec![theirs.clone(), theirs];
-        if let Ok(readings) = &readings {
-            for way in 0..WAYS.len() {
-                let (lines, angle) = &readings[n * WAYS.len() + way];
-                let (shown, by) = scales[n * WAYS.len() + way];
-                let region = regions[n];
-                let mut lines =
-                    mend::placed(lines.clone(), *angle, shown, [region[0], region[1]], by);
-                mend::tell(&mut lines);
-                ways.push(lines);
+            // As many letters on one row, some read otherwise: the words
+            // stay where Windows placed them, which is closer than where
+            // the models tell their letters, and take the models' letters.
+            let row = |text: &str| (!text.contains('\n')).then(|| text.chars().count());
+            // Not where a word read otherwise stands on what is drawn
+            // filled in, a mark of the picture each read as a letter: the
+            // box of Windows fits the mark, and marks it as text.
+            let angle = read.angle;
+            let mut words: Vec<(usize, usize, [f64; 4])> = vec![];
+            for (l, line) in read.lines.iter().enumerate() {
+                for (w, (_, rect)) in line.iter().enumerate() {
+                    let rect = turned(rect, angle, frame);
+                    if within(&b, &rect) {
+                        words.push((l, w, rect));
+                    }
+                }
+            }
+            words.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
+            let mut letters = theirs_text.chars();
+            let told: Vec<String> = words
+                .iter()
+                .map(|(l, w, _)| {
+                    let count = read.lines[*l][*w].0.chars().count();
+                    letters.by_ref().take(count).collect()
+                })
+                .collect();
+            let marked = words.iter().zip(&told).any(|((l, w, rect), told)| {
+                read.lines[*l][*w].0 != *told && signs::filled(size[0], size[1], &read.pixels, rect)
+            });
+            // And where both part the row into the same words, each of
+            // Windows about where the models tell theirs: Windows parts a
+            // number at its comma, and reads a speck after a line whose
+            // first letter it missed.
+            let mut parted: Vec<&(String, [f64; 4])> = line.iter().collect();
+            parted.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+            let alike = parted.len() == told.len()
+                && parted.iter().zip(&told).zip(&words).all(
+                    |(((text, theirs), told), (.., ours))| {
+                        let middle = ours[0] + ours[2] / 2.0;
+                        text.chars().count() == told.chars().count()
+                            && middle >= theirs[0] - 0.25 * theirs[3]
+                            && middle <= theirs[0] + theirs[2]
+                    },
+                );
+            if row(&ours_text).is_some() && row(&ours_text) == row(&theirs_text) && alike && !marked
+            {
+                // From where to where along the line as Windows placed
+                // it, as high as the line the models found: the height of
+                // the text of a picture is told from its words.
+                for (((l, w, ours), told), (_, theirs)) in words.iter().zip(told).zip(&parted) {
+                    let stood = [ours[0], theirs[1], ours[2], theirs[3]];
+                    read.lines[*l][*w] = (told, turned(&stood, -angle, frame));
+                }
+                moved.push(words.into_iter().map(|(l, w, _)| (l, w)).collect());
+                taken += 1;
+            } else {
+                unlike.push((b, line));
             }
         }
-        ways.push(ours);
-        let texts: Vec<String> = ways.iter().map(mend::text_of).collect();
-        let chosen = mend::chosen(&texts, known);
-        if chosen + 1 == ways.len() {
-            continue;
-        }
-        taken += usize::from(chosen < 2);
-        for words in &mut read.lines {
+    }
+    // They are a line by themselves, as the models read them: Windows
+    // may have taken them into a line with what stands over and under.
+    let mut gone: Vec<(usize, usize)> = vec![];
+    let mut alone: Lines = moved
+        .iter()
+        .map(|words| {
+            let fresh: Vec<&(usize, usize)> =
+                words.iter().filter(|at| !gone.contains(at)).collect();
+            gone.extend(fresh.iter().copied());
+            fresh
+                .into_iter()
+                .map(|(l, w)| read.lines[*l][*w].clone())
+                .collect()
+        })
+        .collect();
+    gone.sort_unstable();
+    for (l, w) in gone.into_iter().rev() {
+        read.lines[l].remove(w);
+    }
+    for (b, line) in unlike {
+        for words in read.lines.iter_mut().chain(&mut alone) {
             words.retain(|(_, rect)| !within(&b, &turned(rect, read.angle, frame)));
         }
-        added.extend(ways.swap_remove(chosen));
+        added.push(line);
+        taken += 1;
     }
     read.lines.retain(|line| !line.is_empty());
+    read.lines
+        .extend(alone.into_iter().filter(|line| !line.is_empty()));
     for line in added {
         read.lines.push(
             line.into_iter()
@@ -1658,7 +1758,10 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
         };
         let at = row.iter().map(|i| middle(&words[*i])).sum::<f64>() / row.len() as f64;
         for i in row {
-            placed_at[i] = (size, at + 0.3 * size);
+            // The line the letters stand on lies under their middle by
+            // their height, not by that of the box a line was found in:
+            // the models box a line of the usual text taller than it is.
+            placed_at[i] = (size, at + 0.3 * size.min(1.15 * em));
         }
     }
     let shown: Vec<Shown<'_>> = words

@@ -501,7 +501,8 @@ pub(super) fn media(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut media = BTreeMap::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        if !entry.name().starts_with("ppt/media/") || entry.is_dir() {
+        let name = entry.name()?.into_owned();
+        if !name.starts_with("ppt/media/") || entry.is_dir() {
             continue;
         }
         ensure!(
@@ -509,7 +510,7 @@ pub(super) fn media(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             "PowerPoint image exceeds size budget"
         );
         let bytes = super::read_entry(&mut entry)?;
-        media.insert(entry.name().to_owned(), bytes);
+        media.insert(name, bytes);
     }
     Ok(media)
 }

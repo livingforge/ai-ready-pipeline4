@@ -74,6 +74,14 @@ impl Store {
                     .iter()
                     .filter_map(|o| o.asset().map(str::to_owned)),
             )
+            .chain(
+                excel::parse_picture_operations(
+                    array(&result.mappings["operations"])?,
+                    &operated.sheets,
+                )?
+                .into_iter()
+                .filter_map(|o| o.asset),
+            )
             .collect();
         let image_assets = self.image_assets(dir, &assets)?;
         let mut changes = vec![];
@@ -426,10 +434,9 @@ impl Store {
             "{}.report.json",
             output.extension().unwrap().to_string_lossy()
         ));
-        ensure!(
-            !output.exists() && !report_path.exists(),
-            "output/report already exists"
-        );
+        if output.exists() || report_path.exists() {
+            return Err(Rejection(json!({"code":"output_exists","message":format!("{} or its report {} exists already, and an export writes new files only: give --out another file name, or, when the earlier output is no longer wanted, delete both files and run the export again", output.display(), report_path.display())})).into());
+        }
         let stage = Stage::new_in(output.parent().unwrap(), &self.arp)?;
         let staged = stage.path().join(format!(
             "result.{}",

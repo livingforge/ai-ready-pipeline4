@@ -1041,6 +1041,14 @@ pub fn under(root: &Path, relative: &str) -> Result<PathBuf> {
         let Component::Normal(name) = component else {
             bail!("path must stay inside project: {relative}")
         };
+        // Windows opens a device for these names and drops a trailing dot or
+        // space, so the file reached would not be the one named.
+        ensure!(
+            name.to_str().is_some_and(|name| {
+                !RESERVED_NAME.is_match(name) && !name.ends_with('.') && !name.ends_with(' ')
+            }),
+            "path names a Windows device or ends a name with a dot or space: {relative}"
+        );
         path.push(name);
         match fs::symlink_metadata(&path) {
             Ok(meta) => ensure!(!is_link(&meta), "links are not allowed: {}", path.display()),
@@ -1091,10 +1099,12 @@ pub fn identifier(id: &str) -> Result<()> {
 /// A document ID is the original's path below the sources directory, so that the
 /// adopted records mirror the folders of the originals. Each segment must also be a
 /// file name that Windows and Git can check out.
+/// The names Windows opens a device for, with any extension.
+static RESERVED_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$").unwrap()
+});
+
 pub fn document_id(id: &str) -> Result<()> {
-    static RESERVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$").unwrap()
-    });
     ensure!(!id.is_empty(), "empty document ID");
     for segment in id.split('/') {
         ensure!(
@@ -1113,7 +1123,7 @@ pub fn document_id(id: &str) -> Result<()> {
             "document ID segment ends with a dot or space: {id}"
         );
         ensure!(
-            !RESERVED.is_match(segment),
+            !RESERVED_NAME.is_match(segment),
             "document ID uses a reserved Windows device name: {id}"
         );
     }
@@ -1329,6 +1339,24 @@ pub fn keep_newest(directory: &Path, kept: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_naming_windows_devices_or_ending_names_with_dots_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        for relative in [
+            "assets/CON",
+            "nul.md",
+            "archive/con.json",
+            "a/COM1.txt/b",
+            "assets/name.",
+            "assets/name /b",
+        ] {
+            assert!(under(temp.path(), relative).is_err(), "{relative}");
+        }
+        for relative in ["assets/console.png", "nullable.md", "com10.txt", "a.b/c"] {
+            assert!(under(temp.path(), relative).is_ok(), "{relative}");
+        }
+    }
 
     #[test]
     fn an_encoding_is_compared_as_it_is_made() {

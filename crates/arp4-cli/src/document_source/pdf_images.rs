@@ -283,6 +283,8 @@ struct Walker<'a> {
     /// The forms, patterns and glyph procedures being walked, which may not
     /// draw themselves.
     open: BTreeSet<ObjectId>,
+    /// The forms read for the page and the bytes of their content.
+    forms: super::PdfFormBudget,
     /// The patterns and soft mask groups walked: the images of each are
     /// found once on a page however often it is used.
     walked: BTreeSet<ObjectId>,
@@ -331,6 +333,7 @@ impl<'a> Walker<'a> {
         Self {
             doc,
             open: BTreeSet::new(),
+            forms: super::PdfFormBudget::default(),
             walked: BTreeSet::new(),
             procedures: BTreeMap::new(),
             widths: BTreeMap::new(),
@@ -538,11 +541,15 @@ impl<'a> Walker<'a> {
         let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
             return;
         };
-        if depth >= MAX_FORM_DEPTH || !self.open.insert(id) {
+        if depth >= MAX_FORM_DEPTH || self.open.contains(&id) || !self.forms.take() {
             return;
         }
+        self.open.insert(id);
         if let Ok(raw) = stream.decompressed_content_with_limit(MAX_SAMPLES)
-            && let Ok(inner) = operations(&raw)
+            && let Ok(inner) = {
+                self.forms.read(raw.len());
+                operations(&raw)
+            }
         {
             // A form without resources of its own uses those of the page
             // drawing it, as older PDFs write; so does one whose own lack a

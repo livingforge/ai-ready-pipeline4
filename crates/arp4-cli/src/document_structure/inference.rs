@@ -2127,7 +2127,12 @@ fn stub_labels(
                 return false;
             };
             lefts.insert(c.left);
-            c.string() && (c.right == right || c.left == c.right || c.bottom > c.top)
+            // A number is no name of a level: the numbers of a list and
+            // the codes beside them, each left out here and there, are
+            // two columns of a table with cells left empty.
+            c.string()
+                && !number_like(c)
+                && (c.right == right || c.left == c.right || c.bottom > c.top)
         }) && lefts.len() >= 2
     };
     let layered = heads.iter().any(|c| merged_down(c));

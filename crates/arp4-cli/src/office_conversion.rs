@@ -152,7 +152,7 @@ mod office {
         };
         let (application, job) = isolated_application(prog_id, executable)?;
         let outcome =
-            open(&application, request.application, &request.source).and_then(|document| {
+            open(&application, request.application, &request.source, true).and_then(|document| {
                 let outcome = save(&document, &request);
                 close(&document, request.application);
                 outcome

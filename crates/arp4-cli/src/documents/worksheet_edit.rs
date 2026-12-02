@@ -9,7 +9,7 @@ use super::*;
 
 /// The kinds of operation on a sheet copied that are recorded on its copy
 /// too: those that leave its rows, columns and cells where they are.
-const COPIED: [&str; 12] = [
+const COPIED: [&str; 15] = [
     "format_cells",
     "copy_cells",
     "set_link",
@@ -22,6 +22,9 @@ const COPIED: [&str; 12] = [
     "clear_conditional_formats",
     "place_drawing",
     "add_image",
+    "add_drawing",
+    "replace_image",
+    "delete_drawing",
 ];
 
 /// The names of the worksheets the sheet operations `values` leave, in order.

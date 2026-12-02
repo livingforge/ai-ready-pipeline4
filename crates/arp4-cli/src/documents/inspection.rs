@@ -1,6 +1,11 @@
 use super::*;
 use foldhash::{HashMap, HashSet};
 
+/// The refusal of a command that takes a reviewed document.
+fn not_reviewed() -> anyhow::Error {
+    Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again"})).into()
+}
+
 impl Store {
     pub fn inspect(&self, dir: &Path, require_reviewed: bool) -> Result<Inspection> {
         self.inspect_with(dir, require_reviewed, &BTreeMap::new())
@@ -139,10 +144,9 @@ impl Store {
             mappings["entries"] = json!([]);
             let (extraction, original) = with_added_sheets(extraction, &mappings["operations"])?;
             let reviewed = self.reviewed(&metadata, dir, &fp)?;
-            ensure!(
-                !require_reviewed || reviewed,
-                "content changed or not reviewed; run documents review"
-            );
+            if require_reviewed && !reviewed {
+                return Err(not_reviewed());
+            }
             return Ok((
                 Inspection {
                     meta,
@@ -287,6 +291,11 @@ impl Store {
                     .iter()
                     .filter_map(|o| o.asset().map(str::to_owned)),
             )
+            .chain(
+                excel::parse_picture_operations(array(&mappings["operations"])?, &operated.sheets)?
+                    .into_iter()
+                    .filter_map(|o| o.asset),
+            )
             .collect();
         if validate {
             self.image_assets(dir, &assets)?;
@@ -330,10 +339,9 @@ impl Store {
             }
         }
         let reviewed = self.reviewed(&metadata, dir, &fp)?;
-        ensure!(
-            !require_reviewed || reviewed,
-            "content changed or not reviewed; run documents review"
-        );
+        if require_reviewed && !reviewed {
+            return Err(not_reviewed());
+        }
         let (pending, content_edited) = match &known {
             Some(known) => (known.pending, known.content_edited),
             None => (

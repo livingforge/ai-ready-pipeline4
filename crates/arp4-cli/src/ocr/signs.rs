@@ -115,6 +115,169 @@ fn drawn(width: usize, pixels: &[u8], [x0, y0, x1, y1]: [usize; 4], em: f64) -> 
     }
 }
 
+/// How thick what is filled in is, in heights of the line read there, and
+/// in pixels at the least: the strokes of a letter are thinner, heavy ones
+/// too.
+const FILLED: (f64, usize) = (0.35, 4);
+
+/// Whether what is drawn in the part `[x0, y0, x1, y1]` of the `wide` by
+/// `high` pixels `on` is something filled in and no letter: the head of an
+/// arrow, the mark at the end of a list to choose from. It is thick where
+/// a letter is strokes: most of it lies where what is drawn is as long
+/// across as down; or, small as it is, a square of it is drawn all over and it is drawn in
+/// one piece along every row or every column, where the strokes of a
+/// letter that thick part. A letter written on a filled ground is none:
+/// the part stands in the ground, or the ground closes about the letter's
+/// strokes.
+fn solid(on: &[bool], wide: usize, high: usize, [x0, y0, x1, y1]: [usize; 4]) -> bool {
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let thick = ((FILLED.0 * (y1 - y0) as f64).ceil() as usize).max(FILLED.1);
+    // How far what is drawn runs through a pixel, across and down.
+    let run = |x: usize, y: usize, down: bool| {
+        let at = |n: usize| {
+            if down {
+                on[n * wide + x]
+            } else {
+                on[y * wide + n]
+            }
+        };
+        let (from, end) = if down { (y, high) } else { (x, wide) };
+        let before = (0..from).rev().take_while(|n| at(*n)).count();
+        let after = (from..end).take_while(|n| at(*n)).count();
+        before + after
+    };
+    let (mut drawn, mut filled) = (0usize, 0usize);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if on[y * wide + x] {
+                drawn += 1;
+                filled += usize::from(run(x, y, false) >= thick && run(x, y, true) >= thick);
+            }
+        }
+    }
+    // The rows, or the columns, drawn in more pieces than one, of those
+    // drawn at all.
+    let parted = |down: bool| {
+        let (lines, along) = if down {
+            (x0..x1, y0..y1)
+        } else {
+            (y0..y1, x0..x1)
+        };
+        let (mut held, mut parted) = (0usize, 0usize);
+        for line in lines {
+            let at = |n: usize| {
+                if down {
+                    on[n * wide + line]
+                } else {
+                    on[line * wide + n]
+                }
+            };
+            let pieces = along
+                .clone()
+                .filter(|n| at(*n) && (*n == along.start || !at(*n - 1)))
+                .count();
+            held += usize::from(pieces > 0);
+            parted += usize::from(pieces > 1);
+        }
+        10 * parted > held
+    };
+    // A square of it drawn all over, a little less than `thick` a side.
+    let side = (thick - 1).max(3);
+    let square = (y0..y1.saturating_sub(side - 1)).any(|y| {
+        (x0..x1.saturating_sub(side - 1))
+            .any(|x| (y..y + side).all(|y| (x..x + side).all(|x| on[y * wide + x])))
+    });
+    let whole = square && !(parted(false) && parted(true));
+    if drawn == 0 || (2 * filled < drawn && !whole) {
+        return false;
+    }
+    // The edge of the part: within a filled ground it is drawn along most
+    // of its sides, where a head is cut through along one and stands on
+    // its line along another.
+    let edge: Vec<(usize, usize)> = (x0..x1)
+        .flat_map(|x| [(x, y0), (x, y1 - 1)])
+        .chain((y0..y1).flat_map(|y| [(x0, y), (x1 - 1, y)]))
+        .collect();
+    let side = |from: [usize; 2], to: [usize; 2]| {
+        let along: Vec<bool> = (from[1]..=to[1])
+            .flat_map(|y| (from[0]..=to[0]).map(move |x| on[y * wide + x]))
+            .collect();
+        2 * along.iter().filter(|on| **on).count() > along.len()
+    };
+    let sides = [
+        side([x0, y0], [x1 - 1, y0]),
+        side([x0, y1 - 1], [x1 - 1, y1 - 1]),
+        side([x0, y0], [x0, y1 - 1]),
+        side([x1 - 1, y0], [x1 - 1, y1 - 1]),
+    ];
+    if sides.iter().filter(|drawn| **drawn).count() >= 3 {
+        return false;
+    }
+    // What is not drawn and the edge does not reach is closed about: the
+    // strokes of a letter on the ground.
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut reached = vec![false; w * h];
+    let mut next: Vec<(usize, usize)> = edge
+        .into_iter()
+        .filter(|(x, y)| !on[y * wide + x])
+        .collect();
+    while let Some((x, y)) = next.pop() {
+        if std::mem::replace(&mut reached[(y - y0) * w + x - x0], true) {
+            continue;
+        }
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if (x0..x1).contains(&nx) && (y0..y1).contains(&ny) && !on[ny * wide + nx] {
+                next.push((nx, ny));
+            }
+        }
+    }
+    let closed = (0..w * h)
+        .filter(|i| !reached[*i] && !on[(y0 + i / w) * wide + x0 + i % w])
+        .count();
+    closed < 3
+}
+
+/// Whether what is drawn where a line of one letter was read (`rect`: `[x,
+/// y, width, height]`) in a picture of `width` by `height` opaque BGRA
+/// `pixels` is filled in, and so no letter ([`solid`]).
+pub(super) fn filled(width: usize, height: usize, pixels: &[u8], rect: &[f64; 4]) -> bool {
+    if pixels.len() < width * height * 4 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return false;
+    }
+    let em = rect[3];
+    // With what is around it, to tell the shade it is drawn on.
+    let around = 2.0 * em;
+    let part = [
+        (rect[0] - around).max(0.0) as usize,
+        (rect[1] - around).max(0.0) as usize,
+        ((rect[0] + rect[2] + around).ceil() as usize).min(width),
+        ((rect[1] + rect[3] + around).ceil() as usize).min(height),
+    ];
+    if part[2] <= part[0] || part[3] <= part[1] {
+        return false;
+    }
+    let drawn = drawn(width, pixels, part, em);
+    let on: Vec<bool> = drawn
+        .far
+        .iter()
+        .map(|far| i32::from(*far) >= DRAWN)
+        .collect();
+    let within = [
+        (rect[0].max(0.0) as usize).saturating_sub(part[0]),
+        (rect[1].max(0.0) as usize).saturating_sub(part[1]),
+        ((rect[0] + rect[2]).ceil() as usize).min(part[2]) - part[0],
+        ((rect[1] + rect[3]).ceil() as usize).min(part[3]) - part[1],
+    ];
+    solid(&on, drawn.wide, drawn.high, within)
+}
+
 /// The signs that stand alone in the parts `within` (`[x0, y0, x1, y1]`,
 /// the tables) of a picture of `width` by `height` opaque BGRA `pixels`
 /// with text `em` high: what is drawn there as large as a letter with
@@ -395,7 +558,117 @@ fn cross(grid: &[bool], w: usize, h: usize, count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sign, find, shape};
+    use super::{Sign, find, shape, solid};
+
+    #[test]
+    fn what_is_filled_in_is_no_letter() {
+        let told = |drawn: &[&str], part: [usize; 4]| {
+            let (grid, w, h) = grid(drawn);
+            solid(&grid, w, h, part)
+        };
+        // The mark of a list to choose from, and the half of it a line of
+        // one letter was read at.
+        let mark = [
+            "..............",
+            ".############.",
+            "..##########..",
+            "...########...",
+            "....######....",
+            ".....####.....",
+            "......##......",
+            "..............",
+        ];
+        assert!(told(&mark, [0, 0, 14, 8]));
+        assert!(told(&mark, [7, 0, 14, 8]));
+        // A small head on its line, at the line it runs to.
+        let head = [
+            "....##....",
+            "....##....",
+            "#########.",
+            ".#######..",
+            "..#####...",
+            "...###....",
+            "....#.....",
+            "##########",
+            "##########",
+        ];
+        assert!(told(&head, [4, 0, 9, 9]));
+        // Letters of one piece along their rows, of strokes all the same.
+        let t = [
+            "##########",
+            "##########",
+            "....##....",
+            "....##....",
+            "....##....",
+            "....##....",
+            "....##....",
+            "....##....",
+            "....##....",
+            "....##....",
+        ];
+        assert!(!told(&t, [0, 0, 10, 10]));
+        // The head of an arrow on its line, which runs on to a shape.
+        let arrow = [
+            "......#......#",
+            "......##.....#",
+            "......###....#",
+            "......####...#",
+            "##############",
+            "##############",
+            "......####...#",
+            "......###....#",
+            "......##.....#",
+            "......#......#",
+        ];
+        assert!(told(&arrow, [5, 0, 11, 10]));
+        // The letters such marks are read as: strokes.
+        let v = [
+            "##......##",
+            "##......##",
+            ".##....##.",
+            ".##....##.",
+            "..##..##..",
+            "..##..##..",
+            "...####...",
+            "...####...",
+            "....##....",
+            "....##....",
+        ];
+        assert!(!told(&v, [0, 0, 10, 10]));
+        let d = [
+            "#######...",
+            "##....##..",
+            "##.....##.",
+            "##.....##.",
+            "##.....##.",
+            "##.....##.",
+            "##.....##.",
+            "##.....##.",
+            "##....##..",
+            "#######...",
+        ];
+        assert!(!told(&d, [0, 0, 10, 10]));
+        // A letter on a filled ground: the part within the ground, and the
+        // ground within the part.
+        let ground = [
+            "..............",
+            ".############.",
+            ".############.",
+            ".###......###.",
+            ".###.####.###.",
+            ".###.####.###.",
+            ".###......###.",
+            ".###.########.",
+            ".###.########.",
+            ".############.",
+            ".############.",
+            "..............",
+        ];
+        assert!(!told(&ground, [2, 2, 12, 10]));
+        assert!(!told(&ground, [0, 0, 14, 12]));
+        // Nothing drawn.
+        assert!(!told(&["....", "....", "....", "...."], [0, 0, 4, 4]));
+    }
 
     /// The pixels the rows of `drawn` draw with `#`.
     fn grid(drawn: &[&str]) -> (Vec<bool>, usize, usize) {

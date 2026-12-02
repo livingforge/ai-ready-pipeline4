@@ -854,9 +854,126 @@ pub(crate) enum ConditionalFormatCommand {
     },
 }
 #[derive(Subcommand)]
+pub(crate) enum TableCommand {
+    /// Lay a table on an Excel sheet from a top left cell: a row of headings
+    /// and rows of values from a YAML or JSON file ({columns: [..], rows:
+    /// [[..], ..]}), with thin lines around its cells and bold headings, or
+    /// with the formats of another table (--like). Free cells take it where
+    /// they are; below the sheet's last value, rows are added for it. A place
+    /// holding values, merges or drawings is refused (range_occupied, with
+    /// what it holds and free_at) unless --make-room inserts rows for it
+    /// there. The rows, values and formats are recorded as the operations
+    /// and value edits of the other commands, together or not at all.
+    Add {
+        /// Adopted document ID of an Excel workbook.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// Worksheet of the original.
+        #[arg(long)]
+        sheet: String,
+        /// Top left cell of the table, as the operations recorded before
+        /// leave it, such as B12.
+        #[arg(long)]
+        at: String,
+        /// YAML or JSON file with columns (the headings) and rows (a list of
+        /// lists, a value for each heading; null for an empty cell); - reads
+        /// standard input.
+        #[arg(long)]
+        values: String,
+        /// The first two rows of a table of the sheet, as wide as the new
+        /// one, such as B3:E4: its heading row gives the format of the
+        /// headings and its next row that of every row of values.
+        #[arg(long)]
+        like: Option<String>,
+        /// Insert rows for the table at its top row when its place holds
+        /// something; what is at and below that row moves down.
+        #[arg(long)]
+        make_room: bool,
+        /// Start of the IDs of the operations recorded
+        /// (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
+        #[arg(long)]
+        id: Option<String>,
+        /// Why the table is added; recorded with the operations.
+        #[arg(long)]
+        reason: String,
+        /// The content hash from check --include-hashes; the edit is refused when the
+        /// document changed since.
+        #[arg(long)]
+        base: Option<String>,
+        /// Validate and report the edit without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Add records under the last record of a table of an Excel sheet, their
+    /// values named by the table's headings: --header is the row of the
+    /// headings as the operations recorded before leave it, and the records
+    /// follow it down to the first row holding nothing in its columns. The
+    /// rows are inserted there with the format (and merges) of the last
+    /// record, values take the types of the column, and a formula the last
+    /// record holds goes down into the columns no value is given for
+    /// (formulas_carried). A heading the table has not is refused with those
+    /// it has (unknown_heading).
+    Append {
+        /// Adopted document ID of an Excel workbook.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// Worksheet of the original.
+        #[arg(long)]
+        sheet: String,
+        /// The row of the table's headings, such as B7:E7.
+        #[arg(long)]
+        header: String,
+        /// YAML or JSON file with the records: a list of mappings of
+        /// headings to values ([{品名: ぶどう, 数量: 1}, ..]), or {records:
+        /// [..]}; - reads standard input.
+        #[arg(long)]
+        values: String,
+        /// Start of the IDs of the operations recorded; generated when
+        /// omitted.
+        #[arg(long)]
+        id: Option<String>,
+        /// Why the records are added; recorded with the operations.
+        #[arg(long)]
+        reason: String,
+        /// The content hash from check --include-hashes; the edit is refused when the
+        /// document changed since.
+        #[arg(long)]
+        base: Option<String>,
+        /// Validate and report the edit without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Make a range of an Excel sheet an Excel table: its first row gives the
+    /// headings (texts that differ) and the rows under it the values, with a
+    /// filter and a table style. The cells keep their values and formats;
+    /// merged cells and cells of another table are refused. The range is
+    /// named as the operations recorded before leave it, and grows with rows
+    /// inserted inside it after.
+    Convert {
+        #[command(flatten)]
+        cells: ObjectArgs,
+        /// Name of the table, such as Items; the first free Table<n> when
+        /// omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// One of Excel's table styles, such as TableStyleMedium2 (the
+        /// default) or TableStyleLight9, or none.
+        #[arg(long)]
+        style: Option<String>,
+    },
+}
+#[derive(Subcommand)]
 pub(crate) enum DrawingCommand {
     /// Move or resize a shape, picture, group or chart of an Excel sheet by the
-    /// cells of its corners, or change how later row and column changes move it
+    /// cells of its corners (--from, --to) or by a size in points from its top
+    /// left corner (--width, --height), or change how later row and column
+    /// changes move it
     /// (--placement: twoCell moves and sizes it with the cells, oneCell moves
     /// it keeping its size, absolute keeps it in place). The cells are named as
     /// the operations recorded before leave them. Objects inside a group move
@@ -876,19 +993,138 @@ pub(crate) enum DrawingCommand {
         /// xl/drawings/drawing1.xml#4.
         #[arg(long)]
         drawing: String,
-        /// Cell at the object's new top left corner.
-        #[arg(long, requires = "to")]
+        /// Cell at the object's new top left corner, with --to or with
+        /// --width and --height.
+        #[arg(long)]
         from: Option<String>,
         /// Cell at the object's new bottom right corner.
-        #[arg(long, requires = "from")]
+        #[arg(long, requires = "from", conflicts_with_all = ["width", "height"])]
         to: Option<String>,
+        /// Width of the object in points, with --height: it keeps this size
+        /// from its top left corner (--from, or where it is) and moves with
+        /// that cell, whatever the columns and rows under it are.
+        #[arg(long, requires = "height")]
+        width: Option<f64>,
+        /// Height of the object in points, with --width.
+        #[arg(long, requires = "width")]
+        height: Option<f64>,
         /// How later row and column changes move the object.
-        #[arg(long, value_parser = ["twoCell", "oneCell", "absolute"])]
+        #[arg(long, value_parser = ["twoCell", "oneCell", "absolute"], conflicts_with_all = ["width", "height"])]
         placement: Option<String>,
         /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
         #[arg(long)]
         id: Option<String>,
         /// Why the object moves; recorded with the operation.
+        #[arg(long)]
+        reason: String,
+        /// The content hash from check --include-hashes; the edit is refused when the
+        /// document changed since.
+        #[arg(long)]
+        base: Option<String>,
+        /// Validate and report the edit without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Add a text box or a shape with text to an Excel sheet, its corners at
+    /// the top left of two cells named as the operations recorded before
+    /// leave them. Like a picture added, it moves with its top left cell and
+    /// keeps its size. A text box has no fill and no outline unless given; a
+    /// shape has a black outline. The text is black unless --font-color is
+    /// given. The drawings of the original it lies over are named in
+    /// overlaps. Once the export is applied its text is edited like that of
+    /// any shape; until then take the operation back and add it again.
+    Add {
+        /// Adopted document ID of an Excel workbook.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// Worksheet of the original.
+        #[arg(long)]
+        sheet: String,
+        /// Cell at the top left corner, such as B2.
+        #[arg(long)]
+        from: String,
+        /// Cell at the bottom right corner, right of and below --from.
+        #[arg(long)]
+        to: String,
+        /// What is drawn.
+        #[arg(long, default_value = "textBox", value_parser = ["textBox", "rect", "roundRect", "ellipse"])]
+        geometry: String,
+        /// The text; each line is a paragraph.
+        #[arg(long)]
+        text: Option<String>,
+        /// Name of the shape; generated when omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// Fill colour RRGGBB, or none.
+        #[arg(long)]
+        fill: Option<String>,
+        /// Outline colour RRGGBB, or none.
+        #[arg(long)]
+        line: Option<String>,
+        /// Font name of the text.
+        #[arg(long)]
+        font_name: Option<String>,
+        /// Font size of the text in points.
+        #[arg(long)]
+        font_size: Option<f64>,
+        /// Colour of the text, RRGGBB.
+        #[arg(long)]
+        font_color: Option<String>,
+        #[arg(long)]
+        bold: bool,
+        #[arg(long)]
+        italic: bool,
+        #[arg(long)]
+        underline: bool,
+        #[arg(long)]
+        strike: bool,
+        /// Where the text lies across the shape.
+        #[arg(long, value_parser = ["left", "center", "right"])]
+        horizontal: Option<String>,
+        /// Where the text lies down the shape.
+        #[arg(long, value_parser = ["top", "middle", "bottom"])]
+        vertical: Option<String>,
+        /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
+        #[arg(long)]
+        id: Option<String>,
+        /// Why the shape is added; recorded with the operation.
+        #[arg(long)]
+        reason: String,
+        /// The content hash from check --include-hashes; the edit is refused when the
+        /// document changed since.
+        #[arg(long)]
+        base: Option<String>,
+        /// Validate and report the edit without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Take a picture, shape, connector or group of the original away from
+    /// an Excel sheet. It leaves the content with its text (deleted_text in
+    /// the report) and what was read of it; documents operations remove
+    /// brings it back. A group goes with what it holds. Connectors joined to
+    /// it are deleted first (joined_connectors in the refusal); charts and
+    /// form controls are deleted in Excel.
+    Delete {
+        /// Adopted document ID of an Excel workbook.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// Worksheet of the original.
+        #[arg(long)]
+        sheet: String,
+        /// The object's ID in the extraction's drawings, such as
+        /// xl/drawings/drawing1.xml#4.
+        #[arg(long)]
+        drawing: String,
+        /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
+        #[arg(long)]
+        id: Option<String>,
+        /// Why the object is deleted; recorded with the operation.
         #[arg(long)]
         reason: String,
         /// The content hash from check --include-hashes; the edit is refused when the
@@ -931,6 +1167,42 @@ pub(crate) enum ImageCommand {
         #[arg(long)]
         id: Option<String>,
         /// Why the picture is added; recorded with the operation.
+        #[arg(long)]
+        reason: String,
+        /// The content hash from check --include-hashes; the edit is refused when the
+        /// document changed since.
+        #[arg(long)]
+        base: Option<String>,
+        /// Validate and report the edit without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show another PNG picture in a picture of the original, keeping its
+    /// place, size, crop and rotation. The report tells the image replaced
+    /// and, with stretched, that the new image has other proportions than it:
+    /// resize the picture with documents drawings place. What was read of the
+    /// old image leaves the content.
+    Replace {
+        /// Adopted document ID of an Excel workbook.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// Worksheet of the original.
+        #[arg(long)]
+        sheet: String,
+        /// The picture's ID in the extraction's drawings, such as
+        /// xl/drawings/drawing1.xml#4.
+        #[arg(long)]
+        drawing: String,
+        /// The new picture: assets/<file>.png in the document folder.
+        #[arg(long)]
+        asset: String,
+        /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
+        #[arg(long)]
+        id: Option<String>,
+        /// Why the picture changes; recorded with the operation.
         #[arg(long)]
         reason: String,
         /// The content hash from check --include-hashes; the edit is refused when the
@@ -1651,8 +1923,9 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: ShapeCommand,
     },
-    /// Add PNG pictures to an Excel worksheet over a cell range. The operation in
-    /// mappings.yml is written after a trial write and the same validation as check.
+    /// Add PNG pictures to an Excel worksheet over a cell range, or show another
+    /// PNG picture in a picture of the original. The operation in mappings.yml
+    /// is written after a trial write and the same validation as check.
     Images {
         #[command(subcommand)]
         command: ImageCommand,
@@ -1667,12 +1940,19 @@ pub(crate) enum DocumentCommand {
     /// mappings.yml is written after a trial write and the same validation as
     /// check.
     Format(FormatArgs),
-    /// Move, resize or change the placement of Excel drawing objects. The
-    /// place_drawing operation in mappings.yml is written after a trial write
-    /// and the same validation as check.
+    /// Move, resize or change the placement of Excel drawing objects, add a
+    /// text box or shape, or take a picture away. The place_drawing,
+    /// add_drawing or delete_drawing operation in mappings.yml is written
+    /// after a trial write and the same validation as check.
     Drawings {
         #[command(subcommand)]
         command: DrawingCommand,
+    },
+    /// Lay a table of headings and values on an Excel sheet, with its lines,
+    /// or make a range of cells an Excel table.
+    Tables {
+        #[command(subcommand)]
+        command: TableCommand,
     },
     /// Link Excel cells to places in the workbook or to URLs, or take their
     /// links off. The set_link or clear_links operation in mappings.yml names
@@ -1767,6 +2047,31 @@ pub(crate) enum DocumentCommand {
         /// Open the candidate and check changed cells and surrounding layout first.
         #[arg(long)]
         layout_reviewed: bool,
+    },
+    /// Run several edit commands on one document as the steps of a YAML or
+    /// JSON file ({steps: [{command: rows insert, sheet: .., after: ..,
+    /// reason: ..}, ..]}): each step is a documents edit command (rows,
+    /// columns, cells, sheets, format, drawings, images, tables, links,
+    /// notes, validations, conditional-formats, slides, shapes) with its
+    /// options as members, an underscore for a hyphen, a flag as true, and
+    /// values takes edits and a reason in place of a request file (its base
+    /// and hash are taken as the document stands). A value may name the
+    /// result of an earlier step, such as $1.table.range. The steps are
+    /// written together: when one is refused (step_failed, with the step
+    /// and its refusal), none is recorded.
+    Edit {
+        /// Adopted document ID.
+        #[arg(required_unless_present = "proposal")]
+        document: Option<String>,
+        /// Edit the proposal of this document ID instead, before record.
+        #[arg(long, conflicts_with = "document")]
+        proposal: Option<String>,
+        /// The steps, a YAML or JSON file, or - for stdin.
+        #[arg(long)]
+        steps: PathBuf,
+        /// Run the steps and report them without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Edit values, formulas, table labels, shape texts and fonts of Office and
     /// PDF content, and give values to empty Excel cells, as the value-edits

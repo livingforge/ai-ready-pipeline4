@@ -86,6 +86,10 @@ impl Store {
         validate("value-edits", request)
             .map_err(|error| rejection("invalid_request", format!("{error:#}")))?;
         let dir = self.structure_dir(id, proposal)?;
+        // A cell named where it is shown now is named as the content names
+        // it, which the request recorded keeps.
+        let shown = self.shown_targets(&dir, request)?;
+        let request = shown.as_ref().unwrap_or(request);
         // The layout the inspection loads is kept, which the edits are placed
         // on, and so are the pages of the sheets they name: each is read once.
         // The inspection loads the layout with the original's sheets, which
@@ -615,6 +619,18 @@ impl Store {
                 pages.insert(slot.file.clone(), EditedPage::new(page));
             }
             let content = pages.get_mut(&slot.file).unwrap();
+            // The font the value holds, and whether ranges of its characters
+            // are given fonts of their own.
+            let held_font = slot
+                .entry
+                .and_then(|index| inspected.content.get(index))
+                .and_then(|field| field.font.as_deref());
+            let ranged = held_font.is_some_and(|font| {
+                font["ranges"]
+                    .as_array()
+                    .is_some_and(|ranges| !ranges.is_empty())
+            });
+            let mut value_changed = false;
             if edit.get("before").is_some() {
                 let present = content
                     .value(&slot.block, &slot.row, &slot.column)
@@ -632,6 +648,11 @@ impl Store {
                 let after = &edit["after"];
                 if !same_value(&present, after) {
                     changing.push(index);
+                    value_changed = true;
+                    // The ranges are places in the text as it stands.
+                    if ranged && edit["font"]["clear_ranges"] != true {
+                        return Err(Rejection(json!({"code":"partial_format","message":"ranges of this text are given fonts of their own (font.ranges), which a changed text would misplace; clear them in the same edit with font {\"clear_ranges\": true}, change the text, and give the ranges again","edit":index,"target":refusal_target(edit),"ranges":held_font.map(|font| font["ranges"].clone())})).into());
+                    }
                 }
                 let expected = match (writeback, entry) {
                     // A new formula is cleared back to an empty cell.
@@ -719,8 +740,132 @@ impl Store {
                         "fonts are edited on the cells and shape texts of an Excel original and the paragraphs and table cells of a Word or PowerPoint original; set the fonts of other text in Office".into(),
                     ));
                 };
+                let request = &edit["font"];
+                let cell_font = matches!(book, Source::Excel(_)) && edit.get("shape").is_none();
+                if request["clear_ranges"] == true || request.get("range").is_some() {
+                    if request.get("before").is_some() {
+                        return Err(refuse(
+                            "invalid_request",
+                            "a font edit of a range gives range and after, without before; clear_ranges stands alone".into(),
+                        ));
+                    }
+                    let mut applied = font.clone();
+                    if request["clear_ranges"] == true {
+                        if request.get("range").is_some() || request.get("after").is_some() {
+                            return Err(refuse(
+                                "invalid_request",
+                                "clear_ranges stands alone in font; give the ranges again in another request".into(),
+                            ));
+                        }
+                        if let Some(fields) = applied.as_object_mut() {
+                            fields.remove("ranges");
+                        }
+                    } else {
+                        if value_changed {
+                            return Err(refuse(
+                                "invalid_request",
+                                "a font edit of a range names characters of the text as it stands; change the text in a request before".into(),
+                            ));
+                        }
+                        let text = content
+                            .value(&slot.block, &slot.row, &slot.column)
+                            .and_then(Value::as_str)
+                            .filter(|_| !matches!(writeback, Some("formula" | "new_formula")))
+                            .map(str::to_owned);
+                        let Some(text) = text else {
+                            return Err(refuse(
+                                "font_unsupported",
+                                "a range of characters is given a font in a text value; a number, a date or a formula has one font".into(),
+                            ));
+                        };
+                        let range = &request["range"];
+                        let wanted = range["text"].as_str().unwrap_or_default();
+                        let length = wanted.chars().count();
+                        if length == 0 {
+                            return Err(refuse(
+                                "invalid_request",
+                                "font range gives the characters it names as text".into(),
+                            ));
+                        }
+                        let total = text.chars().count();
+                        let starts: Vec<usize> = (0..total.saturating_sub(length) + 1)
+                            .filter(|&at| {
+                                length <= total
+                                    && crate::fonts::characters(&text, &(at..at + length)) == wanted
+                            })
+                            .collect();
+                        let start = match range["start"].as_u64() {
+                            Some(start) => {
+                                let start = usize::try_from(start)?;
+                                if !starts.contains(&start) {
+                                    return Err(Rejection(json!({"code":"range_mismatch","message":format!("the text does not hold {wanted:?} at {start}; start counts characters from 0"),"edit":index,"target":refusal_target(edit),"text":text,"found_at":starts})).into());
+                                }
+                                start
+                            }
+                            None => match starts.as_slice() {
+                                [start] => *start,
+                                _ => {
+                                    return Err(Rejection(json!({"code":"range_mismatch","message":if starts.is_empty() {format!("the text does not hold {wanted:?}")} else {format!("the text holds {wanted:?} more than once; give start, one of found_at")},"edit":index,"target":refusal_target(edit),"text":text,"found_at":starts})).into());
+                                }
+                            },
+                        };
+                        if range["end"]
+                            .as_u64()
+                            .is_some_and(|end| end != (start + length) as u64)
+                        {
+                            return Err(refuse(
+                                "range_mismatch",
+                                format!(
+                                    "font range end must be {} for the {length} characters of text from {start}",
+                                    start + length
+                                ),
+                            ));
+                        }
+                        let change = FontEdit::parse_ranged(&request["after"])
+                            .map_err(|error| refuse("invalid_request", format!("{error:#}")))?;
+                        if cell_font {
+                            crate::fonts::excel_name(&change)
+                                .map_err(|error| refuse("invalid_request", format!("{error:#}")))?;
+                        }
+                        // A range given again takes what the edit sets over
+                        // what it held.
+                        let mut ranges = font["ranges"].as_array().cloned().unwrap_or_default();
+                        let mut new = change.json();
+                        let place = ranges.iter().position(|held| {
+                            held["start"] == json!(start) && held["end"] == json!(start + length)
+                        });
+                        if let Some(place) = place {
+                            let mut held = ranges.remove(place);
+                            if let (Some(held), Some(new)) = (held.as_object_mut(), new.as_object())
+                            {
+                                held.extend(new.clone());
+                            }
+                            new = held;
+                        }
+                        new["start"] = json!(start);
+                        new["end"] = json!(start + length);
+                        ranges.push(new);
+                        applied["ranges"] = Value::Array(ranges);
+                    }
+                    if applied != *font && changing.last() != Some(&index) {
+                        changing.push(index);
+                    }
+                    content.set_font(&slot.block, &slot.row, &slot.column, applied);
+                    continue;
+                }
                 let before = edit["font"]["before"].as_object().context("font before")?;
                 let after = edit["font"]["after"].as_object().context("font after")?;
+                if let Some(mark) = crate::fonts::MARKS
+                    .iter()
+                    .find(|mark| after.contains_key(**mark))
+                {
+                    return Err(refuse(
+                        "invalid_request",
+                        format!(
+                            "font {mark} is set on a range of characters: give font.range with the characters and after, without before; the emphasis of a whole cell is set with documents format"
+                        ),
+                    ));
+                }
                 if !before.keys().eq(after.keys()) {
                     return Err(refuse(
                         "invalid_request",
@@ -1086,6 +1231,112 @@ pub(super) fn shape_drawings(extraction: &Extraction) -> Result<BTreeMap<(&str, 
     Ok(shapes)
 }
 
+impl Store {
+    /// `request` with each edit naming a cell of an Excel sheet where the
+    /// pending row, column and cell operations show it (`at`) naming it as
+    /// the content does: by its address in the original (`cell`), or by its
+    /// element where an operation inserted its row or column. None for a
+    /// request naming no cell so.
+    fn shown_targets(&self, dir: &Path, request: &Value) -> Result<Option<Value>> {
+        let edits = array(&request["edits"])?;
+        if edits.iter().all(|edit| edit.get("at").is_none()) {
+            return Ok(None);
+        }
+        let inspected = self.inspect(dir, false).map_err(|error| {
+            rejection(
+                "invalid_document",
+                format!("the document fails check before the edit; fix that first: {error:#}"),
+            )
+        })?;
+        let extraction = &inspected.extraction;
+        let refuse = |index: usize, edit: &Value, code: &str, message: String| -> anyhow::Error {
+            Rejection(json!({"code":code,"message":message,"edit":index,"target":{"sheet":edit["sheet"],"at":edit["at"]}})).into()
+        };
+        if !identity::is_excel(extraction) {
+            let (index, edit) = edits
+                .iter()
+                .enumerate()
+                .find(|(_, edit)| edit.get("at").is_some())
+                .context("an edit naming a cell shown")?;
+            return Err(refuse(
+                index,
+                edit,
+                "invalid_request",
+                "at names a cell of an Excel sheet as it is shown now; name the text of other documents by cell, the address extraction-read gives".into(),
+            ));
+        }
+        let recorded = read_mappings(&dir.join("mappings.yml"))?;
+        let operations =
+            excel::parse_operations(array(&recorded["operations"])?, &extraction.sheets)?;
+        let layout = identity::load(dir, extraction, &Planned::new())?;
+        let mut resolved = request.clone();
+        for (index, edit) in resolved["edits"]
+            .as_array_mut()
+            .context("edits")?
+            .iter_mut()
+            .enumerate()
+        {
+            let Some(at) = edit["at"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let sheet = string(&edit["sheet"])?.to_owned();
+            let Some(sheet_index) = extraction
+                .sheets
+                .iter()
+                .position(|candidate| candidate["name"] == sheet.as_str())
+            else {
+                let names: Vec<_> = extraction
+                    .sheets
+                    .iter()
+                    .map(|s| s["name"].clone())
+                    .collect();
+                return Err(Rejection(json!({"code":"sheet_not_found","message":format!("the document has no sheet {sheet}"),"edit":index,"sheets":names})).into());
+            };
+            let page = identity::page_id(&extraction.sheets[sheet_index].fields, sheet_index);
+            let own: Vec<excel::StructuralOperation> = operations
+                .iter()
+                .filter(|operation| operation.sheet == sheet)
+                .cloned()
+                .collect();
+            let place = excel::coordinate(&at)?;
+            let (row_key, column_key, original) = super::copy_edit::keys_at(&sheet, place, &own)?;
+            let target = match original {
+                Some(cell) => ("cell", json!(cell)),
+                None => {
+                    let rows = identity::key_identities(layout.sheet(&page)?, "rows");
+                    let columns = identity::key_identities(layout.sheet(&page)?, "columns");
+                    match (rows.get(&row_key), columns.get(&column_key)) {
+                        (Some(row), Some(column)) => {
+                            ("element", json!(elements::cell_id(row, column)))
+                        }
+                        _ => {
+                            return Err(refuse(
+                                index,
+                                edit,
+                                "target_not_found",
+                                format!(
+                                    "{sheet}!{at} lies outside the rows and columns the sheet uses; add rows or columns for it first (documents rows insert --after last, documents columns insert --after last)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            };
+            // A formula given to a cell named where it is shown reads the
+            // cells where they are shown too: it is written as they stand
+            // after the last row, column or cell operation.
+            let framed = edit["formula"] == true && edit.get("written_after").is_none();
+            let fields = edit.as_object_mut().context("edit")?;
+            fields.remove("at");
+            fields.insert(target.0.to_owned(), target.1);
+            if framed && let Some(last) = operations.last() {
+                fields.insert("written_after".to_owned(), json!(last.id));
+            }
+        }
+        Ok(Some(resolved))
+    }
+}
+
 /// The font changes to write back: each original cell or shape whose current
 /// font (that of its content value) differs from the font extracted from the
 /// original, with the properties that changed.
@@ -1137,14 +1388,25 @@ pub(super) fn font_changes(inspected: &Inspection) -> Result<Vec<Value>> {
             json!(entry.field())
         );
         let edit = FontEdit::between(original, current)?;
+        let target = match entry.target()? {
+            Some(MappingTarget::Shape { shape, .. }) => json!({"sheet":sheet,"shape":shape}),
+            Some(MappingTarget::Cell { cell, .. }) => json!({"sheet":sheet,"cell":cell}),
+            _ => continue,
+        };
         if !edit.is_empty() {
-            let mut change = match entry.target()? {
-                Some(MappingTarget::Shape { shape, .. }) => json!({"sheet":sheet,"shape":shape}),
-                Some(MappingTarget::Cell { cell, .. }) => json!({"sheet":sheet,"cell":cell}),
-                _ => continue,
-            };
+            let mut change = target.clone();
             change["before"] = original.clone();
             change["after"] = edit.json();
+            change["field"] = json!(entry.field());
+            changes.push(change);
+        }
+        // The ranges of characters given fonts of their own, in the order
+        // given: a later one is written over an earlier one.
+        for range in current["ranges"].as_array().into_iter().flatten() {
+            let ranged = crate::fonts::RangeEdit::parse(range)?;
+            let mut change = target.clone();
+            change["range"] = json!([ranged.chars.start, ranged.chars.end]);
+            change["after"] = ranged.edit.json();
             change["field"] = json!(entry.field());
             changes.push(change);
         }

@@ -65,10 +65,11 @@ pub(super) fn decode(raw: &[u8]) -> Result<Decoded> {
 /// the bytes read as ASCII.
 fn prescan(head: &[u8]) -> Option<&'static Encoding> {
     let text = String::from_utf8_lossy(head);
+    let ends = Ends::of(&text);
     let mut at = 0;
     while let Some(found) = text[at..].find('<') {
         let start = at + found;
-        match token(&text, start, false) {
+        match token(&text, start, false, &ends) {
             Some((Token::Start(tag), end)) => {
                 if tag.name == "meta"
                     && let Some(encoding) = meta_charset(&tag)
@@ -526,9 +527,28 @@ fn space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
+/// Where the last `>` and the last quotes of a text are. A tag that has none
+/// of what it needs after it is known not to end without reading on to the
+/// end of the text, which each `<` of a text of unended tags would do.
+struct Ends {
+    tag: Option<usize>,
+    double: Option<usize>,
+    single: Option<usize>,
+}
+
+impl Ends {
+    fn of(text: &str) -> Self {
+        Self {
+            tag: text.rfind('>'),
+            double: text.rfind('"'),
+            single: text.rfind('\''),
+        }
+    }
+}
+
 /// The token starting with the `<` at `start`, and where it ends, or None
 /// when the `<` starts no tag and is text. `foreign` reads CDATA sections.
-fn token(text: &str, start: usize, foreign: bool) -> Option<(Token, usize)> {
+fn token(text: &str, start: usize, foreign: bool, ends: &Ends) -> Option<(Token, usize)> {
     let bytes = text.as_bytes();
     let rest = &text[start..];
     let after = |pattern: &str, from: usize| {
@@ -566,7 +586,7 @@ fn token(text: &str, start: usize, foreign: bool) -> Option<(Token, usize)> {
         at += 1;
     }
     let name = text[name_start..at].to_ascii_lowercase();
-    let (attributes, self_closing, end) = attributes(text, at)?;
+    let (attributes, self_closing, end) = attributes(text, at, ends)?;
     Some((
         if end_tag {
             Token::End(name)
@@ -586,13 +606,18 @@ type Attributes = (Vec<(String, String)>, bool, usize);
 /// The attributes of a tag from `at` to its `>`, whether it ends with `/>`,
 /// and where it ends. None when the text ends inside the tag, which then
 /// is no tag.
-fn attributes(text: &str, mut at: usize) -> Option<Attributes> {
+fn attributes(text: &str, mut at: usize, ends: &Ends) -> Option<Attributes> {
     let bytes = text.as_bytes();
     let mut attributes: Vec<(String, String)> = vec![];
+    // The names read, once a tag has more than are looked through each time.
+    let mut names = std::collections::HashSet::new();
     let mut self_closing = false;
     loop {
         while at < bytes.len() && space(bytes[at]) {
             at += 1;
+        }
+        if ends.tag.is_none_or(|last| last < at) {
+            return None;
         }
         match bytes.get(at)? {
             b'>' => return Some((attributes, self_closing, at + 1)),
@@ -620,6 +645,14 @@ fn attributes(text: &str, mut at: usize) -> Option<Attributes> {
             }
             let (from, to, next) = match bytes.get(at)? {
                 quote @ (b'"' | b'\'') => {
+                    let last = if *quote == b'"' {
+                        ends.double
+                    } else {
+                        ends.single
+                    };
+                    if last.is_none_or(|last| last <= at) {
+                        return None;
+                    }
                     let close = text[at + 1..].find(*quote as char)? + at + 1;
                     (at + 1, close, close + 1)
                 }
@@ -634,7 +667,15 @@ fn attributes(text: &str, mut at: usize) -> Option<Attributes> {
             value = unescape(&text[from..to], true);
             at = next;
         }
-        if !attributes.iter().any(|(n, _)| *n == name) {
+        let fresh = if attributes.len() < 16 {
+            !attributes.iter().any(|(n, _)| *n == name)
+        } else {
+            if names.is_empty() {
+                names.extend(attributes.iter().map(|(n, _)| n.clone()));
+            }
+            names.insert(name.clone())
+        };
+        if fresh {
             attributes.push((name, value));
         }
     }
@@ -958,10 +999,11 @@ pub(super) fn parse(text: &str) -> Tree {
         stack: vec![0],
     };
     let bytes = text.as_bytes();
+    let ends = Ends::of(text);
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'<'
-            && let Some((token, end)) = token(text, at, builder.foreign())
+            && let Some((token, end)) = token(text, at, builder.foreign(), &ends)
         {
             match token {
                 Token::Start(tag) => {
@@ -1132,5 +1174,30 @@ mod tests {
         assert!(encode("表", encoding_rs::SHIFT_JIS).is_ok());
         assert!(encode("😀", encoding_rs::SHIFT_JIS).is_err());
         assert!(ensure_writable(ISO_2022_JP).is_err());
+    }
+
+    #[test]
+    fn tags_that_do_not_end_and_tags_of_many_attributes_are_read_once() {
+        // Each `<a ` of a text with no `>` after it is text, known without
+        // reading to the end of the text for each.
+        let unended = format!("<p>x</p>{}", "<a ".repeat(200_000));
+        let tree = parse(&unended);
+        assert_eq!(find(&tree, "p").len(), 1);
+        assert!(find(&tree, "a").is_empty());
+        // So is one whose quote is never closed, though a `>` follows.
+        let quoted = "<p>x</p><a b='>'>y</a><i c=\">";
+        let tree = parse(quoted);
+        assert_eq!(find(&tree, "a").len(), 1);
+        assert!(find(&tree, "i").is_empty());
+        // The first of the attributes of a name is the one kept, however
+        // many the tag has.
+        let attributes: String = (0..50_000)
+            .map(|i| format!(" a{}={i}", i % 25_000))
+            .collect();
+        let many = format!("<p{attributes}>x</p>");
+        let tree = parse(&many);
+        let element = tree.element(find(&tree, "p")[0]).unwrap();
+        assert_eq!(element.attribute("a0"), Some("0"));
+        assert_eq!(element.attribute("a24999"), Some("24999"));
     }
 }

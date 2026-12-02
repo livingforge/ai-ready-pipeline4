@@ -14,11 +14,13 @@ mod result_cache;
 pub mod search;
 mod sheet_edit;
 mod status_cache;
+mod table_add;
 pub use sheet_edit::{Axis, EditKind, Position, SheetEdit};
 mod elements;
 pub(crate) use elements::{CONTENT_VERSION, Description};
 mod cell_edit;
 mod copy_edit;
+mod drawing_add;
 mod drawing_edit;
 mod export_confirmation;
 mod format_edit;
@@ -26,6 +28,7 @@ mod identity;
 mod image_edit;
 mod layout;
 mod link_check;
+mod picture_edit;
 pub(crate) use layout::{
     Layout, LayoutSheet, Line, Lines, Meta, MetaCell, MetaRow, MetaText, metadata_from,
     metadata_value,
@@ -43,10 +46,13 @@ mod visual_elements;
 mod visual_readings;
 pub use cell_edit::CellRequest;
 pub use copy_edit::CopyRequest;
+pub use drawing_add::DrawingAddRequest;
 pub use drawing_edit::DrawingRequest;
 pub use format_edit::FormatRequest;
 pub use image_edit::ImageRequest;
 pub use move_edit::MoveRequest;
+pub use picture_edit::PictureRequest;
+pub use table_add::{RecordsRequest, TableRequest};
 mod worksheet_edit;
 pub use object_edit::{ObjectRequest, invalid_rule, list_formula, rule_formula};
 pub use render::RenderPlace;

@@ -73,11 +73,43 @@ fn pixels(regions: &Regions<'_>, rect: &[f64; 4]) -> [i64; 4] {
 fn colours(
     regions: &Regions<'_>,
     [x0, y0, x1, y1]: [i64; 4],
+    on: Option<[u8; 3]>,
 ) -> Option<([u8; 3], Option<[u8; 3]>)> {
+    // The ground is the shade most of the box has among the colours most
+    // of it is near: a picture saved with loss scatters a marker's colour
+    // over several shades, while the strokes of a dense letter stay of
+    // one, which then has more pixels than any shade of the marker. The
+    // colours near one another are gathered by quarters of each channel,
+    // and by quarters set half a quarter off as well.
+    let part = |channel: u8, off: u8| u16::from(channel.saturating_add(off) >> 6);
+    let quarter =
+        |c: [u8; 3], off: u8| (part(c[0], off) << 4) | (part(c[1], off) << 2) | part(c[2], off);
+    let mut near: [BTreeMap<u16, u32>; 2] = Default::default();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = regions.colour(y as usize * regions.width + x as usize);
+            for (near, off) in near.iter_mut().zip([0, 32]) {
+                *near.entry(quarter(c, off)).or_default() += 1;
+            }
+        }
+    }
+    let (off, most) = near
+        .iter()
+        .zip([0u8, 32])
+        .filter_map(|(near, off)| {
+            near.iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(key, count)| (*count, off, *key))
+        })
+        .max()
+        .map(|(_, off, key)| (off, key))?;
     let mut shades: BTreeMap<u16, (u32, [u32; 3])> = BTreeMap::new();
     for y in y0..y1 {
         for x in x0..x1 {
             let c = regions.colour(y as usize * regions.width + x as usize);
+            if quarter(c, off) != most {
+                continue;
+            }
             let key =
                 (u16::from(c[0] >> 4) << 8) | (u16::from(c[1] >> 4) << 4) | u16::from(c[2] >> 4);
             let shade = shades.entry(key).or_default();
@@ -88,7 +120,8 @@ fn colours(
         }
     }
     let (count, sum) = shades.values().max_by_key(|shade| shade.0)?;
-    let ground = [0, 1, 2].map(|i| ((sum[i] + count / 2) / count) as u8);
+    // Or the colour the word is known to be written `on`.
+    let ground = on.unwrap_or([0, 1, 2].map(|i| ((sum[i] + count / 2) / count) as u8));
     let mut furthest = 0;
     for y in y0..y1 {
         for x in x0..x1 {
@@ -129,16 +162,50 @@ fn colours(
         .into_iter()
         .max_by_key(|(inked, ..)| *inked)?;
     let (inked, sum) = (&inked, &sum);
-    // Letters drawn with their edges softened a colour each (as screens
-    // draw them) have strokes of many colours and none most of them: their
-    // colour is the ground's opposite, no colour to tell of.
+    // Letters drawn with their edges softened have strokes of many
+    // colours and none most of them: thin strokes are all edge, each pixel
+    // part ink and part ground. Their colour is the one all of them lead
+    // to from the ground, as far that way as a colour goes. The edges a
+    // screen softens a colour each (red on one side of a stroke, blue on
+    // the other) lead together to the ground's opposite, no colour to tell
+    // of; the thin strokes of letters written in a colour lead to it.
     if 10 * inked < 6 * all || *inked < 8 {
-        let grey = if u32::from(ground[0]) + u32::from(ground[1]) + u32::from(ground[2]) > 384 {
-            0
+        let mut towards = [0i64; 3];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = regions.colour(y as usize * regions.width + x as usize);
+                if 2 * apart(c, ground) >= INKED {
+                    for i in 0..3 {
+                        towards[i] += i64::from(c[i]) - i64::from(ground[i]);
+                    }
+                }
+            }
+        }
+        let reach = (0..3)
+            .filter(|i| towards[*i] != 0)
+            .map(|i| {
+                let room = if towards[i] < 0 {
+                    ground[i]
+                } else {
+                    255 - ground[i]
+                };
+                f64::from(room) / towards[i].abs() as f64
+            })
+            .fold(f64::MAX, f64::min);
+        let ink = if reach == f64::MAX {
+            [if u32::from(ground[0]) + u32::from(ground[1]) + u32::from(ground[2]) > 384 {
+                0
+            } else {
+                255
+            }; 3]
         } else {
-            255
+            [0, 1, 2].map(|i| {
+                (f64::from(ground[i]) + towards[i] as f64 * reach)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
         };
-        return Some((ground, Some([grey; 3])));
+        return Some((ground, Some(ink)));
     }
     let ink = [0, 1, 2].map(|i| ((sum[i] + inked / 2) / inked) as u8);
     Some((ground, Some(ink)))
@@ -156,22 +223,35 @@ pub(crate) fn find(
     scale: f64,
 ) -> Vec<Value> {
     let (width, height) = (regions.width as i64, regions.height as i64);
-    // The words of each line of text from left to right, and the line's box.
-    let mut lines: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // The words of each line of text from left to right, the lines from the
+    // top down: those an engine reads are numbered as it comes to them,
+    // and the lines another engine adds come last.
+    let mut numbered: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, word) in words.iter().enumerate() {
-        lines.entry(word.line).or_default().push(i);
+        numbered.entry(word.line).or_default().push(i);
     }
-    for line in lines.values_mut() {
+    let mut lines: Vec<Vec<usize>> = numbered.into_values().collect();
+    for line in &mut lines {
         line.sort_by(|a, b| words[*a].rect[0].total_cmp(&words[*b].rect[0]));
     }
-    let seen: Vec<Option<Seen>> = words
+    let middle = |line: &Vec<usize>| {
+        let (top, foot) = line
+            .iter()
+            .map(|i| &words[*i].rect)
+            .fold((f64::MAX, f64::MIN), |(top, foot), r| {
+                (top.min(r[1]), foot.max(r[1] + r[3]))
+            });
+        (top + foot) / 2.0
+    };
+    lines.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+    let mut seen: Vec<Option<Seen>> = words
         .iter()
         .map(|word| {
             let b = pixels(regions, &word.rect);
             if b[2] - b[0] < 2 || b[3] - b[1] < 2 {
                 return None;
             }
-            colours(regions, b).map(|(ground, ink)| (b, ground, ink))
+            colours(regions, b, None).map(|(ground, ink)| (b, ground, ink))
         })
         .collect();
     // The colour most words are written in.
@@ -181,6 +261,39 @@ pub(crate) fn find(
         .chunk_by(|a, b| (a[0] >> 5, a[1] >> 5, a[2] >> 5) == (b[0] >> 5, b[1] >> 5, b[2] >> 5))
         .max_by_key(|run| run.len())
         .map(|run| run[run.len() / 2]);
+    // A dense letter has more pixels of its strokes than of what it is
+    // written on, and seems written on the colour words are written in:
+    // where a quarter of its box is of the colour the word beside it is
+    // written on, it is written on that.
+    for line in &lines {
+        for n in 0..line.len() {
+            let Some((b, ground, _)) = seen[line[n]] else {
+                continue;
+            };
+            let beside = [n.checked_sub(1), Some(n + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|m| line.get(m))
+                .filter_map(|i| seen[*i])
+                .map(|(_, other, _)| other)
+                .find(|other| {
+                    let near = (b[1]..b[3])
+                        .flat_map(|y| {
+                            (b[0]..b[2]).map(move |x| y as usize * regions.width + x as usize)
+                        })
+                        .filter(|i| apart(regions.colour(*i), *other) <= SAME / 2)
+                        .count() as i64;
+                    usual.is_some_and(|usual| apart(ground, usual) <= SAME)
+                        && apart(ground, *other) > SAME
+                        && 4 * near >= (b[2] - b[0]) * (b[3] - b[1])
+                });
+            if let Some(other) = beside
+                && let Some((ground, ink)) = colours(regions, b, Some(other))
+            {
+                seen[line[n]] = Some((b, ground, ink));
+            }
+        }
+    }
     let inked = |x: i64, y: i64, ground: [u8; 3]| {
         x >= 0
             && y >= 0
@@ -192,7 +305,7 @@ pub(crate) fn find(
             ) >= INKED
     };
     let mut looks: Vec<Look> = vec![Look::default(); words.len()];
-    for line in lines.values() {
+    for line in &lines {
         let around = line.iter().filter_map(|i| seen[*i]).map(|s| s.0).fold(
             [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
             |a, b| {
@@ -431,7 +544,7 @@ pub(crate) fn find(
     // shows too little of the mark to tell it alone: it is marked as the
     // word beside it is where it is written the same way, over the same
     // colour, or the line through or under that word runs on across it.
-    for line in lines.values() {
+    for line in &lines {
         loop {
             let mut spread = None;
             'words: for n in 0..line.len() {
@@ -521,7 +634,7 @@ pub(crate) fn find(
     }
     let measure = |n: f64| (n * scale).round() as i64;
     let mut found = vec![];
-    for line in lines.values() {
+    for line in &lines {
         let mut n = 0;
         while n < line.len() {
             let look = looks[line[n]];

@@ -258,7 +258,7 @@ pub(crate) mod office {
         };
         let (application, job) = isolated_application(prog_id, executable)?;
         let outcome =
-            open(&application, request.application, &request.source).and_then(|document| {
+            open(&application, request.application, &request.source, false).and_then(|document| {
                 let outcome = unprotect(
                     &Document {
                         application: request.application,
@@ -277,10 +277,17 @@ pub(crate) mod office {
         Ok(())
     }
 
+    /// Opens the document at `source` in `application` with macros off and
+    /// nothing asked, its links left as they are saved: neither Excel's nor
+    /// Word's are updated.
+    /// `read_only` opens it so that nothing Office does can reach the file,
+    /// which what only saves a copy elsewhere asks for; removing protection
+    /// changes the document it opens.
     pub(crate) fn open(
         application: &IDispatch,
         kind: Application,
         source: &str,
+        read_only: bool,
     ) -> Result<IDispatch> {
         put(application, "AutomationSecurity", Arg::Int(3))?;
         match kind {
@@ -289,13 +296,15 @@ pub(crate) mod office {
                 put(application, "DisplayAlerts", Arg::Bool(false))?;
                 put(application, "EnableEvents", Arg::Bool(false))?;
                 put(application, "AskToUpdateLinks", Arg::Bool(false))?;
+                // The calculation setting is left as it is: the copy saved
+                // would keep one set here.
                 method(
                     &prop(application, "Workbooks")?,
                     "Open",
                     vec![
                         Arg::Text(source),
                         Arg::Int(0),
-                        Arg::Bool(false),
+                        Arg::Bool(read_only),
                         Arg::Missing,
                         Arg::Text(""),
                         Arg::Text(""),
@@ -313,13 +322,21 @@ pub(crate) mod office {
                 put(application, "Visible", Arg::Bool(false))?;
                 // wdAlertsNone
                 put(application, "DisplayAlerts", Arg::Int(0))?;
+                // Linked pictures, objects and fields keep what the file
+                // saves of them rather than being read again from where
+                // they point.
+                put(
+                    &prop(application, "Options")?,
+                    "UpdateLinksAtOpen",
+                    Arg::Bool(false),
+                )?;
                 method(
                     &prop(application, "Documents")?,
                     "Open",
                     vec![
                         Arg::Text(source),
                         Arg::Bool(false),
-                        Arg::Bool(false),
+                        Arg::Bool(read_only),
                         Arg::Bool(false),
                         Arg::Text(""),
                         Arg::Text(""),
@@ -335,11 +352,16 @@ pub(crate) mod office {
             Application::PowerPoint => {
                 // ppAlertsNone
                 put(application, "DisplayAlerts", Arg::Int(1))?;
-                // Read-write, titled, without a window.
+                // Titled, without a window (msoTrue is -1).
                 method(
                     &prop(application, "Presentations")?,
                     "Open",
-                    vec![Arg::Text(source), Arg::Int(0), Arg::Int(0), Arg::Int(0)],
+                    vec![
+                        Arg::Text(source),
+                        Arg::Int(if read_only { -1 } else { 0 }),
+                        Arg::Int(0),
+                        Arg::Int(0),
+                    ],
                 )
             }
         }

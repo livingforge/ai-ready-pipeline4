@@ -71,7 +71,7 @@ pub(crate) struct Graph {
 }
 
 /// Letters an engine reads the strokes of a line or an arrowhead as.
-const STROKES: &str = "Il1|!+-_:;'¦†↑↓↕ー一十";
+const STROKES: &str = "Il1|!+-_:;'¦†↑↓↕→←↔⇒⇐ー一十";
 
 /// Whether a word is one letter that a line drawn in a picture is read as.
 pub(crate) fn stroke_like(text: &str) -> bool {

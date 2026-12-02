@@ -596,7 +596,7 @@ impl Workbook {
                 entry.size() <= 256 * 1024 * 1024,
                 "Excel part exceeds size budget"
             );
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             ensure!(
                 !name.contains('\\') && !name.split('/').any(|s| s == ".."),
                 "invalid ZIP path"
@@ -791,7 +791,9 @@ impl Workbook {
                 "invalid worksheet namespace"
             );
             let hidden = |n: &Node<'_, '_>| matches!(n.attribute("hidden"), Some("1" | "true"));
-            let mut hidden_columns = vec![];
+            // The ranges of columns hidden: each column is named once,
+            // however many elements hide it.
+            let mut hiding: Vec<(u32, u32)> = vec![];
             for columns in doc
                 .root_element()
                 .children()
@@ -806,9 +808,16 @@ impl Workbook {
                         .parse()?)
                 };
                 // A width set for the rest of the sheet ends at the last column.
-                for column in bound("min")?..=bound("max")?.min(16_384) {
+                hiding.push((bound("min")?, bound("max")?.min(16_384)));
+            }
+            hiding.sort_unstable();
+            let mut hidden_columns = vec![];
+            let mut next = 0;
+            for (min, max) in hiding {
+                for column in min.max(next)..=max {
                     hidden_columns.push(column_name(column)?);
                 }
+                next = next.max(max.saturating_add(1));
             }
             let mut rows = Rows {
                 sheet: &name,
@@ -1065,6 +1074,46 @@ fn iso_date_serial(text: &str, date1904: bool) -> Option<f64> {
     (serial >= 0.0).then_some(serial)
 }
 
+/// Those of the cells `cells` (column, row) a merged range of `merged`
+/// (first cell to last) covers besides its first. A range is not written out
+/// cell by cell, as one may span the sheet: the cells are passed row by row
+/// with the ranges that reach each row kept by their left column. Merged
+/// ranges do not overlap; of ones that do, the nearest to the left is asked.
+fn covered_cells(
+    mut cells: Vec<(u32, u32)>,
+    merged: &HashMap<(u32, u32), (u32, u32)>,
+) -> HashSet<(u32, u32)> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    cells.sort_unstable_by_key(|&(column, row)| (row, column));
+    let mut ranges: Vec<_> = merged.iter().map(|(&start, &end)| (start, end)).collect();
+    ranges.sort_unstable_by_key(|&((left, top), _)| (top, left));
+    let mut next = 0;
+    // The ranges reaching the row, by left column, and the row each ends at.
+    type Range = ((u32, u32), (u32, u32));
+    let mut open: BTreeMap<(u32, usize), Range> = BTreeMap::new();
+    let mut ends = BinaryHeap::new();
+    let mut covered = HashSet::default();
+    for (column, row) in cells {
+        while let Some(&(start, end)) = ranges.get(next).filter(|(start, _)| start.1 <= row) {
+            open.insert((start.0, next), (start, end));
+            ends.push(Reverse((end.1, start.0, next)));
+            next += 1;
+        }
+        while let Some(&Reverse((_, left, index))) = ends.peek().filter(|end| end.0.0 < row) {
+            open.remove(&(left, index));
+            ends.pop();
+        }
+        if let Some((_, &(start, end))) = open.range(..=(column, usize::MAX)).next_back()
+            && column <= end.0
+            && row <= end.1
+            && (column, row) != start
+        {
+            covered.insert((column, row));
+        }
+    }
+    covered
+}
+
 /// Empty cells and empty merged ranges drawn as boxes: ranges holding no value
 /// or formula whose four sides all show a line, drawn by the cell or by the
 /// neighbour across that side, or three when the fourth faces no cell, as the
@@ -1089,19 +1138,11 @@ fn bordered_blanks(
     let side =
         |position: (u32, u32), index: usize| sides.get(&position).is_some_and(|drawn| drawn[index]);
     let mut merged: HashMap<(u32, u32), (u32, u32)> = HashMap::default();
-    let mut covered = HashSet::default();
     for range in merges {
         let (a, b) = range.split_once(':').context("invalid merge range")?;
-        let (start, end) = (coordinate(a)?, coordinate(b)?);
-        merged.insert(start, end);
-        for column in start.0..=end.0 {
-            for row in start.1..=end.1 {
-                if (column, row) != start {
-                    covered.insert((column, row));
-                }
-            }
-        }
+        merged.insert(coordinate(a)?, coordinate(b)?);
     }
+    let covered = covered_cells(blanks.iter().chain(filled).copied().collect(), &merged);
     // Every range holds a blank cell and has a drawn side.
     if blanks.is_empty() || sides.is_empty() {
         return Ok(vec![]);
@@ -1271,6 +1312,35 @@ fn bordered_blanks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cells_merged_ranges_cover_are_those_within_them_but_their_first() {
+        let merged: HashMap<(u32, u32), (u32, u32)> = [
+            ((2, 2), (4, 3)),
+            ((6, 1), (6, 4)),
+            ((1, 5), (16_384, 1_048_576)),
+            ((8, 2), (9, 2)),
+        ]
+        .into_iter()
+        .collect();
+        let cells: Vec<(u32, u32)> = (1..=10)
+            .flat_map(|column| (1..=7).map(move |row| (column, row)))
+            .chain([(16_384, 1_048_576), (9, 700_000)])
+            .collect();
+        let within: HashSet<(u32, u32)> = cells
+            .iter()
+            .copied()
+            .filter(|&(column, row)| {
+                merged.iter().any(|(&start, &end)| {
+                    (column, row) != start
+                        && (start.0..=end.0).contains(&column)
+                        && (start.1..=end.1).contains(&row)
+                })
+            })
+            .collect();
+        assert_eq!(within.len(), 5 + 3 + 1 + 29 + 2);
+        assert_eq!(covered_cells(cells, &merged), within);
+    }
 
     #[test]
     fn each_band_of_values_holds_the_empty_cells_between_its_lines() {

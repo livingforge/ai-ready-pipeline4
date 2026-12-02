@@ -417,10 +417,16 @@ impl Scheme {
         Ok(Self::Agile {
             data: KeyParameters::parse(data)?,
             password: KeyParameters::parse(encryptor)?,
-            spins: encryptor
-                .attribute("spinCount")
-                .context("encryptedKey has no spinCount")?
-                .parse()?,
+            spins: {
+                let spins = encryptor
+                    .attribute("spinCount")
+                    .context("encryptedKey has no spinCount")?
+                    .parse()?;
+                // Office takes ten million at most; each costs a hash for
+                // every password tried.
+                ensure!(spins <= 10_000_000, "spinCount exceeds what Office accepts");
+                spins
+            },
             verifier_input: value("encryptedVerifierHashInput")?,
             verifier_hash: value("encryptedVerifierHashValue")?,
             key: value("encryptedKeyValue")?,

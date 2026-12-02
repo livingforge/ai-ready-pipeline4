@@ -49,34 +49,8 @@ pub fn parse_image_operations(
             continue;
         }
         let (id, sheet) = operation_header(value, &sheet_names, &mut ids)?;
-        let asset = string(&value["asset"])?;
-        ensure!(
-            asset.starts_with("assets/")
-                && !asset.contains('\\')
-                && !asset
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == ".."),
-            "image asset must be a project assets path"
-        );
-        let anchor = value["anchor"]
-            .as_object()
-            .context("image anchor required")?;
-        let from = anchor_point(
-            anchor.get("from").context("image anchor from required")?,
-            "image anchor from",
-        )?;
-        let to = anchor_point(
-            anchor.get("to").context("image anchor to required")?,
-            "image anchor to",
-        )?;
-        let width_positive = to.column > from.column
-            || (to.column == from.column && to.column_offset > from.column_offset);
-        let height_positive =
-            to.row > from.row || (to.row == from.row && to.row_offset > from.row_offset);
-        ensure!(
-            width_positive && height_positive,
-            "image anchor must have positive width and height"
-        );
+        let asset = asset_path(value)?;
+        let (from, to) = anchor_corners(value, "image")?;
         let name = value["name"].as_str().map(str::to_owned);
         if let Some(name) = &name {
             ensure!(!name.trim().is_empty(), "image name must be nonempty");
@@ -94,14 +68,213 @@ pub fn parse_image_operations(
     Ok(operations)
 }
 
+/// The corners of the anchor of an operation that adds an object over a cell
+/// range, the second right of and below the first.
+fn anchor_corners(value: &Value, what: &str) -> Result<(AnchorPoint, AnchorPoint)> {
+    let anchor = value["anchor"]
+        .as_object()
+        .with_context(|| format!("{what} anchor required"))?;
+    let from = anchor_point(
+        anchor
+            .get("from")
+            .with_context(|| format!("{what} anchor from required"))?,
+        "anchor from",
+    )?;
+    let to = anchor_point(
+        anchor
+            .get("to")
+            .with_context(|| format!("{what} anchor to required"))?,
+        "anchor to",
+    )?;
+    let width_positive = to.column > from.column
+        || (to.column == from.column && to.column_offset > from.column_offset);
+    let height_positive =
+        to.row > from.row || (to.row == from.row && to.row_offset > from.row_offset);
+    ensure!(
+        width_positive && height_positive,
+        "{what} anchor must have positive width and height"
+    );
+    Ok((from, to))
+}
+
+/// Whether `color` is six uppercase hexadecimal digits.
+fn rgb(color: &str) -> bool {
+    color.len() == 6
+        && color
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
+/// The `add_drawing` operations of `values`, in the order recorded.
+pub fn parse_shape_additions(
+    values: &[Value],
+    sheets: &[impl crate::extraction::Fields],
+) -> Result<Vec<ShapeAddition>> {
+    let sheet_names: BTreeSet<String> = sheets
+        .iter()
+        .map(|sheet| string(&sheet.fields()["name"]).map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let mut ids = BTreeSet::new();
+    let mut operations = vec![];
+    let mut preceding = 0;
+    for value in values {
+        if value["kind"] != "add_drawing" {
+            preceding += usize::from(structural(value));
+            continue;
+        }
+        let (id, sheet) = operation_header(value, &sheet_names, &mut ids)?;
+        let geometry = string(&value["geometry"])?;
+        ensure!(
+            matches!(geometry, "rect" | "roundRect" | "ellipse" | "textBox"),
+            "geometry must be rect, roundRect, ellipse or textBox"
+        );
+        let (from, to) = anchor_corners(value, "shape")?;
+        let name = value["name"].as_str().map(str::to_owned);
+        if let Some(name) = &name {
+            ensure!(!name.trim().is_empty(), "shape name must be nonempty");
+        }
+        let text = value["text"].as_str().unwrap_or_default();
+        ensure!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "shape text must not hold control characters but line breaks and tabs"
+        );
+        let color = |key: &str| -> Result<Option<String>> {
+            match value[key].as_str() {
+                None | Some("none") => Ok(None),
+                Some(color) => {
+                    ensure!(
+                        rgb(color),
+                        "{key} must be six uppercase hexadecimal digits (RRGGBB) or none"
+                    );
+                    Ok(Some(color.to_owned()))
+                }
+            }
+        };
+        let font = &value["font"];
+        let size = font["size"].as_f64();
+        ensure!(
+            size.is_none_or(|size| (1.0..=409.0).contains(&size)),
+            "font size must be 1 to 409 points"
+        );
+        let font_name = font["name"].as_str().map(str::to_owned);
+        if let Some(name) = &font_name {
+            ensure!(
+                !name.trim().is_empty() && !name.chars().any(char::is_control),
+                "font name must be one nonempty font name"
+            );
+        }
+        let font_color = font["color"].as_str().map(str::to_owned);
+        if let Some(color) = &font_color {
+            ensure!(
+                rgb(color),
+                "font color must be six uppercase hexadecimal digits (RRGGBB)"
+            );
+        }
+        let side = |key: &str, default: &str, allowed: [&str; 3]| -> Result<String> {
+            let side = value[key].as_str().unwrap_or(default);
+            ensure!(
+                allowed.contains(&side),
+                "{key} must be {}",
+                allowed.join(", ")
+            );
+            Ok(side.to_owned())
+        };
+        operations.push(ShapeAddition {
+            id,
+            sheet,
+            geometry: geometry.to_owned(),
+            name,
+            from,
+            to,
+            text: text.to_owned(),
+            fill: color("fill")?,
+            line: color("line")?,
+            font: ShapeFont {
+                name: font_name,
+                size,
+                color: font_color,
+                bold: font["bold"] == true,
+                italic: font["italic"] == true,
+                underline: font["underline"] == true,
+                strike: font["strike"] == true,
+            },
+            horizontal: side("horizontal", "left", ["left", "center", "right"])?,
+            vertical: side("vertical", "top", ["top", "middle", "bottom"])?,
+            preceding,
+        });
+    }
+    Ok(operations)
+}
+
+/// The image asset an operation names: a path under the document's assets.
+fn asset_path(value: &Value) -> Result<&str> {
+    let asset = string(&value["asset"])?;
+    ensure!(
+        asset.starts_with("assets/")
+            && !asset.contains('\\')
+            && !asset
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."),
+        "image asset must be a project assets path"
+    );
+    Ok(asset)
+}
+
+/// The kinds of operation on a picture named by its ID, which no row or
+/// column operation places.
+const PICTURE_KINDS: [&str; 2] = ["replace_image", "delete_drawing"];
+
+/// The `replace_image` and `delete_drawing` operations of `values`, in the
+/// order recorded.
+pub fn parse_picture_operations(
+    values: &[Value],
+    sheets: &[impl crate::extraction::Fields],
+) -> Result<Vec<PictureOperation>> {
+    let sheet_names: BTreeSet<String> = sheets
+        .iter()
+        .map(|sheet| string(&sheet.fields()["name"]).map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let mut ids = BTreeSet::new();
+    let mut operations = vec![];
+    for value in values {
+        let replaced = match value["kind"].as_str() {
+            Some("replace_image") => true,
+            Some("delete_drawing") => false,
+            _ => continue,
+        };
+        let (id, sheet) = operation_header(value, &sheet_names, &mut ids)?;
+        let drawing = string(&value["drawing"])?.to_owned();
+        drawing
+            .rsplit_once('#')
+            .context("drawing ID without its part")?;
+        let asset = if replaced {
+            Some(asset_path(value)?.to_owned())
+        } else {
+            None
+        };
+        operations.push(PictureOperation {
+            id,
+            sheet,
+            drawing,
+            asset,
+        });
+    }
+    Ok(operations)
+}
+
 /// Whether `value` is a row or column operation, one parse_operations takes.
 pub(super) fn structural(value: &Value) -> bool {
     !crate::document_source::is_presentation_operation(value)
         && !super::is_sheet_operation(value)
         && !matches!(
             value["kind"].as_str(),
-            Some("add_image" | "format_cells" | "copy_cells" | "place_drawing")
+            Some("add_image" | "add_drawing" | "format_cells" | "copy_cells" | "place_drawing")
         )
+        && !value["kind"]
+            .as_str()
+            .is_some_and(|kind| PICTURE_KINDS.contains(&kind))
         && !value["kind"]
             .as_str()
             .is_some_and(|kind| super::cell_objects::KINDS.contains(&kind))
@@ -131,9 +304,27 @@ pub fn parse_place_operations(
             .context("drawing ID without its part")?;
         let cell = |name: &str| value[name].as_str().map(coordinate).transpose();
         let (from, to) = (cell("from")?, cell("to")?);
+        let size = match (
+            value["size"]["width"].as_f64(),
+            value["size"]["height"].as_f64(),
+        ) {
+            (Some(width), Some(height)) => {
+                ensure!(
+                    width > 0.0 && height > 0.0 && width <= 20_000.0 && height <= 20_000.0,
+                    "a drawing's width and height are points above 0"
+                );
+                Some((width, height))
+            }
+            (None, None) => None,
+            _ => bail!("a drawing is sized by both its width and height"),
+        };
         ensure!(
-            from.is_some() == to.is_some(),
-            "a drawing is placed by both corners, from and to"
+            if size.is_some() {
+                to.is_none() && value["placement"].is_null()
+            } else {
+                from.is_some() == to.is_some()
+            },
+            "a drawing is placed by both corners, from and to, or sized by its width and height from its top left corner (from, or where it is), which sets how it moves"
         );
         let offset = |name: &str| -> Option<(u64, u64)> {
             Some((value[name]["col"].as_u64()?, value[name]["row"].as_u64()?))
@@ -160,6 +351,7 @@ pub fn parse_place_operations(
             to,
             offsets,
             placement: value["placement"].as_str().map(str::to_owned),
+            size,
             preceding,
         });
     }
@@ -276,7 +468,10 @@ pub fn parse_operations(
             "move_columns" => OperationKind::MoveColumns {
                 to: u32::try_from(value["to"].as_u64().context("move to must be integer")?)?,
             },
-            "add_image" | "format_cells" | "copy_cells" | "place_drawing" => continue,
+            "add_image" | "add_drawing" | "format_cells" | "copy_cells" | "place_drawing" => {
+                continue;
+            }
+            kind if PICTURE_KINDS.contains(&kind) => continue,
             kind if super::cell_objects::KINDS.contains(&kind) => continue,
             other => bail!("unsupported Excel operation: {other}"),
         };
@@ -456,6 +651,16 @@ pub fn recorded_on_rows(
         }
     }
     for operation in parse_image_operations(values, sheets)? {
+        if operation.sheet != sheet {
+            continue;
+        }
+        let range = corners(
+            (operation.from.column, operation.from.row),
+            (operation.to.column, operation.to.row),
+        )?;
+        recorded.push((operation.id, range, operation.preceding));
+    }
+    for operation in parse_shape_additions(values, sheets)? {
         if operation.sheet != sheet {
             continue;
         }

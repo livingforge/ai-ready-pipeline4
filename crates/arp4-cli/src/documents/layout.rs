@@ -939,6 +939,9 @@ pub(crate) struct Layout {
     /// Not stored: the pending placements of drawings, which with the
     /// operations tell which drawings a deletion takes.
     pub(crate) placements: std::sync::Arc<Vec<crate::excel::PlaceOperation>>,
+    /// Not stored: the pending operations on pictures, which tell the
+    /// pictures taken away and the images the others show.
+    pub(crate) pictures: std::sync::Arc<Vec<crate::excel::PictureOperation>>,
     /// Not stored: what is read of the document's visuals under its
     /// structure interpretation, which its pages write.
     pub(crate) readings: std::sync::Arc<super::visual_readings::Readings>,
@@ -971,6 +974,7 @@ impl Layout {
             fields: value,
             operations: Default::default(),
             placements: Default::default(),
+            pictures: Default::default(),
             readings: Default::default(),
         })
     }

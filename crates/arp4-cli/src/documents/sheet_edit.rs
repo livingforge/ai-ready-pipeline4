@@ -926,6 +926,14 @@ impl Store {
                     bail!("{row}/{column} has no row or column identity for its formula");
                 };
                 identity::add_formula(&mut layout, &page_id, row_id, column_id)?;
+                // A formula given with the rows or columns inserted names
+                // the cells where they are once those are in.
+                identity::frame_formula(
+                    &mut layout,
+                    &page_id,
+                    &identity::formula_name(&page_id, row, column),
+                    Some(&op_id),
+                )?;
             }
             page.set_all(
                 "formulas",
@@ -1399,6 +1407,10 @@ fn deleted_content(
         array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
         &inspected.extraction.sheets,
     )?;
+    let pictures = excel::parse_picture_operations(
+        array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
+        &inspected.extraction.sheets,
+    )?;
     let source = inspected
         .extraction
         .sheets
@@ -1406,12 +1418,15 @@ fn deleted_content(
         .find(|source| source["name"] == sheet.name);
     let drawings = |operations: &[StructuralOperation]| -> Result<BTreeSet<String>> {
         Ok(match source {
-            Some(source) => {
-                super::visual_elements::deleted_drawings(source, operations, &placements)?
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            }
+            Some(source) => super::visual_elements::deleted_drawings(
+                source,
+                operations,
+                &placements,
+                &pictures,
+            )?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             None => BTreeSet::new(),
         })
     };

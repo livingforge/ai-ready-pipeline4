@@ -63,6 +63,10 @@ enum Kind {
     Cell,
 }
 
+/// How many of the kids of an element are looked at to tell what an
+/// element without a role is.
+const MAX_COLUMNS_SEEN: usize = 64;
+
 fn kind(role: &[u8]) -> Kind {
     match role {
         b"Span" | b"Quote" | b"Reference" | b"BibEntry" | b"Code" | b"Link" | b"Annot"
@@ -284,7 +288,7 @@ impl<'a> Reader<'a> {
             item: false,
         };
         let sheet = sheet || name == b"Worksheet";
-        match kind(self.role(name)) {
+        match self.kind_of(element, name) {
             Kind::Inline => self.kids(kids, page, owner, sheet, head, depth + 1),
             // The paragraphs of a list item are its text.
             Kind::Block if owner.item && self.role(name) == b"P" => {
@@ -340,6 +344,84 @@ impl<'a> Reader<'a> {
                     self.table(table);
                 }
             }
+        }
+    }
+
+    /// How `element`, named `name`, takes part. A table whose rows hold no
+    /// heading cell is written by Chromium as elements without a role of
+    /// their own (`NonStruct`) whose cells still carry the attributes of a
+    /// cell of a table: such an element is a cell, one that holds cells a
+    /// row, and one that holds rows a table.
+    fn kind_of(&self, element: &'a Dictionary, name: &'a [u8]) -> Kind {
+        let role = self.role(name);
+        if role != b"NonStruct" {
+            return kind(role);
+        }
+        if self.cell_like(element) {
+            Kind::Cell
+        } else if self.holds(element, &|kid| self.cell_like(kid)) {
+            Kind::Row
+        } else if self.holds(element, &|kid| {
+            self.holds(kid, &|cell| self.cell_like(cell))
+        }) {
+            Kind::Table
+        } else {
+            Kind::Inline
+        }
+    }
+
+    /// Whether an element without a role carries the attributes of a cell
+    /// of a table.
+    fn cell_like(&self, element: &'a Dictionary) -> bool {
+        let named = |key: &[u8]| element.get(key).ok().and_then(|name| name.as_name().ok());
+        named(b"S").is_some_and(|name| self.role(name) == b"NonStruct")
+            && self.owned(element, b"Table")
+    }
+
+    /// Whether any of the elements `element` holds, itself without a role,
+    /// is as `like` tells.
+    fn holds(&self, element: &'a Dictionary, like: &dyn Fn(&'a Dictionary) -> bool) -> bool {
+        let named = |key: &[u8]| element.get(key).ok().and_then(|name| name.as_name().ok());
+        if !named(b"S").is_some_and(|name| self.role(name) == b"NonStruct") {
+            return false;
+        }
+        let resolved = |object: &'a Object| match object {
+            Object::Reference(id) => self.doc.get_object(*id).ok(),
+            object => Some(object),
+        };
+        let kid = |object: &'a Object| match resolved(object) {
+            Some(Object::Dictionary(kid)) => like(kid),
+            _ => false,
+        };
+        match element.get(b"K").ok().and_then(resolved) {
+            Some(Object::Array(kids)) => kids.iter().take(MAX_COLUMNS_SEEN).any(kid),
+            Some(Object::Dictionary(one)) => like(one),
+            _ => false,
+        }
+    }
+
+    /// Whether an attribute object of `element` is of the owner `owner`.
+    fn owned(&self, element: &'a Dictionary, owner: &[u8]) -> bool {
+        let resolved = |object: &'a Object| match object {
+            Object::Reference(id) => self.doc.get_object(*id).ok(),
+            object => Some(object),
+        };
+        let of = |object: &'a Object| {
+            let dictionary = match resolved(object) {
+                Some(Object::Dictionary(dictionary)) => dictionary,
+                Some(Object::Stream(stream)) => &stream.dict,
+                _ => return false,
+            };
+            dictionary
+                .get(b"O")
+                .ok()
+                .and_then(|name| name.as_name().ok())
+                .is_some_and(|name| name == owner)
+        };
+        match element.get(b"A").ok().and_then(resolved) {
+            Some(Object::Array(list)) => list.iter().any(of),
+            Some(attributes) => of(attributes),
+            None => false,
         }
     }
 

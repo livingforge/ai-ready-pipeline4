@@ -13,6 +13,9 @@ use windows::{
         Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
         System::{
             Com::{DISPATCH_PROPERTYGET, IDispatch},
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+            },
             Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         },
     },
@@ -312,6 +315,21 @@ fn on_clipboard<T>(mut call: impl FnMut() -> Result<T>) -> Result<T> {
     }
 }
 
+/// Empties the clipboard, trying again while another program has it open;
+/// what cannot be emptied is left.
+fn clear_clipboard() {
+    for attempt in 1..=CLIPBOARD_ATTEMPTS {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            unsafe {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+    }
+}
+
 fn excel_call_failed(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<windows::core::Error>()
@@ -570,10 +588,26 @@ fn render_picture(
     let (chart_object, chart) = prepared;
     on_clipboard(|| call(cells, "CopyPicture", vec![Arg::Int(1), Arg::Int(-4147)]))
         .context(Stage("copy_picture"))?;
-    call(scratch, "Activate", vec![])
+    // What the clipboard holds is counted each time it changes: a count that
+    // moves before the picture is pasted tells of another program's copy,
+    // which would be pasted and drawn in place of the range.
+    let copied = unsafe { GetClipboardSequenceNumber() };
+    let pasted = call(scratch, "Activate", vec![])
         .and_then(|_| call(&chart_object, "Activate", vec![]))
-        .context(Stage("paste"))?;
-    on_clipboard(|| call(&chart, "Paste", vec![])).context(Stage("paste"))?;
+        .and_then(|_| on_clipboard(|| call(&chart, "Paste", vec![])));
+    let kept = unsafe { GetClipboardSequenceNumber() } == copied;
+    // The picture of the range is not left for what is pasted next, nor for
+    // what reads the clipboard later; another program's copy is left alone.
+    if kept {
+        clear_clipboard();
+    }
+    pasted.context(Stage("paste"))?;
+    if !kept {
+        return Err(anyhow::anyhow!(
+            "another program changed the clipboard while the range was copied"
+        ))
+        .context(Stage("paste"));
+    }
     let exported = call(
         &chart,
         "Export",

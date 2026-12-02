@@ -8,15 +8,14 @@ use foldhash::HashSet;
 /// write: a layout loaded has those of the journal stored with it.
 pub(super) fn read(layout: &mut Layout, extraction: &Extraction, journal: &Value) -> Result<()> {
     let readings = std::sync::Arc::new(super::visual_readings::Readings::of(extraction, journal)?);
+    let pictures = layout.pictures.clone();
+    let replaced = replaced_pictures(&pictures);
     for sheet in layout.sheets.values_mut() {
-        let mut page = readings.page(sheet["name"].as_str().unwrap_or(""), &sheet["visuals"]);
-        // What the shapes written apart are stays as the drawings give it.
-        for (reference, shape) in &sheet.readings.of {
-            if sheet["visuals"][reference.as_str()]["kind"] != "image" {
-                page.of.insert(reference.clone(), shape.clone());
-            }
-        }
-        sheet.readings = std::sync::Arc::new(page);
+        sheet.readings = std::sync::Arc::new(readings.page(
+            sheet["name"].as_str().unwrap_or(""),
+            &sheet["visuals"],
+            &replaced,
+        ));
     }
     layout.readings = readings;
     Ok(())
@@ -32,10 +31,16 @@ pub(super) fn refresh(
     let mut assets: Option<HashMap<&str, &Value>> = None;
     let mut chart_parts: Option<HashSet<&str>> = None;
     let placements = layout.placements.clone();
+    let pictures = layout.pictures.clone();
     let readings = layout.readings.clone();
+    // The image each picture replaced shows: the last recorded.
+    let replaced: HashMap<&str, &str> = pictures
+        .iter()
+        .filter_map(|picture| Some((picture.drawing.as_str(), picture.asset.as_deref()?)))
+        .collect();
     for (si, sheet) in extraction.sheets.iter().enumerate() {
         let mut visuals = json!({});
-        let deleted = deleted_drawings(sheet, operations, &placements)?;
+        let deleted = deleted_drawings(sheet, operations, &placements, &pictures)?;
         let operations: Vec<_> = operations
             .iter()
             .filter(|op| op.sheet == sheet["name"].as_str().unwrap_or(""))
@@ -72,7 +77,12 @@ pub(super) fn refresh(
                 "unpositioned"
             };
             let mut reference = json!({"kind":kind,"source":format!("/sheets/{si}/drawings/{di}"),"drawing_id":drawing_id,"anchor":anchor,"order_basis":order_basis});
-            if let Some(asset) = drawing["image"]["asset"].as_str() {
+            if let Some(asset) = replaced.get(drawing_id) {
+                // The image is the document's own asset, checked with the
+                // operation; what the import read of the picture it replaces
+                // is not read of it.
+                reference["asset"] = json!(asset);
+            } else if let Some(asset) = drawing["image"]["asset"].as_str() {
                 if assets.is_none() {
                     let mut by_path = HashMap::default();
                     for metadata in array(&extraction["assets"])? {
@@ -132,51 +142,65 @@ pub(super) fn refresh(
             .entry(identity::page_id(&sheet.fields, si))
             .or_insert_with(|| LayoutSheet::new(json!({})));
         // The drawings the lines join, which the body writes together.
-        let mut apart = vec![];
         typed.diagrams = std::sync::Arc::new(super::diagrams::derive(
             sheet,
             &visuals,
             typed,
             &operations,
-            &mut apart,
         )?);
-        let mut page = readings.page(sheet["name"].as_str().unwrap_or(""), &visuals);
-        page.of.extend(
-            apart
-                .into_iter()
-                .map(|(reference, shape)| (reference, std::sync::Arc::new(shape))),
-        );
-        typed.readings = std::sync::Arc::new(page);
+        typed.readings = std::sync::Arc::new(readings.page(
+            sheet["name"].as_str().unwrap_or(""),
+            &visuals,
+            &replaced_pictures(&pictures),
+        ));
         typed["visuals"] = visuals;
     }
     Ok(())
 }
 
+/// The IDs of the drawings `pictures` show another image in.
+fn replaced_pictures(pictures: &[excel::PictureOperation]) -> BTreeSet<&str> {
+    pictures
+        .iter()
+        .filter(|picture| picture.asset.is_some())
+        .map(|picture| picture.drawing.as_str())
+        .collect()
+}
+
 /// The IDs of the drawings of the extraction `sheet` the row and column
 /// `operations` of the workbook delete with the cells holding them, as
 /// Excel does, a drawing `placements` move where they put it, and of the
-/// drawings in a group deleted so.
+/// drawings in a group deleted so; with the pictures `pictures` take away
+/// (`delete_drawing`).
 pub(super) fn deleted_drawings<'a>(
     sheet: &'a Sheet,
     operations: &[excel::StructuralOperation],
     placements: &[excel::PlaceOperation],
+    pictures: &[excel::PictureOperation],
 ) -> Result<BTreeSet<&'a str>> {
     let mut deleted = BTreeSet::new();
     let name = string(&sheet["name"])?;
-    if !operations
+    let taken: BTreeSet<&str> = pictures
         .iter()
-        .any(|operation| operation.sheet == name && !operation.insertion())
-    {
+        .filter(|picture| picture.asset.is_none() && picture.sheet == name)
+        .map(|picture| picture.drawing.as_str())
+        .collect();
+    let with_cells = operations
+        .iter()
+        .any(|operation| operation.sheet == name && !operation.insertion());
+    if !with_cells && taken.is_empty() {
         return Ok(deleted);
     }
     let drawings: Vec<&Value> = sheet["drawings"].as_array().into_iter().flatten().collect();
     for drawing in &drawings {
         let id = string(&drawing["id"])?;
-        if drawing["group"].is_null()
-            && drawing["anchor"]["kind"] != "slide"
-            && excel::drawing_deleted(name, id, &drawing["anchor"], operations, placements)?
+        if taken.contains(id)
+            || with_cells
+                && drawing["group"].is_null()
+                && drawing["anchor"]["kind"] != "slide"
+                && excel::drawing_deleted(name, id, &drawing["anchor"], operations, placements)?
         {
-            deleted.insert(string(&drawing["id"])?);
+            deleted.insert(id);
         }
     }
     // The members of a deleted group, and of the groups in it.

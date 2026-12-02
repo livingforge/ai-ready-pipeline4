@@ -312,7 +312,25 @@ fn placed_anchor(anchor: &Value, placement: &PlaceOperation) -> Value {
     if let Some(edit_as) = &placement.placement {
         anchor["edit_as"] = json!(edit_as);
     }
+    // Sized by its width and height, it moves with its top left cell.
+    if let Some((width, height)) = placement.size {
+        if let Some(from) = placement.from {
+            let [a, _] = placement.offsets.unwrap_or_default();
+            anchor["from"] = json!({"col":from.0 - 1,"row":from.1 - 1,"colOff":a.0,"rowOff":a.1});
+        }
+        if let Some(fields) = anchor.as_object_mut() {
+            fields.remove("to");
+            fields.remove("edit_as");
+        }
+        anchor["kind"] = json!("oneCellAnchor");
+        anchor["ext"] = json!({"cx":emu(width).to_string(),"cy":emu(height).to_string()});
+    }
     anchor
+}
+
+/// A length in points as EMU.
+pub(super) fn emu(points: f64) -> u64 {
+    (points * 12_700.0).round() as u64
 }
 
 /// Project captured DrawingML anchors with exactly the same placement rules as
@@ -641,6 +659,106 @@ pub(super) fn image_anchor_xml(
     )
 }
 
+/// The text of an element, `&`, `<` and `>` escaped.
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The anchor of the shape or text box `operation` adds: its corners at the
+/// cells given, moving with its top left cell and keeping its size like a
+/// picture added, its text one paragraph a line in the font given.
+pub(super) fn shape_anchor_xml(operation: &ShapeAddition, doc_pr_id: u32, name: &str) -> String {
+    let marker = |tag: &str, point: &AnchorPoint| {
+        format!(
+            "<xdr:{tag}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{tag}>",
+            point.column - 1,
+            point.column_offset,
+            point.row - 1,
+            point.row_offset
+        )
+    };
+    let text_box = operation.geometry == "textBox";
+    let geometry = if text_box {
+        "rect"
+    } else {
+        &operation.geometry
+    };
+    let fill = match &operation.fill {
+        Some(color) => format!(r#"<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>"#),
+        None => "<a:noFill/>".to_owned(),
+    };
+    let line = match &operation.line {
+        Some(color) => format!(
+            r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln>"#
+        ),
+        None => "<a:ln><a:noFill/></a:ln>".to_owned(),
+    };
+    let font = &operation.font;
+    let mut attributes = String::from(r#" lang="ja-JP" altLang="en-US""#);
+    if let Some(size) = font.size {
+        attributes.push_str(&format!(r#" sz="{}""#, (size * 100.0).round() as u32));
+    }
+    if font.bold {
+        attributes.push_str(r#" b="1""#);
+    }
+    if font.italic {
+        attributes.push_str(r#" i="1""#);
+    }
+    if font.underline {
+        attributes.push_str(r#" u="sng""#);
+    }
+    if font.strike {
+        attributes.push_str(r#" strike="sngStrike""#);
+    }
+    // The text is black unless a colour is given: a shape without a style
+    // would else take the theme's light text.
+    let mut properties = format!(
+        r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#,
+        font.color.as_deref().unwrap_or("000000")
+    );
+    if let Some(face) = &font.name {
+        let face = xml_attr(face);
+        properties.push_str(&format!(
+            r#"<a:latin typeface="{face}"/><a:ea typeface="{face}"/>"#
+        ));
+    }
+    let align = match operation.horizontal.as_str() {
+        "center" => "ctr",
+        "right" => "r",
+        _ => "l",
+    };
+    let anchor = match operation.vertical.as_str() {
+        "middle" => "ctr",
+        "bottom" => "b",
+        _ => "t",
+    };
+    let paragraphs: String = operation
+        .text
+        .split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                format!(
+                    r#"<a:p><a:pPr algn="{align}"/><a:endParaRPr{attributes}>{properties}</a:endParaRPr></a:p>"#
+                )
+            } else {
+                format!(
+                    r#"<a:p><a:pPr algn="{align}"/><a:r><a:rPr{attributes}>{properties}</a:rPr><a:t>{}</a:t></a:r></a:p>"#,
+                    xml_text(line)
+                )
+            }
+        })
+        .collect();
+    format!(
+        r#"<xdr:twoCellAnchor xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" editAs="oneCell">{from}{to}<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{doc_pr_id}" name="{name}"/><xdr:cNvSpPr{box_mark}/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="{geometry}"><a:avLst/></a:prstGeom>{fill}{line}</xdr:spPr><xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" wrap="square" rtlCol="0" anchor="{anchor}"/><a:lstStyle/>{paragraphs}</xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"#,
+        from = marker("from", &operation.from),
+        to = marker("to", &operation.to),
+        name = xml_attr(name),
+        box_mark = if text_box { r#" txBox="1""# } else { "" },
+    )
+}
+
 pub(super) fn new_drawing() -> String {
     format!(r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:r="{REL}"></xdr:wsDr>"#)
 }
@@ -681,7 +799,7 @@ pub(super) fn append_drawing_anchor(drawing: &str, anchor: &str) -> Result<Strin
 /// The relationships of a drawing part as pictures are added to it, read
 /// once: each picture takes the first ID not in use, and the relationships
 /// added are written in after those there, in order, as one after the other.
-struct DrawingRelationships {
+pub(super) struct DrawingRelationships {
     part: String,
     current: Option<String>,
     used: BTreeSet<String>,
@@ -690,7 +808,7 @@ struct DrawingRelationships {
 }
 
 impl DrawingRelationships {
-    fn read(
+    pub(super) fn read(
         parts: &BTreeMap<String, Vec<u8>>,
         patched: &BTreeMap<String, Vec<u8>>,
         drawing_part: &str,
@@ -715,7 +833,7 @@ impl DrawingRelationships {
     }
 
     /// The ID of a relationship of the drawing to the picture `image_part`.
-    fn add(&mut self, drawing_part: &str, image_part: &str) -> Result<String> {
+    pub(super) fn add(&mut self, drawing_part: &str, image_part: &str) -> Result<String> {
         let target = relative_target(drawing_part, image_part)?;
         // What `append_relationship` checks of the part, which pictures added
         // do not change.
@@ -748,7 +866,7 @@ impl DrawingRelationships {
         Ok(id)
     }
 
-    fn write(self, patched: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    pub(super) fn write(self, patched: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
         if self.added.is_empty() {
             return Ok(());
         }
@@ -764,15 +882,22 @@ impl DrawingRelationships {
     }
 }
 
+/// The pictures and the shapes operations add to the sheets of a workbook.
+pub(super) struct Additions<'a> {
+    pub(super) images: &'a [ImageOperation],
+    pub(super) shapes: &'a [ShapeAddition],
+}
+
 pub(super) fn apply_image_operations(
     parts: &BTreeMap<String, Vec<u8>>,
     patched: &mut BTreeMap<String, Vec<u8>>,
     sheets: &[Value],
     structural: &[StructuralOperation],
-    images: &[ImageOperation],
+    added: &Additions<'_>,
     placements: &[PlaceOperation],
     assets: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
+    let Additions { images, shapes } = *added;
     for sheet in sheets {
         let sheet_name = string(&sheet["name"])?;
         let worksheet_part = string(&sheet["part"])?;
@@ -785,7 +910,11 @@ pub(super) fn apply_image_operations(
             .iter()
             .filter(|operation| operation.sheet == sheet_name)
             .collect();
-        if sheet_operations.is_empty() && sheet_images.is_empty() {
+        let sheet_shapes: Vec<_> = shapes
+            .iter()
+            .filter(|operation| operation.sheet == sheet_name)
+            .collect();
+        if sheet_operations.is_empty() && sheet_images.is_empty() && sheet_shapes.is_empty() {
             continue;
         }
         let worksheet_xml = patched
@@ -794,7 +923,7 @@ pub(super) fn apply_image_operations(
             .context("worksheet part missing")?;
         let worksheet_xml = std::str::from_utf8(worksheet_xml)?.to_owned();
         let existing = worksheet_drawing(parts, worksheet_part, &worksheet_xml)?;
-        if existing.is_none() && sheet_images.is_empty() {
+        if existing.is_none() && sheet_images.is_empty() && sheet_shapes.is_empty() {
             continue;
         }
         let drawing_part = if let Some(existing) = existing {
@@ -896,6 +1025,45 @@ pub(super) fn apply_image_operations(
                 .checked_add(1)
                 .context("drawing non-visual ID overflow")?;
         }
+        // The shapes go in above the pictures added, in the order recorded.
+        for operation in sheet_shapes {
+            let names = match &mut names {
+                Some(names) => names,
+                None => names.insert(picture_names(&drawing)?),
+            };
+            let name = match &operation.name {
+                Some(name) => {
+                    ensure!(!names.contains(name), "duplicate drawing name");
+                    name.clone()
+                }
+                None => {
+                    let base = if operation.geometry == "textBox" {
+                        "TextBox"
+                    } else {
+                        "Shape"
+                    };
+                    (1..u32::MAX)
+                        .map(|number| format!("{base} {number}"))
+                        .find(|candidate| !names.contains(candidate))
+                        .context("drawing name space exhausted")?
+                }
+            };
+            let later: Vec<_> = structural[operation.preceding..]
+                .iter()
+                .filter(|later| later.sheet == sheet_name)
+                .cloned()
+                .collect();
+            let anchor = rewrite_drawing_anchors(
+                &shape_anchor_xml(operation, doc_pr_id, &name),
+                &later,
+                &BTreeSet::new(),
+            )?;
+            names.extend(picture_names(&anchor)?);
+            anchors.push_str(&anchor);
+            doc_pr_id = doc_pr_id
+                .checked_add(1)
+                .context("drawing non-visual ID overflow")?;
+        }
         if let Some(relationships) = relationships {
             relationships.write(patched)?;
         }
@@ -909,7 +1077,11 @@ pub(super) fn apply_image_operations(
             .or_else(|| parts.get("[Content_Types].xml"))
             .context("content types part missing")?;
         let content_types = std::str::from_utf8(content_types)?;
-        let content_types = ensure_content_type(content_types, "png", "image/png", None)?;
+        let content_types = if images.is_empty() {
+            content_types.to_owned()
+        } else {
+            ensure_content_type(content_types, "png", "image/png", None)?
+        };
         let content_types = ensure_content_type(
             &content_types,
             "xml",

@@ -1790,9 +1790,10 @@ Commands:
   sheets               Add an empty Excel worksheet or a copy of one. The operation in mappings.yml, the sheet's content page (content/<name>.yml) and its layout are written together, after a trial write and the same validation as check
   slides               Copy, add, delete, move, hide or show PowerPoint slides. The operation in mappings.yml and the content pages it adds or removes are written together, after the same validation as check
   shapes               Change, add or delete shapes, pictures and connectors of a PowerPoint slide. Places and sizes are points on the slide, as the extraction's drawings give them; a shape is named by its drawing ID (<slide part>#<id>) or by the operation ID of the operation adding it
-  images               Add PNG pictures to an Excel worksheet over a cell range. The operation in mappings.yml is written after a trial write and the same validation as check
+  images               Add PNG pictures to an Excel worksheet over a cell range, or show another PNG picture in a picture of the original. The operation in mappings.yml is written after a trial write and the same validation as check
   format               Change the format of a range of Excel cells: copy a cell's whole format (--from), alignment (--wrap, --shrink, --horizontal, --vertical), bold, italic, strike and underline, fill, borders, number format, row heights, column widths, or merge and take apart merges. The range names cells as the row and column operations recorded before leave them, as export writes them and layout_warnings names them; operations recorded after move it with the cells. Values stay. The format_cells operation in mappings.yml is written after a trial write and the same validation as check
-  drawings             Move, resize or change the placement of Excel drawing objects. The place_drawing operation in mappings.yml is written after a trial write and the same validation as check
+  drawings             Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away. The place_drawing, add_drawing or delete_drawing operation in mappings.yml is written after a trial write and the same validation as check
+  tables               Lay a table of headings and values on an Excel sheet, with its lines, or make a range of cells an Excel table
   links                Link Excel cells to places in the workbook or to URLs, or take their links off. The set_link or clear_links operation in mappings.yml names the cells as the row and column operations recorded before leave them; those recorded after move it with the cells. It is written last on export, after a trial write and the same validation as check
   notes                Give Excel cells notes, change their text or delete them, as set_note and clear_notes operations, placed and written like links
   validations          Give Excel cells data validations (drop-down lists, allowed values) or take them out of theirs, as set_validation and clear_validations operations, placed and written like links; rows and columns inserted after the cells later take them too, as in Excel
@@ -1803,6 +1804,7 @@ Commands:
   diff                 Show what changed: a proposal against its adopted document, or with --document an adopted document against the version Git's HEAD holds
   apply                Write the exact export candidate whose layout was confirmed to the original, then re-extract it as a proposal formed by apply, ready to adopt
   confirm-export       Record a human layout review of an exported candidate and its exact hash
+  edit                 Run several edit commands on one document as the steps of a YAML or JSON file ({steps: [{command: rows insert, sheet: .., after: .., reason: ..}, ..]}): each step is a documents edit command (rows, columns, cells, sheets, format, drawings, images, tables, links, notes, validations, conditional-formats, slides, shapes) with its options as members, an underscore for a hyphen, a flag as true, and values takes edits and a reason in place of a request file (its base and hash are taken as the document stands). A value may name the result of an earlier step, such as $1.table.range. The steps are written together: when one is refused (step_failed, with the step and its refusal), none is recorded
   values               Edit values, formulas, table labels, shape texts and fonts of Office and PDF content, and give values to empty Excel cells, as the value-edits contract describes (documents schema value-edits). Targets are cells of the extraction or element IDs of elements-read, so the values of rows and slides operations insert are edited too. Every edit is checked, and written by the original's writer to a scratch file, before any is saved; the request is recorded with the content
   export               Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it
   render               Render a page of an exported candidate to a PNG image, to look at it before confirm-export: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
@@ -4220,13 +4222,14 @@ Options:
 ## `arp4 documents images`
 
 ```text
-Add PNG pictures to an Excel worksheet over a cell range. The operation in mappings.yml is written after a trial write and the same validation as check
+Add PNG pictures to an Excel worksheet over a cell range, or show another PNG picture in a picture of the original. The operation in mappings.yml is written after a trial write and the same validation as check
 
 Usage: arp4 documents images [OPTIONS] <COMMAND>
 
 Commands:
-  add   Add a PNG picture from the document's assets folder, its corners at the top left of two cells. Like a picture Excel inserts, it moves with its top left cell and keeps its size
-  help  Print this message or the help of the given subcommand(s)
+  add      Add a PNG picture from the document's assets folder, its corners at the top left of two cells. Like a picture Excel inserts, it moves with its top left cell and keeps its size
+  replace  Show another PNG picture in a picture of the original, keeping its place, size, crop and rotation. The report tells the image replaced and, with stretched, that the new image has other proportions than it: resize the picture with documents drawings place. What was read of the old image leaves the content
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --full
@@ -4298,6 +4301,61 @@ Options:
 
       --reason <REASON>
           Why the picture is added; recorded with the operation
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents images replace`
+
+```text
+Show another PNG picture in a picture of the original, keeping its place, size, crop and rotation. The report tells the image replaced and, with stretched, that the new image has other proportions than it: resize the picture with documents drawings place. What was read of the old image leaves the content
+
+Usage: arp4 documents images replace [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --asset <ASSET> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --drawing <DRAWING>
+          The picture's ID in the extraction's drawings, such as xl/drawings/drawing1.xml#4
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --asset <ASSET>
+          The new picture: assets/<file>.png in the document folder
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
+
+      --reason <REASON>
+          Why the picture changes; recorded with the operation
 
       --base <BASE>
           The content hash from check --include-hashes; the edit is refused when the document changed since
@@ -4428,13 +4486,15 @@ Options:
 ## `arp4 documents drawings`
 
 ```text
-Move, resize or change the placement of Excel drawing objects. The place_drawing operation in mappings.yml is written after a trial write and the same validation as check
+Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away. The place_drawing, add_drawing or delete_drawing operation in mappings.yml is written after a trial write and the same validation as check
 
 Usage: arp4 documents drawings [OPTIONS] <COMMAND>
 
 Commands:
-  place  Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners, or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors
-  help   Print this message or the help of the given subcommand(s)
+  place   Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners (--from, --to) or by a size in points from its top left corner (--width, --height), or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors
+  add     Add a text box or a shape with text to an Excel sheet, its corners at the top left of two cells named as the operations recorded before leave them. Like a picture added, it moves with its top left cell and keeps its size. A text box has no fill and no outline unless given; a shape has a black outline. The text is black unless --font-color is given. The drawings of the original it lies over are named in overlaps. Once the export is applied its text is edited like that of any shape; until then take the operation back and add it again
+  delete  Take a picture, shape, connector or group of the original away from an Excel sheet. It leaves the content with its text (deleted_text in the report) and what was read of it; documents operations remove brings it back. A group goes with what it holds. Connectors joined to it are deleted first (joined_connectors in the refusal); charts and form controls are deleted in Excel
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
@@ -4459,7 +4519,7 @@ Options:
 ## `arp4 documents drawings place`
 
 ```text
-Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners, or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors
+Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners (--from, --to) or by a size in points from its top left corner (--width, --height), or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors
 
 Usage: arp4 documents drawings place [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> [DOCUMENT]
 
@@ -4493,10 +4553,16 @@ Options:
           Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --from <FROM>
-          Cell at the object's new top left corner
+          Cell at the object's new top left corner, with --to or with --width and --height
 
       --to <TO>
           Cell at the object's new bottom right corner
+
+      --width <WIDTH>
+          Width of the object in points, with --height: it keeps this size from its top left corner (--from, or where it is) and moves with that cell, whatever the columns and rows under it are
+
+      --height <HEIGHT>
+          Height of the object in points, with --width
 
       --placement <PLACEMENT>
           How later row and column changes move the object
@@ -4514,6 +4580,371 @@ Options:
 
       --dry-run
           Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents drawings add`
+
+```text
+Add a text box or a shape with text to an Excel sheet, its corners at the top left of two cells named as the operations recorded before leave them. Like a picture added, it moves with its top left cell and keeps its size. A text box has no fill and no outline unless given; a shape has a black outline. The text is black unless --font-color is given. The drawings of the original it lies over are named in overlaps. Once the export is applied its text is edited like that of any shape; until then take the operation back and add it again
+
+Usage: arp4 documents drawings add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --from <FROM>
+          Cell at the top left corner, such as B2
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --to <TO>
+          Cell at the bottom right corner, right of and below --from
+
+      --geometry <GEOMETRY>
+          What is drawn
+
+          [default: textBox]
+          [possible values: textBox, rect, roundRect, ellipse]
+
+      --text <TEXT>
+          The text; each line is a paragraph
+
+      --name <NAME>
+          Name of the shape; generated when omitted
+
+      --fill <FILL>
+          Fill colour RRGGBB, or none
+
+      --line <LINE>
+          Outline colour RRGGBB, or none
+
+      --font-name <FONT_NAME>
+          Font name of the text
+
+      --font-size <FONT_SIZE>
+          Font size of the text in points
+
+      --font-color <FONT_COLOR>
+          Colour of the text, RRGGBB
+
+      --bold
+
+
+      --italic
+
+
+      --underline
+
+
+      --strike
+
+
+      --horizontal <HORIZONTAL>
+          Where the text lies across the shape
+
+          [possible values: left, center, right]
+
+      --vertical <VERTICAL>
+          Where the text lies down the shape
+
+          [possible values: top, middle, bottom]
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
+
+      --reason <REASON>
+          Why the shape is added; recorded with the operation
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents drawings delete`
+
+```text
+Take a picture, shape, connector or group of the original away from an Excel sheet. It leaves the content with its text (deleted_text in the report) and what was read of it; documents operations remove brings it back. A group goes with what it holds. Connectors joined to it are deleted first (joined_connectors in the refusal); charts and form controls are deleted in Excel
+
+Usage: arp4 documents drawings delete [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --drawing <DRAWING>
+          The object's ID in the extraction's drawings, such as xl/drawings/drawing1.xml#4
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
+
+      --reason <REASON>
+          Why the object is deleted; recorded with the operation
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents tables`
+
+```text
+Lay a table of headings and values on an Excel sheet, with its lines, or make a range of cells an Excel table
+
+Usage: arp4 documents tables [OPTIONS] <COMMAND>
+
+Commands:
+  add      Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are; below the sheet's last value, rows are added for it. A place holding values, merges or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all
+  append   Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). A heading the table has not is refused with those it has (unknown_heading)
+  convert  Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents tables add`
+
+```text
+Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are; below the sheet's last value, rows are added for it. A place holding values, merges or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all
+
+Usage: arp4 documents tables add [OPTIONS] --sheet <SHEET> --at <AT> --values <VALUES> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --at <AT>
+          Top left cell of the table, as the operations recorded before leave it, such as B12
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --values <VALUES>
+          YAML or JSON file with columns (the headings) and rows (a list of lists, a value for each heading; null for an empty cell); - reads standard input
+
+      --like <LIKE>
+          The first two rows of a table of the sheet, as wide as the new one, such as B3:E4: its heading row gives the format of the headings and its next row that of every row of values
+
+      --make-room
+          Insert rows for the table at its top row when its place holds something; what is at and below that row moves down
+
+      --id <ID>
+          Start of the IDs of the operations recorded (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
+
+      --reason <REASON>
+          Why the table is added; recorded with the operations
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents tables append`
+
+```text
+Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). A heading the table has not is refused with those it has (unknown_heading)
+
+Usage: arp4 documents tables append [OPTIONS] --sheet <SHEET> --header <HEADER> --values <VALUES> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --header <HEADER>
+          The row of the table's headings, such as B7:E7
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --values <VALUES>
+          YAML or JSON file with the records: a list of mappings of headings to values ([{品名: ぶどう, 数量: 1}, ..]), or {records: [..]}; - reads standard input
+
+      --id <ID>
+          Start of the IDs of the operations recorded; generated when omitted
+
+      --reason <REASON>
+          Why the records are added; recorded with the operations
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents tables convert`
+
+```text
+Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after
+
+Usage: arp4 documents tables convert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID of an Excel workbook
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --sheet <SHEET>
+          Worksheet of the original
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --range <RANGE>
+          The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
+
+          [alias: --cell]
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
+
+      --reason <REASON>
+          Why the cells change; recorded with the operation
+
+      --base <BASE>
+          The content hash from check --include-hashes; the edit is refused when the document changed since
+
+      --dry-run
+          Validate and report the edit without writing
+
+      --name <NAME>
+          Name of the table, such as Items; the first free Table<n> when omitted
+
+      --style <STYLE>
+          One of Excel's table styles, such as TableStyleMedium2 (the default) or TableStyleLight9, or none
 
   -h, --help
           Print help
@@ -5429,6 +5860,46 @@ Options:
 
       --layout-reviewed
           Open the candidate and check changed cells and surrounding layout first
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents edit`
+
+```text
+Run several edit commands on one document as the steps of a YAML or JSON file ({steps: [{command: rows insert, sheet: .., after: .., reason: ..}, ..]}): each step is a documents edit command (rows, columns, cells, sheets, format, drawings, images, tables, links, notes, validations, conditional-formats, slides, shapes) with its options as members, an underscore for a hyphen, a flag as true, and values takes edits and a reason in place of a request file (its base and hash are taken as the document stands). A value may name the result of an earlier step, such as $1.table.range. The steps are written together: when one is refused (step_failed, with the step and its refusal), none is recorded
+
+Usage: arp4 documents edit [OPTIONS] --steps <STEPS> [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Adopted document ID
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --proposal <PROPOSAL>
+          Edit the proposal of this document ID instead, before record
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20)
+
+      --steps <STEPS>
+          The steps, a YAML or JSON file, or - for stdin
+
+      --dry-run
+          Run the steps and report them without writing
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
           Print help

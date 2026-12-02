@@ -53,6 +53,7 @@ crates/arp4-cli/src/document_structure/grid.rs
 crates/arp4-cli/src/document_structure/inference.rs
 crates/arp4-cli/src/document_structure/inference/outline.rs
 crates/arp4-cli/src/document_structure/model.rs
+crates/arp4-cli/src/document_structure/picture_text.rs
 crates/arp4-cli/src/document_structure/policy.rs
 crates/arp4-cli/src/document_structure/rebase.rs
 crates/arp4-cli/src/document_structure/relations.rs
@@ -61,6 +62,7 @@ crates/arp4-cli/src/documents/diagrams.rs
 crates/arp4-cli/src/documents/diff.rs
 crates/arp4-cli/src/documents/cell_edit.rs
 crates/arp4-cli/src/documents/copy_edit.rs
+crates/arp4-cli/src/documents/drawing_add.rs
 crates/arp4-cli/src/documents/drawing_edit.rs
 crates/arp4-cli/src/documents/elements.rs
 crates/arp4-cli/src/documents/elements/groups.rs
@@ -78,6 +80,7 @@ crates/arp4-cli/src/documents/mod.rs
 crates/arp4-cli/src/documents/move_edit.rs
 crates/arp4-cli/src/documents/object_edit.rs
 crates/arp4-cli/src/documents/operation_edit.rs
+crates/arp4-cli/src/documents/picture_edit.rs
 crates/arp4-cli/src/documents/reading.rs
 crates/arp4-cli/src/documents/relocation.rs
 crates/arp4-cli/src/documents/render.rs
@@ -93,6 +96,7 @@ crates/arp4-cli/src/documents/sheet_edit.rs
 crates/arp4-cli/src/documents/shape_edit.rs
 crates/arp4-cli/src/documents/slide_edit.rs
 crates/arp4-cli/src/documents/status_cache.rs
+crates/arp4-cli/src/documents/table_add.rs
 crates/arp4-cli/src/documents/value_edit.rs
 crates/arp4-cli/src/documents/view.rs
 crates/arp4-cli/src/documents/visual_elements.rs
@@ -104,6 +108,7 @@ crates/arp4-cli/src/excel/column_move.rs
 crates/arp4-cli/src/excel/coordinates.rs
 crates/arp4-cli/src/excel/drawings.rs
 crates/arp4-cli/src/excel/fit.rs
+crates/arp4-cli/src/excel/font_ranges.rs
 crates/arp4-cli/src/excel/fonts.rs
 crates/arp4-cli/src/excel/formatting.rs
 crates/arp4-cli/src/excel/formula_edit.rs
@@ -116,6 +121,7 @@ crates/arp4-cli/src/excel/number_format.rs
 crates/arp4-cli/src/excel/operations.rs
 crates/arp4-cli/src/excel/overlays.rs
 crates/arp4-cli/src/excel/package.rs
+crates/arp4-cli/src/excel/pictures.rs
 crates/arp4-cli/src/excel/placing.rs
 crates/arp4-cli/src/excel/references.rs
 crates/arp4-cli/src/excel/relocation.rs
@@ -131,13 +137,16 @@ crates/arp4-cli/src/excel/vba.rs
 crates/arp4-cli/src/excel/visuals.rs
 crates/arp4-cli/src/excel/worksheet.rs
 crates/arp4-cli/src/excel/writeback.rs
+crates/arp4-cli/src/edit_steps.rs
 crates/arp4-cli/src/extraction.rs
 crates/arp4-cli/src/extraction/cells.rs
 crates/arp4-cli/src/fonts.rs
 crates/arp4-cli/src/lib.rs
 crates/arp4-cli/src/main.rs
+crates/arp4-cli/src/next_steps.rs
 crates/arp4-cli/src/native_text.rs
 crates/arp4-cli/src/ocr.rs
+crates/arp4-cli/src/ocr/forms.rs
 crates/arp4-cli/src/ocr/mend.rs
 crates/arp4-cli/src/ocr/model.rs
 crates/arp4-cli/src/ocr/signs.rs
@@ -287,8 +296,10 @@ surface/skills/arp4/references/task-replies.md
 surface/skills/arp4/references/value-edits.md
 surface/skills/arp4/references/workflow-cli.md
 surface/skills/arp4/references/writeback.md
-third-party/ppocr/PP-OCRv5_mobile_det.onnx
-third-party/ppocr/PP-OCRv5_mobile_rec.onnx
+third-party/ppocr/PP-OCRv6_small_det.onnx
+third-party/ppocr/PP-OCRv6_small_rec.onnx
 third-party/ppocr/README.md
 third-party/ppocr/RapidOCR-LICENSE.txt
 third-party/ppocr/RapidOCR-MODEL_LICENSES.md
+third-party/unihan/LICENSE.txt
+third-party/unihan/README.md

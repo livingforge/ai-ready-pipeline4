@@ -456,6 +456,40 @@ fn edited_run_properties(
             &WORD_RUN_ORDER,
         );
     }
+    // A mark taken away is written off, over what the style gives the run.
+    for (mark, tags) in [
+        (edit.bold, ["b", "bCs"].as_slice()),
+        (edit.italic, ["i", "iCs"].as_slice()),
+        (edit.strike, ["strike"].as_slice()),
+    ] {
+        let Some(set) = mark else {
+            continue;
+        };
+        for tag in tags {
+            children.retain(|(child, _)| child != tag);
+            let element = if set {
+                format!("<{prefix}{tag}/>")
+            } else {
+                format!("<{prefix}{tag} {}=\"0\"/>", attribute("val"))
+            };
+            crate::fonts::insert_ordered(&mut children, ((*tag).into(), element), &WORD_RUN_ORDER);
+        }
+    }
+    if let Some(set) = edit.underline {
+        children.retain(|(child, _)| child != "u");
+        crate::fonts::insert_ordered(
+            &mut children,
+            (
+                "u".into(),
+                format!(
+                    "<{prefix}u {}=\"{}\"/>",
+                    attribute("val"),
+                    if set { "single" } else { "none" }
+                ),
+            ),
+            &WORD_RUN_ORDER,
+        );
+    }
     if let Some(size) = edit.size {
         let half = (size * 2.0).round() as i64;
         children.retain(|(child, _)| child != "sz" && child != "szCs");
@@ -486,6 +520,100 @@ pub(super) fn ensure_word_edit(edit: &FontEdit) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The edits giving the ranges of `ranges` of the text of `block` their
+/// fonts: a run a range takes whole gets the properties, and one it parts
+/// is written as a run for each part. A run holding more than its text, or
+/// written again for older readers, is not parted.
+pub(super) fn ranged_run_edits<'a, 'input>(
+    source: &str,
+    block: &Block<'a, 'input>,
+    ranges: &[crate::fonts::RangeEdit],
+    format: &str,
+    cache: &mut BTreeMap<(usize, bool), BranchTexts<'a, 'input>>,
+) -> Result<Vec<(std::ops::Range<usize>, String)>> {
+    let placed: Vec<(Node<'a, 'input>, std::ops::Range<usize>)> = block
+        .placed_runs()
+        .into_iter()
+        .filter(|(_, _, chars)| !chars.is_empty())
+        .map(|(run, _, chars)| (run, chars))
+        .collect();
+    let length = placed.iter().map(|(_, chars)| chars.end).max().unwrap_or(0);
+    ensure!(
+        ranges.iter().all(|range| range.chars.end <= length),
+        "a font range ends past the text"
+    );
+    let mut seen = BTreeSet::new();
+    let mut edits = vec![];
+    for (run, chars) in &placed {
+        let parts = crate::fonts::stretches(chars, ranges);
+        if parts.iter().all(|(_, taking)| taking.is_empty()) {
+            continue;
+        }
+        ensure!(
+            seen.insert(run.range().start)
+                && placed
+                    .iter()
+                    .filter(|(other, _)| other.range() == run.range())
+                    .count()
+                    == 1,
+            "a run of the text shows it in more than one place; set the font of a range of it in Word"
+        );
+        let text = word_child(*run, "t");
+        if let Some(text) = text {
+            ensure!(
+                hidden_copies(text, format, cache)?.is_empty(),
+                "the text is written again for older readers; set the font of a range of it in Word"
+            );
+        }
+        let name = crate::fonts::qualified_name(source, *run).to_owned();
+        let prefix = crate::fonts::prefix_of(&name).to_owned();
+        let declaration = crate::fonts::declarations(*run);
+        let properties = word_child(*run, "rPr");
+        let written = properties.map(|p| &source[p.range()]);
+        let apply = |wrapped: &str, element: Option<Node<'_, '_>>, edit: &FontEdit| {
+            edited_run_properties(wrapped, element, &prefix, edit)
+        };
+        if let [(_, taking)] = parts.as_slice() {
+            let edited = crate::fonts::folded_properties(written, &declaration, taking, &apply)?
+                .context("run properties")?;
+            match properties {
+                Some(properties) => edits.push((properties.range(), edited)),
+                None => {
+                    let raw = &source[run.range()];
+                    let at = run.range().start + raw.find('>').context("invalid run")? + 1;
+                    edits.push((at..at, edited));
+                }
+            }
+            continue;
+        }
+        let plain = run.has_tag_name((WORD, "r"))
+            && run
+                .children()
+                .filter(Node::is_element)
+                .all(|n| Some(n) == properties || Some(n) == text);
+        let (true, Some(text)) = (plain, text) else {
+            bail!(
+                "a range ends inside a run holding more than text (a tab, a break or a field); give a range of whole runs, or set the font in Word"
+            );
+        };
+        let opening = crate::fonts::opening_tag(source, *run)?;
+        let text_name = crate::fonts::qualified_name(source, text);
+        let shown = text.text().unwrap_or_default();
+        let mut rebuilt = String::new();
+        for (stretch, taking) in &parts {
+            let part = stretch.start - chars.start..stretch.end - chars.start;
+            rebuilt.push_str(&format!(
+                "{opening}>{}<{text_name} xml:space=\"preserve\">{}</{text_name}></{name}>",
+                crate::fonts::folded_properties(written, &declaration, taking, &apply)?
+                    .unwrap_or_default(),
+                crate::fonts::element_text(&crate::fonts::characters(shown, &part))
+            ));
+        }
+        edits.push((run.range(), rebuilt));
+    }
+    Ok(edits)
 }
 
 /// The edits giving the runs of `block` (and their copies for older readers)

@@ -15,6 +15,9 @@ use std::ops::Range;
 
 /// The editable font properties, in the order of the `font` contract.
 pub const PROPERTIES: [&str; 4] = ["latin", "east_asian", "size", "color"];
+/// The emphasis marks an edit of a range of characters sets, beside the
+/// properties: an edit of a whole element sets none of them.
+pub const MARKS: [&str; 4] = ["bold", "italic", "underline", "strike"];
 /// A property whose runs differ.
 pub const MIXED: &str = "mixed";
 /// The automatic text colour, which the application chooses.
@@ -404,11 +407,243 @@ pub struct FontEdit {
     pub size: Option<f64>,
     /// `RRGGBB` or `auto`.
     pub color: Option<String>,
+    /// The emphasis marks set or taken away, of a range of characters only.
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+}
+
+/// A font edit of some characters of an element's text: the characters,
+/// counted from the start of the text as Unicode scalar values, and what
+/// they take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeEdit {
+    pub chars: Range<usize>,
+    pub edit: FontEdit,
+}
+
+impl RangeEdit {
+    /// Reads a range of an element font's `ranges`, or of a font change:
+    /// its `start` and `end` with the properties and marks it sets.
+    pub fn parse(range: &Value) -> Result<Self> {
+        let mut values = range
+            .as_object()
+            .context("font range must be an object")?
+            .clone();
+        let mut bound = |key: &str| -> Result<usize> {
+            Ok(usize::try_from(
+                values
+                    .remove(key)
+                    .and_then(|value| value.as_u64())
+                    .with_context(|| format!("font range {key} must be a character position"))?,
+            )?)
+        };
+        let (start, end) = (bound("start")?, bound("end")?);
+        ensure!(start < end, "font range must hold a character");
+        Ok(Self {
+            chars: start..end,
+            edit: FontEdit::parse_ranged(&Value::Object(values))?,
+        })
+    }
+
+    /// The range as an element font's `ranges` hold it.
+    pub fn json(&self) -> Value {
+        let mut out = self.edit.json();
+        out["start"] = json!(self.chars.start);
+        out["end"] = json!(self.chars.end);
+        out
+    }
+}
+
+/// The parts of a run showing the characters `run` of a text that an edit of
+/// the characters `target` parts it into, each with whether the edit takes
+/// it: one part for a run wholly inside or outside the target.
+pub fn parted(run: &Range<usize>, target: &Range<usize>) -> Vec<(Range<usize>, bool)> {
+    let (start, end) = (target.start.max(run.start), target.end.min(run.end));
+    if start >= end {
+        return vec![(run.clone(), false)];
+    }
+    [
+        (run.start..start, false),
+        (start..end, true),
+        (end..run.end, false),
+    ]
+    .into_iter()
+    .filter(|(part, _)| !part.is_empty())
+    .collect()
+}
+
+/// The stretches of a run showing the characters `run` of a text that the
+/// edits `edits` part it into, each with the edits that take it, in the
+/// order given: one stretch for a run no edit parts.
+pub fn stretches<'e>(
+    run: &Range<usize>,
+    edits: &'e [RangeEdit],
+) -> Vec<(Range<usize>, Vec<&'e FontEdit>)> {
+    let mut cuts = vec![run.start, run.end];
+    for edit in edits {
+        for at in [edit.chars.start, edit.chars.end] {
+            if run.start < at && at < run.end {
+                cuts.push(at);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .map(|pair| {
+            let stretch = pair[0]..pair[1];
+            let taking = edits
+                .iter()
+                .filter(|edit| edit.chars.start <= stretch.start && stretch.end <= edit.chars.end)
+                .map(|edit| &edit.edit)
+                .collect();
+            (stretch, taking)
+        })
+        .filter(|(stretch, _)| !stretch.is_empty())
+        .collect()
+}
+
+/// The text of an XML element, `&`, `<` and `>` escaped.
+pub fn element_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The declarations of the namespaces in scope at `node`, as attributes.
+pub fn declarations(node: Node<'_, '_>) -> String {
+    node.namespaces()
+        .filter(|ns| ns.name() != Some("xml"))
+        .map(|ns| match ns.name() {
+            Some(name) => format!(" xmlns:{name}=\"{}\"", attribute_text(ns.uri())),
+            None => format!(" xmlns=\"{}\"", attribute_text(ns.uri())),
+        })
+        .collect()
+}
+
+/// Applies a font edit to run properties, given parsed in the document
+/// that holds them, or to none for a run without.
+pub type ApplyEdit<'f> = &'f dyn Fn(&str, Option<Node<'_, '_>>, &FontEdit) -> Result<String>;
+
+/// Run properties written as `properties` (none for a run without) with
+/// `edits` applied one after the other by `apply`, which is given the
+/// properties parsed in a document with the namespace declarations
+/// `declaration`.
+pub fn folded_properties(
+    properties: Option<&str>,
+    declaration: &str,
+    edits: &[&FontEdit],
+    apply: ApplyEdit<'_>,
+) -> Result<Option<String>> {
+    let mut current = properties.map(str::to_owned);
+    for edit in edits {
+        current = Some(match &current {
+            Some(xml) => {
+                let wrapped = format!("<wrap {declaration}>{xml}</wrap>");
+                let doc = Document::parse(&wrapped)?;
+                let element = doc
+                    .root_element()
+                    .first_element_child()
+                    .context("run properties")?;
+                apply(&wrapped, Some(element), edit)?
+            }
+            None => apply("", None, edit)?,
+        });
+    }
+    Ok(current)
+}
+
+/// The edits of the DrawingML text whose runs `runs` show the characters
+/// given of it, giving the ranges of `edits` their fonts: a run a range
+/// takes whole gets the properties, and one it parts is written as a run
+/// for each part. A field, or a run holding more than its text, is not
+/// parted.
+pub fn ranged_drawing_runs(
+    source: &str,
+    runs: &[(Node<'_, '_>, Range<usize>)],
+    edits: &[RangeEdit],
+    splices: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    for (run, chars) in runs {
+        let parts = stretches(chars, edits);
+        if parts.iter().all(|(_, taking)| taking.is_empty()) {
+            continue;
+        }
+        let name = qualified_name(source, *run).to_owned();
+        let prefix = prefix_of(&name).to_owned();
+        let declaration = declarations(*run);
+        let properties = run.children().find(|n| n.has_tag_name((DRAWING, "rPr")));
+        let written = properties.map(|p| &source[p.range()]);
+        let apply = |wrapped: &str, element: Option<Node<'_, '_>>, edit: &FontEdit| {
+            edited_drawing_run(wrapped, element, "rPr", &prefix, edit)
+        };
+        if let [(_, taking)] = parts.as_slice() {
+            let edited = folded_properties(written, &declaration, taking, &apply)?
+                .context("run properties")?;
+            match properties {
+                Some(properties) => splices.push((properties.range(), edited)),
+                None => {
+                    // Run properties come first in a run.
+                    let raw = &source[run.range()];
+                    let at = run.range().start + raw.find('>').context("invalid run")? + 1;
+                    splices.push((at..at, edited));
+                }
+            }
+            continue;
+        }
+        let text = run.children().find(|n| n.has_tag_name((DRAWING, "t")));
+        let plain = run.has_tag_name((DRAWING, "r"))
+            && run
+                .children()
+                .filter(Node::is_element)
+                .all(|n| Some(n) == properties || Some(n) == text);
+        let (true, Some(text)) = (plain, text) else {
+            bail!(
+                "a range ends inside a field or a run holding more than text; give a range of whole runs, or set the font in Office"
+            );
+        };
+        let opening = opening_tag(source, *run)?;
+        let text_name = qualified_name(source, text);
+        let shown = text.text().unwrap_or_default();
+        let mut rebuilt = String::new();
+        for (stretch, taking) in &parts {
+            let part = stretch.start - chars.start..stretch.end - chars.start;
+            rebuilt.push_str(&format!(
+                "{opening}>{}<{text_name}>{}</{text_name}></{name}>",
+                folded_properties(written, &declaration, taking, &apply)?.unwrap_or_default(),
+                element_text(&characters(shown, &part))
+            ));
+        }
+        splices.push((run.range(), rebuilt));
+    }
+    Ok(())
+}
+
+/// The characters `chars` of `text`, counted as Unicode scalar values.
+pub fn characters(text: &str, chars: &Range<usize>) -> String {
+    text.chars()
+        .skip(chars.start)
+        .take(chars.end - chars.start)
+        .collect()
 }
 
 impl FontEdit {
-    /// Reads the `after` of a font edit, which names only what changes.
+    /// Reads the `after` of a font edit of a whole element, which names
+    /// only what changes; emphasis marks are set on a range of characters.
     pub fn parse(after: &Value) -> Result<Self> {
+        if let Some(mark) = MARKS.iter().find(|mark| after.get(**mark).is_some()) {
+            bail!(
+                "font {mark} is set on a range of characters (font.range); the emphasis of a whole cell is set with documents format"
+            );
+        }
+        Self::parse_ranged(after)
+    }
+
+    /// Reads the `after` of a font edit of a range of characters, which may
+    /// set emphasis marks too.
+    pub fn parse_ranged(after: &Value) -> Result<Self> {
         let object = after.as_object().context("font after must be an object")?;
         ensure!(!object.is_empty(), "font edit changes no property");
         let name = |key: &str| -> Result<Option<String>> {
@@ -459,15 +694,31 @@ impl FontEdit {
             .transpose()?;
         if let Some(key) = object
             .keys()
-            .find(|key| !PROPERTIES.contains(&key.as_str()))
+            .find(|key| !PROPERTIES.contains(&key.as_str()) && !MARKS.contains(&key.as_str()))
         {
-            bail!("font {key} cannot be edited; edit latin, east_asian, size or color");
+            bail!(
+                "font {key} cannot be edited; edit latin, east_asian, size or color, and on a range of characters bold, italic, underline or strike"
+            );
         }
+        let mark = |key: &str| -> Result<Option<bool>> {
+            object
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .with_context(|| format!("font {key} must be true or false"))
+                })
+                .transpose()
+        };
         Ok(Self {
             latin: name("latin")?,
             east_asian: name("east_asian")?,
             size,
             color,
+            bold: mark("bold")?,
+            italic: mark("italic")?,
+            underline: mark("underline")?,
+            strike: mark("strike")?,
         })
     }
 
@@ -549,7 +800,22 @@ impl FontEdit {
         if let Some(color) = &self.color {
             out.insert("color".into(), json!(color));
         }
+        for (key, mark) in self.marks() {
+            if let Some(set) = mark {
+                out.insert(key.into(), json!(set));
+            }
+        }
         Value::Object(out)
+    }
+
+    /// The emphasis marks the edit sets or takes away, by their keys.
+    pub fn marks(&self) -> [(&'static str, Option<bool>); 4] {
+        [
+            ("bold", self.bold),
+            ("italic", self.italic),
+            ("underline", self.underline),
+            ("strike", self.strike),
+        ]
     }
 }
 
@@ -591,11 +857,10 @@ impl Theme {
                         _ => None,
                     }
                 });
-                if let Some(color) = color.filter(|c| c.len() == 6) {
-                    theme.colors.insert(
-                        slot.tag_name().name().to_owned(),
-                        color.to_ascii_uppercase(),
-                    );
+                if let Some(color) = color.and_then(hex_rgb) {
+                    theme
+                        .colors
+                        .insert(slot.tag_name().name().to_owned(), color);
                 }
             }
         }
@@ -660,6 +925,19 @@ impl Theme {
             ..RunFont::default()
         }
     }
+}
+
+/// `text` as a colour of `RRGGBB` in capitals; none unless it is six
+/// hexadecimal digits. Colours are written into pages and compared as they
+/// are, so what a document names as one is taken only in this form.
+pub fn hex_rgb(text: &str) -> Option<String> {
+    (text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_uppercase())
+}
+
+/// The colour of an `AARRGGBB` or `RRGGBB` value: its last six digits.
+pub fn argb_rgb(argb: &str) -> Option<String> {
+    hex_rgb(argb.get(argb.len().checked_sub(6)?..)?)
 }
 
 fn rgb_components(rgb: &str) -> Option<[f64; 3]> {
@@ -814,8 +1092,8 @@ pub fn default_color_map() -> BTreeMap<String, String> {
 pub fn drawing_color(node: Node<'_, '_>, context: &ColorContext<'_>) -> Option<Color> {
     let val = node.attribute("val");
     let (rgb, theme) = match node.tag_name().name() {
-        "srgbClr" => (val?.to_ascii_uppercase(), None),
-        "sysClr" => (node.attribute("lastClr")?.to_ascii_uppercase(), None),
+        "srgbClr" => (hex_rgb(val?)?, None),
+        "sysClr" => (hex_rgb(node.attribute("lastClr")?)?, None),
         "schemeClr" if val == Some("phClr") => match context.placeholder? {
             Color::Rgb { rgb, theme } => (rgb.clone(), theme.clone()),
             Color::Auto => return Some(Color::Auto),
@@ -1173,6 +1451,20 @@ pub fn edited_drawing_run(
             (size * 100.0).round() as i64
         );
     }
+    for (attribute, mark, on, off) in [
+        ("b", edit.bold, "1", "0"),
+        ("i", edit.italic, "1", "0"),
+        ("u", edit.underline, "sng", "none"),
+        ("strike", edit.strike, "sngStrike", "noStrike"),
+    ] {
+        if let Some(set) = mark {
+            opening = format!(
+                "{} {attribute}=\"{}\"",
+                without_attribute(&opening, attribute)?,
+                if set { on } else { off }
+            );
+        }
+    }
     let prefix = prefix_of(&name).to_owned();
     if let Some(color) = &edit.color {
         ensure!(
@@ -1244,6 +1536,19 @@ pub fn edited_excel_font(
             ));
         }
     }
+    for (tag, mark) in [
+        ("b", edit.bold),
+        ("i", edit.italic),
+        ("u", edit.underline),
+        ("strike", edit.strike),
+    ] {
+        if let Some(set) = mark {
+            children.retain(|(child, _)| child != tag);
+            if set {
+                children.push((tag.into(), format!("<{prefix}{tag}/>")));
+            }
+        }
+    }
     if children.is_empty() {
         return Ok(format!("{opening}/>"));
     }
@@ -1273,7 +1578,12 @@ pub fn pdf_css_families(font: &Value) -> String {
     {
         let base = name.split(',').next().unwrap_or(name);
         for candidate in [base.to_owned(), base.replace('-', " ")] {
-            let candidate = candidate.replace(['\'', '\\', '<', '>', '"'], "");
+            // A name is written into a style: what would end the name, the
+            // declaration or the attribute is left out.
+            let candidate: String = candidate
+                .chars()
+                .filter(|c| !c.is_control() && !"'\\<>\";{}".contains(*c))
+                .collect();
             if !names.contains(&candidate) {
                 names.push(candidate);
             }
@@ -1296,6 +1606,24 @@ mod tests {
             pdf_css_families(&json!({"latin":"MS-PGothic","east_asian":"Arial,Bold"})),
             "font-family:'MS-PGothic','MS PGothic','Arial',sans-serif;"
         );
+        // What would end the name or the declaration is left out of a name.
+        assert_eq!(
+            pdf_css_families(&json!({"latin":"A';\ncursor:url(//x){}\"<b>"})),
+            "font-family:'Acursor:url(//x)b',sans-serif;"
+        );
+    }
+
+    #[test]
+    fn colours_are_six_hexadecimal_digits() {
+        assert_eq!(hex_rgb("a1b2c3").as_deref(), Some("A1B2C3"));
+        assert_eq!(argb_rgb("FFa1b2c3").as_deref(), Some("A1B2C3"));
+        for text in ["", "A1B2C", "A1B2C3D", "\"><!--", "ééé", "ééééa", "GGGGGG"] {
+            assert_eq!(hex_rgb(text), None, "{text}");
+        }
+        // The last six of a longer value are taken, where they are digits.
+        for text in ["", "A1B2C", "FF\"><!--", "ééé", "ééééa", "FFGGGGGG"] {
+            assert_eq!(argb_rgb(text), None, "{text}");
+        }
     }
 
     /// Runs of `fonts`, each showing as many characters as it says, after
@@ -1539,6 +1867,7 @@ mod tests {
             east_asian: Some("Arial".into()),
             size: Some(10.5),
             color: Some("1F3864".into()),
+            ..FontEdit::default()
         };
         assert_eq!(
             edited_excel_font(xml, doc.root_element(), "name", &edit).unwrap(),

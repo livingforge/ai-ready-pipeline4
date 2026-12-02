@@ -52,6 +52,11 @@
               "pattern": "^[A-Z]+[1-9][0-9]*$",
               "description": "原本の抽出のセル番地（extraction-readのaddress）。Excelでは値のない原本のセルも指定できる"
             },
+            "at": {
+              "type": "string",
+              "pattern": "^[A-Z]+[1-9][0-9]*$",
+              "description": "Excelのセルの、いま表示されている番地（未適用の行・列・セルの操作の後の番地。documents format や tables add の番地、描画した画像の番地と同じ）。CLIが原本の番地か挿入した行・列の要素に読み替えて記録する。行・列の操作を記録した後は cell より at を使う"
+            },
             "shape": {
               "type": "string",
               "minLength": 1,
@@ -85,10 +90,7 @@
             "font": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "before",
-                "after"
-              ],
+              "required": [],
               "properties": {
                 "before": {
                   "type": "object",
@@ -162,10 +164,56 @@
                     "color": {
                       "type": "string",
                       "pattern": "^([0-9A-F]{6}|auto)$"
+                    },
+                    "bold": {
+                      "type": "boolean",
+                      "description": "太字。range を指定した編集だけで使える（要素全体は documents format）"
+                    },
+                    "italic": {
+                      "type": "boolean",
+                      "description": "斜体。range を指定した編集だけで使える（要素全体は documents format）"
+                    },
+                    "underline": {
+                      "type": "boolean",
+                      "description": "下線。range を指定した編集だけで使える（要素全体は documents format）"
+                    },
+                    "strike": {
+                      "type": "boolean",
+                      "description": "取り消し線。range を指定した編集だけで使える（要素全体は documents format）"
                     }
                   }
+                },
+                "range": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "text"
+                  ],
+                  "description": "書式を変える文字の範囲。text にその文字列を書く。本文に1か所だけあれば位置は省ける。複数あるときは start を指定する",
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "範囲の文字列そのもの。本文の文字列と照合する"
+                    },
+                    "start": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "範囲の最初の文字の位置。文字列の先頭からの文字数（0始まり、Unicodeのスカラー値）"
+                    },
+                    "end": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "範囲の最後の文字の次の位置。省略可（start と text の長さから決まる）"
+                    }
+                  }
+                },
+                "clear_ranges": {
+                  "const": true,
+                  "description": "この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変える前に指定する"
                 }
-              }
+              },
+              "description": "フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する"
             },
             "written_after": {
               "description": "数式の参照を、原本の位置ではなく、この行・列・セルの操作（とそれより前の操作）の後のセルの位置で書く（formula: true の新しい数式と、既存の数式の編集）。exportではこれより後の操作だけが参照を動かす（documents cells copy・rows move が記録する）",
@@ -189,6 +237,11 @@
                 {
                   "required": [
                     "element"
+                  ]
+                },
+                {
+                  "required": [
+                    "at"
                   ]
                 }
               ]
@@ -326,7 +379,7 @@
   },
   "content": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. A shape written apart is written with what it is and where (shape, at), and shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (OCR, tables, shapes and lines, marks, emphasis, chart, controls) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.",
+    "description": "All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. Shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (its text or tables, the lines joining its shapes and the shapes holding others, marks, text struck through, chart values) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.",
     "type": "object",
     "additionalProperties": false,
     "properties": {
@@ -502,26 +555,7 @@
               ],
               "properties": {
                 "drawing": {
-                  "anyOf": [
-                    {
-                      "type": "null"
-                    },
-                    {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "shape"
-                      ],
-                      "properties": {
-                        "shape": {
-                          "type": "string"
-                        },
-                        "at": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  ]
+                  "type": "null"
                 }
               }
             },
@@ -791,7 +825,7 @@
       "picture_reading": {
         "type": "object",
         "additionalProperties": false,
-        "description": "画像から読み取った内容。取込時の読み（抽出結果の assets の ocr・picture）に、構造解釈（mappings.yml の interpretation）の変更を反映したもの。本文では編集できず、変更は spec structure edit と documents structure-save で行う",
+        "description": "画像から読み取った内容のうち、画像が示すものの大枠（文字とつながり）。取込時の読み（抽出結果の assets の ocr・picture）に、構造解釈（mappings.yml の interpretation）の変更を反映したもの。位置・色・図形や部品の種類は抽出結果にある。本文では編集できず、変更は spec structure edit と documents structure-save で行う",
         "properties": {
           "asset": {
             "type": "string",
@@ -820,11 +854,7 @@
           },
           "text": {
             "type": "string",
-            "description": "画像の文字。行を改行、行内のセルをタブで区切る。構造解釈が補正した場合は補正後の文字"
-          },
-          "text_corrected": {
-            "const": true,
-            "description": "text が構造解釈で補正されている。このとき tables は書かない"
+            "description": "画像の文字。行を改行、行内のセルをタブで区切る。tables がある画像では表の外の文字だけ。構造解釈が補正した場合は補正後の文字"
           },
           "unread": {
             "type": "string",
@@ -833,60 +863,16 @@
           "tables": {
             "type": "array",
             "minItems": 1,
-            "description": "画像の中の表。text と同じ文字を行・列に並べたもの",
+            "description": "画像の中の表。表ごとに行のリストで、行はセルの文字（左から）。空のセルは空文字、結合に覆われたセルは null。構造解釈が文字を補正した画像では、補正後の文字のうちタブを含む行が2行以上続く範囲を表とし、タブで列に分ける（結合の情報はない）",
             "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "rows"
-              ],
-              "properties": {
-                "header_rows": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "description": "網掛けが示す見出し行の数"
-                },
-                "rows": {
-                  "type": "array",
-                  "description": "行ごとのセルの文字（左から）。空のセルは空文字、結合に覆われたセルは null",
-                  "items": {
-                    "type": "array",
-                    "items": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "shapes": {
-            "type": "array",
-            "minItems": 1,
-            "description": "画像の中の図形。上から、左から順",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "id",
-                "shape"
-              ],
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "shape": {
-                  "type": "string",
-                  "description": "図形の種類。名前は contracts/diagram-shapes.json"
-                },
-                "in": {
-                  "type": "string",
-                  "description": "この図形を囲む最も小さい図形の id"
-                },
-                "text": {
-                  "type": "string"
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               }
             }
@@ -920,62 +906,46 @@
               ]
             }
           },
-          "marks": {
+          "contains": {
             "type": "array",
             "minItems": 1,
-            "description": "チェック欄",
+            "description": "ほかの図形を囲む図形と、その直接の中の図形",
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "kind",
-                "checked"
+                "in",
+                "shapes"
               ],
               "properties": {
-                "kind": {
-                  "enum": [
-                    "checkbox",
-                    "radio"
-                  ]
-                },
-                "checked": {
-                  "type": "boolean"
-                },
-                "text": {
+                "in": {
                   "type": "string",
-                  "description": "枠の右に続く文字"
+                  "description": "囲む図形の文字（なければ id）"
+                },
+                "shapes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               }
             }
           },
-          "emphasis": {
+          "marks": {
             "type": "array",
             "minItems": 1,
-            "description": "強調された文字",
             "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "text"
-              ],
-              "properties": {
-                "text": {
-                  "type": "string"
-                },
-                "color": {
-                  "type": "string"
-                },
-                "highlight": {
-                  "type": "string"
-                },
-                "strike": {
-                  "const": true
-                },
-                "underline": {
-                  "const": true
-                }
-              }
-            }
+              "type": "string"
+            },
+            "description": "チェック欄と右に続く文字。☑ は印のある四角、☐ は印のない四角、◉ は印のある丸、○ は印のない丸"
+          },
+          "struck": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "取り消し線のある文字（OCRの読み。取り消し線の下の文字は誤読しやすい）"
           },
           "chart": {
             "type": "object",
@@ -1012,18 +982,11 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": [
-                    "type",
                     "values"
                   ],
                   "properties": {
                     "name": {
                       "type": "string"
-                    },
-                    "type": {
-                      "enum": [
-                        "bar",
-                        "line"
-                      ]
                     },
                     "values": {
                       "type": "array",
@@ -1036,40 +999,6 @@
                     }
                   }
                 }
-              },
-              "value_step": {
-                "type": "number",
-                "description": "値を読み取れる細かさ（1画素あたりの値）"
-              }
-            }
-          },
-          "controls": {
-            "type": "array",
-            "minItems": 1,
-            "description": "画面の部品",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "kind"
-              ],
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "input",
-                    "select",
-                    "button"
-                  ]
-                },
-                "label": {
-                  "type": "string"
-                },
-                "text": {
-                  "type": "string"
-                },
-                "in": {
-                  "type": "string"
-                }
               }
             }
           },
@@ -1080,31 +1009,8 @@
           "graph": {
             "type": "object",
             "additionalProperties": false,
-            "required": [
-              "nodes"
-            ],
-            "description": "構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く",
+            "description": "構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ lines・contains の代わりにこれを書く",
             "properties": {
-              "nodes": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "id",
-                    "label"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "label": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
               "edges": {
                 "type": "array",
                 "minItems": 1,
@@ -1134,13 +1040,13 @@
                   ]
                 }
               },
-              "read_by": {
-                "enum": [
-                  "parser",
-                  "vision",
-                  "human"
-                ],
-                "description": "関係を読み取った方法"
+              "nodes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "description": "どの関係にも現れないノードの label"
               }
             }
           }
@@ -1166,31 +1072,8 @@
           "graph": {
             "type": "object",
             "additionalProperties": false,
-            "required": [
-              "nodes"
-            ],
-            "description": "構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ shapes・lines の代わりにこれを書く",
+            "description": "構造解釈が記録した関係（graph）。これがある画像は、機械が読んだ lines・contains の代わりにこれを書く",
             "properties": {
-              "nodes": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "id",
-                    "label"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "label": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
               "edges": {
                 "type": "array",
                 "minItems": 1,
@@ -1220,13 +1103,13 @@
                   ]
                 }
               },
-              "read_by": {
-                "enum": [
-                  "parser",
-                  "vision",
-                  "human"
-                ],
-                "description": "関係を読み取った方法"
+              "nodes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "description": "どの関係にも現れないノードの label"
               }
             }
           }
@@ -12290,6 +12173,164 @@
             },
             {
               "additionalProperties": false,
+              "description": "Excelのシートにテキストボックス・図形を追加する（documents drawings add）。角のセルは、これより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作では左上のセルと一緒に移動し、大きさを保つ。追加した画像の上に、記録順に描く。export後に再importするまで本文には現れない",
+              "properties": {
+                "anchor": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "cell": {
+                          "pattern": "^[A-Z]{1,3}[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "col_offset": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "row_offset": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "cell"
+                      ],
+                      "type": "object"
+                    },
+                    "to": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "cell": {
+                          "pattern": "^[A-Z]{1,3}[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "col_offset": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "row_offset": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "cell"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "fill": {
+                  "pattern": "^([0-9A-F]{6}|none)$",
+                  "type": "string",
+                  "description": "塗りつぶしの色（RRGGBB）。省略・noneは塗りなし"
+                },
+                "font": {
+                  "additionalProperties": false,
+                  "description": "文字のフォント。省いた項目はブックの既定。色を省くと黒",
+                  "minProperties": 1,
+                  "properties": {
+                    "bold": {
+                      "const": true
+                    },
+                    "color": {
+                      "pattern": "^[0-9A-F]{6}$",
+                      "type": "string"
+                    },
+                    "italic": {
+                      "const": true
+                    },
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "size": {
+                      "maximum": 409,
+                      "minimum": 1,
+                      "type": "number"
+                    },
+                    "strike": {
+                      "const": true
+                    },
+                    "underline": {
+                      "const": true
+                    }
+                  },
+                  "type": "object"
+                },
+                "geometry": {
+                  "description": "textBoxはテキストボックス、ほかは図形",
+                  "enum": [
+                    "textBox",
+                    "rect",
+                    "roundRect",
+                    "ellipse"
+                  ]
+                },
+                "horizontal": {
+                  "description": "文字の横位置。省略はleft",
+                  "enum": [
+                    "left",
+                    "center",
+                    "right"
+                  ]
+                },
+                "id": {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "add_drawing"
+                },
+                "line": {
+                  "pattern": "^([0-9A-F]{6}|none)$",
+                  "type": "string",
+                  "description": "枠線の色（RRGGBB）。省略・noneは枠線なし"
+                },
+                "name": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "reason": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sheet": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "text": {
+                  "description": "文字。改行で段落を分ける",
+                  "type": "string"
+                },
+                "vertical": {
+                  "description": "文字の縦位置。省略はtop",
+                  "enum": [
+                    "top",
+                    "middle",
+                    "bottom"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "sheet",
+                "reason",
+                "kind",
+                "geometry",
+                "anchor"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Excelのセル範囲を挿入・削除し、他のセルをずらす（documents cells insert|delete）。下・上へずらすときは範囲の列の中で行を、右・左へずらすときは範囲の行の中で列を挿入・削除したことになる。範囲は、それより前に記録した行・列の操作の後の番地",
               "properties": {
                 "id": {
@@ -12804,6 +12845,50 @@
             },
             {
               "additionalProperties": false,
+              "description": "セル範囲をExcelのテーブルにする（documents tables convert）。範囲の1行目が見出し（1行の文字列、重複なし）で、その下がデータ。フィルターとテーブルスタイルが付き、セルの値と書式は変わらない。結合セル、別のテーブルと重なる範囲は拒否する。範囲はこれより前に記録した行・列の操作の後の番地で、後に範囲の内側へ挿入した行・列を含むように広がる。exportの最後に出力へ当てる",
+              "properties": {
+                "id": {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "make_table"
+                },
+                "name": {
+                  "description": "テーブル名。省略時は空いている Table<n>",
+                  "maxLength": 255,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "range": {
+                  "pattern": "^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$",
+                  "type": "string"
+                },
+                "reason": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sheet": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "style": {
+                  "description": "Excelのテーブルスタイル名（TableStyleMedium2 など）、または none。省略時は TableStyleMedium2",
+                  "pattern": "^(none|TableStyle(Light|Medium|Dark)[0-9]+)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "sheet",
+                "reason",
+                "kind",
+                "range"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "セル範囲に入力規則を付ける（documents validations set）。範囲の既存の入力規則は範囲から外す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる",
               "properties": {
                 "id": {
@@ -13085,16 +13170,13 @@
                   "required": [
                     "placement"
                   ]
+                },
+                {
+                  "required": [
+                    "size"
+                  ]
                 }
               ],
-              "dependentRequired": {
-                "from": [
-                  "to"
-                ],
-                "to": [
-                  "from"
-                ]
-              },
               "description": "Excelの図形・画像・グループ・グラフ（グループの外のもの）の位置・大きさ・配置設定を変える（documents drawings place）。セルはそれより前に記録した行・列の操作の後の番地。配置設定は、その後に記録した行・列の操作での動き方を決める",
               "properties": {
                 "drawing": {
@@ -13172,6 +13254,101 @@
                     "row"
                   ],
                   "type": "object"
+                },
+                "size": {
+                  "additionalProperties": false,
+                  "description": "幅と高さ（ポイント）。左上の角（from、省略時は今の位置）からこの大きさを保ち、その角のセルと一緒に移動する（列幅・行の高さに左右されない）。to・placement とは併用しない",
+                  "properties": {
+                    "width": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 20000,
+                      "type": "number"
+                    },
+                    "height": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 20000,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "width",
+                    "height"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "id",
+                "sheet",
+                "reason",
+                "kind",
+                "drawing"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Excelの原本の画像が表示する画像を差し替える（documents images replace）。位置・大きさ・トリミング・回転は保ち、差し替え前の画像の読み取りは本文から除く。画像はIDで指すので、前後に記録した行・列の操作で変わらない。行・列の削除と一緒に削除された画像には書き込まない",
+              "properties": {
+                "asset": {
+                  "pattern": "^assets/[A-Za-z0-9._/-]+$",
+                  "type": "string",
+                  "description": "画像が新しく表示するPNG（文書フォルダのassets/）"
+                },
+                "drawing": {
+                  "description": "抽出のdrawingsにある図形・画像のID（<drawing part>#<cNvPr id>）",
+                  "pattern": "^xl/drawings/[^#]+#[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "replace_image"
+                },
+                "reason": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sheet": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "sheet",
+                "reason",
+                "kind",
+                "drawing",
+                "asset"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Excelの原本の画像・図形・コネクタ・グループを削除する（documents drawings delete）。要素と図形の文字、画像の読み取りは本文から除く。グループは中の図形ごと削除する。コネクタがつながる図形、グラフ、フォームコントロールは拒否する",
+              "properties": {
+                "drawing": {
+                  "description": "抽出のdrawingsにある図形・画像のID（<drawing part>#<cNvPr id>）",
+                  "pattern": "^xl/drawings/[^#]+#[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "delete_drawing"
+                },
+                "reason": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sheet": {
+                  "minLength": 1,
+                  "type": "string"
                 }
               },
               "required": [
@@ -14205,10 +14382,7 @@
                   "font": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": [
-                      "before",
-                      "after"
-                    ],
+                    "required": [],
                     "properties": {
                       "before": {
                         "type": "object",
@@ -14282,10 +14456,56 @@
                           "color": {
                             "type": "string",
                             "pattern": "^([0-9A-F]{6}|auto)$"
+                          },
+                          "bold": {
+                            "type": "boolean",
+                            "description": "太字。range を指定した編集だけで使える（要素全体は documents format）"
+                          },
+                          "italic": {
+                            "type": "boolean",
+                            "description": "斜体。range を指定した編集だけで使える（要素全体は documents format）"
+                          },
+                          "underline": {
+                            "type": "boolean",
+                            "description": "下線。range を指定した編集だけで使える（要素全体は documents format）"
+                          },
+                          "strike": {
+                            "type": "boolean",
+                            "description": "取り消し線。range を指定した編集だけで使える（要素全体は documents format）"
                           }
                         }
+                      },
+                      "range": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "text"
+                        ],
+                        "description": "書式を変える文字の範囲。text にその文字列を書く。本文に1か所だけあれば位置は省ける。複数あるときは start を指定する",
+                        "properties": {
+                          "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "範囲の文字列そのもの。本文の文字列と照合する"
+                          },
+                          "start": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "範囲の最初の文字の位置。文字列の先頭からの文字数（0始まり、Unicodeのスカラー値）"
+                          },
+                          "end": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "範囲の最後の文字の次の位置。省略可（start と text の長さから決まる）"
+                          }
+                        }
+                      },
+                      "clear_ranges": {
+                        "const": true,
+                        "description": "この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変える前に指定する"
                       }
-                    }
+                    },
+                    "description": "フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する"
                   },
                   "written_after": {
                     "description": "数式の参照を、原本の位置ではなく、この行・列・セルの操作（とそれより前の操作）の後のセルの位置で書く（formula: true の新しい数式と、既存の数式の編集）。exportではこれより後の操作だけが参照を動かす（documents cells copy・rows move が記録する）",
@@ -14411,7 +14631,7 @@
         "default": "skip"
       },
       "ocr_engine": {
-        "description": "What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv5 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.",
+        "description": "What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv6 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.",
         "type": "string",
         "enum": [
           "auto",
@@ -14695,6 +14915,60 @@
                           "description": "テーマ色に由来するrunの色のテーマの色枠",
                           "type": "string",
                           "minLength": 1
+                        }
+                      }
+                    }
+                  },
+                  "ranges": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "minProperties": 3,
+                      "properties": {
+                        "start": {
+                          "description": "runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）",
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "end": {
+                          "description": "runの最後の文字の次の位置",
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "latin": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "east_asian": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "size": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "color": {
+                          "type": "string",
+                          "pattern": "^([0-9A-F]{6}|auto)$"
+                        },
+                        "bold": {
+                          "type": "boolean"
+                        },
+                        "italic": {
+                          "type": "boolean"
+                        },
+                        "underline": {
+                          "type": "boolean"
+                        },
+                        "strike": {
+                          "type": "boolean"
                         }
                       }
                     }
@@ -15269,6 +15543,60 @@
                       }
                     }
                   }
+                },
+                "ranges": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "start",
+                      "end"
+                    ],
+                    "minProperties": 3,
+                    "properties": {
+                      "start": {
+                        "description": "runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）",
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "end": {
+                        "description": "runの最後の文字の次の位置",
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "latin": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "east_asian": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "size": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      },
+                      "color": {
+                        "type": "string",
+                        "pattern": "^([0-9A-F]{6}|auto)$"
+                      },
+                      "bold": {
+                        "type": "boolean"
+                      },
+                      "italic": {
+                        "type": "boolean"
+                      },
+                      "underline": {
+                        "type": "boolean"
+                      },
+                      "strike": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
                 }
               }
             },
@@ -15395,6 +15723,60 @@
                                       "description": "テーマ色に由来するrunの色のテーマの色枠",
                                       "type": "string",
                                       "minLength": 1
+                                    }
+                                  }
+                                }
+                              },
+                              "ranges": {
+                                "type": "array",
+                                "minItems": 1,
+                                "description": "文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "start",
+                                    "end"
+                                  ],
+                                  "minProperties": 3,
+                                  "properties": {
+                                    "start": {
+                                      "description": "runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）",
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "end": {
+                                      "description": "runの最後の文字の次の位置",
+                                      "type": "integer",
+                                      "minimum": 1
+                                    },
+                                    "latin": {
+                                      "type": "string",
+                                      "minLength": 1
+                                    },
+                                    "east_asian": {
+                                      "type": "string",
+                                      "minLength": 1
+                                    },
+                                    "size": {
+                                      "type": "number",
+                                      "exclusiveMinimum": 0
+                                    },
+                                    "color": {
+                                      "type": "string",
+                                      "pattern": "^([0-9A-F]{6}|auto)$"
+                                    },
+                                    "bold": {
+                                      "type": "boolean"
+                                    },
+                                    "italic": {
+                                      "type": "boolean"
+                                    },
+                                    "underline": {
+                                      "type": "boolean"
+                                    },
+                                    "strike": {
+                                      "type": "boolean"
                                     }
                                   }
                                 }
@@ -15527,6 +15909,60 @@
                                       "description": "テーマ色に由来するrunの色のテーマの色枠",
                                       "type": "string",
                                       "minLength": 1
+                                    }
+                                  }
+                                }
+                              },
+                              "ranges": {
+                                "type": "array",
+                                "minItems": 1,
+                                "description": "文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "start",
+                                    "end"
+                                  ],
+                                  "minProperties": 3,
+                                  "properties": {
+                                    "start": {
+                                      "description": "runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）",
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "end": {
+                                      "description": "runの最後の文字の次の位置",
+                                      "type": "integer",
+                                      "minimum": 1
+                                    },
+                                    "latin": {
+                                      "type": "string",
+                                      "minLength": 1
+                                    },
+                                    "east_asian": {
+                                      "type": "string",
+                                      "minLength": 1
+                                    },
+                                    "size": {
+                                      "type": "number",
+                                      "exclusiveMinimum": 0
+                                    },
+                                    "color": {
+                                      "type": "string",
+                                      "pattern": "^([0-9A-F]{6}|auto)$"
+                                    },
+                                    "bold": {
+                                      "type": "boolean"
+                                    },
+                                    "italic": {
+                                      "type": "boolean"
+                                    },
+                                    "underline": {
+                                      "type": "boolean"
+                                    },
+                                    "strike": {
+                                      "type": "boolean"
                                     }
                                   }
                                 }
@@ -15738,6 +16174,60 @@
                                                   "description": "テーマ色に由来するrunの色のテーマの色枠",
                                                   "type": "string",
                                                   "minLength": 1
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "ranges": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "description": "文字の一部に付けた、まだ原本に反映していない書式（documents values の font.range）。指定した順で、後のものが前のものに重なる。exportで原本のrunを分けて書き込み、再import後は runs と style に現れる",
+                                            "items": {
+                                              "type": "object",
+                                              "additionalProperties": false,
+                                              "required": [
+                                                "start",
+                                                "end"
+                                              ],
+                                              "minProperties": 3,
+                                              "properties": {
+                                                "start": {
+                                                  "description": "runの最初の文字の位置。文字列の先頭からの文字数（Unicodeのスカラー値）",
+                                                  "type": "integer",
+                                                  "minimum": 0
+                                                },
+                                                "end": {
+                                                  "description": "runの最後の文字の次の位置",
+                                                  "type": "integer",
+                                                  "minimum": 1
+                                                },
+                                                "latin": {
+                                                  "type": "string",
+                                                  "minLength": 1
+                                                },
+                                                "east_asian": {
+                                                  "type": "string",
+                                                  "minLength": 1
+                                                },
+                                                "size": {
+                                                  "type": "number",
+                                                  "exclusiveMinimum": 0
+                                                },
+                                                "color": {
+                                                  "type": "string",
+                                                  "pattern": "^([0-9A-F]{6}|auto)$"
+                                                },
+                                                "bold": {
+                                                  "type": "boolean"
+                                                },
+                                                "italic": {
+                                                  "type": "boolean"
+                                                },
+                                                "underline": {
+                                                  "type": "boolean"
+                                                },
+                                                "strike": {
+                                                  "type": "boolean"
                                                 }
                                               }
                                             }
@@ -16048,6 +16538,53 @@
                   }
                 }
               }
+            }
+          }
+        }
+      }
+    }
+  },
+  "edit-steps": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "documents edit --steps の手順書",
+    "description": "1つの文書への編集コマンドを順に実行する手順。すべての手順が通ったときだけ記録し、途中で拒否されたら何も残さない",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "steps"
+    ],
+    "properties": {
+      "steps": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 100,
+        "description": "上から順に実行する手順",
+        "items": {
+          "type": "object",
+          "required": [
+            "command"
+          ],
+          "description": "1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・dry_run・base は手順に書かない。値に $<手順の番号>.<応答のメンバー>（$1.table.range など）と書くと、前の手順の応答の値に置き換わる",
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "description": "documents の後に続くコマンド名。rows insert、format、drawings add、tables add、values など"
+            },
+            "edits": {
+              "type": "array",
+              "minItems": 1,
+              "description": "command が values のときの編集。documents values の要求の edits と同じ形。base と source_sha256 は、前の手順までを反映した文書から自動で入る"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "この手順の理由"
+            },
+            "actor": {
+              "type": "string",
+              "minLength": 1,
+              "description": "command が values のときの編集者名。省略時は documents edit"
             }
           }
         }

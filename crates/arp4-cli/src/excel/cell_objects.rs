@@ -90,6 +90,12 @@ pub enum CellObjectKind {
     Copy {
         to: String,
     },
+    /// The range made an Excel table: its first row the headings, with a
+    /// filter and the table style named, none for no style.
+    Table {
+        name: Option<String>,
+        style: Option<String>,
+    },
 }
 
 /// An operation setting or clearing what cells carry.
@@ -104,7 +110,8 @@ pub struct CellObjectOperation {
 }
 
 /// The operation kinds of this module.
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 9] = [
+    "make_table",
     "set_link",
     "clear_links",
     "set_note",
@@ -114,6 +121,19 @@ pub const KINDS: [&str; 8] = [
     "add_conditional_format",
     "clear_conditional_formats",
 ];
+
+const TABLE_NAME: &str = "a table name starts with a letter or an underscore, holds letters, digits, underscores and periods, and is no cell address";
+
+/// Whether `name` is a name Excel takes for a table.
+fn table_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && characters.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        && name.chars().count() <= 255
+        && coordinate(&name.to_ascii_uppercase()).is_err()
+}
 
 /// The operations of `values` this module writes, in the order recorded.
 pub fn parse_cell_object_operations(
@@ -165,6 +185,22 @@ pub fn parse_cell_object_operations(
             "copy_cells" => CellObjectKind::Copy {
                 to: string(&value["to"])?.to_owned(),
             },
+            "make_table" => {
+                let (name, style) = (text("name"), text("style"));
+                if let Some(name) = &name {
+                    ensure!(table_name(name), "{}", TABLE_NAME);
+                }
+                if let Some(style) = style.as_deref().filter(|style| *style != "none") {
+                    let number = ["TableStyleLight", "TableStyleMedium", "TableStyleDark"]
+                        .iter()
+                        .find_map(|family| style.strip_prefix(family));
+                    ensure!(
+                        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+                        "a table style is one of Excel's, such as TableStyleMedium2, or none"
+                    );
+                }
+                CellObjectKind::Table { name, style }
+            }
             _ => CellObjectKind::ClearConditionalFormats,
         };
         operations.push(CellObjectOperation {
@@ -344,8 +380,7 @@ pub(super) fn differential_formats(styles: Option<&[u8]>) -> Result<Vec<Value>> 
         return Ok(vec![]);
     };
     let rgb = |node: Option<Node<'_, '_>>| -> Option<String> {
-        let rgb = node?.attribute("rgb")?;
-        Some(rgb.get(rgb.len().saturating_sub(6)..)?.to_ascii_uppercase())
+        crate::fonts::argb_rgb(node?.attribute("rgb")?)
     };
     Ok(list
         .children()
@@ -633,6 +668,7 @@ pub(super) fn apply_cell_objects(
                 | CellObjectKind::ClearValidations
                 | CellObjectKind::ConditionalFormat(_)
                 | CellObjectKind::ClearConditionalFormats
+                | CellObjectKind::Table { .. }
         );
         if let CellObjectKind::Copy { to } = &operation.kind {
             copy_objects(&mut writing, &part, operation, to, &later)?;
@@ -788,7 +824,206 @@ fn write_one(
             clear_rules(writing, part, area, "conditionalFormatting")
         }
         CellObjectKind::Copy { .. } => bail!("a copy is written with its source"),
+        CellObjectKind::Table { name, style } => {
+            make_table(writing, part, range, name.as_deref(), style.as_deref())
+        }
     }
+}
+
+const TABLE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+
+/// Makes the cells `range` of the sheet `part` an Excel table: its first
+/// row gives the headings, which are texts that differ, and the rows under
+/// it its values. The table has a filter and the style `style` (Excel's
+/// medium style 2 when none is named, no style for `none`), and the name
+/// `name`, or the first `Table<n>` no table of the workbook has.
+fn make_table(
+    writing: &mut Writing<'_>,
+    part: &str,
+    range: &str,
+    name: Option<&str>,
+    style: Option<&str>,
+) -> Result<()> {
+    let area = Area::parse(range)?;
+    ensure!(
+        area.columns.is_some() && area.rows.is_some() && !range.contains(' '),
+        "a table is made of one range of cells, such as B3:E9"
+    );
+    let (c0, c1, r0, r1) = bounds(area);
+    ensure!(
+        r1 > r0,
+        "a table has a row of headings and a row of values at least; {range} is one row"
+    );
+    let index = writing
+        .book
+        .sheets
+        .iter()
+        .position(|sheet| sheet["part"] == part)
+        .context("table sheet missing")?;
+    let sheet = &writing.book.sheets[index];
+    for merge in sheet["merges"].as_array().into_iter().flatten() {
+        if let Some(merge) = merge.as_str()
+            && meets(Area::parse(merge)?, area)
+        {
+            bail!(
+                "{range} holds the merged cells {merge}, which a table cannot hold; take the merge apart first (documents format --unmerge)"
+            );
+        }
+    }
+    let texts: BTreeMap<&str, &Cell> = writing.book.cells[index]
+        .iter()
+        .map(|cell| (&*cell.address, cell))
+        .collect();
+    let mut headings: Vec<String> = vec![];
+    for column in c0..=c1 {
+        let address = format!("{}{r0}", column_name(column)?);
+        let heading = texts
+            .get(address.as_str())
+            .filter(|cell| cell.formula.is_none())
+            .and_then(|cell| cell.value.as_str())
+            .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\r']));
+        let Some(heading) = heading else {
+            bail!(
+                "{address} is in the heading row of the table and holds no text of one line; give every column a heading first (documents values)"
+            );
+        };
+        ensure!(
+            !headings
+                .iter()
+                .any(|other| other.to_lowercase() == heading.to_lowercase()),
+            "the heading {heading} is given to two columns of the table; headings differ"
+        );
+        headings.push(heading.to_owned());
+    }
+    // The tables of the workbook: their names and IDs, and those of this
+    // sheet with their cells.
+    let own: BTreeSet<String> = match writing.text(&relationships_part(part)?)? {
+        Some(rels) => xml(rels.as_bytes())?
+            .root_element()
+            .children()
+            .filter(|n| n.attribute("Type") == Some(TABLE))
+            .filter_map(|n| relationship_target(part, n.attribute("Target")?).ok())
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let parts: BTreeSet<String> = writing
+        .book
+        .parts
+        .keys()
+        .chain(writing.patched.keys())
+        .filter(|name| name.starts_with("xl/tables/") && name.ends_with(".xml"))
+        .cloned()
+        .collect();
+    let (mut names, mut last_id) = (BTreeSet::new(), 0u32);
+    for table in &parts {
+        let Some(text) = writing.text(table)? else {
+            continue;
+        };
+        let doc = xml(text.as_bytes())?;
+        let root = doc.root_element();
+        for key in ["name", "displayName"] {
+            names.extend(root.attribute(key).map(str::to_lowercase));
+        }
+        last_id = last_id.max(
+            root.attribute("id")
+                .and_then(|id| id.parse().ok())
+                .unwrap_or(0),
+        );
+        if own.contains(table)
+            && let Some(cells) = root.attribute("ref")
+            && meets(Area::parse(cells)?, area)
+        {
+            bail!(
+                "{range} meets the table {} over {cells}; a cell is in one table",
+                root.attribute("displayName").unwrap_or_default()
+            );
+        }
+    }
+    let name = match name {
+        Some(name) => {
+            ensure!(
+                !names.contains(&name.to_lowercase()),
+                "the workbook has a table named {name}; give another name"
+            );
+            name.to_owned()
+        }
+        None => (1..)
+            .map(|number| format!("Table{number}"))
+            .find(|name| !names.contains(&name.to_lowercase()))
+            .context("table name")?,
+    };
+    let new = (1..)
+        .map(|number| format!("xl/tables/table{number}.xml"))
+        .find(|candidate| !writing.exists(candidate))
+        .context("table part")?;
+    let columns: String = headings
+        .iter()
+        .enumerate()
+        .map(|(at, heading)| {
+            format!(
+                r#"<tableColumn id="{}" name="{}"/>"#,
+                at + 1,
+                xml_attr(&xml_text(heading))
+            )
+        })
+        .collect();
+    let look = match style {
+        Some("none") => String::new(),
+        style => format!(
+            r#"<tableStyleInfo name="{}" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/>"#,
+            style.unwrap_or("TableStyleMedium2")
+        ),
+    };
+    let cells = format!("{}{r0}:{}{r1}", column_name(c0)?, column_name(c1)?);
+    writing.set(
+        &new,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="{NS}" id="{}" name="{name}" displayName="{name}" ref="{cells}" totalsRowShown="0"><autoFilter ref="{cells}"/><tableColumns count="{}">{columns}</tableColumns>{look}</table>"#,
+            last_id + 1,
+            headings.len(),
+            name = xml_attr(&name)
+        ),
+    );
+    let relationship = writing.relate(part, TABLE, &relative_target(part, &new)?, false)?;
+    writing.content_type(
+        "xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
+        Some(&format!("/{new}")),
+    )?;
+    let text = writing.text(part)?.context("worksheet missing")?;
+    let prefix = prefix_of(&text)?;
+    let member = format!(
+        r#"<{prefix}tablePart xmlns:r="{REL}" r:id="{}"/>"#,
+        xml_attr(&relationship)
+    );
+    let doc = xml(text.as_bytes())?;
+    let listed = child(doc.root_element(), "tableParts");
+    let text = match listed {
+        Some(list) if !text[list.range()].ends_with("/>") => {
+            let at = list.range().start
+                + text[list.range()]
+                    .rfind("</")
+                    .context("invalid tableParts")?;
+            let mut out = text.clone();
+            out.insert_str(at, &member);
+            recount(&out, "tableParts", "tablePart")?
+        }
+        Some(list) => {
+            let mut out = text.clone();
+            out.replace_range(
+                list.range(),
+                &format!(r#"<{prefix}tableParts count="1">{member}</{prefix}tableParts>"#),
+            );
+            out
+        }
+        None => insert_member(
+            &text,
+            "tableParts",
+            &format!(r#"<{prefix}tableParts count="1">{member}</{prefix}tableParts>"#),
+        )?,
+    };
+    writing.set(part, text);
+    Ok(())
 }
 
 /// Copies the links, notes, validations and conditional formats of the
@@ -1814,6 +2049,10 @@ fn ensure_written(read: &Workbook, written: &[(&CellObjectOperation, String)]) -
             CellObjectKind::ConditionalFormat(_) => covers("conditional_formats", "range")?,
             CellObjectKind::ClearConditionalFormats => clear("conditional_formats", "range")?,
             CellObjectKind::Copy { .. } => true,
+            CellObjectKind::Table { .. } => read.parts.iter().any(|(name, bytes)| {
+                name.starts_with("xl/tables/")
+                    && String::from_utf8_lossy(bytes).contains(&format!("ref=\"{range}\""))
+            }),
         };
         ensure!(
             fine,
@@ -1834,6 +2073,7 @@ fn same_family(a: &CellObjectKind, b: &CellObjectKind) -> bool {
         Validation(_) | ClearValidations => 2,
         ConditionalFormat(_) | ClearConditionalFormats => 3,
         Copy { .. } => 4,
+        Table { .. } => 5,
     };
     family(a) == family(b)
 }

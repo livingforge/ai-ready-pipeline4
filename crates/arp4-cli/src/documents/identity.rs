@@ -939,6 +939,7 @@ fn expand(mut layout: Value) -> Result<Layout> {
         sheets,
         operations: Default::default(),
         placements: Default::default(),
+        pictures: Default::default(),
         readings: Default::default(),
     })
 }
@@ -970,6 +971,10 @@ fn place(
 ) -> Result<()> {
     let operated = operated_extraction(extraction, operations)?;
     layout.placements = std::sync::Arc::new(excel::parse_place_operations(
+        array(operations)?,
+        &operated.sheets,
+    )?);
+    layout.pictures = std::sync::Arc::new(excel::parse_picture_operations(
         array(operations)?,
         &operated.sheets,
     )?);
@@ -1028,6 +1033,7 @@ pub(super) fn initial(extraction: &Extraction) -> Result<Layout> {
         sheets,
         operations: Default::default(),
         placements: Default::default(),
+        pictures: Default::default(),
         readings: Default::default(),
     };
     check_axes(&layout)?;

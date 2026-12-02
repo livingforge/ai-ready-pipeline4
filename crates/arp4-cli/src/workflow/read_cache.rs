@@ -54,8 +54,15 @@ impl ReadCache {
     }
 
     pub(super) fn fetch(&self, index: &Index, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
-        let (start, end) = (index.offsets[range.start], index.offsets[range.end]);
+        // The index is a file of the workspace: offsets that run backwards
+        // or past the data are not ones this cache wrote.
+        let offset = |at: usize| index.offsets.get(at).copied().context("stale read cache");
+        let (start, end) = (offset(range.start)?, offset(range.end)?);
         let mut file = fs::File::open(self.data_path())?;
+        ensure!(
+            start <= end && end <= file.metadata()?.len(),
+            "stale read cache"
+        );
         file.seek(SeekFrom::Start(start))?;
         let mut bytes = vec![0; usize::try_from(end - start)?];
         file.read_exact(&mut bytes)?;

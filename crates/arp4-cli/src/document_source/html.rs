@@ -266,13 +266,9 @@ impl Layout {
         // A relative `<base>` names the folder relative URLs start from: its
         // own, or the one of the page it names.
         if let Some(base) = &self.base {
-            let scheme = base.split_once(':').is_some_and(|(name, _)| {
-                name.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-            });
-            if !scheme && !base.starts_with('/') && !base.starts_with('\\') {
-                let folder = base.rsplit_once('/').map_or("", |(folder, _)| folder);
-                directory.push(super::percent_decode_lenient(folder));
+            let folder = base.rsplit_once('/').map_or("", |(folder, _)| folder);
+            if let Some(folder) = relative(folder) {
+                directory.push(folder);
             }
         }
         let directory = directory.as_path();
@@ -289,14 +285,10 @@ impl Layout {
                 })
             } else {
                 let path = src.split(['?', '#']).next().unwrap_or("");
-                let scheme = path.split_once(':').is_some_and(|(name, _)| {
-                    name.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-                });
-                if path.is_empty() || scheme || path.starts_with('/') || path.starts_with('\\') {
+                let Some(path) = relative(path).filter(|path| !path.is_empty()) else {
                     continue;
-                }
-                let file = directory.join(super::percent_decode_lenient(path));
+                };
+                let file = directory.join(path);
                 let extension = file
                     .extension()
                     .and_then(|e| e.to_str())
@@ -322,6 +314,26 @@ impl Layout {
         }
         pictures
     }
+}
+
+/// The path the relative URL `url` names from a folder; none when it names a
+/// site, a root, a drive or another machine, written out or percent-encoded.
+/// Joining such a path would replace the folder, and looking a share up
+/// would reach its machine.
+fn relative(url: &str) -> Option<String> {
+    let path = super::percent_decode_lenient(url);
+    let named = [url, path.as_str()]
+        .into_iter()
+        .any(|text| text.starts_with(['/', '\\']) || text.contains(':'));
+    let within = Path::new(&path).components().all(|part| {
+        matches!(
+            part,
+            std::path::Component::Normal(_)
+                | std::path::Component::CurDir
+                | std::path::Component::ParentDir
+        )
+    });
+    (!named && within).then_some(path)
 }
 
 /// The pictures element `element` shows by URL: an image's source, an image
@@ -1139,6 +1151,7 @@ impl Walker<'_> {
         let count = rows.len();
         let mut taken: Vec<Vec<bool>> = vec![vec![]; count];
         let mut cells = vec![];
+        let mut marked = 0usize;
         for (r, &(row, _, end)) in rows.iter().enumerate() {
             let mut column = 0;
             for cell in tree.children(row) {
@@ -1160,6 +1173,13 @@ impl Walker<'_> {
                     Some(n) => n.min(end - r),
                     None => 1,
                 };
+                // Cells spanning rows and columns take a place for each they
+                // cross, which a few of them can make more than a sheet's.
+                marked += across * down;
+                ensure!(
+                    column + across <= 16_384 && marked <= 16 * 1024 * 1024,
+                    "HTML table exceeds column/cell budget"
+                );
                 for line in &mut taken[r..r + down] {
                     if line.len() < column + across {
                         line.resize(column + across, false);
@@ -2298,6 +2318,58 @@ mod tests {
             pictures.embedded["image-002.png"][..4],
             [0x89, b'P', b'N', b'G']
         );
+    }
+
+    #[test]
+    fn paths_that_leave_the_page_folder_by_name_are_not_looked_up() {
+        for url in [
+            "%5C%5Chost%5Cshare%5Ca.png",
+            "%2F%2Fhost/share/a.png",
+            "C%3A/Users/a.png",
+            "C%3A%5CUsers%5Ca.png",
+            "%2Fa.png",
+            "%5Ca.png",
+            "//host/share/a.png",
+            "\\\\host\\share\\a.png",
+            "C:/a.png",
+            "file:///C:/a.png",
+            "https://example.com/a.png",
+            "a.png%3Astream",
+        ] {
+            assert_eq!(relative(url), None, "{url}");
+        }
+        assert_eq!(relative("img/a%20b.png").as_deref(), Some("img/a b.png"));
+        assert_eq!(
+            relative("../shared/b.png").as_deref(),
+            Some("../shared/b.png")
+        );
+
+        // An encoded root in `src` or `<base>` leaves the pictures unread
+        // rather than read from the root it names.
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::data::canonicalize(temp.path()).unwrap();
+        for folder in ["site", "other"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("site/a.png"), "a").unwrap();
+        let encoded = |path: &Path| {
+            path.to_string_lossy()
+                .replace('\\', "%5C")
+                .replace('/', "%2F")
+                .replace(':', "%3A")
+        };
+        for html in [
+            format!("<p><img src={}></p>", encoded(&root.join("site/a.png"))),
+            format!(
+                "<base href=\"{}/\"><p><img src=a.png></p>",
+                encoded(&root.join("site"))
+            ),
+        ] {
+            let mut layout = laid(&html);
+            let pictures =
+                layout.assets(&root.join("other/page.html"), std::slice::from_ref(&root));
+            assert!(pictures.files.is_empty(), "{html}");
+        }
     }
 
     #[test]

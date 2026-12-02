@@ -219,7 +219,7 @@ fn shapes(
                             .attribute("val")?;
                         Some((
                             stop.attribute("pos")?.parse::<f64>().ok()? / 100_000.0,
-                            color.to_ascii_uppercase(),
+                            crate::fonts::hex_rgb(color)?,
                         ))
                     })
                     .collect();
@@ -273,7 +273,7 @@ fn shapes(
         let shape = drawing["id"]
             .as_str()
             .and_then(|id| id.rsplit_once('#'))
-            .map(|(_, number)| format!(r##" data-shape="#{number}""##))
+            .map(|(_, number)| format!(r##" data-shape="#{}""##, escape(number)))
             .unwrap_or_default();
         html.push_str(&drawings::drawing(
             drawing,

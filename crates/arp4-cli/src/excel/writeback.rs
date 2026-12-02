@@ -366,13 +366,15 @@ impl Workbook {
             .any(|o| matches!(o.kind, OperationKind::MoveColumns { .. }))
         {
             ensure!(
-                assets.is_empty(),
-                "apply image operations before moving columns"
+                parse_image_operations(operation_values, &self.sheets)?.is_empty()
+                    && super::parse_shape_additions(operation_values, &self.sheets)?.is_empty(),
+                "apply image and shape operations before moving columns"
             );
             return self.patch_column_moves(destination, &operations, changes, formulas, &shapes);
         }
         self.ensure_structural_parts_supported(&operations)?;
         let image_operations = parse_image_operations(operation_values, &self.sheets)?;
+        let shape_additions = super::parse_shape_additions(operation_values, &self.sheets)?;
         ensure!(
             image_operations.is_empty() || !assets.is_empty(),
             "image operations require image assets"
@@ -440,7 +442,8 @@ impl Workbook {
         let preserving = !structural
             && labels.parts.is_empty()
             && labels.renamed.is_empty()
-            && image_operations.is_empty();
+            && image_operations.is_empty()
+            && shape_additions.is_empty();
         // Renamed table columns rename structured references in every formula.
         let rewriting = structural || !labels.renamed.is_empty();
         let new_formulas = changes.iter().any(|change| change["formula"] == true);
@@ -872,7 +875,10 @@ impl Workbook {
             &mut patched,
             &self.sheets,
             &operations,
-            &image_operations,
+            &Additions {
+                images: &image_operations,
+                shapes: &shape_additions,
+            },
             &placements,
             assets,
         )?;

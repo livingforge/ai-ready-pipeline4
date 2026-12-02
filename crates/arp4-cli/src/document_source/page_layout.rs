@@ -803,8 +803,16 @@ fn rulings_of<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<S
     (rules, shades)
 }
 
+/// How far apart two long rules along one line may end and still be one
+/// line, drawn cell by cell.
+const TOUCH: f64 = 1.5;
+/// The longest stroke of a dashed line, in gaps [`MEET`] wide.
+const DASH: f64 = 4.0;
+
 /// `rules` of one direction with those along one line that meet or overlap
-/// made one, as a dashed line or a line drawn cell by cell is.
+/// made one, as a dashed line or a line drawn cell by cell is. The strokes
+/// of a dashed line are short and stand a gap apart; two long rules that
+/// end a gap apart are the sides of two tables one over the other.
 fn joined(mut rules: Vec<Rule>) -> Vec<Rule> {
     rules.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.from.total_cmp(&b.from)));
     let mut out: Vec<Rule> = vec![];
@@ -816,10 +824,11 @@ fn joined(mut rules: Vec<Rule>) -> Vec<Rule> {
             out.push(rule);
             continue;
         }
-        match out[first..]
-            .iter_mut()
-            .find(|seen| rule.from <= seen.to + MEET && seen.from <= rule.to + MEET)
-        {
+        match out[first..].iter_mut().find(|seen| {
+            let short = (rule.to - rule.from).min(seen.to - seen.from) <= DASH * MEET;
+            let gap = if short { MEET } else { TOUCH };
+            rule.from <= seen.to + gap && seen.from <= rule.to + gap
+        }) {
             Some(seen) => {
                 seen.from = seen.from.min(rule.from);
                 seen.to = seen.to.max(rule.to);
@@ -1668,6 +1677,10 @@ impl Free<'_> {
                 if step > 2.5 * pitch.min(4.0 * next[0].size) {
                     break;
                 }
+                // The rows follow one another as the lines with several
+                // texts do: a line of one text close under another is the
+                // second line of a cell wrapped beside cells of one line.
+                let rows = last.len() > 1;
                 let mut next = next.clone();
                 next.sort_by(|a, b| a.x0.total_cmp(&b.x0));
                 let several = next.len() > 1;
@@ -1677,7 +1690,9 @@ impl Free<'_> {
                     break;
                 }
                 set += usize::from(several);
-                pitch = pitch.min(step);
+                if rows && several {
+                    pitch = pitch.min(step);
+                }
                 end += 1;
             }
             // The texts of the lines of a run, column by column.
@@ -1809,7 +1824,14 @@ fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block>
                 .iter()
                 .filter(|f| like(line, f) && f.x0 < line.x1 && line.x0 < f.x1)
         };
-        let right = beside().map(|f| f.x1).fold(line.x1, f64::max);
+        // A mark that ends a clause may hang past the edge, a letter out
+        // into the margin: a line ending in one shows the edge a letter
+        // short of where it ends.
+        let within = |f: &Fragment| {
+            let hangs = text(f).trim_end().ends_with(['。', '、', '．', '，']);
+            if hangs { f.x1 - f.size } else { f.x1 }
+        };
+        let right = beside().map(within).fold(within(line), f64::max);
         let left = beside().map(|f| f.x0).fold(line.x0, f64::min);
         let reach = beside().filter(|f| f.x1 >= right - 1.5 * line.size).count();
         // Lines of letters all as wide end at one place, short of where a
@@ -2648,9 +2670,12 @@ fn unruled(
     // A table has texts in several columns on two rows or more, on half
     // its rows, and on its first and last: fewer are lines with a text
     // set apart here and there, and a line of one text over or under a
-    // table is what stands before or after it.
+    // table is what stands before or after it. Between the lines a page
+    // rules over and under a table, the first and the last row are its
+    // own, however few of their cells are filled.
     let several = filled.iter().filter(|columns| **columns > 1).count();
-    let ends = filled.first().is_some_and(|n| *n > 1) && filled.last().is_some_and(|n| *n > 1);
+    let ends = ruled.is_some()
+        || (filled.first().is_some_and(|n| *n > 1) && filled.last().is_some_and(|n| *n > 1));
     if several < 2 || 2 * several < depth || !ends {
         // Text wrapped line after line in each column is running text,
         // whether the columns share their lines or each has its own.
@@ -2799,10 +2824,26 @@ fn widened(
             .iter()
             .flat_map(|text| &text.pieces)
             .any(|piece| shown[piece.string].text.chars().any(|c| c.is_ascii_digit()));
+        // In the last row, with nothing but numbers after it, it is the
+        // label of the totals wherever the texts of its column start: a
+        // label and numbers both set to the right start at one place.
+        let totals = row + 1 == depth
+            && last + 1 < width
+            && cells
+                .range((row, last + 1)..(row + 1, 0))
+                .all(|(_, (_, texts))| {
+                    texts.iter().flat_map(|text| &text.pieces).all(|piece| {
+                        let written = shown[piece.string].text.trim();
+                        written.chars().any(|c| c.is_ascii_digit())
+                            && written
+                                .chars()
+                                .all(|c| c.is_ascii_digit() || ",.%-+()¥$ ".contains(c))
+                    })
+                });
         if first > 0
             && before == first
             && depth >= 3
-            && aside
+            && (aside || totals)
             && words
             && (0..depth).all(|other| other == row || covered[other][0])
         {
@@ -3032,8 +3073,9 @@ fn spanned(
 /// where lines that run further leave little of it; or six leave it free,
 /// three or more with words left of it and three or more right of it, as
 /// columns do whose lines stand at heights of their own. A line alone cannot
-/// tell such a gap from the space between words. The gap after the bullets
-/// or numbers of a list is not one: an item is one text with its bullet.
+/// tell such a gap from the space between words, nor can lines that all
+/// leave it as narrow as a space. The gap after the bullets or numbers of
+/// a list is not one: an item is one text with its bullet.
 fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
     let mut parts = vec![vec![]; lines.len()];
     if lines.len() < 3 || lines.len() > MAX_RIVER_LINES {
@@ -3093,6 +3135,8 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
             if before.trim().chars().count() <= 4 && listed(&before) {
                 continue;
             }
+            // How wide the widest line leaves it between its own words.
+            let mut widest = b - a;
             let (mut a, mut b) = (a, b);
             let (mut span, mut sided) = (1, 1);
             // The lines with words on one side of it alone.
@@ -3115,6 +3159,20 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
                     };
                     (a, b) = (left_a, left_b);
                     span += 1;
+                    if before && after {
+                        let line = &lines[next as usize];
+                        let from = line
+                            .iter()
+                            .filter(|w| w.x1 <= a + 0.5)
+                            .map(|w| w.x1)
+                            .fold(f64::MIN, f64::max);
+                        let to = line
+                            .iter()
+                            .filter(|w| w.x0 >= b - 0.5)
+                            .map(|w| w.x0)
+                            .fold(f64::MAX, f64::min);
+                        widest = widest.max(to - from);
+                    }
                     sided += usize::from(before && after);
                     lefts += usize::from(before && !after);
                     rights += usize::from(after && !before);
@@ -3126,7 +3184,15 @@ fn rivers(lines: &[Vec<Word>], shown: &[Shown<'_>]) -> Vec<Vec<usize>> {
             // lines with words on both sides: lines on either side show
             // the gap as well.
             let apart = span >= 6 && sided + lefts >= 3 && sided + rights >= 3;
-            if (b - a >= wide && (span >= 3 && sided >= 2 || apart)) || (span >= 4 && sided >= 3) {
+            // A gap every line leaves as narrow as a space, at one place,
+            // is the space in the names of a column (a family name of two
+            // letters, a space, a given name): columns set close leave a
+            // wider one on the lines whose text is shorter, as on the line
+            // that heads them.
+            let space = widest < wide;
+            if (b - a >= wide && (span >= 3 && sided >= 2 || apart))
+                || (span >= 4 && sided >= 3 && !space)
+            {
                 parts[i].push(k);
             }
         }
@@ -3238,7 +3304,7 @@ fn marked_table(
     }
     // Each row's cells with their text, the columns each spans and how far
     // down it reaches.
-    let rows: Vec<Vec<(Vec<Fragment>, usize, usize)>> = marked
+    let mut rows: Vec<Vec<(Vec<Fragment>, usize, usize)>> = marked
         .rows
         .iter()
         .map(|cells| {
@@ -3329,6 +3395,101 @@ fn marked_table(
                 });
                 *column = best.unwrap_or((*column).max(least)).min(columns - 1);
                 least = (*column + spans).min(columns - 1);
+            }
+        }
+    }
+    // A writer that names no merged cell at all (Word) still leaves out
+    // the cells one covers along a row, and writes an empty cell for each
+    // one covers down a column. In its shorter rows each cell reaches up
+    // to the next. The first, where it is words standing in a column of
+    // numbers, is the label of the row set to the right of the columns it
+    // covers, and starts in the first. A cell whose text stands lower than
+    // the texts of its row, half way to a row under it, covers the empty
+    // cells under it down to that row.
+    let plain = rows
+        .iter()
+        .flatten()
+        .all(|(_, columns, deep)| *columns == 1 && *deep == 1);
+    if plain {
+        let written = |texts: &[Fragment]| -> String {
+            texts
+                .iter()
+                .flat_map(|text| &text.pieces)
+                .map(|piece| shown[piece.string].text)
+                .collect()
+        };
+        let digits = |text: &str| text.chars().any(|c| c.is_ascii_digit());
+        // The columns whose cells under the heading rows are all numbers.
+        let numbers: Vec<bool> = (0..columns)
+            .map(|column| {
+                let mut cells = rows
+                    .iter()
+                    .zip(&placed)
+                    .zip(&widths)
+                    .skip(marked.header_rows.max(1))
+                    .filter(|(_, width)| **width == columns)
+                    .filter_map(|((cells, at), _)| {
+                        let n = at.iter().position(|c| *c == column)?;
+                        Some(written(&cells[n].0)).filter(|text| !text.is_empty())
+                    })
+                    .peekable();
+                cells.peek().is_some() && cells.all(|text| digits(&text))
+            })
+            .collect();
+        for ((cells, at), width) in rows.iter_mut().zip(&mut placed).zip(&widths) {
+            let rising = at.windows(2).all(|pair| pair[0] < pair[1]);
+            if *width == columns || cells.is_empty() || !rising {
+                continue;
+            }
+            let label = written(&cells[0].0);
+            if !label.is_empty() && !digits(&label) && numbers[at[0]] {
+                at[0] = 0;
+            }
+            for i in 0..cells.len() {
+                let end = at.get(i + 1).copied().unwrap_or(at[i] + 1);
+                cells[i].1 = end - at[i];
+            }
+        }
+        // Where the texts of each row stand, but for those of a column.
+        let level = |rows: &[Vec<(Vec<Fragment>, usize, usize)>], row: usize, but: usize| {
+            let ys: Vec<f64> = rows[row]
+                .iter()
+                .zip(&placed[row])
+                .filter(|(_, column)| **column != but)
+                .flat_map(|((texts, ..), _)| texts.iter().map(|text| text.y))
+                .collect();
+            (!ys.is_empty()).then(|| ys.iter().sum::<f64>() / ys.len() as f64)
+        };
+        let cell_at = |row: usize, column: usize| placed[row].iter().position(|c| *c == column);
+        for row in 0..rows.len() {
+            for i in 0..rows[row].len() {
+                let column = placed[row][i];
+                let (texts, wide, _) = &rows[row][i];
+                let [text] = texts.as_slice() else {
+                    continue;
+                };
+                if *wide != 1 || text.y != text.last {
+                    continue;
+                }
+                let Some(own) = level(&rows, row, column) else {
+                    continue;
+                };
+                // The empty cells under it, and the row whose texts stand
+                // as far under the text as those of its own stand over it.
+                let empty = (row + 1..rows.len())
+                    .take_while(|under| {
+                        cell_at(*under, column)
+                            .is_some_and(|n| rows[*under][n].0.is_empty() && rows[*under][n].1 == 1)
+                    })
+                    .count();
+                let down = (1..=empty).find(|n| {
+                    level(&rows, row + n, column).is_some_and(|under| {
+                        (text.y - (own + under) / 2.0).abs() <= 0.25 * text.size
+                    })
+                });
+                if let Some(down) = down.filter(|_| text.y - own > 0.25 * text.size) {
+                    rows[row][i].2 = down + 1;
+                }
             }
         }
     }
@@ -4239,6 +4400,113 @@ mod tests {
     }
 
     #[test]
+    fn a_table_named_without_its_merged_cells_shows_them_by_where_its_text_stands() {
+        // As Word names a table: no cell says what it spans. The label of
+        // the two records stands between their lines over an empty cell.
+        // The row of the total has two cells for four columns, its label
+        // set to the right of the three it covers, in a column of numbers.
+        let shown = held(&[
+            ("区分", 50.0, 100.0, Some(0)),
+            ("品名", 100.0, 100.0, Some(1)),
+            ("数量", 160.0, 100.0, Some(2)),
+            ("金額", 220.0, 100.0, Some(3)),
+            ("部品", 50.0, 121.0, Some(4)),
+            ("ねじ", 100.0, 114.0, Some(5)),
+            ("2", 165.0, 114.0, Some(6)),
+            ("10", 220.0, 114.0, Some(7)),
+            ("ばね", 100.0, 128.0, Some(8)),
+            ("3", 165.0, 128.0, Some(9)),
+            ("20", 220.0, 128.0, Some(10)),
+            ("合計", 160.0, 142.0, Some(11)),
+            ("30", 220.0, 142.0, Some(12)),
+        ]);
+        let cell = |units: &[usize]| MarkedCell {
+            units: units.to_vec(),
+            columns: 1,
+            rows: 1,
+        };
+        let marked = [Marked {
+            rows: vec![
+                vec![cell(&[0]), cell(&[1]), cell(&[2]), cell(&[3])],
+                vec![cell(&[4]), cell(&[5]), cell(&[6]), cell(&[7])],
+                vec![cell(&[]), cell(&[8]), cell(&[9]), cell(&[10])],
+                vec![cell(&[11]), cell(&[12])],
+            ],
+            header_rows: 1,
+        }];
+        let layout = super::layout(&shown, &[], &marked, &[], &[], Some(600.0));
+        assert_eq!(
+            texts(&layout, &shown)[4..],
+            pairs(&[
+                ("A2", "部品"),
+                ("B2", "ねじ"),
+                ("C2", "2"),
+                ("D2", "10"),
+                ("B3", "ばね"),
+                ("C3", "3"),
+                ("D3", "20"),
+                ("A4", "合計"),
+                ("D4", "30"),
+            ])
+        );
+        assert_eq!(layout.merges, ["A2:A3", "A4:C4"]);
+    }
+
+    #[test]
+    fn a_space_in_the_names_of_a_column_parts_no_columns() {
+        // Each name is a family name of two letters, a space as wide on
+        // every line, and a given name: no line leaves the gap wider.
+        let mut strings = vec![
+            ("No", 40.0, 100.0),
+            ("氏名", 108.0, 100.0),
+            ("内線", 200.0, 100.0),
+        ];
+        let names = [
+            ("佐藤", "健"),
+            ("渡辺", "恵"),
+            ("山本", "翔"),
+            ("小林", "直樹"),
+            ("高橋", "誠"),
+        ];
+        let numbers = ["1", "2", "3", "4", "5"];
+        let lines = ["196", "318", "126", "170", "126"];
+        for (n, (family, given)) in names.iter().enumerate() {
+            let y = 114.0 + 14.0 * n as f64;
+            strings.push((numbers[n], 40.0, y));
+            strings.push((family, 100.0, y));
+            strings.push((given, 115.5, y));
+            strings.push((lines[n], 200.0, y));
+        }
+        let shown = shown(&strings);
+        let laid = layout(&shown, &[]);
+        let read: Vec<String> = texts(&laid, &shown).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(read[..6], ["No", "氏名", "内線", "1", "佐藤健", "196"]);
+        assert_eq!(read.len(), 18, "{read:?}");
+    }
+
+    #[test]
+    fn long_rules_a_gap_apart_are_two_and_the_strokes_of_a_dashed_line_one() {
+        let rule = |from: f64, to: f64| Rule {
+            level: false,
+            at: 100.0,
+            from,
+            to,
+        };
+        // The sides of two tables one over the other, three points apart.
+        let sides = super::joined(vec![rule(10.0, 100.0), rule(103.0, 200.0)]);
+        assert_eq!(sides.len(), 2);
+        // A line drawn cell by cell, and a dashed one.
+        let cells = super::joined(vec![rule(10.0, 100.0), rule(100.5, 200.0)]);
+        assert_eq!(cells, [rule(10.0, 200.0)]);
+        let dashes = super::joined(
+            (0..20)
+                .map(|n| rule(7.0 * f64::from(n), 7.0 * f64::from(n) + 4.0))
+                .collect(),
+        );
+        assert_eq!(dashes, [rule(0.0, 137.0)]);
+    }
+
+    #[test]
     fn paragraphs_side_by_side_are_the_cells_of_a_table_however_close() {
         // Cells that touch, as a table without rulings sets them when its
         // columns are as narrow as their text; a row lacks its first cell.
@@ -4647,6 +4915,24 @@ mod tests {
                 "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz."
             ]
         );
+    }
+
+    #[test]
+    fn a_mark_hung_past_the_edge_of_a_column_is_not_its_edge() {
+        // Lines of sixty letters reach from 50 to 350. One ends in a mark
+        // hung past the edge, at 355: a line a letter short of the edge,
+        // which the next letter did not fit after, was wrapped all the
+        // same, though it ends two letters short of the mark.
+        let full = "あ".repeat(60);
+        let hung = format!("{}、", "い".repeat(60));
+        let short = "う".repeat(59);
+        let read = read_of(&[
+            (&full, 50.0, 100.0),
+            (&hung, 50.0, 116.0),
+            (&short, 50.0, 132.0),
+            ("ここで終わる。", 50.0, 148.0),
+        ]);
+        assert_eq!(read, [format!("{full}{hung}{short}ここで終わる。")]);
     }
 
     #[test]

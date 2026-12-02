@@ -325,9 +325,10 @@ pub fn of_metafile(records: &[u8], seen: &Seen<'_>) -> Option<Value> {
     Some(picture)
 }
 
-/// How many colours a picture has, a few of its pixels each: a drawing has
-/// few, a photograph many.
-fn palette(seen: &Seen<'_>) -> usize {
+/// How many colours a picture has, a few of its pixels each, and the share
+/// of it that is of its eight commonest: a drawing has few colours and is
+/// mostly of a few, a photograph has many and is mostly of none.
+fn palette(seen: &Seen<'_>) -> (usize, f64) {
     let mut shades = vec![0u32; 4096];
     for pixel in seen.pixels.as_chunks::<4>().0 {
         shades[(usize::from(pixel[2] >> 4) << 8)
@@ -335,12 +336,25 @@ fn palette(seen: &Seen<'_>) -> usize {
             | usize::from(pixel[0] >> 4)] += 1;
     }
     let least = (seen.width * seen.height / 5000).max(1) as u32;
-    shades.iter().filter(|count| **count >= least).count()
+    let colours = shades.iter().filter(|count| **count >= least).count();
+    shades.sort_unstable_by(|a, b| b.cmp(a));
+    let common: u32 = shades[..8].iter().sum();
+    (
+        colours,
+        f64::from(common) / (seen.width * seen.height).max(1) as f64,
+    )
 }
 
 /// The colours from which a picture is a photograph, where less than this
 /// share of it is areas of one colour.
 const PHOTOGRAPH: (usize, f64) = (256, 0.6);
+/// The share of a picture of many colours that is of its eight commonest
+/// under which it is a photograph, whatever its areas: saved with loss, a
+/// photograph is smooth, its pixels side by side all alike.
+const COMMON: f64 = 0.3;
+/// The grain ([`raster::grain`]) from which a picture is looked through
+/// without it.
+const GRAIN: i32 = 3;
 /// The share of a picture without words that is not its ground under
 /// which it is blank.
 const BLANK: f64 = 0.002;
@@ -366,10 +380,37 @@ fn read(seen: &Seen<'_>, scale: f64, size: [usize; 2]) -> Value {
             grounded += regions.list[r].area;
         }
     }
-    if palette(seen) >= PHOTOGRAPH.0 && (wide as f64) < PHOTOGRAPH.1 * count {
+    let (colours, common) = palette(seen);
+    if colours >= PHOTOGRAPH.0 && ((wide as f64) < PHOTOGRAPH.1 * count || common < COMMON) {
         record.insert("kind".into(), json!("photo"));
         return Value::Object(record);
     }
+    // A grainy drawing is looked through without its grain, which parts
+    // each area of one colour into specks.
+    let grain = raster::grain(seen.width, seen.height, seen.pixels);
+    let calmed;
+    let (seen, regions) = if grain >= GRAIN {
+        calmed = raster::calmed(seen.width, seen.height, seen.pixels, grain);
+        let seen = Seen {
+            width: seen.width,
+            height: seen.height,
+            pixels: &calmed,
+            words: seen.words,
+        };
+        let regions = raster::Regions::of(seen.width, seen.height, &calmed, reach);
+        (seen, regions)
+    } else {
+        (
+            Seen {
+                width: seen.width,
+                height: seen.height,
+                pixels: seen.pixels,
+                words: seen.words,
+            },
+            regions,
+        )
+    };
+    let seen = &seen;
     let found = boxes::find(&regions, seen.words, em);
     let labels: Vec<graph::Label> = seen
         .words
