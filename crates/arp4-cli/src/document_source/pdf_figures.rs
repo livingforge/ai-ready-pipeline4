@@ -895,10 +895,11 @@ pub(super) fn read(
             .map(|(_, placements)| placements)
             .unwrap_or_default();
         // Most pages draw no figure: their text is not read again.
-        let [x0, y0, x1, y1] = super::pdf_page_box(doc, id);
+        let (turn, [x0, y0, x1, y1]) = super::pdf_page_view(doc, id);
         let raw = doc.get_page_content_with_limit(id, super::MAX_PAGE)?;
         let (content, _) = super::pdf_content(&raw)?;
-        let paths = super::pdf_paths(&content, [x0, y1], &super::pdf_pattern_colors(doc, id));
+        let patterns = super::pdf_pattern_colors(doc, id);
+        let paths = super::pdf_paths(doc, id, &content, turn, [x0, y1], &patterns);
         if !drawn(&paths, x1 - x0, y1 - y0, !placements.is_empty()) {
             continue;
         }

@@ -4341,6 +4341,97 @@ fn two_byte_to_unicode(font: &lopdf::Dictionary, doc: &Pdf) -> bool {
     spaces.peek().is_some() && spaces.all(|digits| digits == 4)
 }
 
+/// The ToUnicode map `text` with each character it names by the hex digits
+/// of its code point (`<1f110>`, `<41>`: digits that are not whole UTF-16
+/// units, as MuPDF writes a character beyond the BMP and PDF readers take
+/// it) written in UTF-16, which is all lopdf reads. A range starting from
+/// such a character lists the character of each of its codes. None when the
+/// map names no character so.
+fn code_point_to_unicode(text: &str) -> Option<String> {
+    /// The codes one repaired range may list.
+    const RANGE: u32 = 65_536;
+    let digits = |token: &str| -> String { token.split_whitespace().collect() };
+    let utf16 = |point: Option<u32>| -> String {
+        point
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf16(&mut [0; 2])
+            .iter()
+            .map(|unit| format!("{unit:04x}"))
+            .collect()
+    };
+    let point = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    loop {
+        let section = ["beginbfchar", "beginbfrange"]
+            .into_iter()
+            .filter_map(|keyword| Some((rest.find(keyword)?, keyword)))
+            .min();
+        let Some((at, keyword)) = section else { break };
+        let start = at + keyword.len();
+        let range = keyword == "beginbfrange";
+        let Some(length) = rest[start..].find(if range { "endbfrange" } else { "endbfchar" })
+        else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let mut body = &rest[start..start + length];
+        rest = &rest[start + length..];
+        // The codes read of the entry being read, and whether the array of
+        // a range's characters is open.
+        let mut codes: Vec<u32> = vec![];
+        let mut listed = false;
+        while let Some(next) = body.find(['<', '[', ']']) {
+            out.push_str(&body[..next]);
+            body = &body[next..];
+            if !body.starts_with('<') {
+                listed = body.starts_with('[');
+                codes.clear();
+                out.push_str(&body[..1]);
+                body = &body[1..];
+                continue;
+            }
+            let Some(end) = body.find('>') else { break };
+            let token = digits(&body[1..end]);
+            let whole = &body[..=end];
+            body = &body[end + 1..];
+            let sources = if range { 2 } else { 1 };
+            if !listed && codes.len() < sources {
+                codes.push(point(&token).unwrap_or(0));
+                out.push_str(whole);
+                continue;
+            }
+            let by_point = !token.len().is_multiple_of(4);
+            let span = match codes[..] {
+                [first, last] if !listed => last.saturating_sub(first),
+                _ => 0,
+            };
+            if !listed {
+                codes.clear();
+            }
+            if !by_point || span >= RANGE {
+                out.push_str(whole);
+                continue;
+            }
+            changed = true;
+            let first = point(&token);
+            if range && !listed {
+                let characters: Vec<String> = (0..=span)
+                    .map(|offset| format!("<{}>", utf16(first.and_then(|p| p.checked_add(offset)))))
+                    .collect();
+                out.push_str(&format!("[{}]", characters.join(" ")));
+            } else {
+                out.push_str(&format!("<{}>", utf16(first)));
+            }
+        }
+        out.push_str(body);
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 /// The font `resource` of a page names, as the note on text ARP leaves out
 /// gives it: its BaseFont, its Encoding (a CMap name, or the name of an
 /// embedded CMap), whether it has a ToUnicode map, and its object number.
@@ -4668,7 +4759,8 @@ fn pdf_font_name(font: &lopdf::Dictionary) -> Option<String> {
 /// `changes` replaces the strings at those indexes. `glyphs` (from
 /// [`subset_glyphs`]) limits a replacement drawn with an embedded subset font
 /// to the codes that subset is known to hold.
-/// The fonts of the pages of `doc` naming both an /Encoding and a ToUnicode
+/// The fonts of `doc` (those of its pages, and of the forms they draw)
+/// naming both an /Encoding and a ToUnicode
 /// map, without their /Encoding, by font dictionary: the ToUnicode map says
 /// what their codes mean, where lopdf would otherwise use the /Encoding alone
 /// (and replace it by StandardEncoding when it cannot read its glyph names).
@@ -4678,27 +4770,53 @@ fn pdf_font_name(font: &lopdf::Dictionary) -> Option<String> {
 /// cannot be read adds none; reading its text reports why.
 fn pdf_mapped_fonts(doc: &Pdf) -> BTreeMap<usize, lopdf::Dictionary> {
     let mut mapped = BTreeMap::new();
-    for id in doc.get_pages().into_values() {
-        for font in pdf_page_fonts(doc, id).into_values() {
-            let composite = code_width(font) == 2
-                && font
-                    .get_deref(b"Encoding", doc)
-                    .and_then(Object::as_name)
-                    .map_or(true, |name| {
-                        !matches!(name, b"Identity-H" | b"Identity-V")
-                            && unicode_cmap(name).is_none()
-                    })
-                && two_byte_to_unicode(font, doc);
-            if (code_width(font) == 1 || composite)
-                && font.has(b"ToUnicode")
-                && font.has(b"Encoding")
-            {
-                mapped.entry(font_key(font)).or_insert_with(|| {
-                    let mut font = font.clone();
-                    font.remove(b"Encoding");
-                    font
-                });
-            }
+    let mut seen = BTreeSet::new();
+    // The fonts of the pages, and those of the forms and appearances they
+    // draw: every font the document keeps as an object of its own.
+    let kept = doc.objects.values().filter_map(|object| {
+        let font = object.as_dict().ok()?;
+        font.has_type(b"Font").then_some(font)
+    });
+    let pages: Vec<_> = doc.get_pages().into_values().collect();
+    for font in pages
+        .iter()
+        .flat_map(|id| pdf_page_fonts(doc, *id).into_values())
+        .chain(kept)
+    {
+        if !seen.insert(font_key(font)) {
+            continue;
+        }
+        let composite = code_width(font) == 2
+            && font
+                .get_deref(b"Encoding", doc)
+                .and_then(Object::as_name)
+                .map_or(true, |name| {
+                    !matches!(name, b"Identity-H" | b"Identity-V") && unicode_cmap(name).is_none()
+                })
+            && two_byte_to_unicode(font, doc);
+        if (code_width(font) == 1 || composite) && font.has(b"ToUnicode") && font.has(b"Encoding") {
+            mapped.entry(font_key(font)).or_insert_with(|| {
+                let mut font = font.clone();
+                font.remove(b"Encoding");
+                font
+            });
+        }
+        // A ToUnicode map naming characters by their code points is read
+        // written as the UTF-16 the format asks for.
+        let repaired = font
+            .get_deref(b"ToUnicode", doc)
+            .and_then(Object::as_stream)
+            .ok()
+            .and_then(|stream| stream.get_plain_content_with_limit(MAX_PAGE).ok())
+            .and_then(|map| code_point_to_unicode(&String::from_utf8_lossy(&map)));
+        if let Some(map) = repaired {
+            mapped
+                .entry(font_key(font))
+                .or_insert_with(|| font.clone())
+                .set(
+                    "ToUnicode",
+                    Stream::new(lopdf::Dictionary::new(), map.into_bytes()),
+                );
         }
     }
     mapped
@@ -4772,7 +4890,7 @@ fn pdf_page_layout(
     strings: &[PdfString],
     tags: &pdf_tags::Tags,
 ) -> (page_layout::Layout, Vec<[f64; 4]>, Vec<[f64; 4]>) {
-    let [x0, y0, x1, y1] = pdf_page_box(doc, id);
+    let (turn, [x0, y0, x1, y1]) = pdf_page_view(doc, id);
     let tags = tags.page(id);
     let shown: Vec<page_layout::Shown<'_>> = strings
         .iter()
@@ -4787,7 +4905,14 @@ fn pdf_page_layout(
             unit: string.mark.and_then(|mark| tags?.units.get(&mark).copied()),
         })
         .collect();
-    let paths = pdf_paths(content, [x0, y1], &pdf_pattern_colors(doc, id));
+    let paths = pdf_paths(
+        doc,
+        id,
+        content,
+        turn,
+        [x0, y1],
+        &pdf_pattern_colors(doc, id),
+    );
     let marked = tags.map_or(&[][..], |tags| &tags.tables);
     let sure = page_layout::sure_tables(&shown, &paths);
     let first = page_layout::layout(&shown, &paths, marked, &[], &sure, Some(x1 - x0));
@@ -4812,10 +4937,17 @@ fn pdf_page<'a>(
     tags: &pdf_tags::Tags,
     placements: Vec<pdf_images::Placement>,
 ) -> Result<PdfPage> {
-    let [x0, y0, x1, y1] = pdf_page_box(doc, id);
+    let (turn, [x0, y0, x1, y1]) = pdf_page_view(doc, id);
     let raw = doc.get_page_content_with_limit(id, MAX_PAGE)?;
     let (mut content, _) = pdf_content(&raw)?;
-    let paths = pdf_paths(&content, [x0, y1], &pdf_pattern_colors(doc, id));
+    let paths = pdf_paths(
+        doc,
+        id,
+        &content,
+        turn,
+        [x0, y1],
+        &pdf_pattern_colors(doc, id),
+    );
     let strings = pdf_text(doc, id, &mut content, &BTreeMap::new(), None, read)?;
     let (layout, tables, sure_tables) = pdf_page_layout(doc, id, &content, &strings, tags);
     let cells = layout.cells.into_iter().map(|cell| cell.pieces).collect();
@@ -4842,7 +4974,7 @@ fn pdf_page<'a>(
     let images = placements
         .into_iter()
         .filter_map(|p| {
-            let [a, b, c, d, e, f] = p.matrix?;
+            let [a, b, c, d, e, f] = pdf_multiply(p.matrix?, turn);
             Some(PdfImage {
                 asset: pdf_images::stem(p.index),
                 matrix: [a, -b, -c, d, c + e - x0, y1 - d - f],
@@ -5086,163 +5218,305 @@ fn pdf_pattern_colors(doc: &Pdf, id: lopdf::ObjectId) -> BTreeMap<Vec<u8>, Strin
     colors
 }
 
-/// The paths `content` paints, its points taken from default user space to
-/// the top left corner `[x0, y1]` of the page's box. Clipping, shadings and
-/// images are left out; a path painted with a pattern is in the colour
-/// `patterns` gives the pattern, and has no colour when they give none.
+/// The paths the `content` of the page `id` paints, with those of the Form
+/// XObjects it draws where it draws them, its points taken from default
+/// user space, turned by `turn` as the page is shown, to the top left corner
+/// `origin` (`[x0, y1]`) of the page's box. Clipping, shadings and images
+/// are left out; a path painted with a pattern is in the colour `patterns`
+/// gives the pattern, and has no colour when they give none.
 fn pdf_paths(
+    doc: &Pdf,
+    id: lopdf::ObjectId,
     content: &Content,
-    [x0, y1]: [f64; 2],
+    turn: [f64; 6],
+    origin: [f64; 2],
     patterns: &BTreeMap<Vec<u8>, String>,
 ) -> Vec<PdfPath> {
-    let mut state = PdfPaint {
-        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    let mut read = PdfPaths {
+        doc,
+        origin,
+        patterns,
+        paths: vec![],
+        open: BTreeSet::new(),
+        forms: PdfFormBudget::default(),
+    };
+    let state = PdfPaint {
+        matrix: turn,
         fill: Some("000000".into()),
         stroke: Some("000000".into()),
         fill_space: b"DeviceGray".to_vec(),
         stroke_space: b"DeviceGray".to_vec(),
         width: 1.0,
     };
-    let mut stack = vec![];
-    let mut outline = String::new();
-    let mut current = (0.0, 0.0);
-    let mut paths = vec![];
-    // Appends `command` with `points`, each on the page.
-    let add = |outline: &mut String, matrix: &[f64; 6], command: char, points: &[(f64, f64)]| {
-        outline.push(command);
-        for (i, (x, y)) in points.iter().enumerate() {
-            let px = matrix[0] * x + matrix[2] * y + matrix[4] - x0;
-            let py = y1 - (matrix[1] * x + matrix[3] * y + matrix[5]);
-            if i > 0 {
-                outline.push(' ');
-            }
-            outline.push_str(&format!("{px:.2},{py:.2}"));
-        }
-    };
-    for operation in &content.operations {
-        let n = pdf_numbers(&operation.operands);
-        let m = state.matrix;
-        match (operation.operator.as_str(), n.as_slice()) {
-            ("q", _) => stack.push(state.clone()),
-            ("Q", _) => {
-                if let Some(saved) = stack.pop() {
-                    state = saved;
-                }
-            }
-            ("cm", [a, b, c, d, e, f]) => {
-                state.matrix = pdf_multiply([*a, *b, *c, *d, *e, *f], state.matrix);
-            }
-            ("w", [width]) => state.width = *width,
-            ("g" | "rg" | "k", components) => {
-                state.fill_space = match operation.operator.as_str() {
-                    "g" => b"DeviceGray".to_vec(),
-                    "rg" => b"DeviceRGB".to_vec(),
-                    _ => b"DeviceCMYK".to_vec(),
-                };
-                state.fill = pdf_color(&state.fill_space, components);
-            }
-            ("G" | "RG" | "K", components) => {
-                state.stroke_space = match operation.operator.as_str() {
-                    "G" => b"DeviceGray".to_vec(),
-                    "RG" => b"DeviceRGB".to_vec(),
-                    _ => b"DeviceCMYK".to_vec(),
-                };
-                state.stroke = pdf_color(&state.stroke_space, components);
-            }
-            ("cs" | "CS", _) => {
-                let space = operation
-                    .operands
-                    .first()
-                    .and_then(|o| o.as_name().ok())
-                    .unwrap_or(b"")
-                    .to_vec();
-                if operation.operator == "cs" {
-                    state.fill_space = space;
-                } else {
-                    state.stroke_space = space;
-                }
-            }
-            ("sc" | "scn", components) if !components.is_empty() => {
-                state.fill = pdf_any_color(&state.fill_space, components);
-            }
-            ("SC" | "SCN", components) if !components.is_empty() => {
-                state.stroke = pdf_any_color(&state.stroke_space, components);
-            }
-            // A pattern alone (a shading, a coloured tiling) is painted in
-            // the colour its shading starts from; one without is left
-            // unpainted rather than in the colour set before it.
-            ("scn" | "SCN", _) => {
-                if let Some(Object::Name(name)) = operation.operands.last() {
-                    let color = patterns.get(name).cloned();
-                    if operation.operator == "scn" {
-                        state.fill = color;
-                    } else {
-                        state.stroke = color;
-                    }
-                }
-            }
-            ("m", [x, y]) => {
-                add(&mut outline, &m, 'M', &[(*x, *y)]);
-                current = (*x, *y);
-            }
-            ("l", [x, y]) => {
-                add(&mut outline, &m, 'L', &[(*x, *y)]);
-                current = (*x, *y);
-            }
-            ("c", [a, b, c, d, x, y]) => {
-                add(&mut outline, &m, 'C', &[(*a, *b), (*c, *d), (*x, *y)]);
-                current = (*x, *y);
-            }
-            ("v", [c, d, x, y]) => {
-                add(&mut outline, &m, 'C', &[current, (*c, *d), (*x, *y)]);
-                current = (*x, *y);
-            }
-            ("y", [a, b, x, y]) => {
-                add(&mut outline, &m, 'C', &[(*a, *b), (*x, *y), (*x, *y)]);
-                current = (*x, *y);
-            }
-            ("h", _) => outline.push('Z'),
-            ("re", [x, y, w, h]) => {
-                add(&mut outline, &m, 'M', &[(*x, *y)]);
-                add(
-                    &mut outline,
-                    &m,
-                    'L',
-                    &[(x + w, *y), (x + w, y + h), (*x, y + h)],
-                );
-                outline.push('Z');
-                current = (*x, *y);
-            }
-            (paint @ ("S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"), _) => {
-                if matches!(paint, "s" | "b" | "b*") {
-                    outline.push('Z');
-                }
-                let fills = matches!(paint, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
-                let strokes = matches!(paint, "S" | "s" | "B" | "B*" | "b" | "b*");
-                if (fills || strokes) && !outline.is_empty() {
-                    // The line width scales with the transformation; a width
-                    // of 0 is the thinnest line a device draws.
-                    let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
-                    paths.push(PdfPath {
-                        outline: std::mem::take(&mut outline),
-                        fill: fills.then(|| state.fill.clone()).flatten(),
-                        even_odd: paint.ends_with('*'),
-                        stroke: strokes.then(|| state.stroke.clone()).flatten(),
-                        width: (state.width * scale).max(0.25),
-                    });
-                }
-                outline.clear();
-            }
-            _ => {}
-        }
-    }
-    paths
+    read.content(content, &pdf_page_resources(doc, id), state, 0);
+    read.paths
 }
 
-/// The box of the page `id` that a viewer shows, `[x0, y0, x1, y1]`: its
-/// crop box, else its media box, either inherited from the page tree; US
-/// Letter when it has neither.
-fn pdf_page_box(doc: &Pdf, id: lopdf::ObjectId) -> [f64; 4] {
+/// Reads the paths a page paints, as [`pdf_paths`] does.
+struct PdfPaths<'a> {
+    doc: &'a Pdf,
+    origin: [f64; 2],
+    patterns: &'a BTreeMap<Vec<u8>, String>,
+    paths: Vec<PdfPath>,
+    /// The forms being read, which may not draw themselves.
+    open: BTreeSet<lopdf::ObjectId>,
+    /// The forms read for the page and the bytes of their content.
+    forms: PdfFormBudget,
+}
+
+impl<'a> PdfPaths<'a> {
+    /// The paths of the Form XObject `id`, drawn in `state` by what has
+    /// `resources`. A form that cannot be read paints none.
+    fn form(
+        &mut self,
+        id: lopdf::ObjectId,
+        resources: &[&'a lopdf::Dictionary],
+        mut state: PdfPaint,
+        depth: usize,
+    ) {
+        let doc = self.doc;
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
+            return;
+        };
+        let form = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(Object::as_name)
+            .is_ok_and(|subtype| subtype == b"Form");
+        if !form || depth >= MAX_TEXT_FORM_DEPTH || self.open.contains(&id) || !self.forms.take() {
+            return;
+        }
+        let read = stream
+            .decompressed_content_with_limit(MAX_PAGE)
+            .ok()
+            .and_then(|raw| {
+                self.forms.read(raw.len());
+                pdf_content(&raw).ok()
+            });
+        let Some((content, _)) = read else { return };
+        // A form without resources of its own uses those of what draws it.
+        let own = stream.dict.get(b"Resources").ok().and_then(|r| match r {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            r => r.as_dict().ok(),
+        });
+        let resources = own.map_or_else(|| resources.to_vec(), |own| vec![own]);
+        let matrix = stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|m| doc.dereference(m).ok())
+            .and_then(|(_, m)| m.as_array().ok())
+            .map(|m| pdf_numbers(m))
+            .and_then(|m| <[f64; 6]>::try_from(m).ok())
+            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        state.matrix = pdf_multiply(matrix, state.matrix);
+        self.open.insert(id);
+        self.content(&content, &resources, state, depth + 1);
+        self.open.remove(&id);
+    }
+
+    /// The paths of `content`, painted from `state` with `resources`.
+    fn content(
+        &mut self,
+        content: &Content,
+        resources: &[&'a lopdf::Dictionary],
+        mut state: PdfPaint,
+        depth: usize,
+    ) {
+        let doc = self.doc;
+        let [x0, y1] = self.origin;
+        let mut stack = vec![];
+        let mut outline = String::new();
+        let mut current = (0.0, 0.0);
+        // Appends `command` with `points`, each on the page.
+        let add =
+            |outline: &mut String, matrix: &[f64; 6], command: char, points: &[(f64, f64)]| {
+                outline.push(command);
+                for (i, (x, y)) in points.iter().enumerate() {
+                    let px = matrix[0] * x + matrix[2] * y + matrix[4] - x0;
+                    let py = y1 - (matrix[1] * x + matrix[3] * y + matrix[5]);
+                    if i > 0 {
+                        outline.push(' ');
+                    }
+                    outline.push_str(&format!("{px:.2},{py:.2}"));
+                }
+            };
+        for operation in &content.operations {
+            let n = pdf_numbers(&operation.operands);
+            let m = state.matrix;
+            match (operation.operator.as_str(), n.as_slice()) {
+                ("q", _) => stack.push(state.clone()),
+                ("Q", _) => {
+                    if let Some(saved) = stack.pop() {
+                        state = saved;
+                    }
+                }
+                ("cm", [a, b, c, d, e, f]) => {
+                    state.matrix = pdf_multiply([*a, *b, *c, *d, *e, *f], state.matrix);
+                }
+                ("w", [width]) => state.width = *width,
+                ("g" | "rg" | "k", components) => {
+                    state.fill_space = match operation.operator.as_str() {
+                        "g" => b"DeviceGray".to_vec(),
+                        "rg" => b"DeviceRGB".to_vec(),
+                        _ => b"DeviceCMYK".to_vec(),
+                    };
+                    state.fill = pdf_color(&state.fill_space, components);
+                }
+                ("G" | "RG" | "K", components) => {
+                    state.stroke_space = match operation.operator.as_str() {
+                        "G" => b"DeviceGray".to_vec(),
+                        "RG" => b"DeviceRGB".to_vec(),
+                        _ => b"DeviceCMYK".to_vec(),
+                    };
+                    state.stroke = pdf_color(&state.stroke_space, components);
+                }
+                ("cs" | "CS", _) => {
+                    let space = operation
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .unwrap_or(b"")
+                        .to_vec();
+                    if operation.operator == "cs" {
+                        state.fill_space = space;
+                    } else {
+                        state.stroke_space = space;
+                    }
+                }
+                ("sc" | "scn", components) if !components.is_empty() => {
+                    state.fill = pdf_any_color(&state.fill_space, components);
+                }
+                ("SC" | "SCN", components) if !components.is_empty() => {
+                    state.stroke = pdf_any_color(&state.stroke_space, components);
+                }
+                // A pattern alone (a shading, a coloured tiling) is painted in
+                // the colour its shading starts from; one without is left
+                // unpainted rather than in the colour set before it.
+                ("scn" | "SCN", _) => {
+                    if let Some(Object::Name(name)) = operation.operands.last() {
+                        let color = self.patterns.get(name).cloned();
+                        if operation.operator == "scn" {
+                            state.fill = color;
+                        } else {
+                            state.stroke = color;
+                        }
+                    }
+                }
+                ("m", [x, y]) => {
+                    add(&mut outline, &m, 'M', &[(*x, *y)]);
+                    current = (*x, *y);
+                }
+                ("l", [x, y]) => {
+                    add(&mut outline, &m, 'L', &[(*x, *y)]);
+                    current = (*x, *y);
+                }
+                ("c", [a, b, c, d, x, y]) => {
+                    add(&mut outline, &m, 'C', &[(*a, *b), (*c, *d), (*x, *y)]);
+                    current = (*x, *y);
+                }
+                ("v", [c, d, x, y]) => {
+                    add(&mut outline, &m, 'C', &[current, (*c, *d), (*x, *y)]);
+                    current = (*x, *y);
+                }
+                ("y", [a, b, x, y]) => {
+                    add(&mut outline, &m, 'C', &[(*a, *b), (*x, *y), (*x, *y)]);
+                    current = (*x, *y);
+                }
+                ("h", _) => outline.push('Z'),
+                ("re", [x, y, w, h]) => {
+                    add(&mut outline, &m, 'M', &[(*x, *y)]);
+                    add(
+                        &mut outline,
+                        &m,
+                        'L',
+                        &[(x + w, *y), (x + w, y + h), (*x, y + h)],
+                    );
+                    outline.push('Z');
+                    current = (*x, *y);
+                }
+                (paint @ ("S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"), _) => {
+                    if matches!(paint, "s" | "b" | "b*") {
+                        outline.push('Z');
+                    }
+                    let fills = matches!(paint, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
+                    let strokes = matches!(paint, "S" | "s" | "B" | "B*" | "b" | "b*");
+                    if (fills || strokes) && !outline.is_empty() {
+                        // The line width scales with the transformation; a width
+                        // of 0 is the thinnest line a device draws.
+                        let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
+                        self.paths.push(PdfPath {
+                            outline: std::mem::take(&mut outline),
+                            fill: fills.then(|| state.fill.clone()).flatten(),
+                            even_odd: paint.ends_with('*'),
+                            stroke: strokes.then(|| state.stroke.clone()).flatten(),
+                            width: (state.width * scale).max(0.25),
+                        });
+                    }
+                    outline.clear();
+                }
+                ("Do", _) => {
+                    let form = operation
+                        .operands
+                        .first()
+                        .and_then(|name| name.as_name().ok())
+                        .and_then(|name| {
+                            resources.iter().find_map(|r| {
+                                let named = match r.get(b"XObject").ok()? {
+                                    Object::Reference(id) => doc.get_dictionary(*id).ok()?,
+                                    named => named.as_dict().ok()?,
+                                };
+                                named.get(name).ok()?.as_reference().ok()
+                            })
+                        });
+                    if let Some(form) = form {
+                        self.form(form, resources, state.clone(), depth);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The page `id` as a viewer shows it: the matrix taking its default user
+/// space to the page turned as its /Rotate says, and the box of the page
+/// there, `[x0, y0, x1, y1]`. A page that is not turned keeps its user space
+/// and its box; one turned has the corner of its box shown at the bottom
+/// left at the origin.
+fn pdf_page_view(doc: &Pdf, id: lopdf::ObjectId) -> ([f64; 6], [f64; 4]) {
+    let [x0, y0, x1, y1] = pdf_page_stored_box(doc, id);
+    let mut turn = 0;
+    let mut node = doc.get_dictionary(id).ok();
+    // A page tree is shallow; the bound keeps a cycle from looping.
+    for _ in 0..64 {
+        let Some(dictionary) = node else { break };
+        if let Ok(degrees) = dictionary
+            .get_deref(b"Rotate", doc)
+            .and_then(Object::as_float)
+        {
+            turn = (f64::from(degrees) / 90.0).round() as i64;
+            break;
+        }
+        node = dictionary
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .and_then(|parent| doc.get_dictionary(parent))
+            .ok();
+    }
+    // /Rotate turns the page clockwise.
+    match turn.rem_euclid(4) {
+        1 => ([0.0, -1.0, 1.0, 0.0, -y0, x1], [0.0, 0.0, y1 - y0, x1 - x0]),
+        2 => ([-1.0, 0.0, 0.0, -1.0, x1, y1], [0.0, 0.0, x1 - x0, y1 - y0]),
+        3 => ([0.0, 1.0, -1.0, 0.0, y1, -x0], [0.0, 0.0, y1 - y0, x1 - x0]),
+        _ => ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [x0, y0, x1, y1]),
+    }
+}
+
+/// The box of the page `id` that a viewer shows, `[x0, y0, x1, y1]` in its
+/// default user space: its crop box, else its media box, either inherited
+/// from the page tree; US Letter when it has neither.
+fn pdf_page_stored_box(doc: &Pdf, id: lopdf::ObjectId) -> [f64; 4] {
     let rectangle = |dictionary: &lopdf::Dictionary, key: &[u8]| {
         let corners: Vec<f64> = dictionary
             .get_deref(key, doc)
@@ -5410,8 +5684,8 @@ impl PdfWidths {
 }
 
 /// The strings of the text a page shows, in the order it shows them, each
-/// with its font, where it starts on the page (in default user space) and
-/// how far along its line it runs: those of its content, with those of the
+/// with its font, where it starts on the page (in default user space,
+/// turned as the page is shown) and how far along its line it runs: those of its content, with those of the
 /// Form XObjects it draws where it draws them, then those of the
 /// appearances of its annotations other than buttons. Only strings of the
 /// page's content are rewritten by `changes`; a change to another is
@@ -5426,6 +5700,14 @@ fn pdf_text<'a>(
 ) -> Result<Vec<PdfString>> {
     let fonts = pdf_page_fonts(doc, page);
     let resources = pdf_page_resources(doc, page);
+    let (turn, _) = pdf_page_view(doc, page);
+    let turned = |matrix: [f64; 6]| PdfTextState {
+        look: PdfLook {
+            matrix,
+            ..PdfLook::default()
+        },
+        ..PdfTextState::default()
+    };
     let mut texts = PdfTexts {
         doc,
         changes,
@@ -5436,14 +5718,7 @@ fn pdf_text<'a>(
         forms: PdfFormBudget::default(),
         refused: None,
     };
-    texts.content(
-        content,
-        &fonts,
-        &resources,
-        PdfTextState::default(),
-        None,
-        0,
-    )?;
+    texts.content(content, &fonts, &resources, turned(turn), None, 0)?;
     // An appearance without resources of its own, as many a form field's
     // is written, uses the form's default resources after the page's, as
     // PDF readers let it.
@@ -5464,13 +5739,7 @@ fn pdf_text<'a>(
         .filter(|(_, _, button)| !button)
         .map(|(appearance, onto, _)| (appearance, onto))
     {
-        let state = PdfTextState {
-            look: PdfLook {
-                matrix: onto,
-                ..PdfLook::default()
-            },
-            ..PdfTextState::default()
-        };
+        let state = turned(pdf_multiply(onto, turn));
         texts.form(appearance, &fonts, &shown_with, state, "an annotation", 0);
     }
     if let Some(refused) = texts.refused {
@@ -7299,7 +7568,14 @@ mod tests {
         );
         let raw = doc.get_page_content_with_limit(page, MAX_PAGE).unwrap();
         let (content, _) = pdf_content(&raw).unwrap();
-        let paths = pdf_paths(&content, [0.0, 100.0], &pdf_pattern_colors(&doc, page));
+        let paths = pdf_paths(
+            &doc,
+            page,
+            &content,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 100.0],
+            &pdf_pattern_colors(&doc, page),
+        );
         let colors: Vec<_> = paths
             .iter()
             .map(|p| (p.fill.as_deref(), p.stroke.as_deref()))

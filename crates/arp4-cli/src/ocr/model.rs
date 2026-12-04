@@ -47,6 +47,16 @@ const SURE: f32 = 0.5;
 /// the scale of a chart begins at a faint 0, and a sign is told by its
 /// shape ([`super::signs`]).
 const ALONE: f32 = 0.9;
+/// How many times as long as it is high a line the detector finds is, at
+/// least, to tell which way the lines of a picture run.
+const LONG: usize = 3;
+/// How many such lines tell that a picture lies on its side or stands on
+/// its head, how many of them are read both ways, and how many letters the
+/// reader is sure of the way it is turned to, at least.
+const TURN_LINES: [usize; 2] = [3, 8];
+const TURN_LETTERS: usize = 12;
+/// How many times as long as high the lines read for it are, about.
+const TURN_LENGTH: usize = 8;
 /// The most sizes each model is kept ready for.
 const READY: [usize; 2] = [4, 96];
 /// How many kanji that Japanese does not write a picture holds at least,
@@ -118,6 +128,8 @@ struct Engine {
     /// and the letter it is there.
     japanese: Vec<f32>,
     written: Vec<String>,
+    /// The lines found in the picture looked at last, by what tells it.
+    found: Option<(u64, Vec<[usize; 4]>)>,
 }
 
 /// A line as the reader tells it: its letters as they are, and as they are
@@ -229,6 +241,7 @@ fn engine() -> &'static Result<Mutex<Engine>, String> {
                 letters,
                 japanese,
                 written,
+                found: None,
             })
         };
         load().map(Mutex::new).map_err(|error| format!("{error:#}"))
@@ -261,8 +274,27 @@ fn planes(width: usize, pixels: &[u8], [x0, y0, x1, y1]: [usize; 4], to: [usize;
 
 impl Engine {
     /// The boxes of the lines of text in a picture (`[x0, y0, x1, y1]`),
-    /// from the top down.
+    /// from the top down. Those of the picture looked at last are kept: a
+    /// picture is looked at for which way up it is, then read.
     fn lines(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (width, height, pixels.len()).hash(&mut hasher);
+        for sample in pixels.iter().step_by(1021) {
+            sample.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if let Some((kept, found)) = &self.found
+            && *kept == key
+        {
+            return Ok(found.clone());
+        }
+        let found = self.detected(width, height, pixels)?;
+        self.found = Some((key, found.clone()));
+        Ok(found)
+    }
+
+    fn detected(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
         let (short, long) = (width.min(height) as f32, width.max(height) as f32);
         let ratio = (SIDES[0] / short).max(1.0).min(SIDES[1] / long);
         let to = [width, height]
@@ -481,6 +513,108 @@ fn words(letters: Vec<(String, f64, f64)>, top: f64, foot: f64) -> Vec<(String, 
         open = !alone(&letter);
     }
     found
+}
+
+/// A picture of `width` by `height` opaque BGRA pixels turned `quarters`
+/// quarter turns clockwise: its width, its height and its pixels.
+pub(super) fn turned(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    quarters: usize,
+) -> (usize, usize, Vec<u8>) {
+    let (to_width, to_height) = match quarters % 2 {
+        0 => (width, height),
+        _ => (height, width),
+    };
+    let mut out = vec![0u8; to_width * to_height * 4];
+    for y in 0..to_height {
+        for x in 0..to_width {
+            // Where the pixel stands in the picture as it was given.
+            let (from_x, from_y) = match quarters % 4 {
+                1 => (y, height - 1 - x),
+                2 => (width - 1 - x, height - 1 - y),
+                3 => (width - 1 - y, x),
+                _ => (x, y),
+            };
+            let (to, from) = ((y * to_width + x) * 4, (from_y * width + from_x) * 4);
+            out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+        }
+    }
+    (to_width, to_height, out)
+}
+
+/// How many quarter turns clockwise stand a picture of opaque BGRA pixels
+/// upright: 0 for a picture that is upright, or of which the models cannot
+/// tell. A page scanned on its side shows its lines of text as tall as
+/// lines are long; some of them are read turned both ways, and the
+/// picture is turned the way the reader is sure of far more letters. Lines
+/// that lie level are read as they are and stood on their heads alike. A
+/// text written downwards, whose lines are tall too, reads neither way
+/// turned and stays as it is.
+pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<usize> {
+    ensure!(
+        width >= 8 && height >= 8 && pixels.len() >= width * height * 4,
+        "the picture is too small to read"
+    );
+    let engine = engine().as_ref().map_err(|error| anyhow!("{error}"))?;
+    let mut engine = engine
+        .lock()
+        .map_err(|_| anyhow!("the models failed on another picture"))?;
+    let boxes = engine.lines(width, height, pixels)?;
+    let sides = |b: &[usize; 4]| (b[2] - b[0], b[3] - b[1]);
+    let (mut level, mut upended): (Vec<[usize; 4]>, Vec<[usize; 4]>) = (vec![], vec![]);
+    for b in boxes {
+        let (wide, high) = sides(&b);
+        if wide >= LONG * high {
+            level.push(b);
+        } else if high >= LONG * wide {
+            upended.push(b);
+        }
+    }
+    let lying = upended.len() >= TURN_LINES[0] && upended.len() > 2 * level.len();
+    let (mut lines, ways) = if lying {
+        (upended, [1, 3])
+    } else {
+        (level, [0, 2])
+    };
+    if lines.len() < TURN_LINES[0] {
+        return Ok(0);
+    }
+    // Lines of some letters, not the longest: a line across a page takes
+    // the reader as long as many short ones.
+    lines.sort_by_key(|b| {
+        let (wide, high) = sides(b);
+        (wide.max(high) / wide.min(high).max(1)).abs_diff(TURN_LENGTH)
+    });
+    let mut sure = [0usize; 2];
+    for b in lines.into_iter().take(TURN_LINES[1]) {
+        let (wide, high) = sides(&b);
+        let mut line = Vec::with_capacity(wide * high * 4);
+        for y in b[1]..b[3] {
+            line.extend_from_slice(&pixels[(y * width + b[0]) * 4..(y * width + b[2]) * 4]);
+        }
+        for (way, sure) in ways.into_iter().zip(&mut sure) {
+            let (w, h, turned) = turned(wide, high, &line, way);
+            let told = engine.letters(w, &turned, [0, 0, w, h])?;
+            *sure += told.iter().map(Vec::len).max().unwrap_or(0);
+        }
+    }
+    // As it stands (a level picture), or turned a quarter one way; and
+    // turned the other way.
+    let turn = if lying && sure[0] >= sure[1] {
+        (sure[0], sure[1], ways[0])
+    } else {
+        (sure[1], sure[0], ways[1])
+    };
+    let (best, other, way) = turn;
+    Ok(
+        if way != 0 && best >= TURN_LETTERS && best >= 2 * other.max(1) {
+            way
+        } else {
+            0
+        },
+    )
 }
 
 /// The words the models read in a picture of opaque BGRA pixels, a line of

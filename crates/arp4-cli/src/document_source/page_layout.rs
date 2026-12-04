@@ -3570,6 +3570,266 @@ fn start(text: &Fragment) -> [f64; 2] {
     ]
 }
 
+/// Where the words of `rows` (lines top to bottom, each left to right)
+/// leave a gap running down them, as the columns of a table do: from where
+/// to where it is left free, and the first and the last line it runs
+/// through. The gap is as
+/// wide as texts stand apart ([`FRAMED_TEXT_GAP`]) on the line it is found
+/// on, three lines or more one after another leave it free, and two or
+/// more of them have words on both sides of it.
+fn gaps_down(rows: &[Vec<Word>]) -> Vec<([f64; 2], usize, usize)> {
+    // What line `j` leaves of the band `a..b`: a word that reaches into the
+    // band takes the side of it the word stands nearer, so that lines whose
+    // texts are long and short leave the same gap whichever is looked at
+    // first. None when they leave less than `least`; and whether the line
+    // has words on both sides of what it leaves.
+    let left = |j: usize, a: f64, b: f64, least: f64| -> Option<(f64, f64, bool)> {
+        let (mut a, mut b) = (a, b);
+        let (mut before, mut after) = (false, false);
+        for word in &rows[j] {
+            if word.x1 <= a {
+                before = true;
+            } else if word.x0 >= b {
+                after = true;
+            } else if word.x0 - a >= b - word.x1 {
+                b = word.x0;
+                after = true;
+            } else {
+                a = word.x1;
+                before = true;
+            }
+            if b - a < least {
+                return None;
+            }
+        }
+        Some((a, b, before && after))
+    };
+    let mut found: Vec<([f64; 2], usize, usize)> = vec![];
+    for (j, row) in rows.iter().enumerate() {
+        for pair in row.windows(2) {
+            let size = pair[0].size.min(pair[1].size);
+            let (mut a, mut b) = (pair[0].x1, pair[1].x0);
+            if b - a < FRAMED_TEXT_GAP * size {
+                continue;
+            }
+            let least = 0.5 * size;
+            let (mut first, mut last, mut both) = (j, j, 1);
+            for k in (0..j).rev() {
+                let Some((a1, b1, sides)) = left(k, a, b, least) else {
+                    break;
+                };
+                (a, b, first) = (a1, b1, k);
+                both += usize::from(sides);
+            }
+            for k in j + 1..rows.len() {
+                let Some((a1, b1, sides)) = left(k, a, b, least) else {
+                    break;
+                };
+                (a, b, last) = (a1, b1, k);
+                both += usize::from(sides);
+            }
+            // One gap however many lines it was found from.
+            let known = found
+                .iter()
+                .any(|(gap, from, to)| gap[0] < b && a < gap[1] && *from <= last && first <= *to);
+            if last - first >= 2 && both >= 2 && !known {
+                found.push(([a, b], first, last));
+            }
+        }
+    }
+    found
+}
+
+/// The rulings a table leaves undrawn, where its texts show them: a table
+/// ruled about its rows alone, or about its columns alone, and one a scan
+/// or a fax lost lines of, holds in one ruled cell what stands in rows and
+/// columns of its own. Each is told only where the texts leave little doubt:
+///
+/// - ruled cells one under another between the same rulings (rows ruled
+///   without their columns), or one alone, whose lines leave a gap running
+///   down them hold columns, parted along the gap; one of several lines
+///   holds rows too: a line begins one unless it holds a text in one column
+///   alone under a line that holds more, the line a text of that column was
+///   wrapped onto;
+/// - ruled cells side by side of one height, whose texts stand on four lines
+///   or more together, are columns ruled without their rows, parted between
+///   the lines as above.
+fn undrawn(lattices: &[Lattice], words: &[Word]) -> Vec<Rule> {
+    use std::collections::BTreeSet;
+    let mut rules = vec![];
+    let between = |above: &[Word], under: &[Word]| {
+        let bottom = above
+            .iter()
+            .map(|w| w.y + 0.2 * w.size)
+            .fold(f64::MIN, f64::max);
+        let top = under
+            .iter()
+            .map(|w| w.y - 0.8 * w.size)
+            .fold(f64::MAX, f64::min);
+        (bottom + top) / 2.0
+    };
+    // The lines of `rows` that begin a row, the first left out, where each
+    // word is of the column `column` gives it.
+    let begins = |rows: &[Vec<Word>], column: &dyn Fn(&Word) -> usize| -> Vec<usize> {
+        let mut starts = vec![];
+        let mut held: BTreeSet<usize> = BTreeSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            let here: BTreeSet<usize> = row.iter().map(column).collect();
+            let wrapped = i > 0 && here.len() == 1 && held.len() > 1 && held.is_superset(&here);
+            if !wrapped {
+                if i > 0 {
+                    starts.push(i);
+                }
+                held.clear();
+            }
+            held.extend(here);
+        }
+        starts
+    };
+    for lattice in lattices {
+        let mut held: Vec<Vec<Word>> = vec![vec![]; lattice.spans.len()];
+        for word in words.iter().filter(|word| word.upright) {
+            let at = [
+                word.x0 + (0.25 * word.size).min((word.x1 - word.x0) / 2.0),
+                word.y - 0.3 * word.size,
+            ];
+            if let Some(region) = lattice.region_at(at[0], at[1]) {
+                held[region].push(*word);
+            }
+        }
+        let bounds = |region: usize| {
+            let [c0, r0, c1, r1] = lattice.spans[region];
+            [
+                lattice.xs[c0],
+                lattice.ys[r0],
+                lattice.xs[c1 + 1],
+                lattice.ys[r1 + 1],
+            ]
+        };
+        // Cells one under another between the same rulings, or one alone,
+        // whose lines leave gaps running down them: columns, parted along
+        // the gaps through all of the cells, and in a cell of several
+        // lines rows.
+        let mut stacks: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (region, [c0, _, c1, _]) in lattice.spans.iter().enumerate() {
+            if !held[region].is_empty() {
+                stacks.entry((*c0, *c1)).or_default().push(region);
+            }
+        }
+        for mut stack in stacks.into_values() {
+            stack.sort_by_key(|region| lattice.spans[*region][1]);
+            let mut from = 0;
+            while from < stack.len() {
+                let mut to = from + 1;
+                while to < stack.len()
+                    && lattice.spans[stack[to]][1] == lattice.spans[stack[to - 1]][3] + 1
+                {
+                    to += 1;
+                }
+                let run = &stack[from..to];
+                from = to;
+                // The lines of the cells, and the cell each is of.
+                let mut rows = vec![];
+                let mut of = vec![];
+                for region in run {
+                    for row in lines(held[*region].clone()) {
+                        rows.push(row);
+                        of.push(*region);
+                    }
+                }
+                // Along the ruling the table draws in the gap elsewhere,
+                // where it draws one: the head of a table keeps the lines
+                // its body lost.
+                let gaps: Vec<(f64, usize, usize)> = gaps_down(&rows)
+                    .into_iter()
+                    .map(|([a, b], first, last)| {
+                        let middle = (a + b) / 2.0;
+                        let drawn = lattice
+                            .xs
+                            .iter()
+                            .filter(|x| a < **x && **x < b)
+                            .min_by(|p, q| (**p - middle).abs().total_cmp(&(**q - middle).abs()));
+                        (drawn.copied().unwrap_or(middle), first, last)
+                    })
+                    .collect();
+                if gaps.is_empty() {
+                    continue;
+                }
+                let mut parts: Vec<f64> = gaps.iter().map(|(x, ..)| *x).collect();
+                parts.sort_by(f64::total_cmp);
+                let column = |word: &Word| {
+                    let middle = (word.x0 + word.x1) / 2.0;
+                    parts.partition_point(|x| *x < middle)
+                };
+                for (x, first, last) in gaps {
+                    rules.push(Rule {
+                        level: false,
+                        at: x,
+                        from: bounds(of[first])[1],
+                        to: bounds(of[last])[3],
+                    });
+                }
+                let mut first = 0;
+                while first < rows.len() {
+                    let region = of[first];
+                    let count = of[first..].iter().take_while(|r| **r == region).count();
+                    let cell = &rows[first..first + count];
+                    let b = bounds(region);
+                    for start in begins(cell, &column) {
+                        rules.push(Rule {
+                            level: true,
+                            at: between(&cell[start - 1], &cell[start]),
+                            from: b[0],
+                            to: b[2],
+                        });
+                    }
+                    first += count;
+                }
+            }
+        }
+        // Columns ruled without their rows: cells of one height side by
+        // side.
+        let mut high: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (region, [_, r0, _, r1]) in lattice.spans.iter().enumerate() {
+            if !held[region].is_empty() {
+                high.entry((*r0, *r1)).or_default().push(region);
+            }
+        }
+        for mut run in high.into_values() {
+            run.sort_by_key(|region| lattice.spans[*region][0]);
+            if run.len() < 2 {
+                continue;
+            }
+            let all: Vec<Word> = run
+                .iter()
+                .flat_map(|region| held[*region].clone())
+                .collect();
+            let rows = lines(all);
+            let column = |word: &Word| {
+                let middle = (word.x0 + word.x1) / 2.0;
+                lattice.xs.partition_point(|x| *x < middle)
+            };
+            let side_by_side = rows
+                .iter()
+                .filter(|row| row.iter().map(column).collect::<BTreeSet<_>>().len() > 1)
+                .count();
+            if side_by_side < 4 {
+                continue;
+            }
+            let (left, right) = (bounds(run[0])[0], bounds(run[run.len() - 1])[2]);
+            for start in begins(&rows, &column) {
+                rules.push(Rule {
+                    level: true,
+                    at: between(&rows[start - 1], &rows[start]),
+                    from: left,
+                    to: right,
+                });
+            }
+        }
+    }
+    rules
+}
+
 /// The sheet of a page that shows `shown`, is ruled by `rules`, has the
 /// areas `shades` filled with a colour and names the tables `marked`.
 ///
@@ -3620,7 +3880,17 @@ pub(crate) fn ruled_layout(
             units.insert(unit, lines);
         }
     }
-    let (mut lattices, spare) = lattices_and_spare(rules);
+    let (mut lattices, mut spare) = lattices_and_spare(rules.clone());
+    // A table ruled in part is ruled out by where its texts stand. A page
+    // that names its paragraphs and tables has said what its texts are.
+    if units.is_empty() {
+        let more = undrawn(&lattices, &words);
+        if !more.is_empty() {
+            let mut rules = rules;
+            rules.extend(more);
+            (lattices, spare) = lattices_and_spare(rules);
+        }
+    }
     let ruled = |[x, y]: [f64; 2]| {
         lattices
             .iter()
@@ -4095,6 +4365,115 @@ mod tests {
             layout.tables,
             [json!({"name":"table-1","range":"A2:C4","totals_rows":0})]
         );
+    }
+
+    /// A box about a table, drawn as four lines.
+    fn boxed_table(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<PdfPath> {
+        vec![
+            line(x0, y0, x1, y0),
+            line(x0, y1, x1, y1),
+            line(x0, y0, x0, y1),
+            line(x1, y0, x1, y1),
+        ]
+    }
+
+    /// The texts of `rows` lines in three columns, the first line at `y`.
+    fn three_columns(rows: usize, y: f64) -> Vec<(String, f64, f64)> {
+        (0..rows)
+            .flat_map(|row| {
+                [60.0, 160.0, 260.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(column, x)| {
+                        let name = ["a", "b", "c"][column];
+                        (format!("{name}{}", row + 1), x, y + 20.0 * row as f64)
+                    })
+            })
+            .collect()
+    }
+
+    fn cells_of(layout: &Layout, shown: &[Shown<'_>]) -> Vec<String> {
+        texts(layout, shown)
+            .into_iter()
+            .map(|(address, text)| format!("{address}={text}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_table_ruled_about_its_rows_alone_or_its_columns_alone_has_both() {
+        let strings = three_columns(4, 115.0);
+        let strings: Vec<(&str, f64, f64)> = strings
+            .iter()
+            .map(|(t, x, y)| (t.as_str(), *x, *y))
+            .collect();
+        let shown = shown(&strings);
+        let expected: Vec<String> = (1..=4)
+            .flat_map(|row| ["A", "B", "C"].map(|c| (c, row)))
+            .map(|(c, row)| format!("{c}{row}={}{row}", c.to_lowercase()))
+            .collect();
+        // Rows ruled, columns not.
+        let mut paths = boxed_table(50.0, 100.0, 350.0, 180.0);
+        paths.extend([120.0, 140.0, 160.0].map(|y| line(50.0, y, 350.0, y)));
+        let rows = layout(&shown, &paths);
+        assert_eq!(cells_of(&rows, &shown), expected);
+        assert_eq!(rows.tables[0]["range"], "A1:C4");
+        assert!(rows.merges.is_empty(), "{:?}", rows.merges);
+        // Columns ruled, rows not.
+        let mut paths = boxed_table(50.0, 100.0, 350.0, 180.0);
+        paths.extend([150.0, 250.0].map(|x| line(x, 100.0, x, 180.0)));
+        let columns = layout(&shown, &paths);
+        assert_eq!(cells_of(&columns, &shown), expected);
+        assert_eq!(columns.tables[0]["range"], "A1:C4");
+        assert!(columns.merges.is_empty(), "{:?}", columns.merges);
+    }
+
+    #[test]
+    fn a_ruled_cell_holding_rows_and_columns_is_parted_and_a_wrapped_line_is_not() {
+        // A head ruled off, and under it one cell of all the rest: a table
+        // whose inner lines a scan lost. The second line of `b2` is wrapped.
+        let mut strings = three_columns(4, 115.0);
+        strings.push(("more".into(), 160.0, 146.0));
+        let strings: Vec<(&str, f64, f64)> = strings
+            .iter()
+            .map(|(t, x, y)| (t.as_str(), *x, *y))
+            .collect();
+        let shown = shown(&strings);
+        let mut paths = boxed_table(50.0, 100.0, 350.0, 180.0);
+        paths.push(line(50.0, 120.0, 350.0, 120.0));
+        paths.extend([150.0, 250.0].map(|x| line(x, 100.0, x, 120.0)));
+        let read = layout(&shown, &paths);
+        assert_eq!(
+            cells_of(&read, &shown),
+            [
+                "A1=a1",
+                "B1=b1",
+                "C1=c1",
+                "A2=a2",
+                "B2=b2
+more",
+                "C2=c2",
+                "A3=a3",
+                "B3=b3",
+                "C3=c3",
+                "A4=a4",
+                "B4=b4",
+                "C4=c4"
+            ]
+        );
+        assert!(read.merges.is_empty(), "{:?}", read.merges);
+        // A cell of lines that leave no gap is one text.
+        let one = shown_one();
+        let read = layout(&one, &boxed_table(50.0, 100.0, 350.0, 180.0));
+        assert_eq!(read.cells.len(), 1);
+    }
+
+    /// Three lines of running text.
+    fn shown_one() -> Vec<Shown<'static>> {
+        shown(&[
+            ("These lines run on from one", 60.0, 115.0),
+            ("to the next as a paragraph", 60.0, 127.0),
+            ("does in the cell of a form.", 60.0, 139.0),
+        ])
     }
 
     #[test]

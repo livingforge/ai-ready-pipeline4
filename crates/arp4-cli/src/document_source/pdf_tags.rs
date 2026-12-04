@@ -55,6 +55,9 @@ enum Kind {
     Inline,
     /// A unit of its own: a paragraph, a heading, anything else.
     Block,
+    /// A part of the document that holds units and is none itself: the
+    /// document, a section, a division.
+    Group,
     Item,
     Table,
     /// The head, body or foot of a table.
@@ -72,6 +75,7 @@ fn kind(role: &[u8]) -> Kind {
         b"Span" | b"Quote" | b"Reference" | b"BibEntry" | b"Code" | b"Link" | b"Annot"
         | b"Ruby" | b"RB" | b"RT" | b"RP" | b"Warichu" | b"WT" | b"WP" | b"Em" | b"Strong"
         | b"Sub" | b"Lbl" | b"LBody" | b"NonStruct" => Kind::Inline,
+        b"Document" | b"Part" | b"Art" | b"Sect" | b"Div" => Kind::Group,
         b"LI" => Kind::Item,
         b"Table" => Kind::Table,
         b"THead" | b"TBody" | b"TFoot" => Kind::Rows,
@@ -83,11 +87,14 @@ fn kind(role: &[u8]) -> Kind {
 
 /// The unit that content met in an element is of: the element that owns it
 /// (by its place in memory), and whether it is a list item, whose paragraphs
-/// are its own text.
+/// are its own text. Content `loose` in the document or a part of it, in no
+/// paragraph or other unit (as Typst marks a line set by itself, in a span
+/// alone), is of no unit: what it is one text with is read from the page.
 #[derive(Clone, Copy)]
 struct Owner {
     element: usize,
     item: bool,
+    loose: bool,
 }
 
 /// A cell of a table being read: the units of its content by page, and the
@@ -164,6 +171,7 @@ pub(super) fn read(doc: &Pdf) -> Tags {
         let top = Owner {
             element: 0,
             item: false,
+            loose: true,
         };
         reader.kids(kids, None, top, false, false, 0);
     }
@@ -191,6 +199,9 @@ impl<'a> Reader<'a> {
     /// The content `mcid` of `page` is of the unit of `owner`.
     fn content(&mut self, mcid: i64, page: Option<ObjectId>, owner: Owner) {
         let Some(page) = page else { return };
+        if owner.loose {
+            return;
+        }
         let tags = self.tags.pages.entry(page).or_default();
         let unit = *self.units.entry((owner.element, page)).or_insert_with(|| {
             tags.count += 1;
@@ -286,10 +297,14 @@ impl<'a> Reader<'a> {
         let own = Owner {
             element: std::ptr::from_ref(element) as usize,
             item: false,
+            loose: false,
         };
         let sheet = sheet || name == b"Worksheet";
         match self.kind_of(element, name) {
             Kind::Inline => self.kids(kids, page, owner, sheet, head, depth + 1),
+            // What a part of the document holds outside its units stays
+            // loose; a division of a unit (of a cell, a list item) is of it.
+            Kind::Group => self.kids(kids, page, owner, sheet, head, depth + 1),
             // The paragraphs of a list item are its text.
             Kind::Block if owner.item && self.role(name) == b"P" => {
                 self.kids(kids, page, owner, sheet, head, depth + 1);

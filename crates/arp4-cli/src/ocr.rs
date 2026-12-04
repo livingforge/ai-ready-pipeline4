@@ -160,9 +160,23 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
             );
         }
     };
+    let mut means = vec![];
+    // A picture that lies on its side or stands on its head, as a page
+    // scanned so does, is stood upright before anything else: the engines
+    // read no text turned so far. What is found in it is told where it
+    // stands in the picture as it was given.
+    let quarters = if engine != Engine::Windows && read.records.is_none() {
+        upright(&mut read)
+    } else {
+        0
+    };
+    if quarters != 0 {
+        means.push(format!(
+            "stood upright by {quarters} quarter turn(s) clockwise"
+        ));
+    }
     let size = [read.width as usize, read.height as usize];
     let frame = [f64::from(read.width), f64::from(read.height)];
-    let mut means = vec![];
     // A picture whose text stands slanted is turned level before anything
     // else is looked for in it: its lines, boxes and columns are then level
     // too, as what finds them takes them to be.
@@ -341,7 +355,86 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
             stand_back(layout, slant, frame);
         }
     }
+    if quarters != 0 {
+        if let Some(picture) = &mut picture {
+            lie_back(picture, quarters, frame);
+        }
+        if let Some(layout) = result.get_mut("layout") {
+            lie_back(layout, quarters, frame);
+        }
+    }
     (result, picture)
+}
+
+/// Stands the picture `read` upright where the models find it lying on its
+/// side or standing on its head ([`model::quarters`]): its pixels are turned
+/// and the engine of Windows reads it again as it then stands. The quarter
+/// turns clockwise it was turned by, 0 when it is left as it is.
+fn upright(read: &mut Read) -> usize {
+    let (width, height) = (read.width as usize, read.height as usize);
+    let quarters = model::quarters(width, height, &read.pixels).unwrap_or(0);
+    if quarters == 0 {
+        return 0;
+    }
+    let (width, height, pixels) = model::turned(width, height, &read.pixels, quarters);
+    let Ok(Some((lines, angle))) = read_parts(vec![(width as u32, height as u32, pixels.clone())])
+        .map(|mut parts| parts.pop())
+    else {
+        return 0;
+    };
+    read.width = width as u32;
+    read.height = height as u32;
+    read.pixels = pixels;
+    read.lines = lines;
+    read.angle = angle;
+    quarters
+}
+
+/// Turns the places a picture's record gives (as [`stand_back`] does) from
+/// the picture of `size` stood upright by `quarters` quarter turns clockwise
+/// back to where they stand in the picture as it was given, and gives the
+/// size of that picture for its own.
+fn lie_back(value: &mut Value, quarters: usize, size: [f64; 2]) {
+    let numbers = |value: &Value| -> Option<Vec<f64>> {
+        value.as_array()?.iter().map(Value::as_f64).collect()
+    };
+    let [width, height] = size;
+    // A box of the upright picture, in the picture as it was given.
+    let back = |x: f64, y: f64, w: f64, h: f64| match quarters % 4 {
+        1 => [y, width - x - w, h, w],
+        2 => [width - x - w, height - y - h, w, h],
+        3 => [height - y - h, x, h, w],
+        _ => [x, y, w, h],
+    };
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                match (key.as_str(), numbers(item).as_deref()) {
+                    ("box" | "plot", Some([x, y, w, h])) => {
+                        *item = json!(back(*x, *y, *w, *h).map(|n| n.round() as i64));
+                    }
+                    ("size", Some([w, h])) if quarters % 2 == 1 => {
+                        *item = json!([*h as i64, *w as i64]);
+                    }
+                    ("points", _) => {
+                        for point in item.as_array_mut().into_iter().flatten() {
+                            if let Some([x, y]) = numbers(point).as_deref() {
+                                let [x, y, ..] = back(*x, *y, 0.0, 0.0);
+                                *point = json!([x.round() as i64, y.round() as i64]);
+                            }
+                        }
+                    }
+                    _ => lie_back(item, quarters, size),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                lie_back(item, quarters, size);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The tables a picture's words are laid out in ([`laid`]): where each
@@ -2152,8 +2245,29 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                 };
                 let most = (0.8 * em).max(6.0) as usize;
                 let mut strokes: Vec<(usize, usize)> = vec![];
+                // How dark the line is at a pixel. A thin line a scan of
+                // few pixels shows lies across two lines of pixels, each
+                // fainter than a line is: the two together are as dark as
+                // the line drawn on one.
+                let ink = |along: usize| {
+                    let shade = luma[at(line, along)];
+                    if shade < inked || shade >= faint || line == 0 || line + 2 >= count {
+                        return shade;
+                    }
+                    // With the ground on both sides of the two: the edge
+                    // of a shaded area is fainter than the area too.
+                    let next = luma[at(line + 1, along)];
+                    if next < faint
+                        && luma[at(line - 1, along)] >= faint
+                        && luma[at(line + 2, along)] >= faint
+                    {
+                        (shade + next - ground).max(0)
+                    } else {
+                        shade
+                    }
+                };
                 while along < length {
-                    if luma[at(line, along)] >= inked {
+                    if ink(along) >= inked {
                         along += 1;
                         continue;
                     }
@@ -2162,7 +2276,7 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                     let mut end = along + 1;
                     let mut next = end;
                     while next < length && next - end <= 2 {
-                        if luma[at(line, next)] < inked {
+                        if ink(next) < inked {
                             end = next + 1;
                         }
                         next += 1;
@@ -2175,7 +2289,7 @@ fn pixel_rules(width: usize, height: usize, pixels: &[u8], em: f64) -> Vec<Rule>
                     let lighter = |other: Option<usize>| {
                         other.filter(|other| *other < count).is_none_or(|other| {
                             let same = (start..end)
-                                .filter(|i| luma[at(other, *i)] < luma[at(line, *i)] + APART)
+                                .filter(|i| luma[at(other, *i)] < ink(*i) + APART)
                                 .count();
                             2 * same < end - start
                         })
@@ -2686,10 +2800,47 @@ fn flatten(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Read, enlarged, flatten, known_text, laid, pixel_rules, recognize, reread, signed, slant,
-        stand_back, turned,
+        Read, enlarged, flatten, known_text, laid, lie_back, model, pixel_rules, recognize, reread,
+        signed, slant, stand_back, turned,
     };
     use serde_json::json;
+
+    /// What is found in a picture stood upright is told where it stands in
+    /// the picture as it was given, whichever way it was turned, and the
+    /// picture's size is that of the picture given.
+    #[test]
+    fn places_of_a_picture_stood_upright_are_told_in_the_picture_given() {
+        // One pixel of a picture of 4 by 2 is marked.
+        let (width, height) = (4, 2);
+        let mut pixels = vec![0u8; width * height * 4];
+        let marked = (3, 0);
+        pixels[(marked.1 * width + marked.0) * 4] = 255;
+        for quarters in 0..4 {
+            let (w, h, turned) = model::turned(width, height, &pixels, quarters);
+            assert_eq!((w, h), if quarters % 2 == 0 { (4, 2) } else { (2, 4) });
+            let at = turned
+                .iter()
+                .step_by(4)
+                .position(|blue| *blue == 255)
+                .unwrap();
+            let mut record = json!({
+                "size":[w, h],
+                "shapes":[{"box":[at % w, at / w, 1, 1]}],
+                "lines":[{"points":[[at % w, at / w]]}]
+            });
+            lie_back(&mut record, quarters, [w as f64, h as f64]);
+            assert_eq!(record["size"], json!([4, 2]), "{quarters}");
+            assert_eq!(
+                record["shapes"][0]["box"],
+                json!([3, 0, 1, 1]),
+                "{quarters}"
+            );
+        }
+        // A box keeps its sides as the picture given shows them.
+        let mut record = json!({"box":[10, 20, 30, 5]});
+        lie_back(&mut record, 1, [100.0, 200.0]);
+        assert_eq!(record["box"], json!([20, 60, 5, 30]));
+    }
 
     /// A picture of level lines drawn `angle` degrees off level, as
     /// [`turned`] turns.
