@@ -718,19 +718,56 @@ pub(super) fn sure_tables(shown: &[Shown<'_>], paths: &[PdfPath]) -> Vec<[f64; 4
 }
 
 fn rulings_of<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<Shade>) {
+    let (rules, shades, _) = painted(paths);
+    (rules, shades)
+}
+
+/// The colour of a page nothing is painted on.
+const GROUND: u32 = 0xFF_FFFF;
+/// The most filled areas of a page the edges between colours are looked
+/// for among, and the most cells of the grid their sides make.
+const MAX_AREAS: usize = 1_500;
+const MAX_AREA_CELLS: usize = 4_000_000;
+/// The widest strip of ground between two filled areas that is a gap
+/// between two cells rather than room for text.
+const GUTTER: f64 = 8.0;
+/// How far from a filled area, in sizes of the text, a text on one of its
+/// lines is of the same rows.
+const BESIDE: f64 = 2.5;
+/// The widest strip between two areas of one colour that is not seen.
+const HAIR: f64 = 0.75;
+
+/// The rulings and the filled areas among `paths` ([`rulings`]), and the
+/// edges the page shows without drawing a line: where one colour ends
+/// against another, or against the ground of the page. Cells filled each as
+/// a box of its own, a gap between them, show their sides this way; the gap
+/// is one edge, along its middle.
+///
+/// What is painted in the colour of what lies under it is not seen: a white
+/// line on the page is none, a white line over a filled area is a ruling.
+fn painted<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<Shade>, Vec<Rule>) {
     let mut rules = vec![];
     let mut shades = vec![];
-    let seen = |color: &Option<String>| color.as_deref().is_some_and(|c| c != "FFFFFF");
+    // Every filled rectangle in the order it is painted, the white ones
+    // too, and the white lines with how many areas were painted before each
+    // and half their width.
+    let mut areas: Vec<Shade> = vec![];
+    let mut pale: Vec<(Rule, usize, f64)> = vec![];
+    let colour = |color: &Option<String>| {
+        color
+            .as_deref()
+            .map(|c| u32::from_str_radix(c, 16).unwrap_or(0))
+    };
     for path in paths {
-        let (stroked, filled) = (seen(&path.stroke), seen(&path.fill));
-        if !stroked && !filled {
+        let (stroke, fill) = (colour(&path.stroke), colour(&path.fill));
+        if stroke.is_none() && fill.is_none() {
             continue;
         }
         for (points, closed, curved) in subpaths(&path.outline) {
             if curved || points.len() < 2 {
                 continue;
             }
-            if stroked {
+            if let Some(stroke) = stroke {
                 let closing = closed.then(|| (points[points.len() - 1], points[0]));
                 for (a, b) in points
                     .windows(2)
@@ -738,24 +775,31 @@ fn rulings_of<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<S
                     .chain(closing)
                 {
                     let (dx, dy) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
-                    if dy <= 0.6 && dx >= 2.0 {
-                        rules.push(Rule {
+                    let rule = if dy <= 0.6 && dx >= 2.0 {
+                        Rule {
                             level: true,
                             at: (a.1 + b.1) / 2.0,
                             from: a.0.min(b.0),
                             to: a.0.max(b.0),
-                        });
+                        }
                     } else if dx <= 0.6 && dy >= 2.0 {
-                        rules.push(Rule {
+                        Rule {
                             level: false,
                             at: (a.0 + b.0) / 2.0,
                             from: a.1.min(b.1),
                             to: a.1.max(b.1),
-                        });
+                        }
+                    } else {
+                        continue;
+                    };
+                    if stroke == GROUND {
+                        pale.push((rule, areas.len(), path.width.max(0.0) / 2.0));
+                    } else {
+                        rules.push(rule);
                     }
                 }
             }
-            if filled {
+            if let Some(fill) = fill {
                 let fold = |pick: fn(&(f64, f64)) -> f64| {
                     points
                         .iter()
@@ -773,34 +817,357 @@ fn rulings_of<'a>(paths: impl Iterator<Item = &'a PdfPath>) -> (Vec<Rule>, Vec<S
                 if !cornered {
                     continue;
                 }
-                if high <= THICK && wide >= 2.0 && wide >= 2.0 * high {
-                    rules.push(Rule {
-                        level: true,
-                        at: (y0 + y1) / 2.0,
-                        from: x0,
-                        to: x1,
-                    });
+                let rule = if high <= THICK && wide >= 2.0 && wide >= 2.0 * high {
+                    Some((
+                        Rule {
+                            level: true,
+                            at: (y0 + y1) / 2.0,
+                            from: x0,
+                            to: x1,
+                        },
+                        high / 2.0,
+                    ))
                 } else if wide <= THICK && high >= 2.0 && high >= 2.0 * wide {
-                    rules.push(Rule {
+                    Some((
+                        Rule {
+                            level: false,
+                            at: (x0 + x1) / 2.0,
+                            from: y0,
+                            to: y1,
+                        },
+                        wide / 2.0,
+                    ))
+                } else {
+                    None
+                };
+                match rule {
+                    Some((rule, half)) if fill == GROUND => pale.push((rule, areas.len(), half)),
+                    Some((rule, _)) => rules.push(rule),
+                    None if wide > THICK && high > THICK => {
+                        let shade = Shade {
+                            bounds: [x0, y0, x1, y1],
+                            colour: fill,
+                        };
+                        areas.push(shade);
+                        if fill != GROUND {
+                            shades.push(shade);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    // A white line is seen where it lies over a colour, on either side of
+    // its middle: one drawn along the side two filled cells share lies
+    // over both.
+    let under = |[x, y]: [f64; 2], before: usize| {
+        areas[..before.min(areas.len())]
+            .iter()
+            .rev()
+            .find(|area| {
+                let [x0, y0, x1, y1] = area.bounds;
+                (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
+            })
+            .map_or(GROUND, |area| area.colour)
+    };
+    if areas.iter().any(|area| area.colour != GROUND) {
+        for (rule, before, half) in pale {
+            let (middle, aside) = ((rule.from + rule.to) / 2.0, half + 0.7);
+            let seen = [-aside, aside].into_iter().any(|by| {
+                let at = if rule.level {
+                    [middle, rule.at + by]
+                } else {
+                    [rule.at + by, middle]
+                };
+                under(at, before) != GROUND
+            });
+            if seen {
+                rules.push(rule);
+            }
+        }
+    }
+    let edges = edges_of(&areas);
+    (rules, shades, edges)
+}
+
+/// The edges between the colours `areas` leave the page in, painted one
+/// over another in their order ([`painted`]).
+fn edges_of(areas: &[Shade]) -> Vec<Rule> {
+    if areas.len() > MAX_AREAS || areas.iter().all(|area| area.colour == GROUND) {
+        return vec![];
+    }
+    // The sides of the areas part the page into a grid; each of its cells
+    // has the colour of the last area painted over it.
+    let sides = |pick: fn(&Shade) -> [f64; 2]| {
+        let mut all: Vec<f64> = areas.iter().flat_map(pick).collect();
+        all.sort_by(f64::total_cmp);
+        all.dedup_by(|b, a| *b - *a < 0.3);
+        all
+    };
+    let xs = sides(|area| [area.bounds[0], area.bounds[2]]);
+    let ys = sides(|area| [area.bounds[1], area.bounds[3]]);
+    let (columns, rows) = (xs.len() - 1, ys.len() - 1);
+    if columns == 0 || rows == 0 || columns * rows > MAX_AREA_CELLS {
+        return vec![];
+    }
+    let at = |lines: &[f64], v: f64| lines.partition_point(|l| *l < v - 0.3).min(lines.len() - 1);
+    let mut grid = vec![GROUND; columns * rows];
+    let mut budget = 8 * MAX_AREA_CELLS;
+    for area in areas {
+        let [x0, y0, x1, y1] = area.bounds;
+        let (c0, c1, r0, r1) = (at(&xs, x0), at(&xs, x1), at(&ys, y0), at(&ys, y1));
+        let cells = (c1 - c0) * (r1 - r0);
+        if cells > budget {
+            return vec![];
+        }
+        budget -= cells;
+        for row in r0..r1 {
+            grid[row * columns + c0..row * columns + c1].fill(area.colour);
+        }
+    }
+    // A strip too thin to be seen between two cells of one colour is of
+    // that colour: programs fill a column cell by cell, and their sides do
+    // not always meet.
+    for column in 1..columns.saturating_sub(1) {
+        if xs[column + 1] - xs[column] < HAIR {
+            for row in 0..rows {
+                let here = row * columns + column;
+                if grid[here - 1] == grid[here + 1] {
+                    grid[here] = grid[here - 1];
+                }
+            }
+        }
+    }
+    for row in 1..rows.saturating_sub(1) {
+        if ys[row + 1] - ys[row] < HAIR {
+            for column in 0..columns {
+                let here = row * columns + column;
+                if grid[here - columns] == grid[here + columns] {
+                    grid[here] = grid[here - columns];
+                }
+            }
+        }
+    }
+    // An edge with the colours before and after it; `level` edges lie
+    // between rows.
+    struct Edge {
+        rule: Rule,
+        before: bool,
+        after: bool,
+        used: bool,
+    }
+    let mut edges: Vec<Edge> = vec![];
+    let colour = |column: isize, row: isize| {
+        if column < 0 || row < 0 || column >= columns as isize || row >= rows as isize {
+            GROUND
+        } else {
+            grid[row as usize * columns + column as usize]
+        }
+    };
+    for level in [false, true] {
+        let (lines, along) = if level { (&ys, &xs) } else { (&xs, &ys) };
+        for (line, at) in lines.iter().enumerate() {
+            let mut open: Option<(usize, bool, bool)> = None;
+            for step in 0..=along.len() - 1 {
+                let pair = (step + 1 < along.len()).then(|| {
+                    let (i, j) = (line as isize, step as isize);
+                    if level {
+                        (colour(j, i - 1), colour(j, i))
+                    } else {
+                        (colour(i - 1, j), colour(i, j))
+                    }
+                });
+                let here = pair
+                    .filter(|(a, b)| a != b)
+                    .map(|(a, b)| (a != GROUND, b != GROUND));
+                match (open, here) {
+                    (Some((_, a, b)), Some(kind)) if (a, b) == kind => {}
+                    _ => {
+                        if let Some((from, before, after)) = open.take()
+                            && along[step] - along[from] >= 2.0
+                        {
+                            edges.push(Edge {
+                                rule: Rule {
+                                    level,
+                                    at: *at,
+                                    from: along[from],
+                                    to: along[step],
+                                },
+                                before,
+                                after,
+                                used: false,
+                            });
+                        }
+                        open = here.map(|(a, b)| (step, a, b));
+                    }
+                }
+            }
+        }
+    }
+    // The two sides of a gap between two filled cells are one edge along
+    // its middle.
+    let mut out = vec![];
+    for i in 0..edges.len() {
+        if edges[i].used || !(edges[i].before && !edges[i].after) {
+            continue;
+        }
+        let first = edges[i].rule;
+        let across = (0..edges.len())
+            .filter(|j| {
+                let (other, rule) = (&edges[*j], edges[*j].rule);
+                let both = rule.to.min(first.to) - rule.from.max(first.from);
+                !other.used
+                    && rule.level == first.level
+                    && !other.before
+                    && other.after
+                    && rule.at > first.at
+                    && rule.at - first.at <= GUTTER
+                    && both >= 0.5 * (rule.to - rule.from).min(first.to - first.from)
+            })
+            .min_by(|a, b| edges[*a].rule.at.total_cmp(&edges[*b].rule.at));
+        if let Some(j) = across {
+            let other = edges[j].rule;
+            out.push(Rule {
+                level: first.level,
+                at: (first.at + other.at) / 2.0,
+                from: first.from.min(other.from),
+                to: first.to.max(other.to),
+            });
+            edges[i].used = true;
+            edges[j].used = true;
+        }
+    }
+    out.extend(edges.iter().filter(|edge| !edge.used).map(|edge| edge.rule));
+    out
+}
+
+/// The edges of `edges` ([`painted`]) that rule cells where the rulings
+/// `rules` do not: a table whose lines close its cells is ruled by them, and
+/// what its cells are filled with rules nothing more; elsewhere the edges
+/// are rulings where, with the lines, they part both columns and rows from
+/// one another. Rows shaded in stripes part no columns and columns tinted
+/// in bands no rows: they show part of a table, which its texts tell
+/// ([`frames`], [`unruled`]).
+///
+/// Two cells filled alike that touch show no edge between them, so a cell
+/// such edges leave whole over columns is not thereby merged: where its
+/// texts stand on both sides of the edge between those columns, as `shown`
+/// has them, it is parted there.
+fn ruling_edges(rules: &[Rule], edges: Vec<Rule>, shown: &[Shown<'_>]) -> Vec<Rule> {
+    if edges.is_empty() {
+        return edges;
+    }
+    let bounds = |lattice: &Lattice| {
+        [
+            lattice.xs[0],
+            lattice.ys[0],
+            lattice.xs[lattice.xs.len() - 1],
+            lattice.ys[lattice.ys.len() - 1],
+        ]
+    };
+    let within = |edge: &Rule, areas: &[[f64; 4]]| {
+        let b = if edge.level {
+            [edge.from, edge.at, edge.to, edge.at]
+        } else {
+            [edge.at, edge.from, edge.at, edge.to]
+        };
+        areas.iter().any(|t| {
+            b[0] >= t[0] - MEET && b[1] >= t[1] - MEET && b[2] <= t[2] + MEET && b[3] <= t[3] + MEET
+        })
+    };
+    // Whether a text stands beside the area on a line that runs through
+    // it, as near as the next column of a table would: the rows of the
+    // table go on beyond what is filled.
+    let beside = |b: &[f64; 4]| {
+        shown.iter().any(|s| {
+            let size = if s.size > 0.0 { s.size } else { 10.0 };
+            let (x0, x1, y) = (s.x, s.x + s.width.max(0.0), s.y - 0.3 * size);
+            !s.text.trim().is_empty()
+                && s.upright
+                && (b[1]..=b[3]).contains(&y)
+                && ((x1 <= b[0] + MEET && b[0] - x1 <= BESIDE * size)
+                    || (x0 >= b[2] - MEET && x0 - b[2] <= BESIDE * size))
+        })
+    };
+    let drawn: Vec<[f64; 4]> = lattices(rules.to_vec())
+        .iter()
+        .filter(|lattice| lattice.closed >= SURE)
+        .map(bounds)
+        .collect();
+    let edges: Vec<Rule> = edges
+        .into_iter()
+        .filter(|edge| !within(edge, &drawn))
+        .collect();
+    let told: Vec<[f64; 4]> = lattices(rules.iter().chain(&edges).copied().collect())
+        .iter()
+        .filter(|lattice| lattice.columns() >= 2 && lattice.ys.len() >= 3)
+        .map(bounds)
+        .filter(|b| !beside(b))
+        .collect();
+    let mut edges: Vec<Rule> = edges
+        .into_iter()
+        .filter(|edge| within(edge, &told))
+        .collect();
+    if edges.is_empty() {
+        return edges;
+    }
+    let mut parted = vec![];
+    for lattice in lattices(rules.iter().chain(&edges).copied().collect()) {
+        if !edges.iter().any(|edge| within(edge, &[bounds(&lattice)])) {
+            continue;
+        }
+        let mut held: Vec<Vec<Word>> = vec![vec![]; lattice.spans.len()];
+        for (string, s) in shown.iter().enumerate() {
+            if s.text.trim().is_empty() || !s.upright {
+                continue;
+            }
+            let size = if s.size > 0.0 { s.size } else { 10.0 };
+            let x1 = s.x + s.width.max(0.0);
+            let at = [s.x + (0.25 * size).min((x1 - s.x) / 2.0), s.y - 0.3 * size];
+            if let Some(region) = lattice.region_at(at[0], at[1]) {
+                held[region].push(Word {
+                    string,
+                    x0: s.x,
+                    x1,
+                    y: s.y,
+                    size,
+                    upright: true,
+                });
+            }
+        }
+        for (region, words) in held.into_iter().enumerate() {
+            let [c0, r0, c1, r1] = lattice.spans[region];
+            if c0 == c1 || words.is_empty() {
+                continue;
+            }
+            let rows = lines(words);
+            for x in &lattice.xs[c0 + 1..=c1] {
+                let crossed = rows
+                    .iter()
+                    .flatten()
+                    .any(|word| word.x0 < *x && *x < word.x1);
+                let apart = rows.iter().any(|row| {
+                    row.windows(2).any(|pair| {
+                        let size = pair[0].size.min(pair[1].size);
+                        pair[0].x1 <= *x
+                            && *x <= pair[1].x0
+                            && pair[1].x0 - pair[0].x1 >= FRAMED_TEXT_GAP * size
+                    })
+                });
+                if apart && !crossed {
+                    parted.push(Rule {
                         level: false,
-                        at: (x0 + x1) / 2.0,
-                        from: y0,
-                        to: y1,
-                    });
-                } else if wide > THICK && high > THICK {
-                    let colour = path
-                        .fill
-                        .as_deref()
-                        .and_then(|c| u32::from_str_radix(c, 16).ok());
-                    shades.push(Shade {
-                        bounds: [x0, y0, x1, y1],
-                        colour: colour.unwrap_or(0),
+                        at: *x,
+                        from: lattice.ys[r0],
+                        to: lattice.ys[r1 + 1],
                     });
                 }
             }
         }
     }
-    (rules, shades)
+    edges.extend(parted);
+    edges
 }
 
 /// How far apart two long rules along one line may end and still be one
@@ -876,6 +1243,9 @@ struct Table {
     fills: Vec<u32>,
     /// Whether rulings that cross draw its cells.
     ruled: bool,
+    /// The merged cells it rules that hold no text, by what each spans: the
+    /// boxes of a form still to be filled in.
+    blanks: Vec<[usize; 4]>,
     /// The header rows the page tells, by tags or by a line under them;
     /// `None` when it tells none. Rows set apart by their fill are told by
     /// the fills of the cells, and read from them as those of a sheet are.
@@ -894,6 +1264,8 @@ struct Lattice {
     ys: Vec<f64>,
     region: Vec<usize>,
     spans: Vec<[usize; 4]>,
+    /// Whether each region is ruled along all of its outline.
+    shut: Vec<bool>,
     /// The strings in each region that no paragraph is said to hold, and
     /// the paragraphs in it.
     words: Vec<Vec<Word>>,
@@ -1090,10 +1462,17 @@ fn lattices_and_spare(rules: Vec<Rule>) -> (Vec<Lattice>, Vec<Rule>) {
             }
         }
         let whole = (xs[columns] - xs[0]) * (ys[rows] - ys[0]);
+        let mut shut = vec![true; spans.len()];
+        for here in 0..columns * rows {
+            if open.contains(&root(&mut cells, here)) {
+                shut[region[here]] = false;
+            }
+        }
         out.push(Lattice {
             closed: if whole > 0.0 { closed / whole } else { 0.0 },
             xs,
             ys,
+            shut,
             region,
             words: vec![vec![]; spans.len()],
             texts: vec![vec![]; spans.len()],
@@ -2749,6 +3128,7 @@ fn unruled(
         columns: width,
         rows: depth,
         cells,
+        blanks: vec![],
         fills: if fills.iter().any(|fill| *fill > 0) {
             fills
         } else {
@@ -3251,6 +3631,137 @@ pub(super) fn grids(paths: &[PdfPath]) -> Vec<([f64; 4], f64)> {
         .collect()
 }
 
+/// The fewest letters set one under another from which a page is one set
+/// in upright lines.
+const UPRIGHT_LINES: usize = 12;
+
+/// A page whose text is set in upright lines, read top to bottom and the
+/// lines right to left, as the page it is when turned a quarter the other
+/// way: its strings and paths with the top of each line at the left and the
+/// first line at the top, so that it is laid out as any page is. None for a
+/// page that is not set so. `down` tells of each string of `shown` whether
+/// it is written top to bottom, and `width` is that of the page; a point
+/// `(x, y)` of the page is at `(y, width - x)` of the turned one.
+///
+/// Programs set such a line letter by letter, each standing upright under
+/// the one before, and turn the letters and digits in it a quarter; others
+/// turn the whole line and its ideographs back. A page is set so where
+/// more of its letters stand close under another than close beside one, or
+/// most of its text is written top to bottom.
+pub(super) fn upended<'a>(
+    shown: &[Shown<'a>],
+    down: &[bool],
+    paths: &[PdfPath],
+    width: f64,
+) -> Option<(Vec<Shown<'a>>, Vec<PdfPath>)> {
+    let letters = |s: &Shown<'_>| s.text.chars().filter(|c| !c.is_whitespace()).count();
+    let size = |s: &Shown<'_>| if s.size > 0.0 { s.size } else { 10.0 };
+    // A letter standing by itself: one of a line set letter by letter.
+    let alone = |s: &Shown<'_>| s.upright && (1..=2).contains(&letters(s));
+    let single: Vec<&Shown<'_>> = shown.iter().filter(|s| alone(s)).collect();
+    let (mut under, mut beside) = (0, 0);
+    if single.len() <= MAX_RIVER_LINES {
+        for a in &single {
+            let em = size(a);
+            let near = |dx: f64, dy: f64| {
+                single.iter().any(|b| {
+                    let (x, y) = (b.x - a.x, b.y - a.y);
+                    (x - dx).abs() <= 0.3 * em && (y - dy).abs() <= 0.3 * em
+                })
+            };
+            under += usize::from(near(0.0, em));
+            beside += usize::from(near(em, 0.0));
+        }
+    }
+    let (turned, level) = shown
+        .iter()
+        .zip(down)
+        .fold((0, 0), |(turned, level), (s, down)| {
+            if *down {
+                (turned + letters(s), level)
+            } else if s.upright && !alone(s) {
+                (turned, level + letters(s))
+            } else {
+                (turned, level)
+            }
+        });
+    let stacked = under >= UPRIGHT_LINES && under > 2 * beside && under > level;
+    let written_down = turned >= UPRIGHT_LINES && turned > 2 * (level + single.len());
+    if !stacked && !written_down {
+        return None;
+    }
+    let shown = shown
+        .iter()
+        .zip(down)
+        .map(|(s, down)| {
+            let em = size(s);
+            if *down {
+                // Its line runs down the page; the tops of its letters are
+                // at the right.
+                Shown {
+                    x: s.y,
+                    y: width - s.x,
+                    upright: true,
+                    ..*s
+                }
+            } else if alone(s) && stacked {
+                // A letter of an upright line: as high as its size, in the
+                // middle of its line.
+                Shown {
+                    x: s.y - 0.88 * em,
+                    y: width - (s.x + s.width.max(0.0) / 2.0) + 0.3 * em,
+                    width: em,
+                    upright: true,
+                    ..*s
+                }
+            } else {
+                Shown {
+                    x: s.y,
+                    y: width - s.x,
+                    upright: false,
+                    ..*s
+                }
+            }
+        })
+        .collect();
+    let paths = paths
+        .iter()
+        .map(|path| {
+            let mut outline = String::with_capacity(path.outline.len());
+            let mut rest = path.outline.as_str();
+            while let Some(command) = rest.chars().next() {
+                let end = rest[1..]
+                    .find(['M', 'L', 'C', 'Z'])
+                    .map_or(rest.len(), |i| i + 1);
+                outline.push(command);
+                let mut first = true;
+                for point in rest[1..end].split(' ') {
+                    let Some((x, y)) = point.split_once(',') else {
+                        continue;
+                    };
+                    let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else {
+                        continue;
+                    };
+                    if !first {
+                        outline.push(' ');
+                    }
+                    first = false;
+                    outline.push_str(&format!("{:.2},{:.2}", y, width - x));
+                }
+                rest = &rest[end..];
+            }
+            PdfPath {
+                outline,
+                fill: path.fill.clone(),
+                even_odd: path.even_odd,
+                stroke: path.stroke.clone(),
+                width: path.width,
+            }
+        })
+        .collect();
+    Some((shown, paths))
+}
+
 /// The address of the cell at a 1-based `column` and `row`.
 fn address(column: u32, row: u32) -> String {
     let column = crate::excel::column_name(column).expect("a column of a sheet");
@@ -3284,11 +3795,13 @@ pub(super) fn layout(
             })
         })
     };
-    let (rules, shades) = if sure.is_empty() {
-        rulings(paths)
+    let (mut rules, shades, edges) = if sure.is_empty() {
+        painted(paths.iter())
     } else {
-        rulings_of(paths.iter().filter(|path| !against(path)))
+        painted(paths.iter().filter(|path| !against(path)))
     };
+    let edges = ruling_edges(&rules, edges, shown);
+    rules.extend(edges);
     ruled_layout(shown, rules, &shades, marked, figures, width)
 }
 
@@ -3555,6 +4068,7 @@ fn marked_table(
         columns,
         rows: depth,
         cells,
+        blanks: vec![],
         fills: vec![],
         ruled: false,
         header_rows,
@@ -3990,12 +4504,14 @@ pub(crate) fn ruled_layout(
         }
         let mut cells = vec![];
         let mut fills = vec![];
+        let mut filled = vec![false; lattice.spans.len()];
         for (region, texts) in held {
             let [c0, r0, c1, r1] = lattice.spans[region];
             let pieces = ruled_cell(texts, shown, lattice.xs[c0], lattice.xs[c1 + 1]);
             if pieces.is_empty() {
                 continue;
             }
+            filled[region] = true;
             let centre = [
                 (lattice.xs[c0] + lattice.xs[c1 + 1]) / 2.0,
                 (lattice.ys[r0] + lattice.ys[r1 + 1]) / 2.0,
@@ -4006,6 +4522,13 @@ pub(crate) fn ruled_layout(
         if cells.is_empty() {
             continue;
         }
+        // A box ruled over several columns or rows is one cell though it
+        // holds no text, as the boxes of a form to be filled in are.
+        let blanks = (0..lattice.spans.len())
+            .filter(|region| !filled[*region] && lattice.shut[*region])
+            .map(|region| lattice.spans[region])
+            .filter(|[c0, r0, c1, r1]| c0 != c1 || r0 != r1)
+            .collect();
         tables.push(Table {
             plain: false,
             bounds,
@@ -4013,6 +4536,7 @@ pub(crate) fn ruled_layout(
             rows,
             header_rows: None,
             cells,
+            blanks,
             fills,
             ruled: true,
         });
@@ -4061,6 +4585,7 @@ pub(crate) fn ruled_layout(
             rows: cells.iter().map(|(span, _)| span[1] + 1).max().unwrap_or(1),
             header_rows: Some(0),
             cells,
+            blanks: vec![],
             fills: vec![],
             ruled: false,
         });
@@ -4203,6 +4728,13 @@ pub(crate) fn ruled_layout(
                         ruled: table.ruled,
                     });
                 }
+                for [c0, r0, c1, r1] in table.blanks {
+                    layout.merges.push(format!(
+                        "{}:{}",
+                        address(c0 as u32 + 1, row + r0 as u32),
+                        address(c1 as u32 + 1, row + r1 as u32)
+                    ));
+                }
                 let last = row + table.rows as u32 - 1;
                 layout.table_bounds.push(table.bounds);
                 let mut definition = json!({
@@ -4255,6 +4787,178 @@ mod tests {
             stroke: Some("000000".into()),
             width: 0.5,
         }
+    }
+
+    /// A rectangle filled with `colour`.
+    fn area(x0: f64, y0: f64, x1: f64, y1: f64, colour: &str) -> PdfPath {
+        PdfPath {
+            outline: format!("M{x0:.2},{y0:.2}L{x1:.2},{y0:.2}L{x1:.2},{y1:.2}L{x0:.2},{y1:.2}Z"),
+            fill: Some(colour.into()),
+            even_odd: false,
+            stroke: None,
+            width: 0.0,
+        }
+    }
+
+    /// Three rows of texts in three columns, 100 wide and 20 high from
+    /// (100, 100), the heading of the last two columns one text over both.
+    fn tiled_texts() -> Vec<Shown<'static>> {
+        shown(&[
+            ("Item", 105.0, 114.0),
+            ("Period", 205.0, 114.0),
+            ("Bolt", 105.0, 134.0),
+            ("12", 205.0, 134.0),
+            ("34", 305.0, 134.0),
+            ("Nut", 105.0, 154.0),
+            ("56", 205.0, 154.0),
+            ("78", 305.0, 154.0),
+        ])
+    }
+
+    /// Cells filled each as a box of its own, a gap between them, are the
+    /// cells of a table: a box over two columns is one merged cell.
+    #[test]
+    fn filled_cells_a_gap_apart_are_ruled_by_their_sides() {
+        let shown = tiled_texts();
+        let mut paths = vec![
+            area(100.0, 100.0, 196.0, 116.0, "DDEBF7"),
+            area(200.0, 100.0, 396.0, 116.0, "DDEBF7"),
+        ];
+        for row in 1..3 {
+            for column in 0..3 {
+                let (x, y) = (100.0 + 100.0 * column as f64, 100.0 + 20.0 * row as f64);
+                paths.push(area(x, y, x + 96.0, y + 16.0, "F2F2F2"));
+            }
+        }
+        let read = layout(&shown, &paths);
+        assert_eq!(read.merges, ["B1:C1"]);
+        assert_eq!(read.tables.len(), 1);
+        assert_eq!(
+            texts(&read, &shown),
+            pairs(&[
+                ("A1", "Item"),
+                ("B1", "Period"),
+                ("A2", "Bolt"),
+                ("B2", "12"),
+                ("C2", "34"),
+                ("A3", "Nut"),
+                ("B3", "56"),
+                ("C3", "78"),
+            ])
+        );
+    }
+
+    /// A white line is a ruling where it lies over a colour: cells filled
+    /// alike are parted by the white lines drawn between them.
+    #[test]
+    fn white_lines_over_a_colour_are_rulings() {
+        let shown = tiled_texts();
+        let white = |x0: f64, y0: f64, x1: f64, y1: f64| PdfPath {
+            stroke: Some("FFFFFF".into()),
+            width: 2.0,
+            ..line(x0, y0, x1, y1)
+        };
+        let paths = vec![
+            area(100.0, 100.0, 400.0, 160.0, "F2F2F2"),
+            white(100.0, 120.0, 400.0, 120.0),
+            white(100.0, 140.0, 400.0, 140.0),
+            white(200.0, 100.0, 200.0, 160.0),
+            white(300.0, 120.0, 300.0, 160.0),
+        ];
+        let read = layout(&shown, &paths);
+        assert_eq!(read.merges, ["B1:C1"]);
+        assert_eq!(texts(&read, &shown).len(), 8);
+        // On the ground of the page the same lines are not seen.
+        let unseen = layout(&shown, &paths[1..]);
+        assert!(unseen.merges.is_empty(), "{:?}", unseen.merges);
+    }
+
+    /// A page set in upright lines, letter under letter and the lines right
+    /// to left, is read as the page turned a quarter: each line one text,
+    /// the line at the right first. A page set in level lines is left as
+    /// it is.
+    #[test]
+    fn upright_lines_are_read_top_to_bottom_and_right_to_left() {
+        let lines = [
+            "あいうえおかきくけこさしすせ",
+            "たちつてとなにぬねのはひふへ",
+        ];
+        let letters: Vec<(String, f64, f64)> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                text.chars().enumerate().map(move |(at, letter)| {
+                    (
+                        letter.to_string(),
+                        300.0 - 20.0 * line as f64,
+                        100.0 + 10.0 * at as f64,
+                    )
+                })
+            })
+            .collect();
+        let placed: Vec<(&str, f64, f64)> = letters
+            .iter()
+            .map(|(text, x, y)| (text.as_str(), *x, *y))
+            .collect();
+        let page = shown(&placed);
+        let down = vec![false; page.len()];
+        let (turned, paths) = upended(&page, &down, &[], 400.0).expect("a page of upright lines");
+        let read = super::layout(&turned, &paths, &[], &[], &[], Some(600.0));
+        let texts: Vec<String> = texts(&read, &turned).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(texts.concat(), lines.concat());
+        assert!(texts.len() <= 2, "{texts:?}");
+        assert!(read.tables.is_empty());
+
+        let level = shown(&[
+            ("あいうえおかきくけこさしすせ", 100.0, 100.0),
+            ("たちつてとなにぬねのはひふへ", 100.0, 120.0),
+        ]);
+        assert!(upended(&level, &[false, false], &[], 400.0).is_none());
+    }
+
+    /// A box ruled over two columns is one cell though it holds no text.
+    #[test]
+    fn empty_boxes_over_columns_are_merged_cells() {
+        let shown = shown(&[
+            ("Name", 105.0, 114.0),
+            ("Date", 105.0, 134.0),
+            ("2026", 205.0, 134.0),
+            ("05", 305.0, 134.0),
+        ]);
+        let paths = vec![
+            line(100.0, 100.0, 400.0, 100.0),
+            line(100.0, 120.0, 400.0, 120.0),
+            line(100.0, 140.0, 400.0, 140.0),
+            line(100.0, 100.0, 100.0, 140.0),
+            line(200.0, 100.0, 200.0, 140.0),
+            line(300.0, 120.0, 300.0, 140.0),
+            line(400.0, 100.0, 400.0, 140.0),
+        ];
+        let read = layout(&shown, &paths);
+        assert_eq!(read.merges, ["B1:C1"]);
+    }
+
+    /// Two cells filled alike that touch show no edge between them: where
+    /// the texts of such a row stand in the columns the other rows show, the
+    /// row is not one merged cell.
+    #[test]
+    fn a_row_filled_as_one_is_parted_where_its_texts_stand_in_columns() {
+        let shown = shown(&[
+            ("Author", 105.0, 114.0),
+            ("Ito", 205.0, 114.0),
+            ("Version", 105.0, 134.0),
+            ("2.5", 205.0, 134.0),
+            ("Number", 105.0, 154.0),
+            ("DOC-8527", 205.0, 154.0),
+        ]);
+        let paths = vec![
+            area(100.0, 100.0, 200.0, 120.0, "DDEBF7"),
+            area(100.0, 120.0, 300.0, 140.0, "F2F2F2"),
+            area(100.0, 140.0, 200.0, 160.0, "DDEBF7"),
+        ];
+        let read = layout(&shown, &paths);
+        assert!(read.merges.is_empty(), "{:?}", read.merges);
+        assert_eq!(texts(&read, &shown).len(), 6);
     }
 
     /// The cells of a layout as `(address, text)`.

@@ -869,16 +869,83 @@ fn name(n: usize) -> String {
     format!("figure-{:03}.svg", n + 1)
 }
 
+/// The fewest outlines of letters from which a page is one written in
+/// outlines, and the fewest of them along one line.
+const OUTLINED_LETTERS: usize = 40;
+const OUTLINED_LINE: usize = 6;
+
+/// Whether `paths` draw text as the outlines of its letters, as a page does
+/// whose text was made outlines before it was saved: many small filled
+/// shapes, most of what the page paints, that stand along lines, level or
+/// upright. Such a page holds no text to read; its letters are read from
+/// the page as it shows.
+fn written_in_outlines(paths: &[PdfPath]) -> bool {
+    // The box of each filled closed shape as small as a letter, and how
+    // many shapes the page paints.
+    let mut letters: Vec<[f64; 4]> = vec![];
+    let mut shapes = 0;
+    for path in paths {
+        for (points, closed, curved) in super::page_layout::subpaths(&path.outline) {
+            let Some((x, y)) = points.first().copied() else {
+                continue;
+            };
+            shapes += 1;
+            let b = points.iter().fold([x, y, x, y], |b, (x, y)| {
+                [b[0].min(*x), b[1].min(*y), b[2].max(*x), b[3].max(*y)]
+            });
+            let (wide, high) = (b[2] - b[0], b[3] - b[1]);
+            if path.fill.is_some()
+                && (closed || points.len() >= 4)
+                && (curved || points.len() >= 4)
+                && wide.max(high) >= 1.5
+                && wide.max(high) <= 48.0
+            {
+                letters.push(b);
+            }
+        }
+    }
+    if letters.len() < OUTLINED_LETTERS || 2 * letters.len() < shapes {
+        return false;
+    }
+    // Letters along a line end at one level (or, in an upright line, stand
+    // about one middle).
+    let mut sizes: Vec<f64> = letters
+        .iter()
+        .map(|b| (b[3] - b[1]).max(b[2] - b[0]))
+        .collect();
+    sizes.sort_by(f64::total_cmp);
+    let size = sizes[sizes.len() / 2].max(1.0);
+    let lined = |at: &dyn Fn(&[f64; 4]) -> f64| {
+        let mut along: BTreeMap<i64, usize> = BTreeMap::new();
+        for b in &letters {
+            *along
+                .entry((at(b) / (0.5 * size)).round() as i64)
+                .or_default() += 1;
+        }
+        along
+            .values()
+            .filter(|count| **count >= OUTLINED_LINE)
+            .sum::<usize>()
+    };
+    let level = lined(&|b| b[3]);
+    let upright = lined(&|b| (b[0] + b[2]) / 2.0);
+    2 * level.max(upright) >= letters.len()
+}
+
 /// Adds the figures the pages of `doc` draw to `images`, which holds the
 /// files of the images they draw as `placed` places them: each figure once,
 /// with the pages that draw it alike in the same place. The figures left
 /// out for their shape by `limits` are counted in `images.slender`.
+///
+/// Gives the pages written in outlines ([`written_in_outlines`]) that hold
+/// no text: their letters are no figures, and none is made of them.
 pub(super) fn read(
     doc: &Pdf,
     images: &mut ImageAssets,
     placed: super::pdf_images::PagePlacements,
     limits: &AssetLimits,
-) -> Result<()> {
+) -> Result<Vec<u32>> {
+    let mut outlined = vec![];
     let files: BTreeMap<String, String> = images
         .files
         .keys()
@@ -900,11 +967,16 @@ pub(super) fn read(
         let (content, _) = super::pdf_content(&raw)?;
         let patterns = super::pdf_pattern_colors(doc, id);
         let paths = super::pdf_paths(doc, id, &content, turn, [x0, y1], &patterns);
-        if !drawn(&paths, x1 - x0, y1 - y0, !placements.is_empty()) {
+        let letters = written_in_outlines(&paths);
+        if !letters && !drawn(&paths, x1 - x0, y1 - y0, !placements.is_empty()) {
             continue;
         }
         let tags = tags.get_or_insert_with(|| super::pdf_tags::read(doc));
         let page = super::pdf_page(doc, id, &mut fonts, tags, placements)?;
+        if letters && page.texts.iter().all(|text| text.trim().is_empty()) {
+            outlined.push(number);
+            continue;
+        }
         let (pictures, slender) = figures(&page, &files, limits);
         if slender > 0 {
             *images.slender.entry(number).or_default() += slender;
@@ -921,7 +993,7 @@ pub(super) fn read(
     for (svg, name) in names {
         images.files.insert(name, svg.into_bytes());
     }
-    Ok(())
+    Ok(outlined)
 }
 
 #[cfg(test)]
@@ -955,6 +1027,56 @@ mod tests {
             None,
             Some("000000"),
         )
+    }
+
+    /// A filled shape with a curved side, 6 wide and 8 high: a letter.
+    fn letter(x: f64, y: f64) -> PdfPath {
+        let (right, bottom) = (x + 6.0, y + 8.0);
+        path(
+            &format!(
+                "M{x},{y}L{right},{y}C{right},{y} {right},{bottom} {right},{bottom}L{x},{bottom}Z"
+            ),
+            Some("000000"),
+            None,
+        )
+    }
+
+    /// Small filled shapes standing along lines are the letters of a text
+    /// written in outlines, in level lines or upright ones; the same shapes
+    /// scattered, and the lines and areas of a figure, are not.
+    #[test]
+    fn letters_drawn_as_outlines_along_lines_are_a_text() {
+        let lines = |level: bool| -> Vec<PdfPath> {
+            (0..4)
+                .flat_map(|line| {
+                    (0..12).map(move |at| {
+                        let (along, across) = (100.0 + 9.0 * at as f64, 100.0 + 16.0 * line as f64);
+                        if level {
+                            letter(along, across)
+                        } else {
+                            letter(across, along)
+                        }
+                    })
+                })
+                .collect()
+        };
+        assert!(written_in_outlines(&lines(true)));
+        assert!(written_in_outlines(&lines(false)));
+        let scattered: Vec<PdfPath> = (0..48)
+            .map(|n| {
+                letter(
+                    50.0 + (n * 37 % 400) as f64,
+                    60.0 + (n * 53 % 500) as f64 + 0.7 * n as f64,
+                )
+            })
+            .collect();
+        assert!(!written_in_outlines(&scattered));
+        let mut figure = vec![
+            filled(100.0, 100.0, 120.0, 60.0),
+            filled(300.0, 100.0, 120.0, 60.0),
+        ];
+        figure.push(stroked((220.0, 130.0), (300.0, 130.0)));
+        assert!(!written_in_outlines(&figure));
     }
 
     /// A page 600 by 800 painting `paths`, whose sheet has `tables`.

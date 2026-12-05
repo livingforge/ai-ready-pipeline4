@@ -137,6 +137,10 @@ pub struct TextSource {
     linked: BTreeMap<String, std::path::PathBuf>,
 }
 
+/// The most pages written in outlines that are read from their pictures,
+/// counted with the images of the document.
+const MAX_OUTLINED_PAGES: usize = 500;
+
 /// The image files an original holds, by asset name; for a PDF, whose
 /// figures drawn with lines and areas are among them as SVG pictures, the
 /// pages (from 1) that draw each, a note naming the pages with images that
@@ -207,9 +211,38 @@ impl Source {
             }
             Self::Text(doc) => doc,
         };
+        let raw = &doc.raw;
         if let TextBackend::Pdf { doc, .. } = &doc.backend {
             let (mut images, placed) = pdf_images::read(doc, MAX_PAGE, limits)?;
-            pdf_figures::read(doc, &mut images, placed, limits)?;
+            let outlined = pdf_figures::read(doc, &mut images, placed, limits)?;
+            // A page written in outlines is read from the page as it
+            // shows: its picture is an asset, and its letters are read
+            // from that as those of a scanned page are.
+            let mut unread = vec![];
+            for page in outlined {
+                if images.files.len() >= MAX_OUTLINED_PAGES {
+                    unread.push(page);
+                    continue;
+                }
+                match crate::pdf_render::render(raw, page, 120) {
+                    Ok(rendered) => {
+                        let name = format!("page-{page:03}.png");
+                        images.files.insert(name.clone(), rendered.png);
+                        images.pages.insert(name, vec![page]);
+                    }
+                    Err(_) => unread.push(page),
+                }
+            }
+            if !unread.is_empty() {
+                let pages = unread
+                    .iter()
+                    .map(|page| format!("{page}ページ"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                images.note.push_str(&format!(
+                    "次のページは文字が輪郭（アウトライン）で描かれていて、文字情報を持ちません。ページを画像にして読み取れなかったため、本文は取り込まれていません: {pages}。ページの描画はWindowsでだけ行えます。"
+                ));
+            }
             if let Some(most) = limits
                 .max_aspect_ratio
                 .filter(|_| !images.slender.is_empty())
@@ -4860,6 +4893,9 @@ struct PdfString {
     font: crate::fonts::RunFont,
     origin: [f64; 3],
     upright: bool,
+    /// Whether it is written top to bottom, turned a quarter clockwise: as
+    /// the letters and digits of a text set in upright lines are.
+    down: bool,
     invisible: bool,
     mark: Option<i64>,
 }
@@ -4914,15 +4950,40 @@ fn pdf_page_layout(
         &pdf_pattern_colors(doc, id),
     );
     let marked = tags.map_or(&[][..], |tags| &tags.tables);
-    let sure = page_layout::sure_tables(&shown, &paths);
-    let first = page_layout::layout(&shown, &paths, marked, &[], &sure, Some(x1 - x0));
-    let figures = pdf_figures::regions(&paths, x1 - x0, y1 - y0, &first.table_bounds, &sure);
+    // A page set in upright lines is read as the page it is when turned a
+    // quarter: its lines level, the first at the top.
+    let down: Vec<bool> = strings.iter().map(|string| string.down).collect();
+    if let Some((shown, paths)) = page_layout::upended(&shown, &down, &paths, x1 - x0) {
+        let (wide, high) = (y1 - y0, x1 - x0);
+        let (mut layout, tables, sure) = pdf_laid_out(&shown, &paths, marked, wide, high);
+        let back = |b: [f64; 4]| [high - b[3], b[0], high - b[1], b[2]];
+        for bounds in &mut layout.table_bounds {
+            *bounds = back(*bounds);
+        }
+        let turned = |all: Vec<[f64; 4]>| all.into_iter().map(back).collect();
+        return (layout, turned(tables), turned(sure));
+    }
+    pdf_laid_out(&shown, &paths, marked, x1 - x0, y1 - y0)
+}
+
+/// The sheet of a page `wide` and `high` that shows `shown`, paints `paths`
+/// and names the tables `marked` ([`pdf_page_layout`]).
+fn pdf_laid_out(
+    shown: &[page_layout::Shown<'_>],
+    paths: &[PdfPath],
+    marked: &[page_layout::Marked],
+    wide: f64,
+    high: f64,
+) -> (page_layout::Layout, Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let sure = page_layout::sure_tables(shown, paths);
+    let first = page_layout::layout(shown, paths, marked, &[], &sure, Some(wide));
+    let figures = pdf_figures::regions(paths, wide, high, &first.table_bounds, &sure);
     if figures.is_empty() {
         let tables = first.table_bounds.clone();
         return (first, tables, sure);
     }
     (
-        page_layout::layout(&shown, &paths, marked, &figures, &sure, Some(x1 - x0)),
+        page_layout::layout(shown, paths, marked, &figures, &sure, Some(wide)),
         first.table_bounds,
         sure,
     )
@@ -6220,6 +6281,9 @@ impl<'a> PdfTexts<'a, '_> {
                             upright: start[0] > 0.0
                                 && start[1].abs() <= 0.02 * start[0]
                                 && start[3] > 0.0,
+                            down: start[1] < 0.0
+                                && start[0].abs() <= 0.02 * -start[1]
+                                && start[2] > 0.0,
                             invisible: matches!(render, 3 | 7),
                             mark,
                         });
