@@ -227,14 +227,30 @@ pub(super) fn raw_offsets(
 /// Nodes are numbered in document order, so that a node's descendants are
 /// the nodes after it up to its next sibling or an ancestor's. A node links
 /// to its relatives by number ([`NONE`] for none): a page of a million tags
-/// held a list of children for each, at several times the memory.
+/// held a list of children for each, at several times the memory. Places
+/// in the text are held in 32 bits, as numbers of nodes are: a text is read
+/// from an original of at most 512 MiB.
 pub(super) struct Node {
     parent: u32,
     first_child: u32,
     last_child: u32,
     next_sibling: u32,
+    start: u32,
+    end: u32,
     pub kind: Kind,
-    pub range: Range<usize>,
+}
+
+impl Node {
+    /// The range the node takes in the text.
+    pub fn range(&self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// `at`, a place in a text the tree is made of, in 32 bits.
+fn place(at: usize) -> u32 {
+    debug_assert!(at <= u32::MAX as usize, "text too long for a tree");
+    at as u32
 }
 
 /// The number of no node.
@@ -263,9 +279,9 @@ pub(super) enum Kind {
 pub(super) struct Element {
     /// The name in lower case, shared for the names HTML defines.
     pub name: Cow<'static, str>,
-    pub start_tag: Range<usize>,
-    pub end_tag: Option<Range<usize>>,
-    pub attributes: Vec<(String, String)>,
+    start_tag: (u32, u32),
+    /// The names in lower case, shared for those pages use most, and values.
+    pub attributes: Box<[(Cow<'static, str>, Box<str>)]>,
     /// Inside `svg` or `math`, whose elements follow XML's rules.
     pub foreign: bool,
 }
@@ -275,7 +291,12 @@ impl Element {
         self.attributes
             .iter()
             .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| &**v)
+    }
+
+    /// The range the start tag takes in the text.
+    pub fn start_tag(&self) -> Range<usize> {
+        self.start_tag.0 as usize..self.start_tag.1 as usize
     }
 }
 
@@ -317,6 +338,41 @@ impl Tree {
             .find_map(|n| link(self.nodes[n].next_sibling))
             .unwrap_or(self.nodes.len());
         node + 1..end
+    }
+}
+
+/// The attribute name `name` shared with the names pages use most.
+fn interned_attribute(name: String) -> Cow<'static, str> {
+    const NAMES: &[&str] = &[
+        "align",
+        "alt",
+        "aria-label",
+        "border",
+        "class",
+        "colspan",
+        "content",
+        "dir",
+        "height",
+        "hidden",
+        "href",
+        "id",
+        "lang",
+        "name",
+        "rel",
+        "role",
+        "rowspan",
+        "src",
+        "style",
+        "target",
+        "title",
+        "type",
+        "valign",
+        "value",
+        "width",
+    ];
+    match NAMES.binary_search(&name.as_str()) {
+        Ok(index) => Cow::Borrowed(NAMES[index]),
+        Err(_) => Cow::Owned(name),
     }
 }
 
@@ -797,8 +853,9 @@ impl Builder<'_> {
             first_child: NONE,
             last_child: NONE,
             next_sibling: NONE,
+            start: place(range.start),
+            end: place(range.end),
             kind,
-            range,
         });
         match link(self.nodes[parent].last_child) {
             Some(last) => self.nodes[last].next_sibling = index as u32,
@@ -822,9 +879,9 @@ impl Builder<'_> {
         if let Some(last) = link(self.nodes[parent].last_child)
             && let Kind::Text { raw: last_raw } = self.nodes[last].kind
             && last_raw == raw
-            && self.nodes[last].range.end == range.start
+            && self.nodes[last].end == place(range.start)
         {
-            self.nodes[last].range.end = range.end;
+            self.nodes[last].end = place(range.end);
             return;
         }
         self.append(Kind::Text { raw }, range);
@@ -833,7 +890,7 @@ impl Builder<'_> {
     /// Closes the open elements from `depth` of the stack up, at `at`.
     fn pop(&mut self, depth: usize, at: usize) {
         for node in self.stack.drain(depth..) {
-            self.nodes[node].range.end = at;
+            self.nodes[node].end = place(at);
         }
     }
 
@@ -942,9 +999,12 @@ impl Builder<'_> {
         let index = self.append(
             Kind::Element(Box::new(Element {
                 name: interned(tag.name),
-                start_tag: range.clone(),
-                end_tag: None,
-                attributes: tag.attributes,
+                start_tag: (place(range.start), place(range.end)),
+                attributes: tag
+                    .attributes
+                    .into_iter()
+                    .map(|(name, value)| (interned_attribute(name), value.into_boxed_str()))
+                    .collect(),
                 foreign,
             })),
             range.clone(),
@@ -977,10 +1037,7 @@ impl Builder<'_> {
         let node = self.stack[depth];
         self.pop(depth + 1, range.start);
         self.stack.truncate(depth);
-        self.nodes[node].range.end = range.end;
-        if let Kind::Element(element) = &mut self.nodes[node].kind {
-            element.end_tag = Some(range);
-        }
+        self.nodes[node].end = place(range.end);
     }
 }
 
@@ -993,8 +1050,9 @@ pub(super) fn parse(text: &str) -> Tree {
             first_child: NONE,
             last_child: NONE,
             next_sibling: NONE,
+            start: 0,
+            end: place(text.len()),
             kind: Kind::Document,
-            range: 0..text.len(),
         }],
         stack: vec![0],
     };
@@ -1037,6 +1095,8 @@ pub(super) fn parse(text: &str) -> Tree {
         at = next;
     }
     builder.pop(1, text.len());
+    // Grown by doubling, the nodes took up to twice their size.
+    builder.nodes.shrink_to_fit();
     Tree {
         nodes: builder.nodes,
     }
@@ -1090,14 +1150,14 @@ mod tests {
         let tree = parse(text);
         let items = find(&tree, "li");
         assert_eq!(items.len(), 2);
-        assert_eq!(&text[tree.nodes[items[0]].range.clone()], "<li>a");
-        assert_eq!(&text[tree.nodes[items[1]].range.clone()], "<li>b");
+        assert_eq!(&text[tree.nodes[items[0]].range()], "<li>a");
+        assert_eq!(&text[tree.nodes[items[1]].range()], "<li>b");
         let p = find(&tree, "p")[0];
-        assert_eq!(&text[tree.nodes[p].range.clone()], "<p>x");
+        assert_eq!(&text[tree.nodes[p].range()], "<p>x");
         assert_eq!(names(&tree, 0), ["ul", "p", "div", "table"]);
         let rows = find(&tree, "tr");
         assert_eq!(names(&tree, rows[0]), ["td", "td"]);
-        assert_eq!(&text[tree.nodes[rows[0]].range.clone()], "<tr><td>1<td>2");
+        assert_eq!(&text[tree.nodes[rows[0]].range()], "<tr><td>1<td>2");
     }
 
     #[test]
@@ -1108,7 +1168,7 @@ mod tests {
         assert_eq!((0..tree.nodes.len()).map(depth).max(), Some(MAX_DEPTH + 1));
         let script = find(&tree, "script")[0];
         let content = tree.children(script).next().unwrap();
-        assert_eq!(&text[tree.nodes[content].range.clone()], "x<y");
+        assert_eq!(&text[tree.nodes[content].range()], "x<y");
         assert_eq!(tree.descendants(0), 1..tree.nodes.len());
         assert_eq!(tree.descendants(script), script + 1..script + 2);
     }
@@ -1120,7 +1180,7 @@ mod tests {
         assert!(find(&tree, "p").is_empty());
         let title = find(&tree, "title")[0];
         let content = tree.children(title).next().unwrap();
-        assert_eq!(&text[tree.nodes[content].range.clone()], "A &amp; B");
+        assert_eq!(&text[tree.nodes[content].range()], "A &amp; B");
     }
 
     #[test]

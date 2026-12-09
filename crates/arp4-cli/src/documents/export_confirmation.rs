@@ -99,8 +99,7 @@ impl Store {
                     .as_str()
                     .and_then(|cell| excel::coordinate(cell).ok());
                 sheet.zip(cell).is_some_and(|(sheet, (column, row))| {
-                    excel::table_label(&sheet.fields, column, row)
-                        .is_ok_and(|label| label.is_some())
+                    excel::table_label(sheet, column, row).is_ok_and(|label| label.is_some())
                 })
             });
             if !labels {

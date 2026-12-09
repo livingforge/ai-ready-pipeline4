@@ -37,7 +37,7 @@ mod slides;
 mod word;
 mod word_fonts;
 
-pub use html::BlockShape;
+pub use html::{BlockShape, BlockShapes};
 pub(crate) use package::{office_archive, office_package, read_entry, uncompressed_size};
 pub use page_layout::Piece as PdfPiece;
 pub use slide_shapes::{
@@ -62,7 +62,9 @@ const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relatio
 const PACKAGE_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const MARKUP_COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-const MAX_BYTES: usize = 512 * 1024 * 1024;
+/// The largest original ARP reads. Import reads text originals up to the
+/// smaller size of [`crate::project::TextOriginalLimit`].
+pub(crate) const MAX_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MAX_PAGE: usize = 32 * 1024 * 1024;
 /// The code of the refusal of a text original in another encoding than UTF-8.
 pub const TEXT_NOT_UTF8: &str = "text_not_utf8";
@@ -135,6 +137,9 @@ pub struct TextSource {
     images: BTreeMap<String, Vec<u8>>,
     /// The picture files an HTML page shows, by asset name, read on import.
     linked: BTreeMap<String, std::path::PathBuf>,
+    /// The `src` of the pictures of an HTML page left out for their size,
+    /// with the MiB of `assets.max_picture_mib` they are over.
+    oversized: (u64, Vec<String>),
 }
 
 /// The most pages written in outlines that are read from their pictures,
@@ -174,21 +179,23 @@ enum TextBackend {
     Native,
 }
 
-impl Source {
-    /// How browsers set off each block of an HTML page beyond its font, by
-    /// its address, read from the page again; none for other originals.
-    pub fn html_shapes(&self) -> Result<Option<BTreeMap<String, BlockShape>>> {
-        let Self::Text(doc) = self else {
-            return Ok(None);
-        };
-        if !html(&doc.format) {
-            return Ok(None);
-        }
-        let decoded = html_parse::decode(&doc.raw)?;
-        let layout = html::layout(&html_parse::parse(&decoded.text), &decoded.text)?;
-        Ok(Some(layout.shapes()))
-    }
+/// How browsers set off each block of the HTML page at `path` beyond its
+/// font, by its address: what a view reads of the page, which is laid out
+/// for it without the sheet import makes of it. Read as a [`Source`] and laid
+/// out again for these, a large page took as much as the rest of its view.
+pub fn html_shapes(path: &Path) -> Result<BlockShapes> {
+    ensure!(
+        fs::metadata(path)?.len() <= MAX_BYTES as u64,
+        "document exceeds size budget"
+    );
+    let raw = fs::read(path)?;
+    let decoded = html_parse::decode(&raw)?;
+    drop(raw);
+    let layout = html::layout(&html_parse::parse(&decoded.text), &decoded.text)?;
+    Ok(layout.shapes())
+}
 
+impl Source {
     /// Images in Word's media folder, PowerPoint's pictures, the pictures an
     /// HTML page shows and the images a PDF's pages draw are kept as
     /// independently reviewable assets, as are the figures a PDF's pages
@@ -265,8 +272,9 @@ impl Source {
         if html(&doc.format) {
             let mut images = doc.images.clone();
             for (name, file) in &doc.linked {
+                // Its size was found within the limit when it was named.
                 ensure!(
-                    fs::metadata(file)?.len() <= 256 * 1024 * 1024,
+                    fs::metadata(file)?.len() <= MAX_BYTES as u64,
                     "picture {} exceeds size budget",
                     file.display()
                 );
@@ -289,6 +297,7 @@ impl Source {
         };
         let mut archive = office_archive(&doc.raw)?;
         let mut images = BTreeMap::new();
+        let mut oversized = vec![];
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
             let name = entry.name()?.into_owned();
@@ -298,10 +307,10 @@ impl Source {
             {
                 continue;
             }
-            ensure!(
-                entry.size() <= 256 * 1024 * 1024,
-                "Word image exceeds size budget"
-            );
+            if !limits.keeps(entry.size()) {
+                oversized.push(name);
+                continue;
+            }
             let bytes = read_entry(&mut entry)?;
             images.insert(name, bytes);
         }
@@ -320,7 +329,11 @@ impl Source {
                 .unwrap_or("bin");
             named.insert(format!("image-{:03}.{extension}", seen.len()), bytes);
         }
-        Ok(files(named))
+        let mut assets = files(named);
+        if !oversized.is_empty() {
+            assets.note = oversized_note(limits.max_picture_mib, &oversized);
+        }
+        Ok(assets)
     }
 
     /// The pictures a document shows that are not kept as assets: those
@@ -360,6 +373,7 @@ impl Source {
                     for image in sheet["images"].as_array().into_iter().flatten() {
                         if image["asset"].is_null()
                             && let Some(src) = image["src"].as_str()
+                            && !doc.oversized.1.iter().any(|large| large == src)
                         {
                             // A data URL is named by its kind, not its bytes.
                             let shown = if src.trim_start().starts_with("data:") {
@@ -575,12 +589,6 @@ impl Source {
             );
             let size = fs::metadata(path)?.len();
             ensure!(size <= MAX_BYTES as u64, "document exceeds size budget");
-            if matches!(format.as_str(), "txt" | "md" | "csv" | "tsv") || html(&format) {
-                ensure!(
-                    size <= MAX_PAGE as u64,
-                    "text document exceeds 32 MiB size budget"
-                );
-            }
         }
         let raw = fs::read(path)?;
         Self::from_bytes(path, raw)
@@ -602,12 +610,6 @@ impl Source {
         );
         ensure!(raw.len() <= MAX_BYTES, "document exceeds size budget");
         let native = matches!(format.as_str(), "txt" | "md" | "csv" | "tsv");
-        if native || html(&format) {
-            ensure!(
-                raw.len() <= MAX_PAGE,
-                "text document exceeds 32 MiB size budget"
-            );
-        }
         // A presentation's pictures, which the XML parts leave out.
         let media = if is_powerpoint(&format) {
             slide_drawings::media(&raw)?
@@ -615,6 +617,7 @@ impl Source {
             BTreeMap::new()
         };
         let mut pictures = html::Pictures::default();
+        let mut picture_mib = 0;
         let (backend, mut sheets) = if native {
             let text = std::str::from_utf8(&raw)
                 .ok()
@@ -639,7 +642,9 @@ impl Source {
             // The tree is let go before the sheet is made, which needs only
             // the layout.
             let mut layout = html::layout(&html_parse::parse(&decoded.text), &decoded.text)?;
-            pictures = layout.assets(path, &crate::project::picture_folders(path)?);
+            let (folders, limits) = crate::project::page_pictures(path)?;
+            pictures = layout.assets(path, &folders, &limits);
+            picture_mib = limits.max_picture_mib;
             (
                 TextBackend::Html(decoded.encoding),
                 vec![html::sheet(&layout, &raw, &decoded)?],
@@ -822,6 +827,7 @@ impl Source {
             layouts,
             images,
             linked: pictures.files,
+            oversized: (picture_mib, pictures.oversized),
         }))
     }
 
@@ -1023,19 +1029,6 @@ impl Source {
             ));
         }
         let (linked, unread) = self.unkept_pictures();
-        // The first of a long list, and how many more.
-        let listed = |items: &[String]| {
-            let mut list = items
-                .iter()
-                .take(10)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("、");
-            if items.len() > 10 {
-                list.push_str(&format!("ほか{}件", items.len() - 10));
-            }
-            list
-        };
         if !linked.is_empty() {
             note.push_str(&format!(
                 "次の画像は文書の外のファイルへのリンクで、文書に保存されていないため、assetsに保存せずOCRもしていません: {}。画像を文書に埋め込んで保存し直すと取り込めます。",
@@ -1047,6 +1040,22 @@ impl Source {
                 "次の画像は読めないため、assetsに保存せずOCRもしていません（ファイルがない、取り込み元フォルダとpicture_foldersの外にある、Web上にある、画像の形式でない）: {}。",
                 listed(&unread)
             ));
+        }
+        if let Self::Text(TextSource {
+            oversized: (mib, large),
+            ..
+        }) = self
+            && !large.is_empty()
+        {
+            // A data URL is named by its kind, not its bytes.
+            let shown: Vec<String> = large
+                .iter()
+                .map(|src| match src.trim_start().starts_with("data:") {
+                    true => src.split(',').next().unwrap_or("data:").to_owned(),
+                    false => src.clone(),
+                })
+                .collect();
+            note.push_str(&oversized_note(*mib, &shown));
         }
         if let Self::Text(TextSource {
             backend: TextBackend::Pdf { repaired: true, .. },
@@ -1683,6 +1692,36 @@ fn word(format: &str) -> bool {
 
 fn html(format: &str) -> bool {
     HTML_FORMATS.contains(&format)
+}
+
+/// The first of a long list of `items`, and how many more.
+fn listed(items: &[String]) -> String {
+    let mut list = items
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、");
+    if items.len() > 10 {
+        list.push_str(&format!("ほか{}件", items.len() - 10));
+    }
+    list
+}
+
+/// The note naming the `pictures` left out of the assets for being larger
+/// than `mib` MiB, the `assets.max_picture_mib` of the project.
+fn oversized_note(mib: u64, pictures: &[String]) -> String {
+    format!(
+        "次の画像は{mib} MiBを超えるため、assetsに保存せずOCRもしていません: {}。保存するには .arp/config.yml の assets.max_picture_mib を大きくしてください（最大{}）。",
+        listed(pictures),
+        crate::project::MOST_MIB
+    )
+}
+
+/// Whether the format `format` (an extension in lower case) is a text
+/// original, which import reads up to [`crate::project::TextOriginalLimit`].
+pub(crate) fn is_text_original(format: &str) -> bool {
+    matches!(format, "txt" | "md" | "csv" | "tsv") || html(format)
 }
 
 /// `text` with its percent-encoded UTF-8 decoded, as a URL path names a
@@ -6566,6 +6605,34 @@ mod tests {
                 .map(|instruction| json!({"part":"word/document.xml","instruction":instruction}))
         );
         assert_eq!(source.sheets()[0]["cells"][0]["value"], "plain");
+    }
+
+    #[test]
+    fn word_images_larger_than_the_limit_are_left_out_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.docx");
+        word_package(
+            &path,
+            BODY,
+            &[
+                ("word/media/image1.png", vec![1; 1024 * 1024]),
+                ("word/media/image2.png", vec![2; 1024 * 1024 + 1]),
+            ],
+        );
+        let limits = crate::project::AssetLimits {
+            max_picture_mib: 1,
+            ..crate::project::AssetLimits::default()
+        };
+        let images = Source::open(&path).unwrap().image_assets(&limits).unwrap();
+        assert_eq!(images.files.keys().collect::<Vec<_>>(), ["image-001.png"]);
+        assert_eq!(images.files["image-001.png"], vec![1; 1024 * 1024]);
+        assert!(
+            images
+                .note
+                .starts_with("次の画像は1 MiBを超えるため、assetsに保存せずOCRもしていません: word/media/image2.png。"),
+            "{}",
+            images.note
+        );
     }
 
     #[test]

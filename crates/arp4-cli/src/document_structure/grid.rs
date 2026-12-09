@@ -8,24 +8,95 @@ use foldhash::HashMap;
 /// gives them.
 pub(super) type Point = (u32, u32);
 
-/// The identities of the rows and columns of an axis by position.
+/// The identities of the rows and columns of an axis by position. A row or
+/// column at the position its identity names (`r7` for row 7, `C` for column
+/// 3), as every one is until rows or columns move, is held by its position
+/// alone: a large sheet has a row for each of its texts, and their
+/// identities held as texts, by position and by identity, took several
+/// times the room of the rows. The others are held by position and by
+/// identity.
 #[derive(Default)]
 struct Axis {
+    /// The positions of the rows or columns at the position their identity
+    /// names, in order.
+    named: Vec<u32>,
     ids: BTreeMap<u32, String>,
     positions: HashMap<String, u32>,
+    rows: bool,
 }
 
 impl Axis {
-    fn new(identities: impl IntoIterator<Item = (u32, String)>) -> Result<Self> {
-        let mut axis = Self::default();
+    fn new<S: AsRef<str>>(
+        identities: impl IntoIterator<Item = (u32, S)>,
+        rows: bool,
+    ) -> Result<Self> {
+        let mut axis = Self {
+            rows,
+            ..Self::default()
+        };
         for (position, id) in identities {
+            let id = id.as_ref();
+            if axis.named_position(id) == Some(position) {
+                axis.named.push(position);
+                continue;
+            }
             ensure!(
-                axis.positions.insert(id.clone(), position).is_none()
-                    && axis.ids.insert(position, id).is_none(),
+                axis.positions.insert(id.to_owned(), position).is_none()
+                    && axis.ids.insert(position, id.to_owned()).is_none(),
                 "duplicate row or column identity"
             );
         }
+        axis.named.sort_unstable();
+        ensure!(
+            axis.named.windows(2).all(|pair| pair[0] < pair[1])
+                && axis.ids.keys().all(|at| !axis.is_named(*at))
+                && axis
+                    .positions
+                    .keys()
+                    .all(|id| axis.named_position(id).is_none_or(|at| !axis.is_named(at))),
+            "duplicate row or column identity"
+        );
         Ok(axis)
+    }
+
+    /// The position the identity `id` names: `n` for a row `r<n>` and the
+    /// number of the column for a column of capital letters, as an address
+    /// writes them.
+    fn named_position(&self, id: &str) -> Option<u32> {
+        if self.rows {
+            let digits = id.strip_prefix('r')?;
+            let number: u32 = digits.parse().ok()?;
+            (number > 0 && !digits.starts_with(['0', '+'])).then_some(number)
+        } else if !id.is_empty() && id.len() <= 3 && id.bytes().all(|b| b.is_ascii_uppercase()) {
+            let (column, _) = crate::excel::coordinate(&format!("{id}1")).ok()?;
+            (crate::excel::column_name(column).ok()? == id).then_some(column)
+        } else {
+            None
+        }
+    }
+
+    fn is_named(&self, position: u32) -> bool {
+        self.named.binary_search(&position).is_ok()
+    }
+
+    /// The identity of the row or column at `position`.
+    fn id(&self, position: u32) -> Option<std::borrow::Cow<'_, str>> {
+        if self.is_named(position) {
+            return Some(if self.rows {
+                format!("r{position}").into()
+            } else {
+                crate::excel::column_name(position).ok()?.into()
+            });
+        }
+        self.ids.get(&position).map(|id| id.as_str().into())
+    }
+
+    /// The position of the row or column `id`.
+    fn position(&self, id: &str) -> Option<u32> {
+        match self.positions.get(id) {
+            Some(&position) => Some(position),
+            None => self.named_position(id).filter(|&at| self.is_named(at)),
+        }
     }
 }
 
@@ -47,13 +118,12 @@ impl Axes {
     pub fn insert(
         &mut self,
         sheet: &str,
-        rows: impl IntoIterator<Item = (u32, String)>,
-        columns: impl IntoIterator<Item = (u32, String)>,
+        rows: impl IntoIterator<Item = (u32, impl AsRef<str>)>,
+        columns: impl IntoIterator<Item = (u32, impl AsRef<str>)>,
     ) -> Result<()> {
+        let axes = (Axis::new(rows, true)?, Axis::new(columns, false)?);
         ensure!(
-            self.sheets
-                .insert(sheet.to_owned(), (Axis::new(rows)?, Axis::new(columns)?))
-                .is_none(),
+            self.sheets.insert(sheet.to_owned(), axes).is_none(),
             "duplicate sheet axes"
         );
         Ok(())
@@ -65,15 +135,13 @@ impl Axes {
             return Ok(format!("{}{row}", crate::excel::column_name(column)?));
         };
         let column = columns
-            .ids
-            .get(&column)
+            .id(column)
             .with_context(|| format!("{sheet}: column {column} has no identity"))?;
         let row = rows
-            .ids
-            .get(&row)
+            .id(row)
             .with_context(|| format!("{sheet}: row {row} has no identity"))?;
         let column = if !column.is_empty() && column.bytes().all(|b| b.is_ascii_uppercase()) {
-            column.clone()
+            column.into_owned()
         } else {
             format!("[{column}]")
         };
@@ -110,14 +178,12 @@ impl Axes {
             None => format!("r{row}"),
         };
         let column = columns
-            .positions
-            .get(&column)
+            .position(&column)
             .with_context(|| format!("{sheet}: no column {column} for {name}"))?;
         let row = rows
-            .positions
-            .get(&row)
+            .position(&row)
             .with_context(|| format!("{sheet}: no row {row} for {name}"))?;
-        Ok((*column, *row))
+        Ok((column, row))
     }
 
     /// The name of the range from `first` to `last` on `sheet`: one cell's
@@ -277,8 +343,8 @@ mod tests {
         let mut axes = Axes::default();
         axes.insert(
             "S",
-            [(1, "r1".into()), (2, "ins-1".into()), (3, "r2".into())],
-            [(1, "A".into()), (2, "add-1".into()), (3, "B".into())],
+            [(1, "r1"), (2, "ins-1"), (3, "r2"), (4, "r4"), (5, "r05")],
+            [(1, "A"), (2, "add-1"), (3, "B"), (4, "D")],
         )
         .unwrap();
         for (point, name) in [
@@ -286,11 +352,34 @@ mod tests {
             ((3, 3), "B2"),
             ((1, 2), "A[ins-1]"),
             ((2, 3), "[add-1]2"),
+            ((4, 4), "D4"),
+            ((1, 5), "A[r05]"),
         ] {
             assert_eq!(axes.name("S", point).unwrap(), name);
             assert_eq!(axes.point("S", name).unwrap(), point);
         }
         assert_eq!(axes.name("other", (2, 3)).unwrap(), "B3");
-        assert!(axes.name("S", (4, 1)).is_err());
+        assert!(axes.name("S", (5, 1)).is_err());
+        assert!(axes.point("S", "A3").is_err());
+        assert!(axes.point("S", "C1").is_err());
+        // An identity held at its own position and at another is held twice.
+        let mut twice = Axes::default();
+        assert!(
+            twice
+                .insert("S", [(2, "r2"), (5, "r2")], [(1, "A")])
+                .is_err()
+        );
+        let mut twice = Axes::default();
+        assert!(
+            twice
+                .insert("S", [(5, "r2"), (2, "r2")], [(1, "A")])
+                .is_err()
+        );
+        let mut twice = Axes::default();
+        assert!(
+            twice
+                .insert("S", [(1, "r1")], [(1, "A"), (1, "x")])
+                .is_err()
+        );
     }
 }

@@ -530,7 +530,7 @@ pub(super) fn carry(
             "{} new cells lie outside the carried elements and take the parser's hypothesis",
             leftover.len()
         ));
-        let mut used: BTreeSet<String> = kept_ids.clone();
+        let mut used: HashSet<Box<str>> = kept_ids.iter().map(|id| id.as_str().into()).collect();
         let mut renamed: BTreeMap<String, Value> = BTreeMap::new();
         let mut fresh = vec![];
         for mut element in inferred {

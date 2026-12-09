@@ -1428,7 +1428,7 @@
 | <code>/properties/assets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/assets/items</code> | <code>{"additionalProperties":false,"required":["path","sha256"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr</code> | <code>{"additionalProperties":false,"required":["status","text","reason"],"type":"object"}</code> |
-| <code>/properties/assets/items/properties/ocr/properties/layout</code> | <code>{"additionalProperties":false,"description":"画像から読み取った単語を、その位置と画像の罫線から行・列・表に並べた結果。textはこの順に、行を改行、行内のセルをタブで区切って並べる。単語を読み取れた場合だけ持つ","required":["size","cells","merges","tables"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout</code> | <code>{"additionalProperties":false,"description":"画像から読み取った単語を、その位置と画像の罫線から行・列・表に並べた結果。textはこの順に、行を改行、行内のセルをタブで区切って並べる。単語を読み取れた場合だけ持つ","required":["size","cells","merges","tables","regions"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells</code> | <code>{"type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items</code> | <code>{"additionalProperties":false,"required":["address","text","box"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items/properties/address</code> | <code>{"description":"行・列の位置（A1形式）。表の外の行は1行ずつ、表は行・列の位置を保つ","type":"string"}</code> |
@@ -1437,6 +1437,13 @@
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items/properties/text</code> | <code>{"description":"セルの文字。セル内の行は改行で区切る","type":"string"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/merges</code> | <code>{"description":"結合セルの範囲","type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/merges/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions</code> | <code>{"description":"画像を塊に分けた結果。表（罫線の格子または同じ列に並ぶ行）、図（線でつながれた図形）、それ以外の本文の塊を読む順に並べる。本文の塊は、続けて読む行のうち、前の行と横に重なり、前後の行の高いほうの2倍までの間で続く行の集まり。段落の後の空きでは分かれない。段組の段は段ごとに別の塊になり、見出しは下の段落との間が詰まっていれば同じ塊になる","type":"array"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items</code> | <code>{"additionalProperties":false,"required":["kind","box","angle"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/angle</code> | <code>{"description":"画像上で塊が水平から傾いている角度（度、時計回りが正、0.1度単位）。画像全体の傾きを直したときと、表だけを傾きに沿って直したときに0以外になる","type":"number"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/box</code> | <code>{"description":"塊を水平に直したときの位置 [x, y, 幅, 高さ]（画素、左上から）。中心は画像上の塊の中心で、angle だけ回すと画像上の塊に重なる。表は罫線まで、図は図形まで含む","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/kind</code> | <code>{"description":"塊の種類。text は本文、table は表、figure は線でつながれた図形の図","enum":["text","table","figure"]}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/range</code> | <code>{"description":"塊が含むセルの範囲（A1形式）。cells の address と同じ行・列。セルを含まない図では持たない","type":"string"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/size</code> | <code>{"description":"OCRが読んだ画像の幅と高さ（画素）。上限より大きい画像は縮小後の大きさ","maxItems":2,"minItems":2,"type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/size/items</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/tables</code> | <code>{"description":"表の範囲。罫線が交わる格子、または同じ列に並ぶ行から推定する。header_rows は網掛けが見出し行を示すときだけ記録する","type":"array"}</code> |
@@ -1548,7 +1555,7 @@
 | <code>/properties/print_settings/items/properties/parts/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/print_settings/items/properties/xml</code> | <code>{"minItems":1,"type":"array"}</code> |
 | <code>/properties/print_settings/items/properties/xml/items</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"6"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"7"}</code> |
 | <code>/properties/sheets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/sheets/items</code> | <code>{"additionalProperties":false,"required":["name","part","state","merges","cells","fonts","styles"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/anchors</code> | <code>{"description":"HTMLのページ内でリンク先になる名前（要素の id、a 要素の name）と、その位置にあるブロックのセル。同じ名前は最初のものだけ","type":"array"}</code> |
@@ -1557,7 +1564,13 @@
 | <code>/properties/sheets/items/properties/anchors/items/properties/range</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/bordered_blanks</code> | <code>{"description":"Excel ranges holding no value or formula whose four sides all show a border line, drawn by the cell or its neighbour: empty fields of ruled tables, empty merged boxes and stamp boxes. Also the empty cells of a field holding a value written without merging, which spills over them: lines run along its top and bottom and close it at both ends, with none between. An empty merged range is listed as the merge; empty single cells are joined into rectangles. Absent when there are none. They are not cells; structure inference uses them only to see which cells a ruled table connects.","type":"array"}</code> |
 | <code>/properties/sheets/items/properties/bordered_blanks/items</code> | <code>{"pattern":"^[A-Z]+[1-9][0-9]*:[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cell_column_lists</code> | <code>{"description":"セルの位置（position）が番号で参照する列名の並び。同じ並びは1つにまとめ、最初に使うセルの順に置く。列名を持つ位置がないシートでは持たない","type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cell_column_lists/items</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cell_column_lists/items/items</code> | <code>{"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cell_font</code> | <code>{"description":"fonts での番号。fonts の番号を持たないセルのフォント（最も多くのセルが持つもの）。多くのセルがフォントを持たないシートでは持たない","minimum":0,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cell_heading_lists</code> | <code>{"description":"セルの位置（position）が番号で参照する見出しの並び。同じ並びは1つにまとめ、最初に使うセルの順に置く。見出しを持つ位置がないシートでは持たない","type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cell_heading_lists/items</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cell_heading_lists/items/items</code> | <code>{"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cell_kind</code> | <code>{"description":"位置（position）が kind を書かないセルの kind（最も多くのセルが持つもの）。セルが位置を持たないシートでは持たない","minLength":1,"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cell_style</code> | <code>{"description":"styles での番号。styles の番号を持たないセルの書式（最も多くのセルが持つもの）。多くのセルが書式を持たないシートでは持たない","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells</code> | <code>{"type":"array"}</code> |
@@ -1567,15 +1580,13 @@
 | <code>/properties/sheets/items/properties/cells/items/properties/formula</code> | <code>{"description":"数式のないセルでは保存しない","type":["string","null"]}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/id</code> | <code>{"description":"原本の形式から決まるID（Excelはシート番号とアドレスの c-&lt;シート番号&gt;-&lt;アドレス&gt;、区切りテキストのフィールドはレコードと列の record-&lt;レコード&gt;-column-&lt;列&gt;、ほかの形式はページの n 番目のセルの text-&lt;n&gt;）は保存しない","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/number_format</code> | <code>{"description":"原本の形式の既定（Excelは General、ほかの形式は空文字）は保存しない","type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position</code> | <code>{"description":"テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column","maxItems":5,"minItems":3,"prefixItems":[{"minimum":0,"type":"integer"},{"minimum":0,"type":"integer"},{"minimum":1,"type":"integer"}],"type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/position</code> | <code>{"description":"テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns（シートの cell_heading_lists・cell_column_lists での番号）、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column","maxItems":5,"minItems":3,"prefixItems":[{"minimum":0,"type":"integer"},{"minimum":0,"type":"integer"},{"minimum":1,"type":"integer"}],"type":"array"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items</code> | <code>{}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/0</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1</code> | <code>{"additionalProperties":false,"minProperties":1,"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/column</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/columns</code> | <code>{"minItems":1,"type":"array"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/columns/items</code> | <code>{"type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/headings</code> | <code>{"minItems":1,"type":"array"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/headings/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/columns</code> | <code>{"description":"シートの cell_column_lists での番号","minimum":0,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/headings</code> | <code>{"description":"シートの cell_heading_lists での番号","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/kind</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style</code> | <code>{"description":"このシートの styles での番号。シートの cell_style と同じなら持たず、cell_style のあるシートで書式を持たないセルは null","minimum":0,"type":["integer","null"]}</code> |
@@ -1917,7 +1928,7 @@
 | <code>/properties/assets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/assets/items</code> | <code>{"additionalProperties":false,"required":["path","sha256"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr</code> | <code>{"additionalProperties":false,"required":["status","text","reason"],"type":"object"}</code> |
-| <code>/properties/assets/items/properties/ocr/properties/layout</code> | <code>{"additionalProperties":false,"description":"画像から読み取った単語を、その位置と画像の罫線から行・列・表に並べた結果。textはこの順に、行を改行、行内のセルをタブで区切って並べる。単語を読み取れた場合だけ持つ","required":["size","cells","merges","tables"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout</code> | <code>{"additionalProperties":false,"description":"画像から読み取った単語を、その位置と画像の罫線から行・列・表に並べた結果。textはこの順に、行を改行、行内のセルをタブで区切って並べる。単語を読み取れた場合だけ持つ","required":["size","cells","merges","tables","regions"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells</code> | <code>{"type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items</code> | <code>{"additionalProperties":false,"required":["address","text","box"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items/properties/address</code> | <code>{"description":"行・列の位置（A1形式）。表の外の行は1行ずつ、表は行・列の位置を保つ","type":"string"}</code> |
@@ -1926,6 +1937,13 @@
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/cells/items/properties/text</code> | <code>{"description":"セルの文字。セル内の行は改行で区切る","type":"string"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/merges</code> | <code>{"description":"結合セルの範囲","type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/merges/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions</code> | <code>{"description":"画像を塊に分けた結果。表（罫線の格子または同じ列に並ぶ行）、図（線でつながれた図形）、それ以外の本文の塊を読む順に並べる。本文の塊は、続けて読む行のうち、前の行と横に重なり、前後の行の高いほうの2倍までの間で続く行の集まり。段落の後の空きでは分かれない。段組の段は段ごとに別の塊になり、見出しは下の段落との間が詰まっていれば同じ塊になる","type":"array"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items</code> | <code>{"additionalProperties":false,"required":["kind","box","angle"],"type":"object"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/angle</code> | <code>{"description":"画像上で塊が水平から傾いている角度（度、時計回りが正、0.1度単位）。画像全体の傾きを直したときと、表だけを傾きに沿って直したときに0以外になる","type":"number"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/box</code> | <code>{"description":"塊を水平に直したときの位置 [x, y, 幅, 高さ]（画素、左上から）。中心は画像上の塊の中心で、angle だけ回すと画像上の塊に重なる。表は罫線まで、図は図形まで含む","maxItems":4,"minItems":4,"type":"array"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/box/items</code> | <code>{"type":"integer"}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/kind</code> | <code>{"description":"塊の種類。text は本文、table は表、figure は線でつながれた図形の図","enum":["text","table","figure"]}</code> |
+| <code>/properties/assets/items/properties/ocr/properties/layout/properties/regions/items/properties/range</code> | <code>{"description":"塊が含むセルの範囲（A1形式）。cells の address と同じ行・列。セルを含まない図では持たない","type":"string"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/size</code> | <code>{"description":"OCRが読んだ画像の幅と高さ（画素）。上限より大きい画像は縮小後の大きさ","maxItems":2,"minItems":2,"type":"array"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/size/items</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/assets/items/properties/ocr/properties/layout/properties/tables</code> | <code>{"description":"表の範囲。罫線が交わる格子、または同じ列に並ぶ行から推定する。header_rows は網掛けが見出し行を示すときだけ記録する","type":"array"}</code> |
@@ -2038,7 +2056,7 @@
 | <code>/properties/print_settings/items/properties/parts/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/print_settings/items/properties/xml</code> | <code>{"minItems":1,"type":"array"}</code> |
 | <code>/properties/print_settings/items/properties/xml/items</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"6"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"7"}</code> |
 | <code>/properties/sheets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/sheets/items</code> | <code>{"additionalProperties":false,"required":["name","part","state","merges","cells"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/anchors</code> | <code>{"description":"HTMLのページ内でリンク先になる名前（要素の id、a 要素の name）と、その位置にあるブロックのセル。同じ名前は最初のものだけ","type":"array"}</code> |
@@ -2970,9 +2988,11 @@
 | <code>/properties/agent_read_format</code> | <code>{"default":"toon","description":"Presentation of agent reading material; storage and reply protocols remain JSON.","enum":["toon","json"],"type":"string"}</code> |
 | <code>/properties/assets</code> | <code>{"additionalProperties":false,"description":"Which of the pictures an original shows import leaves out of its assets.","type":"object"}</code> |
 | <code>/properties/assets/properties/max_aspect_ratio</code> | <code>{"default":20,"description":"The most times longer than it is short an image or figure of a PDF page may be, as the page shows it. Longer ones are rules, bands and other decoration: they are not saved as assets, and the extraction's findings name their pages. null leaves none out for its shape. Originals already imported keep their assets until imported again with --force.","minimum":1,"type":["number","null"]}</code> |
+| <code>/properties/assets/properties/max_picture_mib</code> | <code>{"default":256,"description":"The largest picture of an HTML page (a file it names or a data URL) or of a Word document kept as an asset, in MiB. A larger one is not saved and not read for its words, and the extraction's findings name it; the document is imported without it. Originals already imported keep their assets until imported again with --force.","maximum":512,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/binary_originals</code> | <code>{"default":"skip","description":"What import does with a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), which ARP does not read. skip leaves it as it is and lists it under skipped; documents convert converts it once the user approves. convert lets import convert it as documents convert does: desktop Office on Windows saves it as Open XML under the same name (the macro-enabled format when it holds macros), the binary file is deleted and the Open XML file is imported.","enum":["skip","convert"],"type":"string"}</code> |
 | <code>/properties/exclude</code> | <code>{"default":[],"description":"Regular expressions (Rust regex syntax) of the files and folders below sources that are not documents. Each is searched for anywhere in a path relative to sources, with / between names; a folder's path ends with /, and a folder that matches excludes everything below it. Folder import leaves excluded originals out without listing them, and importing or moving a document to an excluded path is refused.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/exclude/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/max_text_original_mib</code> | <code>{"default":128,"description":"The largest text original (.txt, .md, .csv, .tsv, .html, .htm) import reads, in MiB. A larger one is not imported: a folder lists it under failed. documents convert likewise refuses a text original that takes more in UTF-8. Raising it lets import read larger pages at the cost of the memory and time they take; documents already imported are read whatever it says.","maximum":512,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/ocr_engine</code> | <code>{"default":"auto","description":"What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv6 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.","enum":["auto","windows","ppocr"],"type":"string"}</code> |
 | <code>/properties/picture_folders</code> | <code>{"default":[],"description":"Folders besides sources whose picture files HTML pages may read as assets when they name them by a relative path, relative to the project root and inside it. Folders outside the project go in .arp/local.yml.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/picture_folders/items</code> | <code>{"minLength":1,"type":"string"}</code> |

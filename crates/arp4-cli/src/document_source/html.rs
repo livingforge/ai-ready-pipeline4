@@ -115,26 +115,89 @@ const ROW_ELEMENTS: &[&str] = &[
 ];
 const LISTS: &[&str] = &["ul", "ol", "dl", "menu", "dir"];
 
+/// Bytes `start..end` of a text: of the original, which a text original's
+/// limit keeps far below 4 GiB as the tree does, or of a block's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn of(range: Range<usize>) -> Self {
+        debug_assert!(range.end <= u32::MAX as usize, "text too long for a span");
+        Self {
+            start: range.start as u32,
+            end: range.end as u32,
+        }
+    }
+
+    fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// The places in the original of a piece's characters. Nearly every piece
+/// has one, held in the piece: a list for each took most of a piece's memory.
+#[derive(Clone, Debug)]
+enum Sources {
+    One(Span),
+    /// Several, or none.
+    Many(Box<[Span]>),
+}
+
+impl Sources {
+    fn none() -> Self {
+        Self::Many(Box::new([]))
+    }
+
+    fn as_slice(&self) -> &[Span] {
+        match self {
+            Self::One(source) => std::slice::from_ref(source),
+            Self::Many(sources) => sources,
+        }
+    }
+
+    /// Adds `source`, joining it to the last one when it follows it.
+    fn extend(&mut self, source: Span) {
+        let last = match self {
+            Self::One(last) => Some(last),
+            Self::Many(sources) => sources.last_mut(),
+        };
+        if let Some(last) = last.filter(|last| last.end == source.start) {
+            last.end = source.end;
+            return;
+        }
+        *self = match self {
+            Self::Many(sources) if sources.is_empty() => Self::One(source),
+            _ => Self::Many(self.as_slice().iter().copied().chain([source]).collect()),
+        };
+    }
+}
+
 /// A run of a block's text and the places in the original it comes from.
 #[derive(Clone, Debug)]
 struct Piece {
     /// The bytes of the block's text.
-    text: Range<usize>,
+    text: Span,
     /// The places of those characters in the original: the characters
     /// themselves when `literal`, else the character reference, white space
     /// or line break they stand for. A space HTML collapses from white space
     /// in several text nodes has several. None for the line break joining
     /// two paragraphs of a table cell, which no edit can change.
-    sources: Vec<Range<usize>>,
+    sources: Sources,
     literal: bool,
     /// Inside `pre`, which shows white space as written.
     pre: bool,
 }
 
 pub(super) struct Block {
-    pub address: String,
-    pub text: String,
-    pieces: Vec<Piece>,
+    /// The cell of the block, its column counted from 0: held as numbers,
+    /// its address took a string of its own for each block.
+    row: u32,
+    column: u32,
+    pub text: Box<str>,
+    pieces: Box<[Piece]>,
     /// Whether an edit can write line breaks, as `<br>`; the title cannot.
     breaks: bool,
     bold: bool,
@@ -142,12 +205,13 @@ pub(super) struct Block {
     size: u32,
     in_table: bool,
     /// What the block is (see [`Inherited::kind`]) and the headings it is
-    /// under, its own first when it is one.
+    /// under, its own first when it is one: shared by the blocks of a section,
+    /// which each held a copy of them.
     kind: &'static str,
-    headings: Vec<String>,
+    headings: Headings,
     /// How browsers set the block off beyond its font (see [`BlockShape`]).
-    indent: usize,
-    marker: Option<String>,
+    indent: u32,
+    marker: Option<Box<str>>,
 }
 
 /// How browsers set a block off from the text around it beyond its font,
@@ -157,23 +221,59 @@ pub struct BlockShape {
     pub kind: &'static str,
     /// How many lists, definitions, quotes and figures hold it, each of
     /// which a browser indents.
-    pub indent: usize,
+    pub indent: u32,
     /// The bullet or number of the list item it starts.
-    pub marker: Option<String>,
+    pub marker: Option<Box<str>>,
 }
 
+/// How browsers set off the blocks of a page beyond their fonts, by the row
+/// and column of each block's cell, in order. A view holds them while it
+/// reads the rest of the document: by address, those of a large page took
+/// twice the room.
+pub struct BlockShapes(Vec<((u32, u32), BlockShape)>);
+
+impl BlockShapes {
+    /// How browsers set off the block of the cell `address`.
+    pub fn get(&self, address: &str) -> Option<&BlockShape> {
+        let (column, row) = crate::excel::cell_coordinate(address).ok()?;
+        let at = self
+            .0
+            .binary_search_by_key(&(row, column), |(place, _)| *place);
+        at.ok().map(|at| &self.0[at].1)
+    }
+}
+
+/// The headings a block is under, outermost first.
+type Headings = std::sync::Arc<[std::sync::Arc<str>]>;
+
+/// An `<a href>` of a block: its URL and the characters of the block's text
+/// it shows. Held typed until the sheet is made: as JSON, each link took
+/// several times the memory.
+struct Link {
+    block: u32,
+    url: Box<str>,
+    shown: Option<(u32, u32)>,
+}
+
+/// A name links point to (`id`, and `name` of `a`) and the block at it.
+struct Anchor {
+    name: Box<str>,
+    block: u32,
+}
+
+/// The nodes of a row, numbered as the tree numbers them.
 enum RowKind {
     /// A block element whose text the row is.
-    Element(usize),
-    /// A table row, with its cells and their grid columns; `spanned` when a
-    /// cell spanning rows starts in or crosses it.
+    Element(u32),
+    /// A table row, with its cells and their grid columns from 0; `spanned`
+    /// when a cell spanning rows starts in or crosses it.
     TableRow {
-        row: usize,
-        table: usize,
-        cells: Vec<(usize, usize)>,
+        row: u32,
+        table: u32,
+        cells: Box<[(u32, u32)]>,
         spanned: bool,
     },
-    Caption(usize),
+    Caption(u32),
     /// Text that is not the whole of an element, which row operations
     /// cannot copy or delete, and why.
     Fixed(&'static str),
@@ -182,20 +282,24 @@ enum RowKind {
 struct Row {
     kind: RowKind,
     /// A node of the row, to place new rows next to it.
-    anchor: usize,
-    /// The blocks of the row in column order.
-    blocks: Vec<usize>,
+    anchor: u32,
+    /// The blocks of the row in column order, which follow one another: a
+    /// table holding tables is a frame, so no block comes between the cells
+    /// of a row.
+    blocks: Range<u32>,
 }
 
 pub(super) struct Layout {
     pub blocks: Vec<Block>,
     merges: Vec<String>,
     tables: Vec<Value>,
-    rows: BTreeMap<usize, Row>,
-    /// The `<a href>` of the blocks: the cell, `url` and the `text` shown.
-    links: Vec<Value>,
-    /// The names links point to (`id`, and `name` of `a`) and the cells at them.
-    anchors: Vec<Value>,
+    /// The rows, row `n` at `n - 1`: the walk makes them in order. In a map,
+    /// half-filled nodes held them, which took more than the rows themselves.
+    rows: Vec<Row>,
+    /// The `<a href>` of the blocks.
+    links: Vec<Link>,
+    /// The names links point to and the blocks at them.
+    anchors: Vec<Anchor>,
     /// The pictures of the page (`<img>` and the others
     /// [`picture_sources`] reads): the cell of its block, `src`, `alt` and,
     /// once [`Layout::assets`] names it, the `asset` of a picture it reads.
@@ -215,6 +319,8 @@ const PICTURES: &[&str] = &[
 pub(super) struct Pictures {
     pub embedded: BTreeMap<String, Vec<u8>>,
     pub files: BTreeMap<String, std::path::PathBuf>,
+    /// The `src` of the pictures left out for their size.
+    pub oversized: Vec<String>,
 }
 
 /// The bytes of a base64 `data:image/...` URL.
@@ -239,9 +345,10 @@ fn data_picture(src: &str) -> Option<(Vec<u8>, String)> {
 }
 
 impl Layout {
-    /// How browsers set off each block beyond its font, by its address.
-    pub(super) fn shapes(self) -> BTreeMap<String, BlockShape> {
-        self.blocks
+    /// How browsers set off each block beyond its font.
+    pub(super) fn shapes(self) -> BlockShapes {
+        let mut shapes: Vec<_> = self
+            .blocks
             .into_iter()
             .map(|block| {
                 let shape = BlockShape {
@@ -249,16 +356,48 @@ impl Layout {
                     indent: block.indent,
                     marker: block.marker,
                 };
-                (block.address, shape)
+                ((block.row, block.column + 1), shape)
             })
-            .collect()
+            .collect();
+        shapes.sort_by_key(|(place, _)| *place);
+        // Of two blocks of one cell, the later is found.
+        shapes.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                std::mem::swap(&mut later.1, &mut earlier.1);
+            }
+            same
+        });
+        shapes.shrink_to_fit();
+        BlockShapes(shapes)
+    }
+
+    /// Row `row` of the sheet, counted from 1.
+    fn row(&self, row: usize) -> &Row {
+        &self.rows[row - 1]
+    }
+
+    /// Adds row `row`, the one after the last.
+    fn push_row(&mut self, row: usize, kind: RowKind, anchor: usize, blocks: Range<u32>) {
+        debug_assert_eq!(row, self.rows.len() + 1, "rows are made in order");
+        self.rows.push(Row {
+            kind,
+            anchor: anchor as u32,
+            blocks,
+        });
     }
 
     /// Names the pictures of the page at `page` as assets, in the order the
     /// page first shows them: those it holds as data URLs, and the picture
     /// files its relative `src` names that lie in one of `folders`
-    /// (canonical paths). Pictures on other sites are not read.
-    pub(super) fn assets(&mut self, page: &Path, folders: &[std::path::PathBuf]) -> Pictures {
+    /// (canonical paths). Pictures on other sites are not read, nor those
+    /// larger than `limits` keeps.
+    pub(super) fn assets(
+        &mut self,
+        page: &Path,
+        folders: &[std::path::PathBuf],
+        limits: &crate::project::AssetLimits,
+    ) -> Pictures {
         let mut pictures = Pictures::default();
         // The asset of each picture already named, by file or by its bytes.
         let mut named: BTreeMap<String, String> = BTreeMap::new();
@@ -276,6 +415,10 @@ impl Layout {
             let src = image["src"].as_str().unwrap_or("").to_owned();
             let next = format!("image-{:03}", named.len() + 1);
             let asset = if let Some((bytes, extension)) = data_picture(&src) {
+                if !limits.keeps(bytes.len() as u64) {
+                    pictures.oversized.push(src);
+                    continue;
+                }
                 let key = format!("data:{}", crate::data::hash(&bytes));
                 named.get(&key).cloned().unwrap_or_else(|| {
                     let name = format!("{next}.{extension}");
@@ -302,6 +445,10 @@ impl Layout {
                 let (Some(extension), Some(canonical)) = (extension, canonical) else {
                     continue;
                 };
+                if !fs::metadata(&canonical).is_ok_and(|m| limits.keeps(m.len())) {
+                    pictures.oversized.push(src);
+                    continue;
+                }
                 let key = canonical.to_string_lossy().to_lowercase();
                 named.get(&key).cloned().unwrap_or_else(|| {
                     let name = format!("{next}.{extension}");
@@ -457,12 +604,8 @@ impl Layout {
             .iter()
             .enumerate()
             .filter_map(|(index, block)| {
-                let sources = || block.pieces.iter().flat_map(|p| &p.sources);
-                Some((
-                    sources().map(|s| s.start).min()?,
-                    sources().map(|s| s.end).max()?,
-                    index,
-                ))
+                let range = block.range()?;
+                Some((range.start, range.end, index))
             })
             .collect();
         spans.sort_unstable();
@@ -498,7 +641,7 @@ impl Layout {
                 .and_then(|holder| tree.parent(holder))
                 .is_some_and(|parent| !excluded[parent]);
             let excluded = &(*left_out && !drawn);
-            let range = tree.nodes[node].range.clone();
+            let range = tree.nodes[node].range();
             let name = element
                 .attribute("id")
                 .or_else(|| {
@@ -512,8 +655,10 @@ impl Layout {
                 && let Some(index) = block_at(range.start).or(last)
                 && names.insert(name.to_owned())
             {
-                self.anchors
-                    .push(json!({"name":name,"range":self.blocks[index].address}));
+                self.anchors.push(Anchor {
+                    name: name.into(),
+                    block: index as u32,
+                });
             }
             if *excluded {
                 continue;
@@ -527,7 +672,7 @@ impl Layout {
             let container = tree
                 .ancestors(node)
                 .find(|a| BLOCK.contains(&tree.name(*a)))
-                .map_or(0..usize::MAX, |a| tree.nodes[a].range.clone());
+                .map_or(0..usize::MAX, |a| tree.nodes[a].range());
             let next = spans.partition_point(|(start, _, _)| *start <= range.start);
             let around = next
                 .checked_sub(1)
@@ -547,7 +692,7 @@ impl Layout {
                     .or(last);
                 if let Some(index) = index {
                     for src in pictures {
-                        let mut image = json!({"address":self.blocks[index].address,"src":src});
+                        let mut image = json!({"address":self.blocks[index].address(),"src":src});
                         if let Some(alt) = element.attribute("alt") {
                             image["alt"] = json!(alt);
                         }
@@ -563,31 +708,71 @@ impl Layout {
             };
             // The block of the link's text, else, for a link showing none
             // (a picture's), the nearest block of the block element holding it.
-            let Some(index) = block_at(element.start_tag.end)
+            let Some(index) = block_at(element.start_tag().end)
                 .filter(|index| {
                     self.blocks[*index]
                         .pieces
                         .iter()
-                        .any(|p| p.sources.first().is_some_and(|s| range.contains(&s.start)))
+                        .any(|p| p.starts_in(&range))
                 })
                 .or(around.map(|(_, _, index)| index))
             else {
                 continue;
             };
-            let block = &self.blocks[index];
             // The characters of the block that the link shows.
-            let shown: Vec<&Range<usize>> = block
+            let mut shown = self.blocks[index]
                 .pieces
                 .iter()
-                .filter(|p| p.sources.first().is_some_and(|s| range.contains(&s.start)))
-                .map(|p| &p.text)
-                .collect();
-            let mut link = json!({"range":block.address,"url":url});
-            if let (Some(first), Some(last)) = (shown.first(), shown.last()) {
-                link["text"] = json!(block.text[first.start..last.end]);
-            }
-            self.links.push(link);
+                .filter(|p| p.starts_in(&range))
+                .map(|p| p.text);
+            let first = shown.next();
+            let shown = first.map(|first| {
+                let end = shown.next_back().map_or(first.end, |last| last.end);
+                (first.start, end)
+            });
+            self.links.push(Link {
+                block: index as u32,
+                url: url.into(),
+                shown,
+            });
         }
+    }
+
+    /// Gives `each` the links as the extraction records them, one at a time:
+    /// the cell, `url` and the `text` shown.
+    fn links_each(&self, mut each: impl FnMut(Value)) {
+        for link in &self.links {
+            let block = &self.blocks[link.block as usize];
+            let mut value = json!({"range":block.address(),"url":link.url});
+            if let Some((start, end)) = link.shown {
+                value["text"] = json!(block.text[start as usize..end as usize]);
+            }
+            each(value);
+        }
+    }
+
+    /// Gives `each` the anchors as the extraction records them, one at a
+    /// time: the name and the cell.
+    fn anchors_each(&self, mut each: impl FnMut(Value)) {
+        for anchor in &self.anchors {
+            each(json!({"name":anchor.name,"range":self.blocks[anchor.block as usize].address()}));
+        }
+    }
+
+    /// The links [`Layout::links_each`] gives.
+    #[cfg(test)]
+    fn links_json(&self) -> Vec<Value> {
+        let mut links = Vec::with_capacity(self.links.len());
+        self.links_each(|link| links.push(link));
+        links
+    }
+
+    /// The anchors [`Layout::anchors_each`] gives.
+    #[cfg(test)]
+    fn anchors_json(&self) -> Vec<Value> {
+        let mut anchors = Vec::with_capacity(self.anchors.len());
+        self.anchors_each(|anchor| anchors.push(anchor));
+        anchors
     }
 }
 
@@ -662,19 +847,20 @@ impl Run {
         literal: bool,
         context: &Inherited,
     ) {
+        let source = Span::of(source);
         let white = !context.pre && matches!(chars, " " | "\t" | "\n" | "\x0c");
         if white {
             if self.line_start {
                 if self.after_break
                     && let Some(last) = self.pieces.last_mut()
                 {
-                    extend(&mut last.sources, source);
+                    last.sources.extend(source);
                 }
                 return;
             }
             match &mut self.pending {
                 Some(space) => {
-                    extend(&mut space.sources, source);
+                    space.sources.extend(source);
                     space.literal = false;
                 }
                 // One space as written is the space shown, part of the text
@@ -682,8 +868,8 @@ impl Run {
                 // of the memory of a page's prose.
                 None => {
                     self.pending = Some(Piece {
-                        text: 0..0,
-                        sources: vec![source],
+                        text: Span { start: 0, end: 0 },
+                        sources: Sources::One(source),
                         literal: literal && chars == " ",
                         pre: false,
                     });
@@ -693,36 +879,40 @@ impl Run {
         }
         self.open_line();
         if let Some(space) = self.pending.take() {
-            let start = self.text.len();
-            self.text.push(' ');
-            self.push(Piece {
-                text: start..start + 1,
-                ..space
-            });
+            let text = self.added(" ");
+            self.push(Piece { text, ..space });
         }
         self.shown(node, context);
-        let start = self.text.len();
-        self.text.push_str(chars);
+        let text = self.added(chars);
         self.push(Piece {
-            text: start..self.text.len(),
-            sources: vec![source],
+            text,
+            sources: Sources::One(source),
             literal,
             pre: context.pre,
         });
     }
 
+    /// Adds `chars` to the text, and gives where they are in it.
+    fn added(&mut self, chars: &str) -> Span {
+        let start = self.text.len();
+        self.text.push_str(chars);
+        Span::of(start..self.text.len())
+    }
+
     /// Adds `piece`, joining a literal one to the literal piece before it
-    /// when it follows it in the text and in the original.
+    /// when it follows it in the text and in the original. A literal piece
+    /// has one place, the characters themselves.
     fn push(&mut self, piece: Piece) {
         if piece.literal
             && let Some(last) = self.pieces.last_mut()
             && last.literal
             && last.pre == piece.pre
             && last.text.end == piece.text.start
-            && last.sources[0].end == piece.sources[0].start
+            && let (Sources::One(before), Sources::One(after)) = (&mut last.sources, &piece.sources)
+            && before.end == after.start
         {
             last.text.end = piece.text.end;
-            last.sources[0].end = piece.sources[0].end;
+            before.end = after.end;
             return;
         }
         self.pieces.push(piece);
@@ -732,13 +922,15 @@ impl Run {
     /// and after it are dropped with it.
     fn line_break(&mut self, node: usize, source: Range<usize>, context: &Inherited) {
         self.open_line();
-        let mut sources = self.pending.take().map_or(vec![], |space| space.sources);
-        extend(&mut sources, source);
+        let mut sources = self
+            .pending
+            .take()
+            .map_or_else(Sources::none, |space| space.sources);
+        sources.extend(Span::of(source));
         self.shown(node, context);
-        let start = self.text.len();
-        self.text.push('\n');
+        let text = self.added("\n");
         self.pieces.push(Piece {
-            text: start..start + 1,
+            text,
             sources,
             literal: false,
             pre: context.pre,
@@ -755,22 +947,14 @@ impl Run {
             && !self.text.is_empty()
             && !self.text.ends_with('\n')
         {
-            let start = self.text.len();
-            self.text.push('\n');
+            let text = self.added("\n");
             self.pieces.push(Piece {
-                text: start..start + 1,
-                sources: vec![],
+                text,
+                sources: Sources::none(),
                 literal: false,
                 pre: true,
             });
         }
-    }
-}
-
-fn extend(sources: &mut Vec<Range<usize>>, source: Range<usize>) {
-    match sources.last_mut() {
-        Some(last) if last.end == source.start => last.end = source.end,
-        _ => sources.push(source),
     }
 }
 
@@ -841,11 +1025,13 @@ struct Walker<'t> {
     /// The row of the block made last outside tables.
     last_row: Option<usize>,
     /// The headings of the sections being read, with their levels.
-    headings: Vec<(usize, String)>,
+    headings: Vec<(usize, std::sync::Arc<str>)>,
+    /// Those headings, as the blocks made now are under them.
+    path: Headings,
     /// Whether each node holds a table (see [`Walker::frame`]).
     holds_table: Vec<bool>,
     /// The marker of the list item being read, for the first block it makes.
-    marker: Option<String>,
+    marker: Option<Box<str>>,
 }
 
 /// The bullet or number browsers show before list item `node`: in a
@@ -902,7 +1088,7 @@ impl Walker<'_> {
         let name: &str = &element.name;
         if matches!(name, "pre" | "listing" | "plaintext" | "xmp") {
             context.pre = true;
-            context.pre_start = Some(element.start_tag.end);
+            context.pre_start = Some(element.start_tag().end);
         }
         if matches!(name, "b" | "strong" | "th") {
             context.bold = true;
@@ -953,12 +1139,12 @@ impl Walker<'_> {
         let tree = self.tree;
         match &tree.nodes[child].kind {
             Kind::Text { raw } => {
-                let range = tree.nodes[child].range.clone();
+                let range = tree.nodes[child].range();
                 read_text(&mut self.run, self.text, child, range, !raw, &context);
             }
             Kind::Element(element) if !self.hidden(child) => match &*element.name {
                 "br" => {
-                    let range = tree.nodes[child].range.clone();
+                    let range = tree.nodes[child].range();
                     self.run.line_break(child, range, &context);
                 }
                 "table" if !self.frame(child) => self.table(child, context, depth + 1)?,
@@ -1016,7 +1202,7 @@ impl Walker<'_> {
         let name = self.tree.name(node);
         let item = name == "li";
         if item {
-            self.marker = Some(marker(self.tree, node));
+            self.marker = Some(marker(self.tree, node).into());
         }
         self.visit(node, inner, depth)?;
         self.flush(true);
@@ -1030,9 +1216,9 @@ impl Walker<'_> {
             && let Some(row) = self.last_row
         {
             if name == "caption" {
-                self.layout.rows.get_mut(&row).unwrap().kind = RowKind::Caption(node);
+                self.layout.rows[row - 1].kind = RowKind::Caption(node as u32);
             } else if ROW_ELEMENTS.contains(&name) {
-                self.layout.rows.get_mut(&row).unwrap().kind = RowKind::Element(node);
+                self.layout.rows[row - 1].kind = RowKind::Element(node as u32);
             }
         }
         Ok(())
@@ -1059,19 +1245,24 @@ impl Walker<'_> {
             && self.cell.is_none()
         {
             self.headings.retain(|(l, _)| *l < level);
-            self.headings.push((level, run.text.replace('\n', " ")));
+            self.headings
+                .push((level, run.text.replace('\n', " ").into()));
+            self.path = self.headings.iter().map(|(_, h)| h.clone()).collect();
         }
+        // Grown a character at a time, the text and its pieces took up to
+        // twice their size: they are held at their size.
         let block = Block {
-            address: String::new(),
-            text: run.text,
-            pieces: run.pieces,
+            row: 0,
+            column: 0,
+            text: run.text.into_boxed_str(),
+            pieces: run.pieces.into_boxed_slice(),
             breaks,
             bold: run.bold,
             size: run.size.unwrap_or(12),
             in_table: false,
             kind,
-            headings: self.headings.iter().map(|(_, h)| h.clone()).collect(),
-            indent: run.indent.unwrap_or(0),
+            headings: self.path.clone(),
+            indent: run.indent.unwrap_or(0) as u32,
             marker: self.marker.take(),
         };
         if let Some(cell) = &mut self.cell {
@@ -1080,16 +1271,15 @@ impl Walker<'_> {
         }
         let row = self.row;
         self.row += 1;
-        self.layout.rows.insert(
+        let index = self.layout.blocks.len() as u32;
+        self.layout.push_row(
             row,
-            Row {
-                kind: RowKind::Fixed("its text is not the whole content of an element"),
-                anchor: run.anchor.unwrap_or(0),
-                blocks: vec![self.layout.blocks.len()],
-            },
+            RowKind::Fixed("its text is not the whole content of an element"),
+            run.anchor.unwrap_or(0),
+            index..index + 1,
         );
         self.layout.blocks.push(Block {
-            address: format!("A{row}"),
+            row: row as u32,
             ..block
         });
         self.last_row = Some(row);
@@ -1195,10 +1385,10 @@ impl Walker<'_> {
         self.row += count;
         // The cells starting in each row, and the cells spanning rows that
         // start in or cross it, counted as they start and end.
-        let mut own: Vec<Vec<(usize, usize)>> = vec![vec![]; count];
+        let mut own: Vec<Vec<(u32, u32)>> = vec![vec![]; count];
         let mut spans = vec![0isize; count + 1];
         for &(cell, r, column, _, down) in &cells {
-            own[r].push((cell, column));
+            own[r].push((cell as u32, column as u32));
             if down > 1 {
                 spans[r] += 1;
                 spans[r + down] -= 1;
@@ -1207,26 +1397,22 @@ impl Walker<'_> {
         let header_cells: Vec<bool> = own
             .iter()
             .map(|cells| {
-                !cells.is_empty() && cells.iter().all(|(cell, _)| tree.name(*cell) == "th")
+                !cells.is_empty()
+                    && cells
+                        .iter()
+                        .all(|(cell, _)| tree.name(*cell as usize) == "th")
             })
             .collect();
         let mut spanning = 0;
         for (r, ((row, _, _), own)) in rows.iter().zip(own).enumerate() {
             spanning += spans[r];
-            let spanned = spanning > 0;
-            self.layout.rows.insert(
-                top + r,
-                Row {
-                    kind: RowKind::TableRow {
-                        row: *row,
-                        table,
-                        cells: own,
-                        spanned,
-                    },
-                    anchor: *row,
-                    blocks: vec![],
-                },
-            );
+            let kind = RowKind::TableRow {
+                row: *row as u32,
+                table: table as u32,
+                cells: own.into(),
+                spanned: spanning > 0,
+            };
+            self.layout.push_row(top + r, kind, *row, 0..0);
         }
         let address = |row: usize, column: usize| {
             Ok::<_, anyhow::Error>(format!("{}{row}", column_name(column as u32 + 1)?))
@@ -1245,15 +1431,18 @@ impl Walker<'_> {
                 ));
             }
             if let Some(mut block) = joined(paragraphs) {
-                block.address = place;
+                block.row = (top + r) as u32;
+                block.column = column as u32;
                 block.in_table = true;
                 block.kind = "table_cell";
-                self.layout
-                    .rows
-                    .get_mut(&(top + r))
-                    .unwrap()
-                    .blocks
-                    .push(self.layout.blocks.len());
+                // The cells are read a row at a time, in column order.
+                let index = self.layout.blocks.len() as u32;
+                let blocks = &mut self.layout.rows[top + r - 1].blocks;
+                if blocks.start == blocks.end {
+                    *blocks = index..index;
+                }
+                debug_assert_eq!(blocks.end, index, "the blocks of a row follow one another");
+                blocks.end = index + 1;
                 self.layout.blocks.push(block);
             }
         }
@@ -1281,27 +1470,37 @@ impl Walker<'_> {
 /// The paragraphs of a table cell as one block, joined with line breaks.
 fn joined(paragraphs: Vec<Block>) -> Option<Block> {
     let mut paragraphs = paragraphs.into_iter();
-    let mut block = paragraphs.next()?;
+    let first = paragraphs.next()?;
+    if paragraphs.len() == 0 {
+        return Some(first);
+    }
+    let mut text = String::from(first.text);
+    let mut pieces = Vec::from(first.pieces);
+    let mut bold = first.bold;
     for next in paragraphs {
-        let at = block.text.len();
-        block.pieces.push(Piece {
-            text: at..at + 1,
-            sources: vec![],
+        let at = text.len();
+        text.push('\n');
+        pieces.push(Piece {
+            text: Span::of(at..at + 1),
+            sources: Sources::none(),
             literal: false,
             pre: false,
         });
-        block.text.push('\n');
-        let shift = block.text.len();
-        block
-            .pieces
-            .extend(next.pieces.into_iter().map(|mut piece| {
-                piece.text = piece.text.start + shift..piece.text.end + shift;
-                piece
-            }));
-        block.text.push_str(&next.text);
-        block.bold &= next.bold;
+        let shift = text.len() as u32;
+        pieces.extend(next.pieces.into_iter().map(|mut piece| {
+            piece.text.start += shift;
+            piece.text.end += shift;
+            piece
+        }));
+        text.push_str(&next.text);
+        bold &= next.bold;
     }
-    Some(block)
+    Some(Block {
+        text: text.into_boxed_str(),
+        pieces: pieces.into_boxed_slice(),
+        bold,
+        ..first
+    })
 }
 
 /// The layout of the document `text`, whose tree is `tree`.
@@ -1333,7 +1532,7 @@ pub(super) fn layout(tree: &Tree, text: &str) -> Result<Layout> {
             blocks: vec![],
             merges: vec![],
             tables: vec![],
-            rows: BTreeMap::new(),
+            rows: vec![],
             links: vec![],
             anchors: vec![],
             images: vec![],
@@ -1346,6 +1545,7 @@ pub(super) fn layout(tree: &Tree, text: &str) -> Result<Layout> {
         entered: 0,
         last_row: None,
         headings: vec![],
+        path: Headings::from([]),
         holds_table,
         marker: None,
     };
@@ -1373,7 +1573,7 @@ pub(super) fn layout(tree: &Tree, text: &str) -> Result<Layout> {
                     &mut walker.run,
                     text,
                     child,
-                    tree.nodes[child].range.clone(),
+                    tree.nodes[child].range(),
                     true,
                     &title_context,
                 );
@@ -1382,8 +1582,7 @@ pub(super) fn layout(tree: &Tree, text: &str) -> Result<Layout> {
         walker.run.anchor.get_or_insert(title);
         walker.flush(false);
         if let Some(row) = walker.last_row {
-            walker.layout.rows.get_mut(&row).unwrap().kind =
-                RowKind::Fixed("it is the document title");
+            walker.layout.rows[row - 1].kind = RowKind::Fixed("it is the document title");
         }
     }
     // A page that marks its main content has its body text there.
@@ -1420,14 +1619,7 @@ pub(super) fn sheet(
     // Where each block lies in the original, from its first character to its
     // last, as its position gives it: lines and bytes of the original. The
     // bytes of an encoding that is not written back are not placed.
-    let ranges: Vec<Option<Range<usize>>> = layout
-        .blocks
-        .iter()
-        .map(|block| {
-            let sources = || block.pieces.iter().flat_map(|p| &p.sources);
-            Some(sources().map(|s| s.start).min()?..sources().map(|s| s.end).max()?)
-        })
-        .collect();
+    let ranges: Vec<Option<Range<usize>>> = layout.blocks.iter().map(Block::range).collect();
     let wanted: BTreeSet<usize> = ranges
         .iter()
         .flatten()
@@ -1446,16 +1638,17 @@ pub(super) fn sheet(
     for (index, block) in layout.blocks.iter().enumerate() {
         let position = match (&ranges[index], &offsets) {
             (Some(range), Some(offsets)) => Some(json!({"kind":block.kind,
-                "headings":block.headings,"line_start":line(range.start),
+                "headings":block.headings.iter().map(|h| &**h).collect::<Vec<_>>(),
+                "line_start":line(range.start),
                 "line_end":line(range.end.saturating_sub(1).max(range.start)),
                 "byte_start":offsets[&range.start],"byte_end":offsets[&range.end],"columns":[]})),
             _ => None,
         };
         let cell = crate::extraction::NewCell {
             id: &format!("text-{}", index + 1),
-            address: &block.address,
+            address: &block.address(),
             kind: crate::extraction::CellKind::String,
-            value: &Value::String(block.text.clone()),
+            value: &Value::String(block.text.to_string()),
             formula: None,
             number_format: "",
             font: None,
@@ -1470,8 +1663,19 @@ pub(super) fn sheet(
     }
     let mut sheet = sheet.finish();
     sheet.fields = json!({"name":"document","part":"html","state":"visible",
-        "merges":layout.merges,"tables":layout.tables,
-        "links":layout.links,"anchors":layout.anchors,"images":layout.images});
+        "merges":layout.merges,"images":layout.images});
+    sheet
+        .lists
+        .set("tables", Some(crate::extraction::Lines::of(&layout.tables)));
+    // Made an item at a time into the lines the sheet holds them as: the
+    // links of a page of links as JSON took most of the memory of its
+    // extraction.
+    let mut links = crate::extraction::Lines::default();
+    layout.links_each(|link| links.push(&link));
+    let mut anchors = crate::extraction::Lines::default();
+    layout.anchors_each(|anchor| anchors.push(&anchor));
+    sheet.lists.set("links", Some(links.finished()));
+    sheet.lists.set("anchors", Some(anchors.finished()));
     Ok(sheet)
 }
 
@@ -1519,17 +1723,46 @@ fn ensure_spaces(after: &str, start: usize, end: usize, place: &str) -> Result<(
     Ok(())
 }
 
+impl Piece {
+    /// Whether the piece's first place in the original is within `range`.
+    fn starts_in(&self, range: &Range<usize>) -> bool {
+        self.sources
+            .as_slice()
+            .first()
+            .is_some_and(|s| range.contains(&(s.start as usize)))
+    }
+
+    /// Whether the piece has a place in the original, which an edit writes.
+    fn placed(&self) -> bool {
+        !self.sources.as_slice().is_empty()
+    }
+}
+
 impl Block {
+    /// The address of the block's cell.
+    pub(super) fn address(&self) -> String {
+        let column = column_name(self.column + 1)
+            .expect("a table has no more columns than a sheet, which it checks");
+        format!("{column}{}", self.row)
+    }
+
+    /// Where the block lies in the original, from its first character to
+    /// its last; none for a block with no place there.
+    fn range(&self) -> Option<Range<usize>> {
+        let sources = || self.pieces.iter().flat_map(|p| p.sources.as_slice());
+        Some(sources().map(|s| s.start).min()? as usize..sources().map(|s| s.end).max()? as usize)
+    }
+
     /// The piece holding the character at byte `at` of the text or ending
     /// there, that an edit at `at` writes into.
     fn target(&self, at: usize) -> Option<&Piece> {
         self.pieces
             .iter()
-            .find(|p| p.text.start <= at && at < p.text.end && !p.sources.is_empty())
+            .find(|p| p.text.range().contains(&at) && p.placed())
             .or_else(|| {
                 self.pieces
                     .iter()
-                    .find(|p| p.text.end == at && !p.sources.is_empty())
+                    .find(|p| p.text.end as usize == at && p.placed())
             })
     }
 
@@ -1541,25 +1774,25 @@ impl Block {
         end: usize,
         inserted: &str,
     ) -> Result<Vec<(Range<usize>, String)>> {
-        let place = &self.address;
+        let place = self.address();
+        // The pieces with their text as places of the block's.
+        let pieces = || {
+            self.pieces
+                .iter()
+                .map(|p| (p, p.text.range(), p.sources.as_slice()))
+        };
         if start == end {
             // An insertion joins the piece ending there, else the one starting
             // there; white space HTML dropped before that is left out of both.
-            let ending = self
-                .pieces
-                .iter()
-                .find(|p| p.text.end == start && !p.sources.is_empty());
-            let starting = self
-                .pieces
-                .iter()
-                .find(|p| p.text.start <= start && start < p.text.end && !p.sources.is_empty());
+            let ending = pieces().find(|(p, text, _)| text.end == start && p.placed());
+            let starting = pieces().find(|(p, text, _)| text.contains(&start) && p.placed());
             let (position, pre) = match (ending, starting) {
-                (Some(piece), _) => (piece.sources.last().unwrap().end, piece.pre),
-                (None, Some(piece)) if piece.text.start == start => {
-                    (piece.sources[0].start, piece.pre)
+                (Some((piece, _, sources)), _) => (sources.last().unwrap().end as usize, piece.pre),
+                (None, Some((piece, text, sources))) if text.start == start => {
+                    (sources[0].start as usize, piece.pre)
                 }
-                (None, Some(piece)) if piece.literal => {
-                    (piece.sources[0].start + start - piece.text.start, piece.pre)
+                (None, Some((piece, text, sources))) if piece.literal => {
+                    (sources[0].start as usize + start - text.start, piece.pre)
                 }
                 _ => bail!(
                     "the edit in {place} falls inside a character reference or between the paragraphs of a table cell; include the whole character, or edit each paragraph separately"
@@ -1567,32 +1800,30 @@ impl Block {
             };
             return Ok(vec![(position..position, escaped(inserted, pre))]);
         }
-        let touched: Vec<&Piece> = self
-            .pieces
-            .iter()
-            .filter(|p| p.text.start < end && start < p.text.end)
+        let touched: Vec<_> = pieces()
+            .filter(|(_, text, _)| text.start < end && start < text.end)
             .collect();
         ensure!(
-            touched.iter().all(|p| !p.sources.is_empty()),
+            touched.iter().all(|(p, _, _)| p.placed()),
             "the edit crosses the line between two paragraphs of a table cell in {place}; edit each paragraph separately"
         );
         let mut edits = vec![];
-        for piece in &touched {
+        for (piece, text, sources) in &touched {
             if piece.literal {
-                let base = piece.sources[0].start - piece.text.start;
+                let base = sources[0].start as usize - text.start;
                 edits.push((
-                    base + start.max(piece.text.start)..base + end.min(piece.text.end),
+                    base + start.max(text.start)..base + end.min(text.end),
                     String::new(),
                 ));
             } else {
                 ensure!(
-                    start <= piece.text.start && piece.text.end <= end,
+                    start <= text.start && text.end <= end,
                     "the edit in {place} changes part of the characters of one character reference; change them all"
                 );
-                edits.extend(piece.sources.iter().map(|s| (s.clone(), String::new())));
+                edits.extend(sources.iter().map(|s| (s.range(), String::new())));
             }
         }
-        edits[0].1 = escaped(inserted, touched[0].pre);
+        edits[0].1 = escaped(inserted, touched[0].0.pre);
         Ok(edits)
     }
 
@@ -1601,8 +1832,8 @@ impl Block {
     /// spans text in several elements, the first takes the new text, as
     /// Word's first run does.
     fn edit(&self, text: &str, after: &str) -> Result<Vec<(Range<usize>, String)>> {
-        let before = self.text.as_str();
-        let place = &self.address;
+        let before = &*self.text;
+        let place = &self.address();
         let (start, end) = word::changed_range(before, after, true);
         let inserted_end = after.len() - (before.len() - end);
         if start == end && start == inserted_end {
@@ -1671,8 +1902,7 @@ fn opening(tree: &Tree, text: &str, node: usize) -> String {
         regex::Regex::new(r#"(?i)\s+id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"#).unwrap()
     });
     let element = tree.element(node).unwrap();
-    ID.replace_all(&text[element.start_tag.clone()], "")
-        .into_owned()
+    ID.replace_all(&text[element.start_tag()], "").into_owned()
 }
 
 impl Layout {
@@ -1689,7 +1919,12 @@ impl Layout {
         operations: &[&StructuralOperation],
         values: &InsertedText,
     ) -> Result<Restructured> {
-        let placed = word::placed_rows(&self.rows, operations, "HTML")?;
+        let placed = word::placed_rows(
+            self.rows.len(),
+            |row| (1..=self.rows.len()).contains(&row),
+            operations,
+            "HTML",
+        )?;
         if operations.is_empty() {
             return Ok(Restructured {
                 edits: vec![],
@@ -1719,9 +1954,10 @@ impl Layout {
                 );
                 Ok(value)
             };
-            let (node, markup) = match &self.rows[template].kind {
-                RowKind::Element(node) => {
-                    let name = tree.name(*node);
+            let (node, markup) = match &self.row(*template).kind {
+                &RowKind::Element(node) => {
+                    let node = node as usize;
+                    let name = tree.name(node);
                     let pre = matches!(name, "pre" | "listing");
                     let mut value = value("A")?;
                     if !pre && !value.is_empty() {
@@ -1737,10 +1973,10 @@ impl Layout {
                         value.insert(0, '\n');
                     }
                     (
-                        *node,
+                        node,
                         format!(
                             "{}{}</{name}>",
-                            opening(tree, text, *node),
+                            opening(tree, text, node),
                             escaped(&value, pre)
                         ),
                     )
@@ -1755,9 +1991,11 @@ impl Layout {
                         !spanned,
                         "row {template} is part of a cell spanning rows, so it cannot be copied; insert the row in the HTML"
                     );
-                    let mut markup = opening(tree, text, *row);
-                    for (cell, column) in cells {
-                        let letter = column_name(*column as u32 + 1)?;
+                    let row = *row as usize;
+                    let mut markup = opening(tree, text, row);
+                    for &(cell, column) in cells {
+                        let cell = cell as usize;
+                        let letter = column_name(column + 1)?;
                         let value = value(&letter)?;
                         if !value.is_empty() {
                             ensure_spaces(
@@ -1769,13 +2007,13 @@ impl Layout {
                         }
                         markup.push_str(&format!(
                             "{}{}</{}>",
-                            opening(tree, text, *cell),
+                            opening(tree, text, cell),
                             escaped(&value, false),
-                            tree.name(*cell)
+                            tree.name(cell)
                         ));
                     }
                     markup.push_str("</tr>");
-                    (*row, markup)
+                    (row, markup)
                 }
                 RowKind::Caption(_) => bail!(
                     "row {template} is the caption of a table, which has one; copy another row"
@@ -1788,18 +2026,18 @@ impl Layout {
             // element holding it, that shares the new element's parent.
             let parent = tree.parent(node);
             let sibling = |row: usize| {
-                let anchor = self.rows[&row].anchor;
+                let anchor = self.row(row).anchor as usize;
                 std::iter::once(anchor)
                     .chain(tree.ancestors(anchor))
                     .find(|n| tree.parent(*n) == parent)
             };
             let position = before_rows[index]
                 .and_then(sibling)
-                .map(|n| tree.nodes[n].range.end)
+                .map(|n| tree.nodes[n].range().end)
                 .or_else(|| {
                     after_rows[index]
                         .and_then(sibling)
-                        .map(|n| tree.nodes[n].range.start)
+                        .map(|n| tree.nodes[n].range().start)
                 })
                 .with_context(|| {
                     format!(
@@ -1819,27 +2057,28 @@ impl Layout {
         // The rows and kept rows inside each list and table.
         let mut inside: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         if kept.len() < self.rows.len() {
-            for (row, info) in &self.rows {
-                for container in std::iter::once(info.anchor).chain(tree.ancestors(info.anchor)) {
+            for (row, info) in (1..).zip(&self.rows) {
+                let anchor = info.anchor as usize;
+                for container in std::iter::once(anchor).chain(tree.ancestors(anchor)) {
                     let name = tree.name(container);
                     if LISTS.contains(&name) || name == "table" {
                         let entry = inside.entry(container).or_default();
                         entry.0 += 1;
-                        entry.1 += usize::from(kept.contains(row));
+                        entry.1 += usize::from(kept.contains(&row));
                     }
                 }
             }
         }
         let emptied = |container: usize| inside.get(&container).is_some_and(|(_, kept)| *kept == 0);
         let mut removed = vec![];
-        for (row, info) in &self.rows {
-            if kept.contains(row) {
+        for (row, info) in (1..).zip(&self.rows) {
+            if kept.contains(&row) {
                 continue;
             }
             let node = match &info.kind {
-                RowKind::Element(node) => match tree.parent(*node) {
+                &RowKind::Element(node) => match tree.parent(node as usize) {
                     Some(list) if LISTS.contains(&tree.name(list)) && emptied(list) => list,
-                    _ => *node,
+                    _ => node as usize,
                 },
                 RowKind::TableRow {
                     row: tr,
@@ -1851,12 +2090,13 @@ impl Layout {
                         !spanned,
                         "row {row} is part of a cell spanning rows; delete it in the HTML"
                     );
-                    if emptied(*table) { *table } else { *tr }
+                    let (table, tr) = (*table as usize, *tr as usize);
+                    if emptied(table) { table } else { tr }
                 }
-                RowKind::Caption(node) => *node,
+                RowKind::Caption(node) => *node as usize,
                 RowKind::Fixed(reason) => bail!("row {row} cannot be deleted: {reason}"),
             };
-            removed.push(tree.nodes[node].range.clone());
+            removed.push(tree.nodes[node].range());
         }
         // A list or table taken whole takes its rows.
         removed.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -1890,12 +2130,13 @@ impl Layout {
         for entry in placed {
             match entry {
                 Placed::Original(row) => {
-                    for block in &self.rows[row].blocks {
+                    for block in self.row(*row).blocks.clone() {
+                        let block = block as usize;
                         texts.push(
                             changes
-                                .get(block)
+                                .get(&block)
                                 .cloned()
-                                .unwrap_or_else(|| self.blocks[*block].text.clone()),
+                                .unwrap_or_else(|| self.blocks[block].text.to_string()),
                         );
                     }
                 }
@@ -1904,10 +2145,10 @@ impl Layout {
                     offset,
                     template,
                 } => {
-                    let columns = match &self.rows[template].kind {
+                    let columns = match &self.row(*template).kind {
                         RowKind::TableRow { cells, .. } => cells
                             .iter()
-                            .map(|(_, column)| column_name(*column as u32 + 1))
+                            .map(|(_, column)| column_name(column + 1))
                             .collect::<Result<Vec<_>>>()?,
                         _ => vec!["A".to_owned()],
                     };
@@ -1975,7 +2216,7 @@ pub(super) fn patch(
     let shown: Vec<String> = self::layout(&html_parse::parse(&read.text), &read.text)?
         .blocks
         .into_iter()
-        .map(|b| b.text)
+        .map(|b| b.text.into_string())
         .collect();
     if let Some(index) =
         (0..shown.len().max(expected.len())).find(|i| shown.get(*i) != expected.get(*i))
@@ -2145,7 +2386,7 @@ mod tests {
                     .blocks
                     .iter()
                     .flat_map(|b| &b.pieces)
-                    .map(|p| p.sources.len())
+                    .map(|p| p.sources.as_slice().len())
                     .sum();
                 let attributes: usize = tree
                     .nodes
@@ -2159,7 +2400,7 @@ mod tests {
                     + tree.nodes.len() * std::mem::size_of::<usize>()
                     + attributes * 2 * std::mem::size_of::<String>()
                     + pieces * std::mem::size_of::<Piece>()
-                    + sources * std::mem::size_of::<Range<usize>>();
+                    + sources * std::mem::size_of::<Span>();
                 eprintln!(
                     "{shape:10} {:5.1}MB nodes={:8} blocks={:7} pieces={:8} est={:6.0}MB decode={:5}ms parse={:5}ms layout={:6}ms sheet={:5}ms patch({} edits)={:6}ms {}",
                     mb(raw.len()),
@@ -2185,7 +2426,7 @@ mod tests {
         laid(html)
             .blocks
             .into_iter()
-            .map(|b| (b.address, b.text))
+            .map(|b| (b.address(), b.text.into()))
             .collect()
     }
 
@@ -2238,7 +2479,12 @@ mod tests {
         let headings: Vec<_> = laid(html)
             .blocks
             .into_iter()
-            .map(|b| (b.kind, b.headings))
+            .map(|b| {
+                (
+                    b.kind,
+                    b.headings.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+                )
+            })
             .collect();
         let expected: Vec<(&str, Vec<&str>)> = vec![
             ("heading", vec!["Guide"]),
@@ -2265,7 +2511,7 @@ mod tests {
         let html = "<head><link id=css href=x.css></head><h1 id=top>Guide</h1><section id=install><p>See <a href=\"linux.html#apt\">the <b>Linux</b> page</a> and <a href=#top>top</a>.</p></section><p><a name=old></a>Old <a href=pic.html><img src=p.png></a></p><p hidden><a href=no.html id=gone>x</a></p><template><p id=inert>t</p></template><h1 id=top>Again</h1>";
         let layout = laid(html);
         assert_eq!(
-            layout.links,
+            layout.links_json(),
             [
                 json!({"range":"A2","url":"linux.html#apt","text":"the Linux page"}),
                 json!({"range":"A2","url":"#top","text":"top"}),
@@ -2275,7 +2521,7 @@ mod tests {
         // Elements shown or not are found by a link, at the block after
         // them; the content of a template is not part of the page.
         assert_eq!(
-            layout.anchors,
+            layout.anchors_json(),
             [
                 json!({"name":"css","range":"A1"}),
                 json!({"name":"top","range":"A1"}),
@@ -2297,7 +2543,11 @@ mod tests {
         fs::write(temp.path().join("img/a b.png"), b"picture").unwrap();
         let mut layout = laid(&html);
         let folders = [crate::data::canonicalize(temp.path()).unwrap()];
-        let pictures = layout.assets(&temp.path().join("page.html"), &folders);
+        let pictures = layout.assets(
+            &temp.path().join("page.html"),
+            &folders,
+            &crate::project::AssetLimits::default(),
+        );
         let images: Vec<_> = layout
             .images
             .iter()
@@ -2366,10 +2616,43 @@ mod tests {
             ),
         ] {
             let mut layout = laid(&html);
-            let pictures =
-                layout.assets(&root.join("other/page.html"), std::slice::from_ref(&root));
+            let pictures = layout.assets(
+                &root.join("other/page.html"),
+                std::slice::from_ref(&root),
+                &crate::project::AssetLimits::default(),
+            );
             assert!(pictures.files.is_empty(), "{html}");
         }
+    }
+
+    #[test]
+    fn pictures_larger_than_the_limit_are_left_out() {
+        use base64::Engine;
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::data::canonicalize(temp.path()).unwrap();
+        let mib = 1024 * 1024;
+        fs::write(root.join("edge.png"), vec![0; mib]).unwrap();
+        fs::write(root.join("big.png"), vec![0; mib + 1]).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![0; mib + 1]);
+        let html = format!(
+            "<p>図 <img src=edge.png><img src=big.png><img src=\"data:image/png;base64,{data}\"></p>"
+        );
+        let mut layout = laid(&html);
+        let limits = crate::project::AssetLimits {
+            max_picture_mib: 1,
+            ..crate::project::AssetLimits::default()
+        };
+        let pictures = layout.assets(
+            &root.join("page.html"),
+            std::slice::from_ref(&root),
+            &limits,
+        );
+        let assets: Vec<_> = layout.images.iter().map(|i| i["asset"].clone()).collect();
+        assert_eq!(assets, [json!("image-001.png"), Value::Null, Value::Null]);
+        assert_eq!(pictures.files.keys().collect::<Vec<_>>(), ["image-001.png"]);
+        assert!(pictures.embedded.is_empty());
+        assert_eq!(pictures.oversized.len(), 2);
+        assert_eq!(pictures.oversized[0], "big.png");
     }
 
     #[test]
@@ -2385,6 +2668,7 @@ mod tests {
         let pictures = layout.assets(
             &root.join("site/page.html"),
             &[root.join("site"), root.join("shared")],
+            &crate::project::AssetLimits::default(),
         );
         let assets: Vec<_> = layout.images.iter().map(|i| i["asset"].clone()).collect();
         assert_eq!(
@@ -2402,10 +2686,42 @@ mod tests {
         );
     }
 
+    /// A large page has a block for each paragraph and cell, a piece for each
+    /// run of its text and a row for each block outside tables: one piece
+    /// holds its one place in the original in itself.
+    #[test]
+    fn a_block_its_pieces_and_its_row_are_small() {
+        assert!(std::mem::size_of::<Sources>() <= 16);
+        assert!(std::mem::size_of::<Piece>() <= 32);
+        assert!(std::mem::size_of::<Block>() <= 104);
+        assert!(std::mem::size_of::<Row>() <= 48);
+    }
+
+    /// A place joins the one before it when it follows it, else is added;
+    /// a piece without places takes one as its only place.
+    #[test]
+    fn a_piece_s_places_join_when_they_follow_one_another() {
+        let span = |start, end| Span { start, end };
+        let mut sources = Sources::none();
+        sources.extend(span(3, 5));
+        assert!(matches!(sources, Sources::One(s) if s == span(3, 5)));
+        sources.extend(span(5, 6));
+        assert_eq!(sources.as_slice(), [span(3, 6)]);
+        sources.extend(span(8, 9));
+        sources.extend(span(9, 12));
+        assert_eq!(sources.as_slice(), [span(3, 6), span(8, 12)]);
+        sources.extend(span(20, 21));
+        assert_eq!(sources.as_slice(), [span(3, 6), span(8, 12), span(20, 21)]);
+    }
+
     #[test]
     fn tab_panels_not_chosen_are_read() {
         let html = "<div role=tablist><button role=tab>Python</button><button role=tab>Rust</button></div><div role=tabpanel><pre>print(1)</pre></div><div role=tabpanel hidden><pre>println!(1)</pre><p hidden>gone</p></div><p hidden>no</p>";
-        let texts: Vec<_> = laid(html).blocks.into_iter().map(|b| b.text).collect();
+        let texts: Vec<_> = laid(html)
+            .blocks
+            .into_iter()
+            .map(|b| String::from(b.text))
+            .collect();
         assert_eq!(texts, ["PythonRust", "print(1)", "println!(1)"]);
     }
 
@@ -2417,16 +2733,16 @@ mod tests {
             "{page}<div role=main><h1 id=api>API</h1><nav class=toc><a href=#api id=toc-api>x</a></nav><p>Text <a href=b.html>B</a></p></div><footer role=contentinfo id=end>(c)</footer><p>after</p>"
         );
         let layout = laid(&html);
-        let texts: Vec<_> = layout.blocks.iter().map(|b| b.text.as_str()).collect();
+        let texts: Vec<_> = layout.blocks.iter().map(|b| &*b.text).collect();
         assert_eq!(texts, ["API", "API", "Text B"]);
         assert_eq!(
-            layout.links,
+            layout.links_json(),
             [json!({"range":"A3","url":"b.html","text":"B"})]
         );
         // A link still finds the names in the frame, as a heading's link back
         // to its entry in the table of contents: at the block after them.
         assert_eq!(
-            layout.anchors,
+            layout.anchors_json(),
             [
                 json!({"name":"top","range":"A2"}),
                 json!({"name":"api","range":"A2"}),
@@ -2438,7 +2754,11 @@ mod tests {
         let html = format!(
             "{page}<header><h1>Guide</h1></header><div role=search>find</div><p>Body</p><footer role=contentinfo>(c)</footer>"
         );
-        let texts: Vec<_> = laid(&html).blocks.into_iter().map(|b| b.text).collect();
+        let texts: Vec<_> = laid(&html)
+            .blocks
+            .into_iter()
+            .map(|b| String::from(b.text))
+            .collect();
         assert_eq!(texts, ["API", "Guide", "Body"]);
     }
 
@@ -2449,7 +2769,7 @@ mod tests {
         let shapes: Vec<_> = laid(html)
             .blocks
             .into_iter()
-            .map(|b| (b.kind, b.indent, b.marker))
+            .map(|b| (b.kind, b.indent, b.marker.map(String::from)))
             .collect();
         let marked = |kind, indent, marker: &str| (kind, indent, Some(marker.to_owned()));
         assert_eq!(
@@ -2469,12 +2789,40 @@ mod tests {
         );
     }
 
-    fn kinds(layout: &Layout) -> Vec<(&str, &str)> {
-        layout
+    /// The shape of each block is found by the address of its cell, on rows
+    /// past the ninth, whose addresses sort before the second as text, and in
+    /// the columns of a table.
+    #[test]
+    fn the_shape_of_each_block_is_found_by_its_address() {
+        let mut html = "<ol>".to_owned();
+        for n in 1..=11 {
+            html.push_str(&format!("<li>item {n}</li>"));
+        }
+        html.push_str(
+            "</ol><table><tr><td>a</td><td><ul><li>b</li></ul></td></tr></table><pre>code</pre>",
+        );
+        let layout = laid(&html);
+        let blocks: Vec<_> = layout
             .blocks
             .iter()
-            .map(|b| (b.kind, b.text.as_str()))
-            .collect()
+            .map(|b| (b.address(), b.kind, b.indent, b.marker.clone()))
+            .collect();
+        assert!(blocks.iter().any(|(address, ..)| address == "A10"));
+        assert!(blocks.iter().any(|(address, ..)| address.starts_with('B')));
+        let shapes = layout.shapes();
+        for (address, kind, indent, marker) in blocks {
+            let shape = shapes.get(&address).unwrap();
+            assert_eq!(
+                (shape.kind, shape.indent, &shape.marker),
+                (kind, indent, &marker)
+            );
+        }
+        assert!(shapes.get("A99").is_none());
+        assert!(shapes.get("not an address").is_none());
+    }
+
+    fn kinds(layout: &Layout) -> Vec<(&str, &str)> {
+        layout.blocks.iter().map(|b| (b.kind, &*b.text)).collect()
     }
 
     #[test]
@@ -2505,7 +2853,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            layout.anchors,
+            layout.anchors_json(),
             [
                 json!({"name":"json","range":"A2"}),
                 json!({"name":"json.dumps","range":"A7"})
@@ -2759,10 +3107,11 @@ mod tests {
         let html = "<p>intro</p><table><caption>Options</caption><thead><tr><th>Name<th>Default<th>Note</thead>\
             <tbody><tr><td rowspan=2>a<td>1<td>x<tr><td colspan=2>wide<tr><td>c<td><td><p>p1</p><p>p2</p></table>";
         let layout = laid(html);
-        let cells: Vec<_> = layout
-            .blocks
+        let addresses: Vec<String> = layout.blocks.iter().map(Block::address).collect();
+        let cells: Vec<_> = addresses
             .iter()
-            .map(|b| (b.address.as_str(), b.text.as_str()))
+            .zip(&layout.blocks)
+            .map(|(address, b)| (address.as_str(), &*b.text))
             .collect();
         assert_eq!(
             cells,
@@ -2792,10 +3141,11 @@ mod tests {
         let html =
             "<table><tr><td><p>side</p><td><table><tr><th>k<th>v<tr><td>1<td>2</table></table>";
         let layout = laid(html);
-        let cells: Vec<_> = layout
-            .blocks
+        let addresses: Vec<String> = layout.blocks.iter().map(Block::address).collect();
+        let cells: Vec<_> = addresses
             .iter()
-            .map(|b| (b.address.as_str(), b.text.as_str()))
+            .zip(&layout.blocks)
+            .map(|(address, b)| (address.as_str(), &*b.text))
             .collect();
         assert_eq!(
             cells,

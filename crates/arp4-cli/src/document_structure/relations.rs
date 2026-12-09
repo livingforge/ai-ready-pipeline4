@@ -2,20 +2,32 @@
 use super::*;
 
 /// An element as its references read it, held typed or as JSON: its members
-/// and the IDs of its cells.
+/// by name and the IDs of its cells.
 pub(super) trait Node {
-    fn members(&self) -> &Value;
-    fn members_mut(&mut self) -> &mut Value;
+    /// Its member `key`, if it has it.
+    fn member(&self, key: &str) -> Option<&Value>;
+    fn member_mut(&mut self, key: &str) -> Option<&mut Value>;
+    fn remove_member(&mut self, key: &str);
     /// The IDs of its cells; none when its cells are not a list.
     fn cell_ids(&self) -> Option<Vec<&str>>;
+
+    /// Its member `key`, null when it has none.
+    fn at(&self, key: &str) -> &Value {
+        self.member(key).unwrap_or(&Value::Null)
+    }
 }
 
 impl Node for Value {
-    fn members(&self) -> &Value {
-        self
+    fn member(&self, key: &str) -> Option<&Value> {
+        self.get(key)
     }
-    fn members_mut(&mut self) -> &mut Value {
-        self
+    fn member_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.get_mut(key)
+    }
+    fn remove_member(&mut self, key: &str) {
+        if let Some(members) = self.as_object_mut() {
+            members.remove(key);
+        }
     }
     fn cell_ids(&self) -> Option<Vec<&str>> {
         Some(
@@ -29,14 +41,17 @@ impl Node for Value {
 }
 
 impl Node for Element {
-    fn members(&self) -> &Value {
-        &self.fields
+    fn member(&self, key: &str) -> Option<&Value> {
+        self.fields.get(key)
     }
-    fn members_mut(&mut self) -> &mut Value {
-        &mut self.fields
+    fn member_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.fields.get_mut(key)
+    }
+    fn remove_member(&mut self, key: &str) {
+        self.fields.remove(key);
     }
     fn cell_ids(&self) -> Option<Vec<&str>> {
-        Some(self.cells.iter().map(|c| &*c.id).collect())
+        Some(self.cells.iter().map(|c| c.id()).collect())
     }
 }
 
@@ -44,38 +59,60 @@ impl Node for Element {
 /// and drops the list when none is left. Returns the IDs of the tables that
 /// lost one.
 pub(super) fn prune_descriptions<T: Node>(elements: &mut [T]) -> Vec<String> {
-    let texts: BTreeSet<(String, String)> = elements
+    use std::hash::BuildHasher;
+    // The text elements by the hash of their sheet and ID, with their places:
+    // a document has a text element for each of its paragraphs, and a set of
+    // their sheets and IDs as texts took several times the room.
+    let state = foldhash::fast::FixedState::default();
+    fn key<T: Node>(element: &T) -> Option<(&str, &str)> {
+        Some((element.at("sheet").as_str()?, element.at("id").as_str()?))
+    }
+    let mut texts: Vec<(u64, usize)> = elements
         .iter()
-        .map(Node::members)
-        .filter(|e| e["kind"] == "text")
-        .filter_map(|e| {
-            Some((
-                e["sheet"].as_str()?.to_owned(),
-                e["id"].as_str()?.to_owned(),
-            ))
-        })
+        .enumerate()
+        .filter(|(_, element)| element.at("kind") == "text")
+        .filter_map(|(at, element)| Some((state.hash_one(key(element)?), at)))
         .collect();
-    let mut pruned = vec![];
-    for element in elements.iter_mut() {
-        let element = element.members_mut();
-        let sheet = element["sheet"].as_str().unwrap_or_default().to_owned();
-        let Some(descriptions) = element
-            .get_mut("descriptions")
-            .and_then(Value::as_array_mut)
-        else {
+    texts.sort_unstable();
+    let is_text = |sheet: &str, id: &str| {
+        let hash = state.hash_one((sheet, id));
+        let first = texts.partition_point(|&(h, _)| h < hash);
+        texts[first..]
+            .iter()
+            .take_while(|&&(h, _)| h == hash)
+            .any(|&(_, at)| key(&elements[at]) == Some((sheet, id)))
+    };
+    // Which descriptions each element keeps, when it loses one or none is
+    // left; the elements are changed once all are read.
+    let mut changes: Vec<(usize, Vec<bool>)> = vec![];
+    for (at, element) in elements.iter().enumerate() {
+        let Some(descriptions) = element.member("descriptions").and_then(Value::as_array) else {
             continue;
         };
+        let sheet = element.at("sheet").as_str().unwrap_or_default();
+        let kept = |id: &Value| id.as_str().is_some_and(|id| is_text(sheet, id));
+        if !descriptions.is_empty() && descriptions.iter().all(kept) {
+            continue;
+        }
+        changes.push((at, descriptions.iter().map(kept).collect()));
+    }
+    drop(texts);
+    let mut pruned = vec![];
+    for (at, kept) in changes {
+        let element = &mut elements[at];
+        let descriptions = element
+            .member_mut("descriptions")
+            .and_then(Value::as_array_mut)
+            .expect("the descriptions read above");
         let before = descriptions.len();
-        descriptions.retain(|id| {
-            id.as_str()
-                .is_some_and(|id| texts.contains(&(sheet.clone(), id.to_owned())))
-        });
+        let mut kept = kept.into_iter();
+        descriptions.retain(|_| kept.next().unwrap_or(false));
         let (after, empty) = (descriptions.len(), descriptions.is_empty());
         if empty {
-            element.as_object_mut().unwrap().remove("descriptions");
+            element.remove_member("descriptions");
         }
         if after != before {
-            pruned.push(element["id"].as_str().unwrap_or_default().to_owned());
+            pruned.push(element.at("id").as_str().unwrap_or_default().to_owned());
         }
     }
     pruned
@@ -89,42 +126,47 @@ pub(super) fn prune_parents<T: Node>(elements: &mut [T]) -> Vec<String> {
     // cell IDs.
     let named: BTreeSet<String> = elements
         .iter()
-        .filter_map(|e| e.members().get("parent")?["element"].as_str())
+        .filter_map(|e| e.member("parent")?["element"].as_str())
         .map(str::to_owned)
         .collect();
     let tables: BTreeMap<String, (Value, BTreeSet<String>)> = elements
         .iter()
         .filter(|e| {
-            e.members()["kind"] == "table"
-                && e.members()["id"]
-                    .as_str()
-                    .is_some_and(|id| named.contains(id))
+            e.at("kind") == "table" && e.at("id").as_str().is_some_and(|id| named.contains(id))
         })
         .filter_map(|e| {
             let cells = e.cell_ids()?.into_iter().map(str::to_owned).collect();
-            let e = e.members();
-            Some((e["id"].as_str()?.to_owned(), (e["sheet"].clone(), cells)))
+            Some((
+                e.at("id").as_str()?.to_owned(),
+                (e.at("sheet").clone(), cells),
+            ))
         })
         .collect();
     let mut dropped = vec![];
     for element in elements.iter_mut() {
-        let element = element.members_mut();
-        let Some(parent) = element.get("parent") else {
+        let Some(parent) = element.member("parent") else {
             continue;
         };
         let found = parent["element"]
             .as_str()
             .and_then(|id| tables.get(id))
-            .filter(|(sheet, _)| *sheet == element["sheet"] && parent["element"] != element["id"]);
+            .filter(|(sheet, _)| {
+                sheet == element.at("sheet") && parent["element"] != *element.at("id")
+            })
+            .map(|(_, cells)| cells);
         match found {
-            Some((_, cells)) => {
-                if let Some(context) = element["parent"]["context"].as_array_mut() {
+            Some(cells) => {
+                if let Some(context) = element
+                    .member_mut("parent")
+                    .and_then(|parent| parent.get_mut("context"))
+                    .and_then(Value::as_array_mut)
+                {
                     context.retain(|id| id.as_str().is_some_and(|id| cells.contains(id)));
                 }
             }
             None => {
-                element.as_object_mut().unwrap().remove("parent");
-                dropped.push(element["id"].as_str().unwrap_or_default().to_owned());
+                element.remove_member("parent");
+                dropped.push(element.at("id").as_str().unwrap_or_default().to_owned());
             }
         }
     }
@@ -135,41 +177,47 @@ pub(super) fn prune_parents<T: Node>(elements: &mut [T]) -> Vec<String> {
 /// `structure`, the other members of their interpretation.
 pub(super) fn validate_elements<T: Node>(elements: &[T], structure: &Value) -> Result<()> {
     let value = structure;
-    let by_id: BTreeMap<_, _> = elements
+    // The elements in the order of their IDs, found by halves: a document
+    // has an element for each of its paragraphs, and a map of them took
+    // twice the room.
+    let mut by_id: Vec<(&str, &T)> = elements
         .iter()
-        .map(|e| Ok((string(&e.members()["id"])?, e)))
+        .map(|e| Ok((string(e.at("id"))?, e)))
         .collect::<Result<_>>()?;
-    ensure!(by_id.len() == elements.len(), "duplicate element ID");
-    for node in elements {
-        let element = node.members();
-        if let Some(descriptions) = element.get("descriptions") {
+    by_id.sort_unstable_by_key(|(id, _)| *id);
+    ensure!(
+        by_id.windows(2).all(|pair| pair[0].0 != pair[1].0),
+        "duplicate element ID"
+    );
+    let find = |id: &str| {
+        by_id
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .ok()
+            .map(|at| by_id[at].1)
+    };
+    for element in elements {
+        if let Some(descriptions) = element.member("descriptions") {
             for id in array(descriptions)? {
-                let description = by_id
-                    .get(string(id)?)
-                    .context("unknown table description")?
-                    .members();
+                let description = find(string(id)?).context("unknown table description")?;
                 ensure!(
-                    description["kind"] == "text",
+                    description.at("kind") == "text",
                     "table description must reference a text element"
                 );
                 ensure!(
-                    description["sheet"] == element["sheet"],
+                    description.at("sheet") == element.at("sheet"),
                     "table description on different sheet"
                 );
             }
         }
-        if let Some(parent) = element.get("parent") {
-            let container = *by_id
-                .get(string(&parent["element"])?)
-                .context("unknown parent table")?;
+        if let Some(parent) = element.member("parent") {
+            let container = find(string(&parent["element"])?).context("unknown parent table")?;
             let ids = container.cell_ids().context("expected array")?;
-            let container = container.members();
             ensure!(
-                container["kind"] == "table" && container["id"] != element["id"],
+                container.at("kind") == "table" && container.at("id") != element.at("id"),
                 "table parent must reference another table"
             );
             ensure!(
-                container["sheet"] == element["sheet"],
+                container.at("sheet") == element.at("sheet"),
                 "table parent on different sheet"
             );
             let cells: BTreeSet<_> = ids.into_iter().collect();
@@ -184,11 +232,11 @@ pub(super) fn validate_elements<T: Node>(elements: &[T], structure: &Value) -> R
     // A table cannot be nested in itself through its ancestors.
     for element in elements {
         let mut seen = BTreeSet::new();
-        let mut current: &Value = element.members();
-        while let Some(parent) = current.get("parent") {
+        let mut current = element;
+        while let Some(parent) = current.member("parent") {
             let id = string(&parent["element"])?;
             ensure!(seen.insert(id), "cyclic table parent relationship");
-            current = by_id[id].members();
+            current = find(id).expect("the parents of the elements are checked above");
         }
     }
     for visual in array(&value["visuals"])? {
@@ -313,5 +361,57 @@ mod tests {
         assert_eq!(prune_parents(&mut elements), ["orphan"]);
         assert_eq!(elements[1]["parent"]["context"], json!(["o1"]));
         assert!(elements[2].get("parent").is_none());
+    }
+
+    fn text(id: &str, sheet: &str) -> Value {
+        json!({"id":id,"kind":"text","sheet":sheet,"cells":[]})
+    }
+
+    #[test]
+    fn descriptions_keep_only_texts_of_their_sheet_and_go_when_none_is_left() {
+        let described = |id: &str, descriptions: Value| {
+            let mut element = table(id, &[], None);
+            element["descriptions"] = descriptions;
+            element
+        };
+        let mut elements = vec![
+            described("lost", json!(["x1", "x2", "t9", "nope", 5])),
+            described("kept", json!(["x1", "x3"])),
+            described("emptied", json!(["x2"])),
+            described("none", json!([])),
+            text("x1", "S"),
+            text("x2", "T"),
+            text("x3", "S"),
+            table("t9", &[], None),
+        ];
+        assert_eq!(prune_descriptions(&mut elements), ["lost", "emptied"]);
+        assert_eq!(elements[0]["descriptions"], json!(["x1"]));
+        assert_eq!(elements[1]["descriptions"], json!(["x1", "x3"]));
+        assert!(elements[2].get("descriptions").is_none());
+        assert!(elements[3].get("descriptions").is_none());
+    }
+
+    #[test]
+    fn descriptions_name_texts_of_the_sheet_and_element_ids_are_unique() {
+        let mut described = table("t1", &[], None);
+        described["descriptions"] = json!(["x1"]);
+        validate(&structure(vec![described.clone(), text("x1", "S")])).unwrap();
+        let error = validate(&structure(vec![described.clone()])).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown table description"),
+            "{error}"
+        );
+        let error = validate(&structure(vec![described.clone(), text("x1", "T")])).unwrap_err();
+        assert!(error.to_string().contains("different sheet"), "{error}");
+        let error = validate(&structure(vec![
+            described,
+            text("x1", "S"),
+            text("x1", "S"),
+        ]))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate element ID"),
+            "{error}"
+        );
     }
 }

@@ -34,7 +34,9 @@ fn paper(document: &Document<'_>) -> Paper {
         top: 1_440.0,
         bottom: 1_440.0,
     };
-    if let Some(text) = document.original.office_part("word/document.xml")
+    if let Some(text) = document
+        .source()
+        .and_then(|original| original.office_part("word/document.xml"))
         && let Ok(xml) = Xml::parse(&text)
         && let Some(section) = xml
             .descendants()
@@ -95,33 +97,38 @@ pub(super) fn document(document: &Document<'_>, out: &mut Out) -> Result<Vec<Sec
     for band in named("header-") {
         let prefix = part(band, "ヘッダー");
         let extras = extras(band);
-        let _ = write!(
-            html,
-            r#"<div class="band top">{}</div>"#,
-            flow(document, band, &prefix, out, &Paragraphs, extras.as_ref())?
-        );
+        html.push_str(r#"<div class="band top">"#);
+        flow(
+            &mut html,
+            document,
+            band,
+            &prefix,
+            out,
+            &Paragraphs,
+            extras.as_ref(),
+        )?;
+        html.push_str("</div>");
         placed.extend(extras.into_iter().flat_map(|e| e.placed));
     }
     if let Some(body) = named("document").next() {
         let extras = extras(body);
-        html.push_str(&flow(
+        flow(
+            &mut html,
             document,
             body,
             "",
             out,
             &Paragraphs,
             extras.as_ref(),
-        )?);
+        )?;
         placed.extend(extras.into_iter().flat_map(|e| e.placed));
     }
     // Footnotes and endnotes under a short rule, as Word sets them.
     for notes in named("footnotes-").chain(named("endnotes-")) {
         let prefix = part(notes, "脚注");
-        let _ = write!(
-            html,
-            r#"<div class="notes">{}</div>"#,
-            flow(document, notes, &prefix, out, &Paragraphs, None)?
-        );
+        html.push_str(r#"<div class="notes">"#);
+        flow(&mut html, document, notes, &prefix, out, &Paragraphs, None)?;
+        html.push_str("</div>");
     }
     // The pictures no paragraph places: those of tables, text boxes and
     // parts not drawn above.
@@ -142,11 +149,17 @@ pub(super) fn document(document: &Document<'_>, out: &mut Out) -> Result<Vec<Sec
     for band in named("footer-") {
         let prefix = part(band, "フッター");
         let extras = extras(band);
-        let _ = write!(
-            html,
-            r#"<div class="band bottom">{}</div>"#,
-            flow(document, band, &prefix, out, &Paragraphs, extras.as_ref())?
-        );
+        html.push_str(r#"<div class="band bottom">"#);
+        flow(
+            &mut html,
+            document,
+            band,
+            &prefix,
+            out,
+            &Paragraphs,
+            extras.as_ref(),
+        )?;
+        html.push_str("</div>");
     }
     html.push_str("</div>");
     let mut section = Section::new("document", html);
@@ -193,18 +206,20 @@ impl Blocks for Paragraphs {
     }
 }
 
-/// The paragraphs and tables of a part, in the order of its rows: a row a
-/// table takes is a row of the table, any other the paragraph in column A,
-/// drawn by `blocks`. Each is placed by its address after `prefix`. With
-/// `extras`, what the original says of them beyond the extraction is drawn.
+/// Writes to `html` the paragraphs and tables of a part, in the order of its
+/// rows: a row a table takes is a row of the table, any other the paragraph
+/// in column A, drawn by `blocks`. Each is placed by its address after
+/// `prefix`. With `extras`, what the original says of them beyond the
+/// extraction is drawn.
 pub(super) fn flow(
+    html: &mut String,
     document: &Document<'_>,
     sheet: &Sheet,
     prefix: &str,
     out: &mut Out,
     blocks: &dyn Blocks,
     extras: Option<&Extras>,
-) -> Result<String> {
+) -> Result<()> {
     let name = sheet["name"].as_str().unwrap_or_default();
     let cells: HashMap<(u32, u32), crate::extraction::Cell<'_>> = sheet
         .cells
@@ -213,10 +228,8 @@ pub(super) fn flow(
         .collect();
     let last = cells.keys().map(|(_, r)| *r).max().unwrap_or(0);
     // Each table by its first row: its range.
-    let tables: Map<u32, (u32, u32, u32, u32)> = sheet["tables"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let tables: Map<u32, (u32, u32, u32, u32)> = sheet
+        .items("tables")
         .filter_map(|table| {
             let (first, end) = table["range"].as_str()?.split_once(':')?;
             let (c0, r0) = coordinate(first).ok()?;
@@ -235,7 +248,6 @@ pub(super) fn flow(
             Some((c0, r0, c1, r1))
         })
         .collect();
-    let mut html = String::new();
     let mut row = 1;
     while row <= last {
         if let Some(&(c0, r0, c1, r1)) = tables.get(&row) {
@@ -359,5 +371,5 @@ pub(super) fn flow(
         }
         row += 1;
     }
-    Ok(html)
+    Ok(())
 }

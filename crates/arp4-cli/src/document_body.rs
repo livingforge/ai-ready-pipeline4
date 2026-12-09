@@ -112,7 +112,7 @@ struct Category<'a> {
 /// records after those hold one text each, written against the table: its
 /// `title`, the first if any, and its `notes`.
 struct Table<'a> {
-    element: &'a Value,
+    element: &'a crate::documents::MetaTableFields,
     rows: &'a [crate::documents::MetaRow],
     headings: usize,
     records: usize,
@@ -128,7 +128,7 @@ struct Table<'a> {
 impl<'a> Table<'a> {
     fn of(table: &'a Meta) -> Result<Self> {
         let rows = table.records().context("table metadata rows missing")?;
-        let element = table.fields().context("table metadata missing")?;
+        let element = table.table_fields().context("table metadata missing")?;
         let headings = match &element["headings"] {
             Value::Null => 0,
             n => usize::try_from(n.as_u64().context("table headings must be a count")?)?,
@@ -155,7 +155,7 @@ impl<'a> Table<'a> {
         }
         let mut index = HashMap::default();
         for (i, row) in rows.iter().enumerate() {
-            if let Some(id) = row["id"].as_str() {
+            if let Some(id) = row.id() {
                 index.insert(id, i);
             }
             for cell in &row.cells {
@@ -220,7 +220,7 @@ impl<'a> Table<'a> {
         let mut children = vec![vec![]; rows.len()];
         let mut placed = vec![false; categories.len()];
         for (i, row) in rows.iter().enumerate().take(records) {
-            match row["parent"].as_str() {
+            match row.parent() {
                 None => {
                     if i >= headings {
                         roots.push(Slot::Record(i));
@@ -337,12 +337,7 @@ impl<'a> Table<'a> {
     /// The place of each cell whose value a heading takes, by its ID: the
     /// cells the `label` of a cell or the table's `labels` name.
     fn label_places(&self) -> Result<HashMap<&'a str, (usize, usize)>> {
-        let mut named: foldhash::HashSet<&str> = self.element["labels"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, id)| id.as_str())
-            .collect();
+        let mut named: foldhash::HashSet<&str> = self.element.labels().map(|(_, id)| id).collect();
         for row in self.rows {
             named.extend(row.cells.iter().filter_map(|cell| cell["label"].as_str()));
         }
@@ -380,7 +375,7 @@ impl<'a> Table<'a> {
             let column = cell.column()?;
             Ok(cell["label"]
                 .as_str()
-                .or_else(|| self.element["labels"][column].as_str()))
+                .or_else(|| self.element.label(column)))
         };
         let mut texts: HashMap<Option<&str>, Option<String>> = HashMap::default();
         // Whether a column's cells take a heading's text, and whether one of
@@ -466,10 +461,13 @@ impl<'a> Table<'a> {
 
     /// The keys of `keys` in the order of the table's columns.
     fn key_order(&self, keys: &PerCell<Rc<str>>) -> Result<Vec<String>> {
-        let columns: HashMap<&str, usize> = array(&self.element["columns"])?
+        let columns: HashMap<&str, usize> = self
+            .element
+            .columns()
+            .context("table columns missing")?
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| Some((c["id"].as_str()?, i)))
+            .map(|(i, c)| (&**c, i))
             .collect();
         let mut first: HashMap<&str, usize> = HashMap::default();
         for record in self.headings..self.records {
@@ -1137,9 +1135,7 @@ fn table_values<V: Body>(element: &Meta, value: V) -> Result<PerCell<V>> {
             let cells = table.node_cells(slot)?;
             // The node as messages name it, written only for one.
             let at = Named(|f: &mut std::fmt::Formatter<'_>| match slot {
-                Slot::Record(record) => {
-                    f.write_str(table.rows[record]["id"].as_str().unwrap_or("record"))
-                }
+                Slot::Record(record) => f.write_str(table.rows[record].id().unwrap_or("record")),
                 Slot::Category(c) => write!(f, "category {}", table.categories[c].key),
             });
             ensure!(node.value().is_object(), "{at} must be a map of its values");

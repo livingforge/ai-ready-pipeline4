@@ -17,8 +17,8 @@ const EMU_PER_PIXEL: f64 = 9525.0;
 pub(super) fn slides(document: &Document<'_>, out: &mut Out) -> Result<Vec<Section>> {
     // The slide size, 16:9 when the presentation gives none.
     let (width, height) = document
-        .original
-        .office_part("ppt/presentation.xml")
+        .source()
+        .and_then(|original| original.office_part("ppt/presentation.xml"))
         .and_then(|text| {
             let xml = Xml::parse(&text).ok()?;
             let size = xml
@@ -117,11 +117,13 @@ fn shapes(
     out: &mut Out,
 ) -> Result<String> {
     let cells = cells_of(sheet);
-    let mut tables: Vec<&Value> = sheet["tables"].as_array().into_iter().flatten().collect();
+    let listed: Vec<Value> = sheet.items("tables").collect();
+    let mut tables: Vec<&Value> = listed.iter().collect();
     // The shapes of the slide's part, by the number of each (`cNvPr id`).
     let part = sheet["part"]
         .as_str()
-        .and_then(|part| document.original.office_part(part));
+        .zip(document.source())
+        .and_then(|(part, original)| original.office_part(part));
     let xml = part.as_deref().and_then(|text| Xml::parse(text).ok());
     let nodes: HashMap<&str, roxmltree::Node<'_, '_>> = xml
         .iter()
@@ -382,15 +384,16 @@ fn placeholder_rect(
     let kind = placeholder["type"].as_str().unwrap_or("body");
     let title = matches!(kind, "title" | "ctrTitle");
     let index = placeholder["index"].as_u64().map(|i| i.to_string());
-    let original = document.original;
+    let original = document.source();
     let layout = sheet["part"]
         .as_str()
-        .and_then(|part| original.office_related(part, "/slideLayout"));
+        .zip(original)
+        .and_then(|(part, original)| original.office_related(part, "/slideLayout"));
     let master = layout
         .as_deref()
-        .and_then(|part| original.office_related(part, "/slideMaster"));
+        .and_then(|part| original?.office_related(part, "/slideMaster"));
     for part in layout.iter().chain(master.iter()) {
-        let Some(text) = original.office_part(part) else {
+        let Some(text) = original.and_then(|original| original.office_part(part)) else {
             continue;
         };
         let Ok(xml) = Xml::parse(&text) else {
@@ -452,7 +455,7 @@ fn frame_grid(document: &Document<'_>, sheet: &Sheet, drawing: &Value) -> (Vec<f
     let found = || -> Option<(Vec<f64>, Vec<f64>)> {
         let part = sheet["part"].as_str()?;
         let id = drawing["id"].as_str()?.rsplit_once('#')?.1;
-        let text = document.original.office_part(part)?;
+        let text = document.source()?.office_part(part)?;
         let xml = Xml::parse(&text).ok()?;
         let frame = xml
             .descendants()

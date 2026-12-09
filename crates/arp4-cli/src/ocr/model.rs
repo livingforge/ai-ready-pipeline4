@@ -14,8 +14,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tract_onnx::prelude::{
-    Datum, Framework, InferenceFact, InferenceModelExt, IntoRunnable, Tensor, TypedRunnableModel,
-    tvec,
+    Datum, Framework, InferenceFact, InferenceModelExt, IntoRunnable, Tensor, ToDim,
+    TypedRunnableModel, tvec,
 };
 
 /// The folder of the models beside the executable.
@@ -34,7 +34,7 @@ const TEXT: [f32; 2] = [0.3, 0.5];
 /// around it, this many times.
 const GROWN: f32 = 1.6;
 /// How high a line is shown the reader, how wide at most, and the step its
-/// width is rounded up by: a model is made ready for each size it is shown.
+/// width is rounded up by.
 const HIGH: usize = 48;
 const WIDEST: usize = 3200;
 const WIDTHS: usize = 32;
@@ -57,37 +57,59 @@ const TURN_LINES: [usize; 2] = [3, 8];
 const TURN_LETTERS: usize = 12;
 /// How many times as long as high the lines read for it are, about.
 const TURN_LENGTH: usize = 8;
-/// The most sizes each model is kept ready for.
-const READY: [usize; 2] = [4, 96];
+/// The most sizes of picture the detector is kept ready for.
+const READY: usize = 4;
 /// How many kanji that Japanese does not write a picture holds at least,
 /// and what share of its kanji, to be read as it is: a picture of Chinese.
 const FOREIGN: (usize, f64) = (3, 0.15);
 
-/// A model as its file gives it, and ready to run for each size of picture
+/// The sizes of picture a model is made ready for.
+#[derive(Clone, Copy)]
+enum Sizes {
+    /// Each size it is shown by itself, at most this many kept: a model
+    /// whose layers do not fit one another at a size not yet known.
+    Each(usize),
+    /// Every width at once, of pictures this high. A model made ready
+    /// holds its weights anew, so one for each width of line a process
+    /// meets would be some gigabytes of them.
+    Wide(usize),
+}
+
+/// A model as its file gives it, and ready to run for the sizes of picture
 /// it has been shown.
 struct Model {
     proto: tract_onnx::pb::ModelProto,
     ready: BTreeMap<[usize; 2], Arc<TypedRunnableModel>>,
-    most: usize,
+    sizes: Sizes,
 }
 
 impl Model {
-    fn of(path: &PathBuf, most: usize) -> Result<Self> {
+    fn of(path: &PathBuf, sizes: Sizes) -> Result<Self> {
         let proto = tract_onnx::onnx()
             .proto_model_for_path(path)
             .map_err(|error| anyhow!("{} could not be read: {error:#}", path.display()))?;
         Ok(Self {
             proto,
             ready: BTreeMap::new(),
-            most,
+            sizes,
         })
     }
 
     /// What the model makes of a picture `to[0]` wide and `to[1]` high,
     /// given as its planes.
     fn run(&mut self, to: [usize; 2], planes: Vec<f32>) -> Result<Vec<f32>> {
-        if !self.ready.contains_key(&to) {
-            if self.ready.len() >= self.most {
+        // What is made ready: the size itself, or every width of its height.
+        let made = match self.sizes {
+            Sizes::Each(_) => to,
+            Sizes::Wide(high) => {
+                ensure!(to[1] == high, "the model reads pictures {high} high");
+                [0, high]
+            }
+        };
+        if !self.ready.contains_key(&made) {
+            if let Sizes::Each(most) = self.sizes
+                && self.ready.len() >= most
+            {
                 self.ready.clear();
             }
             // The sizes the file notes for what the model gives are those
@@ -97,19 +119,26 @@ impl Model {
                 .with_ignore_value_info(true)
                 .model_for_proto_model(&self.proto)
                 .and_then(|model| {
+                    let wide = match self.sizes {
+                        Sizes::Each(_) => to[0].to_dim(),
+                        Sizes::Wide(_) => model.symbols.sym("W").to_dim(),
+                    };
                     model.with_input_fact(
                         0,
-                        InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, to[1], to[0])),
+                        InferenceFact::dt_shape(
+                            f32::datum_type(),
+                            tvec!(1.to_dim(), 3.to_dim(), to[1].to_dim(), wide),
+                        ),
                     )
                 })
                 .and_then(|model| model.into_optimized())
                 .and_then(|model| model.into_runnable())
                 .map_err(|error| anyhow!("the model could not be made ready: {error:#}"))?;
-            self.ready.insert(to, ready);
+            self.ready.insert(made, ready);
         }
         let input = Tensor::from_shape(&[1, 3, to[1], to[0]], &planes)
             .map_err(|error| anyhow!("{error:#}"))?;
-        let given = self.ready[&to]
+        let given = self.ready[&made]
             .run(tvec!(input.into()))
             .map_err(|error| anyhow!("the model failed: {error:#}"))?;
         let values = given[0]
@@ -221,8 +250,8 @@ fn engine() -> &'static Result<Mutex<Engine>, String> {
                 ensure!(path.is_file(), "{} is missing", path.display());
                 Ok(path)
             };
-            let detector = Model::of(&file(DETECTOR)?, READY[0])?;
-            let reader = Model::of(&file(READER)?, READY[1])?;
+            let detector = Model::of(&file(DETECTOR)?, Sizes::Each(READY))?;
+            let reader = Model::of(&file(READER)?, Sizes::Wide(HIGH))?;
             // The letters the reader writes are kept in the model: nothing
             // first, then its own, then a space.
             let written = reader
@@ -372,8 +401,7 @@ impl Engine {
     fn letters(&mut self, width: usize, pixels: &[u8], b: [usize; 4]) -> Result<Told> {
         let (w, h) = (b[2] - b[0], b[3] - b[1]);
         let wide = ((HIGH as f32 * w as f32 / h as f32).ceil() as usize).clamp(16, WIDEST);
-        // As wide as the next step, the rest of it nothing: the reader is
-        // made ready for few widths.
+        // As wide as the next step, the rest of it nothing.
         let padded = wide.div_ceil(WIDTHS) * WIDTHS;
         let shown = planes(width, pixels, b, [wide, HIGH]);
         let mut input = vec![0f32; 3 * HIGH * padded];

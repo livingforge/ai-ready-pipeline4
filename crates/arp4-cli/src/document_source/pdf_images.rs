@@ -2404,6 +2404,7 @@ mod tests {
     fn read(doc: &Pdf, max_page: usize) -> Result<ImageAssets> {
         let limits = crate::project::AssetLimits {
             max_aspect_ratio: None,
+            ..crate::project::AssetLimits::default()
         };
         super::read(doc, max_page, &limits).map(|(images, _)| images)
     }

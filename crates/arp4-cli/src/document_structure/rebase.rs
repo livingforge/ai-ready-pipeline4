@@ -3,18 +3,67 @@ use super::grid::Axes;
 use super::*;
 use foldhash::HashMap;
 
-pub(super) fn fresh_id(used: &mut BTreeSet<String>, preferred: &str) -> String {
-    if used.insert(preferred.to_owned()) {
+/// `preferred`, or the first `preferred-fresh-N` not in `used`, put in it.
+pub(super) fn fresh_id(used: &mut HashSet<Box<str>>, preferred: &str) -> String {
+    if used.insert(preferred.into()) {
         return preferred.to_owned();
     }
     let mut number = 1;
     loop {
         let candidate = format!("{preferred}-fresh-{number}");
-        if used.insert(candidate.clone()) {
+        if used.insert(candidate.as_str().into()) {
             return candidate;
         }
         number += 1;
     }
+}
+
+/// Whether the inferred `element` is kept beside the corrected elements,
+/// which hold the addresses `owned` gives by sheet: with the cells and the
+/// headers they leave it, under an ID not in `used`, put in `renamed` by the
+/// one it had when it changes. Without `used`, no ID of an element kept is
+/// another's, and it keeps its ID.
+fn keep_inferred(
+    element: &mut Element,
+    owned: &HashMap<String, BTreeSet<String>>,
+    used: Option<&mut HashSet<Box<str>>>,
+    renamed: &mut BTreeMap<String, Value>,
+) -> Result<bool> {
+    if let Some(held) = owned.get(string(&element["sheet"])?) {
+        element.cells.retain(|cell| !held.contains(cell.address()));
+    }
+    if element.cells.is_empty() {
+        return Ok(false);
+    }
+    // Headers outside the cells left go; the cells are only read when
+    // some header is, by halves among them in the order of their IDs.
+    let outside = element.cells.iter().any(|cell| !cell.headers.is_empty()) && {
+        let cells = &element.cells;
+        let mut by_id: Vec<u32> = (0..u32::try_from(cells.len())?).collect();
+        by_id.sort_unstable_by(|&a, &b| cells[a as usize].id().cmp(cells[b as usize].id()));
+        cells.iter().any(|cell| {
+            cell.headers.iter().any(|header| {
+                by_id
+                    .binary_search_by(|&at| cells[at as usize].id().cmp(header))
+                    .is_err()
+            })
+        })
+    };
+    if outside {
+        let local: HashSet<Box<str>> = element.cells.iter().map(|cell| cell.id().into()).collect();
+        for cell in &mut element.cells {
+            cell.retain_headers(|header| local.contains(header));
+        }
+    }
+    let inferred_id = string(&element["id"])?;
+    if let Some(used) = used {
+        let id = fresh_id(used, inferred_id);
+        if id != inferred_id {
+            renamed.insert(inferred_id.to_owned(), json!(id));
+            element["id"] = json!(id);
+        }
+    }
+    Ok(true)
 }
 
 fn uses_region(visual: &Value, region_ids: &BTreeSet<String>) -> Result<bool> {
@@ -43,7 +92,7 @@ fn holding_index(elements: &[Element]) -> BTreeMap<String, BTreeMap<String, (usi
             holding
                 .entry(sheet.to_owned())
                 .or_default()
-                .entry(cell.address.to_string())
+                .entry(cell.address().to_string())
                 .or_insert((element_index, cell_index));
         }
     }
@@ -121,7 +170,7 @@ pub(super) fn rebase(
             element
                 .cells
                 .iter()
-                .all(|cell| !claimed.contains(&(name.to_owned(), cell.address.to_string())))
+                .all(|cell| !claimed.contains(&(name.to_owned(), cell.address().to_string())))
         }) else {
             conflicts.push(json!({"kind":"element","id":id,"reason":"source_cells_missing"}));
             continue;
@@ -135,7 +184,7 @@ pub(super) fn rebase(
         claimed.extend(
             cells
                 .iter()
-                .map(|cell| (name.to_owned(), cell.address.to_string())),
+                .map(|cell| (name.to_owned(), cell.address().to_string())),
         );
         // Its cells, or what the parser gives them, changed since it was
         // recorded: each cell is read again, and keeps only headers that are
@@ -145,12 +194,12 @@ pub(super) fn rebase(
             let headers: BTreeSet<Box<str>> = cells
                 .iter()
                 .filter(|cell| cell.role.heads())
-                .map(|cell| cell.id.clone())
+                .map(|cell| cell.id().into())
                 .collect();
             for cell in cells.iter_mut() {
                 cell.text_state = TextState::NotExamined;
-                cell.headers.retain(|header| headers.contains(header));
-                changed.push(json!(&*cell.address));
+                cell.retain_headers(|header| headers.contains(header));
+                changed.push(json!(cell.address()));
             }
         }
         ensure!(
@@ -165,14 +214,23 @@ pub(super) fn rebase(
     let mut transferable: BTreeSet<String> = candidates.keys().cloned().collect();
     // Text the parser writes against a table, which a corrected table may
     // keep as its description: there while a cell of it is no correction's.
+    // Only the texts the corrected tables name are read: a document has a
+    // text element for each of its paragraphs.
+    let named: BTreeSet<&str> = candidates
+        .values()
+        .filter_map(|element| element.get("descriptions")?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let inferred_texts: BTreeSet<String> = result
         .elements
         .iter()
         .filter(|element| {
             element["kind"] == "text"
+                && element["id"].as_str().is_some_and(|id| named.contains(id))
                 && element.cells.iter().any(|cell| {
                     element["sheet"].as_str().is_none_or(|sheet| {
-                        !claimed.contains(&(sheet.to_owned(), cell.address.to_string()))
+                        !claimed.contains(&(sheet.to_owned(), cell.address().to_string()))
                     })
                 })
         })
@@ -220,44 +278,45 @@ pub(super) fn rebase(
         owned
             .entry(string(&element["sheet"])?.to_owned())
             .or_default()
-            .extend(element.cells.iter().map(|cell| cell.address.to_string()));
+            .extend(element.cells.iter().map(|cell| cell.address().to_string()));
     }
-    let mut fresh = Vec::new();
+    // The inferred elements whose IDs change, by the IDs they had.
     let mut renamed: BTreeMap<String, Value> = BTreeMap::new();
-    let mut used_ids: BTreeSet<String> = retained
-        .iter()
-        .map(|element| element["id"].as_str().unwrap().to_owned())
-        .collect();
-    // The inferred elements are moved, not copied: there is one per table and
-    // text of the extraction, each with its cells.
-    for mut element in std::mem::take(&mut result.elements) {
-        if let Some(held) = owned.get(string(&element["sheet"])?) {
-            element.cells.retain(|cell| !held.contains(&*cell.address));
-        }
-        if element.cells.is_empty() {
-            continue;
-        }
-        // Headers outside the cells left go; the cells are only read when
-        // some header is.
-        let outside = {
-            let local: HashSet<&str> = element.cells.iter().map(|cell| &*cell.id).collect();
-            element
-                .cells
+    // The inferred elements are kept in their list, not moved to another:
+    // there is one per table and text of the extraction, each with its
+    // cells, and the two lists took twice their room.
+    let mut fresh = std::mem::take(&mut result.elements);
+    // The IDs in use, made only when two may be the same: a document has an
+    // inferred element for each of its paragraphs, and an ID changes only
+    // when it is another's.
+    let repeats = !fresh.iter().all(|element| element["id"].is_string())
+        || may_repeat(
+            retained.len() + fresh.len(),
+            retained
                 .iter()
-                .any(|cell| cell.headers.iter().any(|h| !local.contains(&**h)))
-        };
-        if outside {
-            let local: HashSet<Box<str>> =
-                element.cells.iter().map(|cell| cell.id.clone()).collect();
-            for cell in &mut element.cells {
-                cell.headers.retain(|header| local.contains(header));
+                .chain(&fresh)
+                .filter_map(|element| element["id"].as_str()),
+        );
+    let mut used_ids: Option<HashSet<Box<str>>> = repeats.then(|| {
+        retained
+            .iter()
+            .map(|element| element["id"].as_str().unwrap().into())
+            .collect()
+    });
+    let mut failed = None;
+    fresh.retain_mut(|element| {
+        match keep_inferred(element, &owned, used_ids.as_mut(), &mut renamed) {
+            Ok(keep) => keep,
+            Err(error) => {
+                failed.get_or_insert(error);
+                false
             }
         }
-        let inferred_id = string(&element["id"])?.to_owned();
-        element["id"] = json!(fresh_id(&mut used_ids, &inferred_id));
-        renamed.insert(inferred_id, element["id"].clone());
-        fresh.push(element);
+    });
+    if let Some(error) = failed {
+        return Err(error);
     }
+    drop(used_ids);
     // A parser table nested in another parser table follows that table's new
     // ID, and so do its descriptions.
     for element in &mut fresh {
@@ -282,7 +341,9 @@ pub(super) fn rebase(
         .map(|element| element["id"].as_str().unwrap().to_owned())
         .collect();
     let carried_elements = retained.len();
-    let mut elements: Vec<Element> = retained.into_iter().chain(fresh).collect();
+    // The corrected elements first, put before the inferred in their list.
+    let mut elements = fresh;
+    elements.splice(0..0, retained);
     for id in relations::prune_descriptions(&mut elements) {
         if corrected.contains(&id) {
             conflicts
@@ -352,7 +413,7 @@ pub(super) fn rebase(
         let cell = &mut elements[index].cells[cell_index];
         if changed {
             cell.text_state = TextState::NotExamined;
-            conflicts.push(json!({"kind":"cell","id":&*cell.id,"reason":"source_cells_changed"}));
+            conflicts.push(json!({"kind":"cell","id":cell.id(),"reason":"source_cells_changed"}));
         } else {
             cell.text_state = TextState::parse(string(&state["text_state"])?)?;
         }
@@ -427,13 +488,7 @@ mod performance_tests {
                     .iter()
                     .map(|cell| {
                         let address = cell["address"].as_str().unwrap();
-                        ElementCell {
-                            address: address.into(),
-                            headers: vec![],
-                            id: address.into(),
-                            role: Role::Data,
-                            text_state: TextState::Read,
-                        }
+                        ElementCell::new(address, address, Vec::new(), Role::Data, TextState::Read)
                     })
                     .collect();
                 Element::new(json!({"sheet":"Sheet"}), cells)
@@ -611,5 +666,52 @@ mod visual_measurement {
             times.sort_by(f64::total_cmp);
             eprintln!("visual_corrections count={count} median_ms={:.3}", times[2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(id: &str, cells: &[(&str, &str, &[&str])]) -> Element {
+        Element::from_value(json!({"id":id,"kind":"table","sheet":"S","cells":cells.iter().map(|(id, address, headers)|
+            json!({"id":id,"address":address,"role":"data","headers":headers,"text_state":"read"})).collect::<Vec<_>>()}))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_inferred_element_keeps_its_id_unless_it_is_in_use() {
+        let owned = HashMap::default();
+        let mut renamed = BTreeMap::new();
+        let mut kept = element("t1", &[("c1", "A1", &[])]);
+        assert!(keep_inferred(&mut kept, &owned, None, &mut renamed).unwrap());
+        assert_eq!(kept["id"], "t1");
+        let mut used: HashSet<Box<str>> = ["t1".into()].into_iter().collect();
+        assert!(keep_inferred(&mut kept, &owned, Some(&mut used), &mut renamed).unwrap());
+        assert_eq!(kept["id"], "t1-fresh-1");
+        assert_eq!(renamed["t1"], "t1-fresh-1");
+    }
+
+    #[test]
+    fn an_inferred_element_loses_the_cells_corrections_hold_and_headers_among_them() {
+        let owned: HashMap<String, BTreeSet<String>> =
+            [("S".to_owned(), ["A1".to_owned()].into_iter().collect())]
+                .into_iter()
+                .collect();
+        let mut renamed = BTreeMap::new();
+        let mut kept = element(
+            "t1",
+            &[
+                ("c1", "A1", &[]),
+                ("c2", "B1", &[]),
+                ("c3", "A2", &["c1", "c2"]),
+            ],
+        );
+        assert!(keep_inferred(&mut kept, &owned, None, &mut renamed).unwrap());
+        assert_eq!(kept.cells.len(), 2);
+        assert_eq!(&*kept.cells[1].headers, [Box::from("c2")]);
+        let mut gone = element("t2", &[("c4", "A1", &[])]);
+        assert!(!keep_inferred(&mut gone, &owned, None, &mut renamed).unwrap());
+        assert!(renamed.is_empty());
     }
 }

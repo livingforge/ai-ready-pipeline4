@@ -29,7 +29,7 @@ pub fn requirements(extraction: &Extraction, cached: Option<(&Path, &str)>) -> R
     if extraction
         .sheets
         .iter()
-        .any(|s| s["tables"].as_array().is_some_and(|t| !t.is_empty()))
+        .any(|s| s.lists.get("tables").is_some_and(|t| !t.is_empty()))
         || match cached {
             Some((root, hash)) => inferred(root, extraction, hash)?.elements,
             None => inference::elements(extraction)?,
@@ -140,7 +140,7 @@ mod word_image_tests {
             "source":{"path":"docs/illustrated.docx"},
             "sheets":[{"name":"document"}],
             "assets":[{"path":"image-001.png","ocr":{"status":"available","text":"label","reason":"Windows OCR",
-                "layout":{"size":[10,10],"cells":[{"address":"A1","text":"label","box":[1,1,8,8]}],"merges":[],"tables":[]}}}]
+                "layout":{"size":[10,10],"cells":[{"address":"A1","text":"label","box":[1,1,8,8]}],"merges":[],"tables":[],"regions":[]}}}]
         });
         let found = visuals(&crate::extraction::sample(extraction.clone())).unwrap();
         assert_eq!(found.len(), 1);

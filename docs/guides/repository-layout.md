@@ -82,8 +82,10 @@ agent_read_format: toon
 agent_read_format: toon
 assets:
   max_aspect_ratio: 20
+  max_picture_mib: 256
 binary_originals: skip
 exclude: []
+max_text_original_mib: 128
 ocr_engine: auto
 picture_folders: []
 protected_originals: skip
@@ -138,6 +140,21 @@ PDFのページが描く画像と図のうち、長辺が短辺の20倍を超え
 # .arp/config.yml
 assets:
   max_aspect_ratio: 40   # 既定は 20。null で除外しない
+```
+
+HTMLのページが表示する画像（相対パスで指すファイルとdata URL）とWord文書の画像は、既定で256 MiBまで `assets/` に保存します。これを超える画像は保存も文字の読み取りもせず、抽出の注意事項に挙げます。文書の本文とリンクはそのまま取り込みます。上限は `assets.max_picture_mib`（MiB単位の整数、1〜512）で変えられ、上げたあとは `documents import --force` で取り込み直します。PowerPointとExcelの画像は図形が参照するため、この設定の対象外です。
+
+```yaml
+# .arp/config.yml
+assets:
+  max_picture_mib: 64    # 既定は 256。最大 512
+```
+
+テキスト系の原本（`.txt` / `.md` / `.csv` / `.tsv` / `.html` / `.htm`）は、既定で128 MiBまで取り込みます。これを超える原本は取り込まず、フォルダの取り込みでは `failed` にサイズと上限を挙げます。上限は `max_text_original_mib`（MiB単位の整数、1〜512）で変えられます。`documents convert` も、UTF-8にした結果がこの上限を超える原本は変換せず、原本を変えません。上限を上げるほど、大きなページの取り込みにメモリと時間がかかります。目安として、リンクを含む段落が続く100 MiBのHTMLで、取り込みに約35秒、メモリが約1.5 GB、`.arp/documents/` の記録が約330 MiB（いずれも2026-12-07時点）で、どれもおおむね原本の大きさに比例します。取り込み済みの文書の閲覧・編集・書き出しは、あとから上限を下げても続けられます。上げたあとは、取り込めなかった原本をもう一度 `documents import` します。
+
+```yaml
+# .arp/config.yml
+max_text_original_mib: 256   # 既定は 128。最大 512
 ```
 
 画像の文字の読み取りで使うプロジェクトの語は `.arp/ocr-words.yml` に登録します。形の似た字の取り違えを語で見分けるための一覧で、書き方と候補の出し方は [構造解釈のガイド](document-structure.md) の「文字を読むエンジンの使い分け」にあります。

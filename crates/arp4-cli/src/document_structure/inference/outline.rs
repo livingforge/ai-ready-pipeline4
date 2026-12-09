@@ -976,13 +976,16 @@ pub(super) fn outline(
                 } else {
                     (Role::Data, headed.into_iter().collect())
                 };
-                ElementCell {
-                    address: Box::from(c.source.address()),
-                    headers: headers.into_iter().map(String::into_boxed_str).collect(),
-                    id: id_for(c).into(),
+                ElementCell::new(
+                    &id_for(c),
+                    c.source.address(),
+                    headers
+                        .into_iter()
+                        .map(String::into_boxed_str)
+                        .collect::<Vec<_>>(),
                     role,
-                    text_state: c.text_state(),
-                }
+                    c.text_state(),
+                )
             })
             .collect()
     };
@@ -1004,7 +1007,7 @@ pub(super) fn outline(
                 .collect();
             let headers: HashMap<&str, HashSet<&str>> = interpreted
                 .iter()
-                .map(|c| (&*c.id, c.headers.iter().map(|h| &**h).collect()))
+                .map(|c| (c.id(), c.headers.iter().map(|h| &**h).collect()))
                 .collect();
             let cut_off = body
                 .iter()

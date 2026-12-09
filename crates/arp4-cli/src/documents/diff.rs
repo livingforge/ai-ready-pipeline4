@@ -205,8 +205,15 @@ fn semantic_changes(
         };
         crate::extraction::parse(text, &value(files, "document.yml")?)
     };
-    let a = identity::placed(a, &extraction(before)?, &bm)?;
-    let b = identity::placed(b, &extraction(after)?, &am)?;
+    fn text(files: &BTreeMap<String, DiffFile>) -> Result<&str> {
+        match files.get("layout.yml") {
+            Some(DiffFile::Text(text)) => Ok(text),
+            _ => bail!("layout.yml missing"),
+        }
+    }
+    drop((a, b));
+    let a = identity::placed(text(before)?, &extraction(before)?, &bm)?;
+    let b = identity::placed(text(after)?, &extraction(after)?, &am)?;
     let names: BTreeSet<&String> = before
         .keys()
         .chain(after.keys())
@@ -454,6 +461,7 @@ mod performance_tests {
                 DiffFile::Text(
                     json!({
                         "schema_version":identity::LAYOUT_VERSION,
+                        "structure_sha256":"0".repeat(64),
                         "sheets":{"sheet-1":{"name":"Sheet", "rows":[], "columns":[], "element_metadata":[],
                             "metadata_sha256":hash_encoded(&json!([]))}}
                     })
@@ -480,7 +488,7 @@ mod performance_tests {
             (
                 "extraction.json".into(),
                 DiffFile::Text(
-                    json!({"parser":"arp4-rust/1.0.0-alpha.1;cells/1","schema_version":"6",
+                    json!({"parser":"arp4-rust/1.0.0-alpha.1;cells/1","schema_version":"7",
                         "sheets":[{"name":"Sheet","part":"xl/worksheets/sheet1.xml","state":"visible","merges":[],"cells":[],"fonts":[],"styles":[]}]})
                     .to_string(),
                 ),

@@ -136,8 +136,8 @@ impl<'a> Defaults<'a> {
                 continue;
             };
             for cell in &element.cells {
-                defaults.addresses.insert(&cell.id, &cell.address);
-                defaults.cells.insert((sheet, &cell.address), cell);
+                defaults.addresses.insert(cell.id(), cell.address());
+                defaults.cells.insert((sheet, cell.address()), cell);
             }
         }
         defaults
@@ -149,7 +149,7 @@ impl<'a> Defaults<'a> {
     pub(super) fn get(&self, number: usize, name: &str, address: &str) -> (Value, Value, Value) {
         match self.cells.get(&(name, address)) {
             Some(cell) => (
-                json!(&*cell.id),
+                json!(cell.id()),
                 json!(cell.role.as_str()),
                 json!(cell.headers),
             ),

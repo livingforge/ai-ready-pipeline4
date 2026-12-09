@@ -331,14 +331,13 @@ pub fn copied_tables(
     sheets: &[impl Fields],
     operations: &[SheetOperation],
 ) -> Result<BTreeMap<String, Vec<(String, String)>>> {
-    let originals: Vec<&Value> = sheets
+    let originals: Vec<_> = sheets
         .iter()
-        .map(Fields::fields)
-        .filter(|fields| fields["added_by"].is_null())
+        .filter(|sheet| sheet.fields()["added_by"].is_null())
         .collect();
     let mut taken: BTreeSet<String> = originals
         .iter()
-        .flat_map(|fields| fields["tables"].as_array().into_iter().flatten())
+        .flat_map(|sheet| sheet.tables())
         .filter_map(|table| table["name"].as_str().map(str::to_lowercase))
         .collect();
     let mut copied = BTreeMap::new();
@@ -349,12 +348,12 @@ pub fn copied_tables(
         // A sheet a later operation deletes is not in a view; its copy is.
         let Some(source) = originals
             .iter()
-            .find(|fields| fields["name"] == from.as_str())
+            .find(|sheet| sheet.fields()["name"] == from.as_str())
         else {
             continue;
         };
         let mut names = vec![];
-        for table in source["tables"].as_array().into_iter().flatten() {
+        for table in source.tables() {
             let name = string(&table["name"])?;
             let count = u32::try_from(taken.len())?;
             let new = (count + 2..)
@@ -427,13 +426,13 @@ pub fn sheet_view<S: Fields>(sheets: &[S], operations: &[SheetOperation]) -> Res
                 let mut copy = source.copied(&operation.id, &|formula| {
                     copied_formula(formula, from, &operation.name, names)
                 })?;
-                for (table, (_, new)) in copy.fields_mut()["tables"]
-                    .as_array_mut()
-                    .into_iter()
-                    .flatten()
-                    .zip(names)
-                {
-                    table["name"] = json!(new);
+                let mut tables: Vec<Value> =
+                    copy.tables().map(std::borrow::Cow::into_owned).collect();
+                if !tables.is_empty() {
+                    for (table, (_, new)) in tables.iter_mut().zip(names) {
+                        table["name"] = json!(new);
+                    }
+                    copy.set_tables(tables);
                 }
                 // The drawings and charts are the copy's own.
                 for drawing in copy.fields_mut()["drawings"]

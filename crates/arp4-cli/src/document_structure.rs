@@ -415,10 +415,11 @@ fn inferred(root: &Path, extraction: &Extraction, extraction_hash: &str) -> Resu
         "program":crate::data::program()?,"extraction":extraction_hash,
         "document":extraction["document_id"],"source":extraction["source"]})));
     let path = directory.join(format!("{key}.json"));
-    if let Some(saved) = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
+    // Read as it is parsed: a large sheet's file, read whole first, took
+    // nearly as much as the interpretation besides it.
+    if let Some(saved) = std::fs::File::open(&path).ok().and_then(|file| {
+        serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, file)).ok()
+    }) {
         return Ok(saved);
     }
     let value = infer(extraction, extraction_hash)?;
@@ -597,8 +598,9 @@ fn verify(
     );
     if current {
         let original = under(root, string(&value["source"]["path"])?)?;
+        // Read a part at a time: an original can be large.
         ensure!(
-            hash(&fs::read(original)?) == value["source"]["sha256"],
+            crate::data::hash_file(&original, false)? == value["source"]["sha256"],
             "original changed; re-import and reinterpret"
         );
     }
@@ -634,21 +636,20 @@ fn verify(
             "image bbox outside image"
         );
     }
-    // Every ID is looked up in this once; hashed, as its order is never read,
-    // and made as large as it becomes, it takes a fraction of the time an
-    // ordered one took.
     let elements = &value.elements;
-    let cell_count: usize = elements.iter().map(|e| e.cells.len()).sum();
-    let mut ids =
-        HashSet::with_capacity_and_hasher(elements.len() + cell_count, Default::default());
+    let mut ids = repeated_ids(elements).then(|| {
+        let cell_count: usize = elements.iter().map(|e| e.cells.len()).sum();
+        HashSet::with_capacity_and_hasher(elements.len() + cell_count, Default::default())
+    });
     for entry in policy::validate_visuals(extraction, &value.fields)? {
         unresolved.push(|| entry);
     }
     // Built once per sheet: a sheet holds many elements, each looking up its cells.
     let mut sheet_cells: HashMap<&str, SheetCells<'_>> = HashMap::default();
     for element in elements {
+        let id = string(&element["id"])?;
         ensure!(
-            ids.insert(string(&element["id"])?),
+            ids.as_mut().is_none_or(|ids| ids.insert(id)),
             "duplicate element/cell ID"
         );
         let sheet_name = string(&element["sheet"])?;
@@ -663,14 +664,14 @@ fn verify(
         let mut by_id: Vec<u32> = (0..cells.len() as u32).collect();
         by_id.sort_unstable_by(|&a, &b| {
             cells[a as usize]
-                .id
-                .cmp(&cells[b as usize].id)
+                .id()
+                .cmp(cells[b as usize].id())
                 .then(b.cmp(&a))
         });
-        by_id.dedup_by(|a, b| cells[*a as usize].id == cells[*b as usize].id);
+        by_id.dedup_by(|a, b| cells[*a as usize].id() == cells[*b as usize].id());
         let local = |id: &str| {
             by_id
-                .binary_search_by(|&at| (*cells[at as usize].id).cmp(id))
+                .binary_search_by(|&at| (*cells[at as usize].id()).cmp(id))
                 .ok()
                 .map(|at| by_id[at] as usize)
         };
@@ -690,9 +691,12 @@ fn verify(
             );
         }
         for cell in cells {
-            let id = &*cell.id;
-            ensure!(ids.insert(id), "duplicate element/cell ID: {id}");
-            let address = &*cell.address;
+            let id = cell.id();
+            ensure!(
+                ids.as_mut().is_none_or(|ids| ids.insert(id)),
+                "duplicate element/cell ID: {id}"
+            );
+            let address = cell.address();
             let point = crate::excel::coordinate(address)?;
             let found = original_cells.find(address, point);
             ensure!(
@@ -764,7 +768,7 @@ fn verify(
                 ensure!(
                     visited[h] != on_path,
                     "cyclic header relationship: {}",
-                    &*cells[h].id
+                    cells[h].id()
                 );
                 if visited[h] == 0 {
                     visited[h] = on_path;
@@ -794,6 +798,36 @@ fn verify(
     Ok((reviewed, fingerprint))
 }
 
+/// Whether two IDs of the elements and their cells may be the same: whether
+/// two have the same hash. A large table has an ID for each of its values,
+/// and their hashes in order take a fraction of the room a set of the IDs
+/// takes; the set is made, to find which ID repeats first, only when two
+/// hashes are the same. An element ID that is not text is left to the checks.
+fn repeated_ids(elements: &[Element]) -> bool {
+    let cell_count: usize = elements.iter().map(|e| e.cells.len()).sum();
+    may_repeat(
+        elements.len() + cell_count,
+        elements.iter().flat_map(|element| {
+            element["id"]
+                .as_str()
+                .into_iter()
+                .chain(element.cells.iter().map(|cell| cell.id()))
+        }),
+    )
+}
+
+/// Whether two of `count` texts `texts` may be the same: whether two have
+/// the same hash, which their hashes in order tell in a fraction of the room
+/// a set of the texts takes.
+fn may_repeat<'a>(count: usize, texts: impl Iterator<Item = &'a str>) -> bool {
+    use std::hash::BuildHasher;
+    let state = foldhash::fast::FixedState::default();
+    let mut hashes = Vec::with_capacity(count);
+    hashes.extend(texts.map(|text| state.hash_one(text)));
+    hashes.sort_unstable();
+    hashes.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 /// The cells of a sheet by address, the last of an address, with whether an
 /// element owns each: found by halves among them in order, as a large sheet
 /// has a cell for each of its values, and a map of them took several times
@@ -802,13 +836,22 @@ struct SheetCells<'a> {
     sheet: &'a Sheet,
     /// The cells by the row and column their addresses name, when each names
     /// one no other cell's does: compared as numbers rather than as text.
-    places: Option<Vec<(u64, u32)>>,
+    places: Option<Places>,
     /// The cells in the order of their addresses otherwise.
     addresses: Vec<u32>,
     /// Whether an element owns each cell, by its number.
     owned: Vec<bool>,
     /// The addresses owned that no cell of the sheet has.
     others: HashSet<&'a str>,
+}
+
+/// The rows and columns of the cells of a sheet, in order, and the cell of
+/// each: a sheet lists its cells in that order, and then the place of each in
+/// the order is its number.
+struct Places {
+    keys: Vec<u64>,
+    /// The number of the cell of each, when the cells are in another order.
+    cells: Option<Vec<u32>>,
 }
 
 /// The row and column of a cell, as one number in their order.
@@ -821,21 +864,21 @@ impl<'a> SheetCells<'a> {
         let cells = &sheet.cells;
         let places = cells
             .iter()
-            .enumerate()
-            .map(|(at, cell)| {
-                Some((
-                    place_key(crate::excel::coordinate(cell.address()).ok()?),
-                    at as u32,
-                ))
-            })
+            .map(|cell| Some(place_key(crate::excel::coordinate(cell.address()).ok()?)))
             .collect::<Option<Vec<_>>>()
-            .map(|mut places| {
-                if !places.is_sorted() {
-                    places.sort_unstable();
+            .map(|keys| {
+                if keys.is_sorted() {
+                    return Places { keys, cells: None };
                 }
-                places
+                let mut pairs: Vec<(u64, u32)> = keys.into_iter().zip(0..).collect();
+                pairs.sort_unstable();
+                let (keys, cells) = pairs.into_iter().unzip();
+                Places {
+                    keys,
+                    cells: Some(cells),
+                }
             })
-            .filter(|places| places.windows(2).all(|pair| pair[0].0 != pair[1].0));
+            .filter(|places| places.keys.windows(2).all(|pair| pair[0] != pair[1]));
         let addresses = if places.is_some() {
             vec![]
         } else {
@@ -865,10 +908,8 @@ impl<'a> SheetCells<'a> {
     fn find(&self, address: &str, point: (u32, u32)) -> Option<u32> {
         match &self.places {
             Some(places) => {
-                let at = places
-                    .binary_search_by_key(&place_key(point), |&(key, _)| key)
-                    .ok()?;
-                let at = places[at].1;
+                let at = places.keys.binary_search(&place_key(point)).ok()?;
+                let at = places.cells.as_ref().map_or(at as u32, |cells| cells[at]);
                 (self.cell(at).address() == address).then_some(at)
             }
             None => self.find_address(address),
@@ -1228,4 +1269,53 @@ pub fn validate_snapshot(document: &str, value: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(id: &str, cells: &[&str]) -> Element {
+        Element::from_value(json!({"id":id,"kind":"table","sheet":"S","cells":cells.iter().map(|cell|
+            json!({"id":cell,"address":"A1","role":"data","headers":[],"text_state":"read"})).collect::<Vec<_>>()}))
+        .unwrap()
+    }
+
+    #[test]
+    fn ids_repeat_only_when_two_are_the_same_across_elements_and_cells() {
+        let unique = [element("t1", &["c1", "c2"]), element("t2", &["c3"])];
+        assert!(!repeated_ids(&unique));
+        assert!(repeated_ids(&[element("t1", &["c1", "c1"])]));
+        assert!(repeated_ids(&[element("t1", &["c1"]), element("c1", &[])]));
+        assert!(repeated_ids(&[element("t1", &[]), element("t2", &["t1"])]));
+    }
+
+    #[test]
+    fn a_sheet_finds_its_cells_by_place_in_any_order_and_by_address_when_places_repeat() {
+        let extraction = crate::extraction::sample(json!({"sheets":[
+            {"name":"Rows","cells":[{"address":"A1"},{"address":"B1"},{"address":"A2"}]},
+            {"name":"Shuffled","cells":[{"address":"B2"},{"address":"A1"},{"address":"A2"}]},
+            {"name":"Repeated","cells":[{"address":"A1"},{"address":"B1"},{"address":"A1"}]}
+        ]}));
+        let find = |cells: &SheetCells, address: &str| {
+            cells.find(address, crate::excel::coordinate(address).unwrap())
+        };
+        let rows = SheetCells::new(&extraction.sheets[0]);
+        assert!(rows.places.as_ref().is_some_and(|p| p.cells.is_none()));
+        assert_eq!(
+            ["A1", "B1", "A2", "B2"].map(|a| find(&rows, a)),
+            [Some(0), Some(1), Some(2), None]
+        );
+        let shuffled = SheetCells::new(&extraction.sheets[1]);
+        assert!(shuffled.places.as_ref().is_some_and(|p| p.cells.is_some()));
+        assert_eq!(
+            ["B2", "A1", "A2", "B1"].map(|a| find(&shuffled, a)),
+            [Some(0), Some(1), Some(2), None]
+        );
+        let mut repeated = SheetCells::new(&extraction.sheets[2]);
+        assert!(repeated.places.is_none());
+        assert_eq!(find(&repeated, "A1"), Some(2));
+        assert!(repeated.own("A1", Some(2)));
+        assert!(repeated.owns(0) && !repeated.owns(1) && repeated.owns(2));
+    }
 }

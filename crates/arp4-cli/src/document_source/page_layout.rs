@@ -1054,7 +1054,7 @@ fn edges_of(areas: &[Shade]) -> Vec<Rule> {
 /// such edges leave whole over columns is not thereby merged: where its
 /// texts stand on both sides of the edge between those columns, as `shown`
 /// has them, it is parted there.
-fn ruling_edges(rules: &[Rule], edges: Vec<Rule>, shown: &[Shown<'_>]) -> Vec<Rule> {
+pub(crate) fn ruling_edges(rules: &[Rule], edges: Vec<Rule>, shown: &[Shown<'_>]) -> Vec<Rule> {
     if edges.is_empty() {
         return edges;
     }

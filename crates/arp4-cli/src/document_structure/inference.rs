@@ -3278,16 +3278,16 @@ fn interpret(
             links.retain(|&i| i != index);
             links.sort_unstable();
             links.dedup();
-            Ok(ElementCell {
-                address: Box::from(c.source.address()),
-                headers: links
+            Ok(ElementCell::new(
+                &id_for(c),
+                c.source.address(),
+                links
                     .into_iter()
                     .map(|i| id_for(group[i]).into_boxed_str())
-                    .collect(),
-                id: id_for(c).into(),
-                role: Role::parse(current)?,
-                text_state: c.text_state(),
-            })
+                    .collect::<Vec<_>>(),
+                Role::parse(current)?,
+                c.text_state(),
+            ))
         })
         .collect::<Result<_>>()?;
     Ok(Some(interpreted))
@@ -3339,7 +3339,7 @@ impl<'p, 'c, 'a> Members<'p, 'c, 'a> {
         let mut cells = vec![];
         for cell in &parent.cells {
             let c = *by_address
-                .get(&*cell.address)
+                .get(cell.address())
                 .context("parent cell missing from extraction")?;
             if c.nonempty() {
                 cells.push((c, cell));
@@ -3393,7 +3393,7 @@ impl<'p, 'c, 'a> Members<'p, 'c, 'a> {
         chosen.sort_by_key(|(c, _)| (c.top, c.left));
         chosen
             .into_iter()
-            .map(|(_, cell)| json!(&*cell.id))
+            .map(|(_, cell)| json!(cell.id()))
             .collect()
     }
 }
@@ -3434,7 +3434,7 @@ fn describe(
             let placed: Vec<_> = output[e]
                 .cells
                 .iter()
-                .filter_map(|cell| by_address.get(&*cell.address))
+                .filter_map(|cell| by_address.get(cell.address()))
                 .collect();
             Some((
                 e,
@@ -3556,13 +3556,13 @@ fn describe(
                 .iter()
                 .map(|&i| {
                     let c = &cells[i];
-                    ElementCell {
-                        address: Box::from(c.source.address()),
-                        headers: vec![],
-                        id: format!("s{}-{}", sheet_index + 1, c.source.address()).into(),
-                        role: Role::Text,
-                        text_state: c.text_state(),
-                    }
+                    ElementCell::new(
+                        &format!("s{}-{}", sheet_index + 1, c.source.address()),
+                        c.source.address(),
+                        Vec::new(),
+                        Role::Text,
+                        c.text_state(),
+                    )
                 })
                 .collect(),
         ));
@@ -3616,7 +3616,9 @@ pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
         // Explicit table boundaries have precedence over layout heuristics. A
         // table nested in another claims its cells first; the outer table
         // keeps the rest of its range.
-        if let Some(tables) = sheet["tables"].as_array() {
+        if let Some(tables) = sheet.lists.get("tables") {
+            let tables: Vec<Value> = tables.items().collect();
+            let tables = &tables;
             let mut rows: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
             if !tables.is_empty() {
                 for (i, cell) in cells.iter().enumerate() {
@@ -4154,13 +4156,13 @@ pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
                 .iter()
                 .map(|i| {
                     let c = &cells[*i];
-                    ElementCell {
-                        address: Box::from(c.source.address()),
-                        headers: vec![],
-                        id: format!("s{}-{}", sheet_index + 1, c.source.address()).into(),
-                        role: Role::Unassigned,
-                        text_state: c.text_state(),
-                    }
+                    ElementCell::new(
+                        &format!("s{}-{}", sheet_index + 1, c.source.address()),
+                        c.source.address(),
+                        Vec::new(),
+                        Role::Unassigned,
+                        c.text_state(),
+                    )
                 })
                 .collect();
             let fields = json!({"id":format!("sheet-{}",sheet_index+1),"kind":"text","sheet":sheet["name"],"evidence":[],

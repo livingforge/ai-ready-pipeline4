@@ -2,14 +2,15 @@
 //! definition repeats them as column names and totals labels, and structured
 //! references name the columns, so an edit to the cell changes all of them.
 use super::*;
+use crate::extraction::Fields;
 
 /// Excel's limit on the length of a table column name.
 const MAX_COLUMN_NAME: usize = 255;
 
 /// The table whose header (`true`) or totals row (`false`) holds the cell at
 /// `column`, `row` of `sheet`, as the extraction records its tables.
-pub fn table_label(sheet: &Value, column: u32, row: u32) -> Result<Option<(&str, bool)>> {
-    for table in sheet["tables"].as_array().into_iter().flatten() {
+pub fn table_label(sheet: &impl Fields, column: u32, row: u32) -> Result<Option<(String, bool)>> {
+    for table in sheet.tables() {
         let area = Area::parse(string(&table["range"])?)?;
         let (Some((first_column, last_column)), Some((first_row, last_row))) =
             (area.columns, area.rows)
@@ -23,10 +24,10 @@ pub fn table_label(sheet: &Value, column: u32, row: u32) -> Result<Option<(&str,
         let totals_rows = u32::try_from(table["totals_rows"].as_u64().unwrap_or(0))?;
         let name = string(&table["name"])?;
         if (first_row..first_row + header_rows).contains(&row) {
-            return Ok(Some((name, true)));
+            return Ok(Some((name.to_owned(), true)));
         }
         if totals_rows > 0 && (last_row + 1 - totals_rows..=last_row).contains(&row) {
-            return Ok(Some((name, false)));
+            return Ok(Some((name.to_owned(), false)));
         }
     }
     Ok(None)
@@ -59,12 +60,17 @@ fn check_label(value: &Value, header: bool) -> Result<&str> {
 
 /// Checks `value` written to the cell at `column`, `row` of `sheet` when the
 /// cell is a header or totals label of one of its tables.
-pub fn ensure_table_label_edit(sheet: &Value, column: u32, row: u32, value: &Value) -> Result<()> {
+pub fn ensure_table_label_edit(
+    sheet: &impl Fields,
+    column: u32,
+    row: u32,
+    value: &Value,
+) -> Result<()> {
     if let Some((table, header)) = table_label(sheet, column, row)? {
         check_label(value, header).with_context(|| {
             format!(
                 "{}!{}{row} is a {} cell of table {table}",
-                string(&sheet["name"]).unwrap_or(""),
+                string(&sheet.fields()["name"]).unwrap_or(""),
                 column_name(column).unwrap_or_default(),
                 if header { "header" } else { "totals" }
             )
@@ -77,10 +83,10 @@ pub fn ensure_table_label_edit(sheet: &Value, column: u32, row: u32, value: &Val
 /// Excel compares them (ignoring case), where `value_at` gives the value of
 /// each header cell by address.
 pub fn ensure_unique_table_headers(
-    sheet: &Value,
+    sheet: &impl Fields,
     value_at: impl Fn(&str) -> Option<Value>,
 ) -> Result<()> {
-    for table in sheet["tables"].as_array().into_iter().flatten() {
+    for table in sheet.tables() {
         let area = Area::parse(string(&table["range"])?)?;
         let (Some((first_column, last_column)), Some((first_row, _))) = (area.columns, area.rows)
         else {

@@ -1101,6 +1101,7 @@ mod tests {
     fn boxes(page: &PdfPage) -> Vec<String> {
         let limits = AssetLimits {
             max_aspect_ratio: None,
+            ..AssetLimits::default()
         };
         figures(page, &BTreeMap::new(), &limits)
             .0
@@ -1265,6 +1266,7 @@ mod tests {
         // It is more than 1.2 times as long as it is short.
         let limits = AssetLimits {
             max_aspect_ratio: Some(1.2),
+            ..AssetLimits::default()
         };
         assert_eq!(figures(&page, &files, &limits), (vec![], 1));
     }

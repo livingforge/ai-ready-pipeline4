@@ -7,10 +7,14 @@
 //! it belongs to; one the import did not keep shows its `src` instead.
 use super::word::{Blocks, flow};
 use super::*;
-use crate::document_source::BlockShape;
+use crate::document_source::BlockShapes;
 use std::collections::BTreeMap as Map;
 
-pub(super) fn page(document: &Document<'_>, out: &mut Out) -> Result<Vec<Section>> {
+pub(super) fn page(
+    document: &Document<'_>,
+    shapes: &BlockShapes,
+    out: &mut Out,
+) -> Result<Vec<Section>> {
     let Some(sheet) = document.extraction.sheets.first() else {
         return Ok(vec![]);
     };
@@ -43,26 +47,24 @@ pub(super) fn page(document: &Document<'_>, out: &mut Out) -> Result<Vec<Section
             }
         }
     }
-    let page = Page {
-        shapes: document.original.html_shapes()?.unwrap_or_default(),
-        pictures,
-    };
-    let body = flow(document, sheet, "", out, &page, None)?;
+    let page = Page { shapes, pictures };
+    // Written in its frame as it is made: a large page's blocks, copied into
+    // the frame, took more room than the rest of the page.
+    let mut body = String::from(r#"<div class="web">"#);
+    flow(&mut body, document, sheet, "", out, &page, None)?;
+    body.push_str("</div>");
     let name = sheet["name"].as_str().unwrap_or_default();
-    Ok(vec![Section::new(
-        name,
-        format!(r#"<div class="web">{body}</div>"#),
-    )])
+    Ok(vec![Section::new(name, body)])
 }
 
 /// The blocks of the page as a browser sets them off, and the pictures of
 /// each, by address.
-struct Page {
-    shapes: Map<String, BlockShape>,
+struct Page<'s> {
+    shapes: &'s BlockShapes,
     pictures: Map<String, String>,
 }
 
-impl Blocks for Page {
+impl Blocks for Page<'_> {
     fn paragraph(&self, place: &str, address: &str, css: &str, mark: &str, text: &str) -> String {
         let shape = self.shapes.get(address);
         let kind = shape.map_or("text", |s| s.kind);

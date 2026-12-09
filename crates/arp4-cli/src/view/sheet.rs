@@ -146,9 +146,10 @@ fn grid(
     let content: HashMap<(u32, u32), &Shown> = document
         .content
         .cells
-        .range((name.to_owned(), String::new())..)
-        .take_while(|((sheet, _), _)| sheet == name)
-        .filter_map(|((_, address), shown)| Some((coordinate(address).ok()?, shown)))
+        .get(name)
+        .into_iter()
+        .flat_map(SheetCells::iter)
+        .map(|(c, r, shown)| ((c, r), shown))
         .collect();
     let merges: Vec<Range> = sheet["merges"]
         .as_array()

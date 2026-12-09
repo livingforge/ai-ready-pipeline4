@@ -37,6 +37,128 @@ pub fn splice(
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+/// The SHA-256 of the file at `path`, read a part at a time; with `text`, of
+/// its text with each CRLF as LF ([`hash_normalized`]). A document's
+/// extraction can be over 100 MiB, and read whole and normalized as a copy it
+/// took twice that.
+pub fn hash_file(path: &Path, text: bool) -> Result<String> {
+    hash_read(fs::File::open(path)?, text, HASH_PART)
+}
+
+/// The bytes [`hash_file`] reads at a time.
+const HASH_PART: usize = 1 << 16;
+
+/// The SHA-256 of `bytes`; with `text`, of their text with each CRLF as LF,
+/// replaced from the start as [`str::replace`] does, failing as
+/// [`String::from_utf8`] fails if they are not UTF-8.
+pub fn hash_normalized(bytes: &[u8], text: bool) -> Result<String> {
+    let mut digest = Normalized::new(text);
+    let held = digest.feed(bytes)?;
+    digest.finish(held)
+}
+
+/// [`hash_file`] of what `reader` reads, `part` bytes at a time.
+fn hash_read(mut reader: impl std::io::Read, text: bool, part: usize) -> Result<String> {
+    let mut digest = Normalized::new(text);
+    // A character a part ends within is held at the start of the next.
+    let mut buffer = vec![0; part + 3];
+    let mut held = 0;
+    loop {
+        let read = match reader.read(&mut buffer[held..held + part]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let filled = held + read;
+        held = digest.feed(&buffer[..filled])?;
+        buffer.copy_within(filled - held..filled, 0);
+    }
+    digest.finish(held)
+}
+
+/// A SHA-256 being taken of bytes given a part at a time, of their text with
+/// each CRLF as LF when they are a text.
+struct Normalized {
+    digest: Sha256,
+    text: bool,
+    /// Whether the last byte given was a CR not yet written.
+    carriage: bool,
+    /// The bytes given before the part being given.
+    offset: usize,
+}
+
+impl Normalized {
+    fn new(text: bool) -> Self {
+        Self {
+            digest: Sha256::new(),
+            text,
+            carriage: false,
+            offset: 0,
+        }
+    }
+
+    /// Takes in `bytes` but a character they end within, if any, whose bytes
+    /// it gives the count of: they are given again before the next.
+    fn feed(&mut self, bytes: &[u8]) -> Result<usize> {
+        if !self.text {
+            self.digest.update(bytes);
+            self.offset += bytes.len();
+            return Ok(0);
+        }
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(error) => bail!(
+                "invalid utf-8 sequence of {} bytes from index {}",
+                error.error_len().unwrap_or(0),
+                self.offset + error.valid_up_to()
+            ),
+        };
+        self.normalize(&bytes[..valid]);
+        self.offset += valid;
+        Ok(bytes.len() - valid)
+    }
+
+    /// Writes `bytes` with each CRLF as LF, a CR they end with held until the
+    /// byte after it is known.
+    fn normalize(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.carriage) && bytes[0] != b'\n' {
+            self.digest.update(b"\r");
+        }
+        while let Some(at) = bytes.iter().position(|&byte| byte == b'\r') {
+            self.digest.update(&bytes[..at]);
+            match bytes.get(at + 1) {
+                Some(b'\n') => {}
+                Some(_) => self.digest.update(b"\r"),
+                None => {
+                    self.carriage = true;
+                    return;
+                }
+            }
+            bytes = &bytes[at + 1..];
+        }
+        self.digest.update(bytes);
+    }
+
+    /// The hash, `held` the count of the bytes of a character the bytes ended
+    /// within.
+    fn finish(mut self, held: usize) -> Result<String> {
+        ensure!(
+            held == 0,
+            "incomplete utf-8 byte sequence from index {}",
+            self.offset
+        );
+        if self.carriage {
+            self.digest.update(b"\r");
+        }
+        Ok(format!("{:x}", self.digest.finalize()))
+    }
+}
 pub fn string(value: &Value) -> Result<&str> {
     value.as_str().context("expected string")
 }
@@ -143,7 +265,7 @@ fn render_fields<'a>(
             );
         }
         indent(out, depth + 1);
-        out.put(&serde_json::to_string(k).unwrap());
+        put_string(k, out);
         out.put(": ");
         match v {
             Value::Array(items) if !items.is_empty() && inline.contains(&k.as_str()) => {
@@ -218,7 +340,7 @@ fn render_line(v: &Value, out: &mut impl Sink) {
                 if index > 0 {
                     out.put(", ");
                 }
-                out.put(&serde_json::to_string(k).unwrap());
+                put_string(k, out);
                 out.put(": ");
                 render_line(v, out);
             }
@@ -255,8 +377,33 @@ fn render_scalar(v: &Value, out: &mut impl Sink) {
                 }
             }
         }
+        Value::String(text) => put_string(text, out),
         _ => out.put(&serde_json::to_string(v).unwrap()),
     }
+}
+
+/// `text` as a JSON string, as `serde_json` writes it: written as it is when
+/// nothing in it is escaped, which most text is, rather than encoded apart
+/// first.
+fn put_string(text: &str, out: &mut impl Sink) {
+    if text
+        .bytes()
+        .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+    {
+        out.put("\"");
+        out.put(text);
+        out.put("\"");
+    } else {
+        out.put(&serde_json::to_string(text).unwrap());
+    }
+}
+
+/// `value` on one line, as the line encodings write an item of a list they
+/// write a line to an item.
+pub fn line(value: &Value) -> String {
+    let mut out = String::new();
+    render_line(value, &mut out);
+    out
 }
 
 /// Written into one buffer: rendering each nested value to its own string would
@@ -305,6 +452,43 @@ pub fn hash_encoded_without(value: &Value, skip: &str) -> String {
     digest.finish()
 }
 
+/// [`hash_encoded`] of an array given an item at a time, without holding the
+/// array: a reader takes the items of a large array apart as it reads them.
+pub struct ArrayDigest {
+    digest: HashSink,
+    items: usize,
+}
+
+impl ArrayDigest {
+    pub fn new() -> Self {
+        Self {
+            digest: HashSink::new(),
+            items: 0,
+        }
+    }
+
+    /// Hashes the next item.
+    pub fn push(&mut self, item: &Value) {
+        self.digest.put(if self.items == 0 { "[\n" } else { ",\n" });
+        indent(&mut self.digest, 1);
+        render(item, 1, &[], &mut self.digest);
+        self.items += 1;
+    }
+
+    /// [`hash_encoded`] of the array of the items pushed.
+    pub fn finish(mut self) -> String {
+        self.digest
+            .put(if self.items == 0 { "[]\n" } else { "\n]\n" });
+        self.digest.finish()
+    }
+}
+
+impl Default for ArrayDigest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A value [`hash_encoded_lazy`] hashes as [`hash_encoded`] hashes it, with
 /// the items of its arrays made only as they are hashed: a large array is not
 /// held whole.
@@ -317,6 +501,9 @@ pub enum Lazy<'a> {
     /// A value the line encodings write whole on one line, as a list short
     /// enough to read at a glance.
     Line(Value),
+    /// A [`Lazy::Line`] written already, as [`line`] writes it: the items of
+    /// a large list are written on several threads.
+    Rendered(String),
 }
 
 impl<'a> Lazy<'a> {
@@ -336,6 +523,7 @@ impl<'a> Lazy<'a> {
         Ok(match self {
             Lazy::Value(value) | Lazy::Line(value) => value,
             Lazy::Borrowed(value) => value.clone(),
+            Lazy::Rendered(line) => serde_json::from_str(&line)?,
             Lazy::Object(members) => Value::Object(
                 members
                     .into_iter()
@@ -369,6 +557,9 @@ impl serde::Serialize for Once<'_> {
         match lazy {
             Lazy::Value(value) | Lazy::Line(value) => value.serialize(serializer),
             Lazy::Borrowed(value) => value.serialize(serializer),
+            Lazy::Rendered(line) => serde_json::from_str::<Value>(&line)
+                .map_err(S::Error::custom)?
+                .serialize(serializer),
             Lazy::Object(mut members) => {
                 members.sort_by(|a, b| a.0.cmp(b.0));
                 let mut map = serializer.serialize_map(Some(members.len()))?;
@@ -397,6 +588,7 @@ fn render_lazy(value: Lazy<'_>, depth: usize, inline: &[&str], out: &mut impl Si
         Lazy::Value(value) => render(&value, depth, inline, out),
         Lazy::Borrowed(value) => render(value, depth, inline, out),
         Lazy::Line(value) => render_line(&value, out),
+        Lazy::Rendered(line) => out.put(&line),
         Lazy::Object(mut members) => {
             if members.is_empty() {
                 out.put("{}");
@@ -409,7 +601,7 @@ fn render_lazy(value: Lazy<'_>, depth: usize, inline: &[&str], out: &mut impl Si
                     out.put(",\n");
                 }
                 indent(out, depth + 1);
-                out.put(&serde_json::to_string(key).unwrap());
+                put_string(key, out);
                 out.put(": ");
                 if inline.contains(&key) {
                     render_lines(member, depth + 1, inline, out)?;
@@ -446,10 +638,14 @@ fn render_lazy(value: Lazy<'_>, depth: usize, inline: &[&str], out: &mut impl Si
 /// a non-empty array with each item on one line, anything else as
 /// [`render`] writes it.
 fn render_lines(value: Lazy<'_>, depth: usize, inline: &[&str], out: &mut impl Sink) -> Result<()> {
-    let items: Box<dyn Iterator<Item = Result<Value>> + '_> = match value {
-        Lazy::Items(items) => Box::new(items.map(|item| item?.into_value())),
-        Lazy::Borrowed(Value::Array(items)) => Box::new(items.iter().cloned().map(Ok)),
-        Lazy::Value(Value::Array(items)) => Box::new(items.into_iter().map(Ok)),
+    let items: Box<dyn Iterator<Item = Result<Lazy<'_>>> + '_> = match value {
+        Lazy::Items(items) => items,
+        Lazy::Borrowed(Value::Array(items)) => {
+            Box::new(items.iter().map(|item| Ok(Lazy::Borrowed(item))))
+        }
+        Lazy::Value(Value::Array(items)) => {
+            Box::new(items.into_iter().map(|item| Ok(Lazy::Value(item))))
+        }
         other => return render_lazy(other, depth, inline, out),
     };
     let mut empty = true;
@@ -458,7 +654,11 @@ fn render_lines(value: Lazy<'_>, depth: usize, inline: &[&str], out: &mut impl S
         out.put(if empty { "[\n" } else { ",\n" });
         empty = false;
         indent(out, depth + 1);
-        render_line(&item, out);
+        match item {
+            Lazy::Rendered(line) => out.put(&line),
+            Lazy::Borrowed(value) => render_line(value, out),
+            other => render_line(&other.into_value()?, out),
+        }
     }
     if empty {
         out.put("[]");
@@ -632,19 +832,38 @@ pub fn parse(text: &str, is_json: bool) -> Result<Value> {
 /// The compiled validator of document schema `name`. Inspection validates every
 /// content page, so each schema is parsed and compiled once.
 fn validator(name: &str) -> Result<std::sync::Arc<jsonschema::Validator>> {
-    static VALIDATORS: std::sync::LazyLock<
-        std::sync::Mutex<BTreeMap<String, std::sync::Arc<jsonschema::Validator>>>,
-    > = std::sync::LazyLock::new(Default::default);
+    validator_at(name, "")
+}
+/// The compiled validator of the part at the JSON pointer `pointer` of
+/// document schema `name`, the whole schema for an empty pointer.
+fn validator_at(name: &str, pointer: &str) -> Result<std::sync::Arc<jsonschema::Validator>> {
+    type Validators = BTreeMap<(String, String), std::sync::Arc<jsonschema::Validator>>;
+    static VALIDATORS: std::sync::LazyLock<std::sync::Mutex<Validators>> =
+        std::sync::LazyLock::new(Default::default);
     let mut validators = VALIDATORS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(validator) = validators.get(name) {
+    let key = (name.to_owned(), pointer.to_owned());
+    if let Some(validator) = validators.get(&key) {
         return Ok(validator.clone());
     }
     let schema = crate::schema(name).unwrap_or(Value::Null);
-    let validator = std::sync::Arc::new(jsonschema::validator_for(&schema)?);
-    validators.insert(name.to_owned(), validator.clone());
+    let part = schema
+        .pointer(pointer)
+        .with_context(|| format!("{name} has no part {pointer}"))?;
+    let validator = std::sync::Arc::new(jsonschema::validator_for(part)?);
+    validators.insert(key, validator.clone());
     Ok(validator)
+}
+/// Checks `value`, the item `at` of a document of schema `name`, against the
+/// part at the JSON pointer `pointer` of the schema, which holds no
+/// reference: a reader checks the items of a large list as it reads them
+/// rather than the document whole.
+pub fn validate_part(name: &str, pointer: &str, at: &str, value: &Value) -> Result<()> {
+    if let Err(error) = validator_at(name, pointer)?.validate(value) {
+        bail!("{name}: {error} at {at}{}", error.instance_path())
+    };
+    Ok(())
 }
 pub fn validate(name: &str, value: &Value) -> Result<()> {
     if let Err(error) = validator(name)?.validate(value) {
@@ -1293,18 +1512,37 @@ pub fn program() -> Result<String> {
 /// The results of `work` on each of `items`, in their order, done on up to
 /// four threads. A panic in `work` panics here.
 pub fn in_order<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_order_with(items, || (), |(), item| work(item))
+}
+
+/// [`in_order`] with what each thread makes once with `state` and lends
+/// `work` for each of its items, as a buffer the items are made in.
+pub fn in_order_with<T: Sync, S, R: Send>(
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(4)
         .min(items.len());
     if workers < 2 {
-        return items.iter().map(work).collect();
+        let mut state = state();
+        return items.iter().map(|item| work(&mut state, item)).collect();
     }
-    let work = &work;
+    let (state, work) = (&state, &work);
     std::thread::scope(|scope| {
         let handles: Vec<_> = items
             .chunks(items.len().div_ceil(workers))
-            .map(|chunk| scope.spawn(move || chunk.iter().map(work).collect::<Vec<_>>()))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut state = state();
+                    chunk
+                        .iter()
+                        .map(|item| work(&mut state, item))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -1340,6 +1578,56 @@ pub fn keep_newest(directory: &Path, kept: usize) {
 mod tests {
     use super::*;
 
+    /// A file is hashed a part at a time as it is whole: a text with each
+    /// CRLF as LF, whichever part a CR, an LF or a character falls in, and
+    /// one that is not UTF-8 refused as reading it whole refuses it.
+    #[test]
+    fn a_file_hashed_a_part_at_a_time_is_hashed_as_it_is_whole() {
+        let whole = |bytes: &[u8], text: bool| -> Result<String> {
+            if !text {
+                return Ok(hash(bytes));
+            }
+            let text = String::from_utf8(bytes.to_vec())?;
+            Ok(hash(text.replace("\r\n", "\n").as_bytes()))
+        };
+        let texts: [&[u8]; 10] = [
+            b"",
+            b"a\r\nb\r\n",
+            b"\r\r\n\r",
+            b"\r",
+            b"\n\r\n\n\r\r",
+            "\u{3042}\r\n\u{3044}\u{1F600}x\r".as_bytes(),
+            b"\xe3\x81",
+            b"a\xff\r\n",
+            b"\xe3\x81\x82\xe3",
+            b"ok\r\n\xc3(",
+        ];
+        for bytes in texts {
+            for text in [true, false] {
+                let expected = whole(bytes, text).map_err(|e| e.to_string());
+                assert_eq!(
+                    hash_normalized(bytes, text).map_err(|e| e.to_string()),
+                    expected
+                );
+                for part in 1..=5 {
+                    assert_eq!(
+                        hash_read(bytes, text, part).map_err(|e| e.to_string()),
+                        expected,
+                        "{bytes:?} {text} {part}"
+                    );
+                }
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.yml");
+        let large: Vec<u8> = (0..HASH_PART * 2 + 7).map(|at| b"\r\na"[at % 3]).collect();
+        fs::write(&path, &large).unwrap();
+        assert_eq!(
+            hash_file(&path, true).unwrap(),
+            whole(&large, true).unwrap()
+        );
+    }
+
     #[test]
     fn paths_naming_windows_devices_or_ending_names_with_dots_are_refused() {
         let temp = tempfile::tempdir().unwrap();
@@ -1356,6 +1644,38 @@ mod tests {
         for relative in ["assets/console.png", "nullable.md", "com10.txt", "a.b/c"] {
             assert!(under(temp.path(), relative).is_ok(), "{relative}");
         }
+    }
+
+    #[test]
+    fn an_array_hashed_an_item_at_a_time_is_hashed_as_it_is_whole() {
+        for items in [
+            json!([]),
+            json!([1]),
+            json!([{"a":[1, {"b":[]}],"c":"x"}, [], "y", null, {"d":{}}]),
+        ] {
+            let mut digest = ArrayDigest::new();
+            for item in items.as_array().unwrap() {
+                digest.push(item);
+            }
+            assert_eq!(digest.finish(), hash_encoded(&items), "{items}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_schema_checks_an_item_at_its_place() {
+        let item = "/properties/sheets/additionalProperties/properties/element_metadata/items";
+        validate_part(
+            "document-layout",
+            item,
+            "/x",
+            &json!({"type":"text","id":"cell_r1_A"}),
+        )
+        .unwrap();
+        let error = validate_part("document-layout", item, "/x/0", &json!({"type":"table"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at /x/0"), "{error}");
+        assert!(validate_part("document-layout", "/no/such/part", "/x", &json!(1)).is_err());
     }
 
     #[test]

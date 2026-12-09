@@ -70,6 +70,26 @@ pub struct SearchRefreshResult {
     pub indexed_at_unix: u64,
 }
 
+/// Numbers the distinct pairs of texts of a document's passages, in the
+/// order they first come, to group the passages that share them. Held by
+/// their digests: the pairs themselves, a copy of the text and headings of
+/// every passage, took most of what the index held besides the document.
+#[derive(Default)]
+struct Groups(HashMap<[u8; 16], i64>);
+
+impl Groups {
+    fn number(&mut self, first: &str, second: &str) -> Result<i64> {
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        digest.update((first.len() as u64).to_le_bytes());
+        digest.update(first);
+        digest.update(second);
+        let key: [u8; 16] = digest.finalize()[..16].try_into()?;
+        let next = i64::try_from(self.0.len() + 1)?;
+        Ok(*self.0.entry(key).or_insert(next))
+    }
+}
+
 const SQL: &str = include_str!("../../../../../contracts/document-search.sql");
 
 fn signature() -> String {
@@ -642,8 +662,8 @@ impl Store {
                             // check failing below leaves the rows written so far,
                             // which the failure removes with the rest.
                             delete_document(&tx, id)?;
-                            let mut repetition_groups = BTreeMap::<(String, String), i64>::new();
-                            let mut heading_groups = BTreeMap::<(String, String), i64>::new();
+                            let mut repetition_groups = Groups::default();
+                            let mut heading_groups = Groups::default();
                             let mut encoder = packer();
                             corpus::build(self, &inspected, |mut passage| {
                                 let (formats, values) =
@@ -651,14 +671,8 @@ impl Store {
                                 let title = normalize(string(&passage["title"])?);
                                 let body = normalize(string(&passage["text"])?);
                                 let context = normalize(&corpus::headings(&passage));
-                                let next_group = i64::try_from(repetition_groups.len() + 1)?;
-                                let repetition_group = *repetition_groups
-                                    .entry((body.clone(), context.clone()))
-                                    .or_insert(next_group);
-                                let next_group = i64::try_from(heading_groups.len() + 1)?;
-                                let heading_group = *heading_groups
-                                    .entry((title.clone(), context.clone()))
-                                    .or_insert(next_group);
+                                let repetition_group = repetition_groups.number(&body, &context)?;
+                                let heading_group = heading_groups.number(&title, &context)?;
                                 let identifiers = identifiers(string(&passage["text"])?);
                                 // Prepared once for every passage.
                                 tx.prepare_cached("INSERT INTO passages(document,payload,title,body,repetition_group,heading_group,identifiers) VALUES (?1,?2,?3,?4,?5,?6,?7)")?
@@ -1031,6 +1045,21 @@ mod performance_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pair seen before takes its number; a new one the next, even when
+    /// its texts joined read as another pair's.
+    #[test]
+    fn passages_sharing_their_texts_share_a_group() -> Result<()> {
+        let mut groups = Groups::default();
+        assert_eq!(groups.number("body", "heading")?, 1);
+        assert_eq!(groups.number("other", "heading")?, 2);
+        assert_eq!(groups.number("body", "heading")?, 1);
+        assert_eq!(groups.number("ab", "c")?, 3);
+        assert_eq!(groups.number("a", "bc")?, 4);
+        assert_eq!(groups.number("", "")?, 5);
+        assert_eq!(groups.number("ab", "c")?, 3);
+        Ok(())
+    }
 
     #[test]
     fn passages_packed_by_one_encoder_are_packed_as_by_new_ones() {

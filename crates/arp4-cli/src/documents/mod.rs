@@ -30,8 +30,8 @@ mod layout;
 mod link_check;
 mod picture_edit;
 pub(crate) use layout::{
-    Layout, LayoutSheet, Line, Lines, Meta, MetaCell, MetaRow, MetaText, metadata_from,
-    metadata_value,
+    Layout, LayoutSheet, Line, Lines, Meta, MetaCell, MetaRow, MetaTableFields, MetaText, Short,
+    metadata_from, metadata_value,
 };
 mod object_edit;
 mod ocr_words;
@@ -280,6 +280,17 @@ impl Store {
         let dir = self.structure_dir(id, proposal)?;
         let (inspected, layout) = self.inspect_records(&dir, false, true)?;
         let layout = layout.context("layout kept")?;
+        let interpretation = self.interpret(&inspected, &layout)?;
+        Ok((layout, interpretation))
+    }
+
+    /// The roles and headers the structure interpretation of the document
+    /// `inspected` gives the table cells of its `layout`.
+    fn interpret(
+        &self,
+        inspected: &Inspection,
+        layout: &Layout,
+    ) -> Result<elements::Interpretation> {
         // The interpretation of the stored extraction, as import classifies
         // the layout from, whether or not the original has changed since.
         let (structure, _) = crate::document_structure::replay_verified_corrections(
@@ -289,8 +300,7 @@ impl Store {
             string(&inspected.meta["extraction"])?,
             &inspected.axes,
         )?;
-        let interpretation = elements::interpret(&layout, &structure.elements)?;
-        Ok((layout, interpretation))
+        elements::interpret(layout, structure.elements)
     }
 
     /// Writes the extraction of the adopted document, or of its proposal, to
@@ -424,6 +434,13 @@ impl Store {
     /// assets.
     pub fn asset_limits(&self) -> Result<crate::project::AssetLimits> {
         crate::project::AssetLimits::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// The largest text original import reads.
+    pub fn text_original_limit(&self) -> Result<crate::project::TextOriginalLimit> {
+        crate::project::TextOriginalLimit::of(&read(
             &under(&self.root, ".arp/config.yml")?,
             Some("project-config"),
         )?)
@@ -603,16 +620,14 @@ impl Store {
             {
                 continue;
             }
-            let mut raw = match planned.get(&name) {
-                Some(Some(bytes)) => bytes.clone(),
-                _ => fs::read(&path)?,
+            // A text is hashed with each CRLF as LF; a file a part at a time.
+            let text = ["md", "yml", "yaml", "json"]
+                .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""));
+            let hashed = match planned.get(&name) {
+                Some(Some(bytes)) => crate::data::hash_normalized(bytes, text)?,
+                _ => crate::data::hash_file(&path, text)?,
             };
-            if ["md", "yml", "yaml", "json"]
-                .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""))
-            {
-                raw = String::from_utf8(raw)?.replace("\r\n", "\n").into_bytes()
-            };
-            map.insert(name, json!(hash(&raw)));
+            map.insert(name, json!(hashed));
         }
         Ok(Some(map))
     }
@@ -759,7 +774,7 @@ fn elements_pages<'a>(
 fn resolved_element<'a>(
     sheet: &'a Value,
     element: &'a Meta,
-    found: &'a HashMap<String, (Value, Vec<String>)>,
+    found: &'a elements::Found,
     default: Option<Value>,
 ) -> Result<Lazy<'a>> {
     let Some(rows) = element.records() else {
@@ -776,10 +791,10 @@ fn resolved_element<'a>(
         .flat_map(|row| &row.cells)
         .map(|cell| cell.id())
         .collect::<Result<_>>()?;
-    let mut members = Lazy::members(
-        element.fields().context("table metadata missing")?,
-        &["rows"],
-    );
+    let mut members = element
+        .table_fields()
+        .context("table metadata missing")?
+        .lazy_members();
     members.push((
         "rows",
         Lazy::Items(Box::new(rows.iter().map(move |row| {

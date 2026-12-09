@@ -570,7 +570,12 @@ impl SlideLayout<'_, '_> {
         if operations.is_empty() {
             return Ok(vec![]);
         }
-        let placed = placed_rows(&self.rows, operations, "PowerPoint")?;
+        let placed = placed_rows(
+            self.rows.last_key_value().map_or(0, |(row, _)| *row),
+            |row| self.rows.contains_key(&row),
+            operations,
+            "PowerPoint",
+        )?;
         let kept: BTreeSet<usize> = placed
             .iter()
             .filter_map(|p| match p {

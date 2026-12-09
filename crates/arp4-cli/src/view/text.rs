@@ -35,10 +35,14 @@ pub(super) fn records(document: &Document<'_>, sheet: &Sheet, out: &mut Out) -> 
     for cell in &sheet.cells {
         place(cell.address());
     }
-    for (sheet_name, address) in document.content.cells.keys() {
-        if sheet_name == name {
-            place(address);
-        }
+    for (column, row, _) in document
+        .content
+        .cells
+        .get(name)
+        .into_iter()
+        .flat_map(|c| c.iter())
+    {
+        place(&format!("{}{row}", column_name(column)?));
     }
     if rows.is_empty() {
         return Ok(r#"<p class="notice">文字はありません。</p>"#.to_owned());

@@ -142,6 +142,8 @@ pub struct AssetLimits {
     /// The most times longer than it is short a picture may be; none when
     /// no picture is left out for its shape.
     pub max_aspect_ratio: Option<f64>,
+    /// The largest picture file of an HTML page or a Word document kept, in MiB.
+    pub max_picture_mib: u64,
 }
 
 impl Default for AssetLimits {
@@ -150,6 +152,7 @@ impl Default for AssetLimits {
     fn default() -> Self {
         Self {
             max_aspect_ratio: Some(20.0),
+            max_picture_mib: 256,
         }
     }
 }
@@ -166,7 +169,22 @@ impl AssetLimits {
                 )?),
             };
         }
+        if let Some(mib) = config.get("assets").and_then(|a| a.get("max_picture_mib")) {
+            limits.max_picture_mib = mib
+                .as_u64()
+                .filter(|mib| (1..=MOST_MIB).contains(mib))
+                .with_context(|| {
+                    format!(
+                        "assets.max_picture_mib of .arp/config.yml must be a whole number from 1 to {MOST_MIB}"
+                    )
+                })?;
+        }
         Ok(limits)
+    }
+
+    /// Whether a picture of `bytes` bytes is kept for its size.
+    pub fn keeps(&self, bytes: u64) -> bool {
+        bytes <= self.max_picture_mib * 1024 * 1024
     }
 
     /// Whether a picture `width` by `height` is left out for its shape.
@@ -174,6 +192,54 @@ impl AssetLimits {
         let (long, short) = (width.max(height), width.min(height));
         self.max_aspect_ratio
             .is_some_and(|most| long > most * short)
+    }
+}
+
+/// The most MiB a size setting may allow: the size of any original ARP reads.
+pub const MOST_MIB: u64 = (crate::document_source::MAX_BYTES / (1024 * 1024)) as u64;
+
+/// The largest text original (TXT, Markdown, CSV, TSV and HTML) import reads,
+/// in MiB, by `max_text_original_mib` of the project configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextOriginalLimit(pub u64);
+
+impl TextOriginalLimit {
+    /// What a setting left out allows.
+    pub const DEFAULT: u64 = 128;
+
+    /// The limit of the project configuration `config`.
+    pub fn of(config: &Value) -> Result<Self> {
+        let Some(mib) = config.get("max_text_original_mib") else {
+            return Ok(Self::default());
+        };
+        Ok(Self(
+            mib.as_u64()
+                .filter(|mib| (1..=MOST_MIB).contains(mib))
+                .with_context(|| {
+                    format!(
+                        "max_text_original_mib of .arp/config.yml must be a whole number from 1 to {}",
+                        MOST_MIB
+                    )
+                })?,
+        ))
+    }
+
+    /// Fails when the text original `id`, of `bytes` bytes, is over the limit.
+    pub fn ensure_within(&self, id: &str, bytes: u64) -> Result<()> {
+        ensure!(
+            bytes <= self.0 * 1024 * 1024,
+            "{id} takes {} MiB, over the {} MiB that max_text_original_mib of .arp/config.yml allows a text original; raise it (at most {}) or split the original into smaller files",
+            bytes.div_ceil(1024 * 1024),
+            self.0,
+            MOST_MIB
+        );
+        Ok(())
+    }
+}
+
+impl Default for TextOriginalLimit {
+    fn default() -> Self {
+        Self(Self::DEFAULT)
     }
 }
 
@@ -217,8 +283,8 @@ fn project_picture_folders(root: &Path, config: &Value) -> Result<Vec<PathBuf>> 
 /// assets: the sources folder of the project holding it, the
 /// `picture_folders` of its configuration and of this machine's
 /// `.arp/local.yml`, else the page's own folder. Folders that do not exist
-/// are left out.
-pub fn picture_folders(page: &Path) -> Result<Vec<PathBuf>> {
+/// are left out. With them the asset limits of that configuration.
+pub fn page_pictures(page: &Path) -> Result<(Vec<PathBuf>, AssetLimits)> {
     let page = crate::data::canonicalize(page)?;
     let folder = page.parent().context("page has no folder")?;
     for root in folder.ancestors() {
@@ -241,16 +307,19 @@ pub fn picture_folders(page: &Path) -> Result<Vec<PathBuf>> {
                     );
                 }
             }
-            return Ok(folders
-                .into_iter()
-                .filter_map(|folder| crate::data::canonicalize(folder).ok())
-                .collect());
+            return Ok((
+                folders
+                    .into_iter()
+                    .filter_map(|folder| crate::data::canonicalize(folder).ok())
+                    .collect(),
+                AssetLimits::of(&config)?,
+            ));
         }
         if root.join(".git").exists() {
             break;
         }
     }
-    Ok(vec![folder.to_owned()])
+    Ok((vec![folder.to_owned()], AssetLimits::default()))
 }
 
 /// Reading views may also be produced outside a configured project. Stop at the
@@ -399,7 +468,8 @@ mod tests {
                 "protected_originals": "skip",
                 "binary_originals": "skip",
                 "ocr_engine": "auto",
-                "assets": {"max_aspect_ratio": 20},
+                "assets": {"max_aspect_ratio": 20, "max_picture_mib": 256},
+                "max_text_original_mib": 128,
             })
         );
         // The defaults of the contract are those the code takes for a
@@ -416,6 +486,10 @@ mod tests {
         assert_eq!(
             BinaryOriginals::of(&config).unwrap(),
             BinaryOriginals::of(&none).unwrap()
+        );
+        assert_eq!(
+            TextOriginalLimit::of(&config).unwrap(),
+            TextOriginalLimit::of(&none).unwrap()
         );
         assert_eq!(
             crate::ocr::Engine::of(&config).unwrap(),
@@ -446,6 +520,36 @@ mod tests {
     }
 
     #[test]
+    fn the_text_original_limit_is_that_of_the_configuration() {
+        let limit = |config: Value| TextOriginalLimit::of(&config).map(|l| l.0);
+        assert_eq!(limit(json!({})).unwrap(), TextOriginalLimit::DEFAULT);
+        assert_eq!(limit(json!({"max_text_original_mib":512})).unwrap(), 512);
+        for wrong in [
+            json!(0),
+            json!(513),
+            json!(1.5),
+            json!(-1),
+            json!("64"),
+            json!(null),
+        ] {
+            let error = limit(json!({"max_text_original_mib":wrong})).unwrap_err();
+            assert!(
+                format!("{error}").contains("max_text_original_mib"),
+                "{wrong}"
+            );
+        }
+        let limit = TextOriginalLimit(2);
+        assert!(limit.ensure_within("a.html", 2 * 1024 * 1024).is_ok());
+        let error = limit
+            .ensure_within("a.html", 2 * 1024 * 1024 + 1)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "a.html takes 3 MiB, over the 2 MiB that max_text_original_mib of .arp/config.yml allows a text original; raise it (at most 512) or split the original into smaller files"
+        );
+    }
+
+    #[test]
     fn asset_limits_are_those_of_the_configuration() {
         let limits = |config: Value| AssetLimits::of(&config).map(|l| l.max_aspect_ratio);
         assert_eq!(limits(json!({})).unwrap(), Some(20.0));
@@ -467,7 +571,21 @@ mod tests {
         assert!(default.slender(5.0, 0.0));
         let none = AssetLimits {
             max_aspect_ratio: None,
+            ..AssetLimits::default()
         };
         assert!(!none.slender(1000.0, 1.0));
+        // A picture as large as the limit is kept.
+        let mib = |config: Value| AssetLimits::of(&config).map(|l| l.max_picture_mib);
+        assert_eq!(mib(json!({"assets":{}})).unwrap(), 256);
+        assert_eq!(mib(json!({"assets":{"max_picture_mib":512}})).unwrap(), 512);
+        for wrong in [json!(0), json!(513), json!(2.5), json!(null)] {
+            let error = mib(json!({"assets":{"max_picture_mib":wrong}})).unwrap_err();
+            assert!(format!("{error}").contains("max_picture_mib"), "{wrong}");
+        }
+        let two = AssetLimits {
+            max_picture_mib: 2,
+            ..AssetLimits::default()
+        };
+        assert!(two.keeps(2 * 1024 * 1024) && !two.keeps(2 * 1024 * 1024 + 1));
     }
 }

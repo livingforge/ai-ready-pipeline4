@@ -112,11 +112,18 @@ impl Store {
         } else {
             crate::extraction::read_record(&extraction_path)?
         };
-        let (axes, axes_digest) = identity::stored_axes(dir, planned)?;
+        // Read once for the axes and the layout, which each read it.
+        let stored_layout = identity::read_stored(dir, planned)?;
+        let (axes, axes_digest) = stored_layout.axes()?;
         // The extraction takes its document and original from this document.yml
         // when it is read; the extraction key above ties it to the file.
         let layout = if with_content || known.is_none() || keep.layout {
-            Some(identity::load(dir, &extraction, planned)?)
+            Some(identity::load_stored(
+                stored_layout,
+                dir,
+                &extraction,
+                planned,
+            )?)
         } else {
             None
         };
@@ -124,7 +131,10 @@ impl Store {
         let source_missing = original.is_none();
         let source_current = original
             .map(|original| {
-                Ok::<_, anyhow::Error>(hash(&fs::read(original)?) == meta["source"]["sha256"])
+                // Read a part at a time: an original can be large.
+                Ok::<_, anyhow::Error>(
+                    crate::data::hash_file(&original, false)? == meta["source"]["sha256"],
+                )
             })
             .transpose()?
             .unwrap_or(false);
@@ -1083,12 +1093,11 @@ fn validate_coverage(
                                 .ensure_not_computed(cell)?;
                         } else if !text_format && *value != original {
                             let (column, row) = excel::coordinate(cell)?;
-                            let book_sheet = &extraction
+                            let book_sheet = extraction
                                 .sheets
                                 .iter()
                                 .find(|s| s["name"] == sheet)
-                                .context("missing Excel target sheet")?
-                                .fields;
+                                .context("missing Excel target sheet")?;
                             excel::ensure_table_label_edit(book_sheet, column, row, value)?;
                             if excel::table_label(book_sheet, column, row)?
                                 .is_some_and(|(_, header)| header)
@@ -1236,7 +1245,7 @@ fn validate_coverage(
     if !header_edits.is_empty() {
         for sheet in &extraction.sheets {
             let name = string(&sheet["name"])?;
-            excel::ensure_unique_table_headers(&sheet.fields, |cell| {
+            excel::ensure_unique_table_headers(sheet, |cell| {
                 header_edits
                     .get(&(name, cell))
                     .map(|value| (*value).clone())

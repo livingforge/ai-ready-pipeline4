@@ -6137,7 +6137,8 @@
                     "size",
                     "cells",
                     "merges",
-                    "tables"
+                    "tables",
+                    "regions"
                   ],
                   "properties": {
                     "size": {
@@ -6213,6 +6214,46 @@
                           "totals_rows": {
                             "type": "integer",
                             "minimum": 0
+                          }
+                        }
+                      }
+                    },
+                    "regions": {
+                      "type": "array",
+                      "description": "画像を塊に分けた結果。表（罫線の格子または同じ列に並ぶ行）、図（線でつながれた図形）、それ以外の本文の塊を読む順に並べる。本文の塊は、続けて読む行のうち、前の行と横に重なり、前後の行の高いほうの2倍までの間で続く行の集まり。段落の後の空きでは分かれない。段組の段は段ごとに別の塊になり、見出しは下の段落との間が詰まっていれば同じ塊になる",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "box",
+                          "angle"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "text",
+                              "table",
+                              "figure"
+                            ],
+                            "description": "塊の種類。text は本文、table は表、figure は線でつながれた図形の図"
+                          },
+                          "box": {
+                            "type": "array",
+                            "description": "塊を水平に直したときの位置 [x, y, 幅, 高さ]（画素、左上から）。中心は画像上の塊の中心で、angle だけ回すと画像上の塊に重なる。表は罫線まで、図は図形まで含む",
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "items": {
+                              "type": "integer"
+                            }
+                          },
+                          "angle": {
+                            "type": "number",
+                            "description": "画像上で塊が水平から傾いている角度（度、時計回りが正、0.1度単位）。画像全体の傾きを直したときと、表だけを傾きに沿って直したときに0以外になる"
+                          },
+                          "range": {
+                            "type": "string",
+                            "description": "塊が含むセルの範囲（A1形式）。cells の address と同じ行・列。セルを含まない図では持たない"
                           }
                         }
                       }
@@ -6781,7 +6822,7 @@
         }
       },
       "schema_version": {
-        "const": "6"
+        "const": "7"
       },
       "sheets": {
         "items": {
@@ -6967,7 +7008,7 @@
                     "type": "array",
                     "minItems": 3,
                     "maxItems": 5,
-                    "description": "テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column",
+                    "description": "テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns（シートの cell_heading_lists・cell_column_lists での番号）、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column",
                     "prefixItems": [
                       {
                         "type": "integer",
@@ -6998,18 +7039,14 @@
                               "minLength": 1
                             },
                             "headings": {
-                              "type": "array",
-                              "items": {
-                                "type": "string"
-                              },
-                              "minItems": 1
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "シートの cell_heading_lists での番号"
                             },
                             "columns": {
-                              "type": "array",
-                              "items": {
-                                "type": "string"
-                              },
-                              "minItems": 1
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "シートの cell_column_lists での番号"
                             },
                             "record": {
                               "type": "integer",
@@ -8320,6 +8357,28 @@
               "type": "string",
               "minLength": 1,
               "description": "位置（position）が kind を書かないセルの kind（最も多くのセルが持つもの）。セルが位置を持たないシートでは持たない"
+            },
+            "cell_heading_lists": {
+              "type": "array",
+              "description": "セルの位置（position）が番号で参照する見出しの並び。同じ並びは1つにまとめ、最初に使うセルの順に置く。見出しを持つ位置がないシートでは持たない",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              }
+            },
+            "cell_column_lists": {
+              "type": "array",
+              "description": "セルの位置（position）が番号で参照する列名の並び。同じ並びは1つにまとめ、最初に使うセルの順に置く。列名を持つ位置がないシートでは持たない",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              }
             }
           },
           "required": [
@@ -8871,7 +8930,8 @@
                     "size",
                     "cells",
                     "merges",
-                    "tables"
+                    "tables",
+                    "regions"
                   ],
                   "properties": {
                     "size": {
@@ -8947,6 +9007,46 @@
                           "totals_rows": {
                             "type": "integer",
                             "minimum": 0
+                          }
+                        }
+                      }
+                    },
+                    "regions": {
+                      "type": "array",
+                      "description": "画像を塊に分けた結果。表（罫線の格子または同じ列に並ぶ行）、図（線でつながれた図形）、それ以外の本文の塊を読む順に並べる。本文の塊は、続けて読む行のうち、前の行と横に重なり、前後の行の高いほうの2倍までの間で続く行の集まり。段落の後の空きでは分かれない。段組の段は段ごとに別の塊になり、見出しは下の段落との間が詰まっていれば同じ塊になる",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "box",
+                          "angle"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "text",
+                              "table",
+                              "figure"
+                            ],
+                            "description": "塊の種類。text は本文、table は表、figure は線でつながれた図形の図"
+                          },
+                          "box": {
+                            "type": "array",
+                            "description": "塊を水平に直したときの位置 [x, y, 幅, 高さ]（画素、左上から）。中心は画像上の塊の中心で、angle だけ回すと画像上の塊に重なる。表は罫線まで、図は図形まで含む",
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "items": {
+                              "type": "integer"
+                            }
+                          },
+                          "angle": {
+                            "type": "number",
+                            "description": "画像上で塊が水平から傾いている角度（度、時計回りが正、0.1度単位）。画像全体の傾きを直したときと、表だけを傾きに沿って直したときに0以外になる"
+                          },
+                          "range": {
+                            "type": "string",
+                            "description": "塊が含むセルの範囲（A1形式）。cells の address と同じ行・列。セルを含まない図では持たない"
                           }
                         }
                       }
@@ -9515,7 +9615,7 @@
         }
       },
       "schema_version": {
-        "const": "6"
+        "const": "7"
       },
       "sheets": {
         "items": {
@@ -14653,8 +14753,22 @@
             ],
             "minimum": 1,
             "default": 20
+          },
+          "max_picture_mib": {
+            "description": "The largest picture of an HTML page (a file it names or a data URL) or of a Word document kept as an asset, in MiB. A larger one is not saved and not read for its words, and the extraction's findings name it; the document is imported without it. Originals already imported keep their assets until imported again with --force.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 512,
+            "default": 256
           }
         }
+      },
+      "max_text_original_mib": {
+        "description": "The largest text original (.txt, .md, .csv, .tsv, .html, .htm) import reads, in MiB. A larger one is not imported: a folder lists it under failed. documents convert likewise refuses a text original that takes more in UTF-8. Raising it lets import read larger pages at the cost of the memory and time they take; documents already imported are read whatever it says.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 512,
+        "default": 128
       }
     },
     "required": [

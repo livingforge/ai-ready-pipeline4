@@ -19,7 +19,10 @@ mod web;
 mod word;
 mod word_extras;
 
-use crate::{document_source::Source, extraction::Extraction};
+use crate::{
+    document_source::{BlockShapes, Source},
+    extraction::Extraction,
+};
 use anyhow::Result;
 use foldhash::HashMap;
 use serde_json::Value;
@@ -31,7 +34,7 @@ pub struct Document<'a> {
     /// The original's path in the project.
     pub source: &'a str,
     pub proposal: bool,
-    pub original: &'a Source,
+    pub original: Original<'a>,
     pub extraction: &'a Extraction,
     pub content: &'a Content,
     /// The folder of the document's image assets.
@@ -40,6 +43,26 @@ pub struct Document<'a> {
     pub operations: usize,
     /// How each sheet is read, by sheet name.
     pub structure: &'a BTreeMap<String, Structure>,
+}
+
+/// What a page reads of the original.
+#[derive(Clone, Copy)]
+pub enum Original<'a> {
+    /// The original read as import reads it.
+    Read(&'a Source),
+    /// An HTML page: how browsers set off each of its blocks, by address,
+    /// which is all a page reads of it.
+    Web(&'a BlockShapes),
+}
+
+impl<'a> Document<'a> {
+    /// The original read as import reads it; none for an HTML page.
+    fn source(&self) -> Option<&'a Source> {
+        match self.original {
+            Original::Read(source) => Some(source),
+            Original::Web(_) => None,
+        }
+    }
 }
 
 /// How a page of the document is read: the elements the structure
@@ -68,24 +91,41 @@ pub struct TableStructure {
 /// A cell of a table: its role and the cells heading it, from the structure
 /// interpretation, and where the body puts it: a heading, the value of a key
 /// in a node under other nodes, a mark, a category's value, or nowhere.
+/// Its texts and lists are held in the room they take, and its role and
+/// description by their kind: a large sheet's view reads half a million
+/// cells, which took 136 bytes each besides their texts.
 #[derive(Debug, serde::Serialize)]
 pub struct CellStructure {
-    pub address: String,
-    pub role: String,
-    pub headers: Vec<String>,
+    pub address: Box<str>,
+    pub role: crate::document_structure::Role,
+    pub headers: Box<[Box<str>]>,
     pub shown: bool,
     // What most cells are not is left out, the page reading it as false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub heading: bool,
-    pub key: Option<String>,
+    pub key: Option<Box<str>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mark: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub category: bool,
     /// `title` or `note` for a text the table holds as its title or a note.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<&'static str>,
-    pub nodes: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "description_name"
+    )]
+    pub description: Option<crate::documents::Description>,
+    pub nodes: Box<[Box<str>]>,
+}
+
+/// The name of the description of a cell, as the table metadata gives it.
+fn description_name<S: serde::Serializer>(
+    description: &Option<crate::documents::Description>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match description {
+        Some(description) => serializer.serialize_str(description.name()),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// Drawings joined by lines, read as one element: its lines as the body
@@ -111,10 +151,10 @@ pub struct CheckboxStructure {
 }
 
 /// The values the content gives the cells and shapes of the original, by
-/// sheet name and cell address or shape ID.
+/// sheet name and cell or shape ID.
 #[derive(Default)]
 pub struct Content {
-    pub cells: BTreeMap<(String, String), Shown>,
+    pub cells: BTreeMap<String, SheetCells>,
     pub shapes: BTreeMap<(String, String), Shown>,
     /// Values of rows and columns operations insert, which the original has
     /// no place for yet.
@@ -122,8 +162,10 @@ pub struct Content {
 }
 
 impl Content {
-    fn cell(&self, sheet: &str, address: &str) -> Option<&Shown> {
-        self.cells.get(&(sheet.to_owned(), address.to_owned()))
+    /// The value the content gives the cell `address` of `sheet`.
+    pub fn cell(&self, sheet: &str, address: &str) -> Option<&Shown> {
+        let (column, row) = crate::excel::cell_coordinate(address).ok()?;
+        self.cells.get(sheet)?.get(column, row)
     }
 
     fn shape(&self, sheet: &str, id: &str) -> Option<&Shown> {
@@ -131,11 +173,54 @@ impl Content {
     }
 }
 
+/// The values the content gives the cells of a sheet, by row and column, in
+/// order. A large sheet has a value for each of its cells: by sheet name and
+/// address, they took several times the room of the values.
+#[derive(Default)]
+pub struct SheetCells(Vec<((u32, u32), Shown)>);
+
+impl SheetCells {
+    /// The values `cells` gives, each by the column and row of its cell; of
+    /// those it gives one cell, the last.
+    pub fn new(cells: Vec<((u32, u32), Shown)>) -> Self {
+        // Held by row first, the order a sheet's cells are read in.
+        let mut cells: Vec<_> = cells
+            .into_iter()
+            .map(|((column, row), shown)| ((row, column), shown))
+            .collect();
+        cells.sort_by_key(|(place, _)| *place);
+        cells.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                std::mem::swap(&mut later.1, &mut earlier.1);
+            }
+            same
+        });
+        cells.shrink_to_fit();
+        Self(cells)
+    }
+
+    fn get(&self, column: u32, row: u32) -> Option<&Shown> {
+        let at = self
+            .0
+            .binary_search_by_key(&(row, column), |(place, _)| *place);
+        at.ok().map(|at| &self.0[at].1)
+    }
+
+    /// The values with the column and row of each cell, by row and column.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u32, &Shown)> {
+        self.0
+            .iter()
+            .map(|((row, column), shown)| (*column, *row, shown))
+    }
+}
+
 /// A value of the content.
 pub struct Shown {
     pub value: Value,
-    /// The original's value, when the content's differs from it.
-    pub original: Option<Value>,
+    /// The original's value, when the content's differs from it. Boxed, as
+    /// few values differ and each cell of a large sheet has one.
+    pub original: Option<Box<Value>>,
     /// The value is a formula, written `=…`.
     pub formula: bool,
     /// The font the content gives the value, as the original's font is
@@ -145,7 +230,8 @@ pub struct Shown {
 }
 
 impl Shown {
-    fn changed(&self) -> bool {
+    /// Whether the content changes the value or the font of the original.
+    pub fn changed(&self) -> bool {
         self.original.is_some() || self.font_changed
     }
 }
@@ -158,10 +244,24 @@ pub struct Addition {
     pub value: Value,
 }
 
-/// A page and the number of differences it marks.
+/// A page laid out, its parts drawn, to be written.
 pub struct Page {
-    pub html: String,
-    pub differences: usize,
+    layout: Layout,
+    sections: Vec<Section>,
+    out: Out,
+}
+
+impl Page {
+    /// The number of differences the page marks.
+    pub fn differences(&self) -> usize {
+        self.out.differences.len()
+    }
+
+    /// Writes the page of `document` to `to`, letting each part go once it
+    /// is written.
+    pub fn write(mut self, document: &Document<'_>, to: &mut dyn std::io::Write) -> Result<()> {
+        shell::shell(document, self.layout, &mut self.sections, &self.out, to)
+    }
 }
 
 /// How the parts of a page are shown: as the program of the original shows
@@ -186,23 +286,26 @@ enum Layout {
 /// The page of `document`.
 pub fn page(document: &Document<'_>) -> Result<Page> {
     let mut out = Out::default();
-    let (layout, mut sections) = match document.original {
-        Source::Excel(book) => (Layout::Sheets, sheet::sheets(document, book, &mut out)?),
-        original if original.format() == "pdf" => (Layout::Pages, pdf::pages(document, &mut out)?),
-        original if original.office_part("ppt/presentation.xml").is_some() => {
+    let (layout, sections) = match document.original {
+        Original::Web(shapes) => (Layout::Web, web::page(document, shapes, &mut out)?),
+        Original::Read(Source::Excel(book)) => {
+            (Layout::Sheets, sheet::sheets(document, book, &mut out)?)
+        }
+        Original::Read(original) if original.format() == "pdf" => {
+            (Layout::Pages, pdf::pages(document, original, &mut out)?)
+        }
+        Original::Read(original) if original.office_part("ppt/presentation.xml").is_some() => {
             (Layout::Slides, slides::slides(document, &mut out)?)
         }
-        original if original.office_part("word/document.xml").is_some() => {
+        Original::Read(original) if original.office_part("word/document.xml").is_some() => {
             (Layout::Paper, word::document(document, &mut out)?)
         }
-        original if crate::document_source::HTML_FORMATS.contains(&original.format()) => {
-            (Layout::Web, web::page(document, &mut out)?)
-        }
-        _ => (Layout::Records, text::sheets(document, &mut out)?),
+        Original::Read(_) => (Layout::Records, text::sheets(document, &mut out)?),
     };
     Ok(Page {
-        differences: out.differences.len(),
-        html: shell::shell(document, layout, &mut sections, &out),
+        layout,
+        sections,
+        out,
     })
 }
 
@@ -516,6 +619,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cell_of_a_table_writes_its_role_and_description_by_name_in_72_bytes() {
+        let cell = CellStructure {
+            address: "B2".into(),
+            role: crate::document_structure::Role::ColumnHeader,
+            headers: vec!["A1".into()].into_boxed_slice(),
+            shown: true,
+            heading: false,
+            key: Some("名前".into()),
+            mark: false,
+            category: true,
+            description: Some(crate::documents::Description::Title),
+            nodes: vec!["行 1".into()].into_boxed_slice(),
+        };
+        assert_eq!(
+            serde_json::to_value(&cell).unwrap(),
+            serde_json::json!({"address":"B2","role":"column_header","headers":["A1"],
+                "shown":true,"key":"名前","category":true,"description":"title","nodes":["行 1"]})
+        );
+        let plain = CellStructure {
+            role: crate::document_structure::Role::Data,
+            headers: Box::default(),
+            key: None,
+            category: false,
+            description: None,
+            nodes: Box::default(),
+            ..cell
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"address":"B2","role":"data","headers":[],"shown":true,
+                "key":null,"nodes":[]})
+        );
+        assert!(std::mem::size_of::<CellStructure>() <= 72);
+    }
+
+    #[test]
     fn a_jpeg_orientation_is_reset_for_a_page_that_turns_it_itself() {
         // SOI, APP1 with EXIF data holding one entry, orientation 6, then SOS.
         let jpeg = |big: bool| {
@@ -575,12 +714,55 @@ mod tests {
         assert_eq!(color(&serde_json::json!("auto")), None);
     }
 
+    /// A sheet's values are found by the address of each cell, on rows past
+    /// the ninth and past the last of a workbook; of two values given one
+    /// cell, the later. They are listed by row, then column.
+    #[test]
+    fn the_values_of_a_sheet_are_found_by_address() {
+        let shown = |value: &str| Shown {
+            value: serde_json::json!(value),
+            original: None,
+            formula: false,
+            font: None,
+            font_changed: false,
+        };
+        let cells = SheetCells::new(vec![
+            ((2, 10), shown("B10")),
+            ((1, 2), shown("first")),
+            ((3, 1), shown("C1")),
+            ((1, 2), shown("A2")),
+            ((1, 1_048_577), shown("far")),
+        ]);
+        let mut content = Content::default();
+        content.cells.insert("S".to_owned(), cells);
+        let value = |address: &str| content.cell("S", address).map(|s| s.value.clone());
+        assert_eq!(value("A2"), Some(serde_json::json!("A2")));
+        assert_eq!(value("B10"), Some(serde_json::json!("B10")));
+        assert_eq!(value("A1048577"), Some(serde_json::json!("far")));
+        assert_eq!(value("A1"), None);
+        assert_eq!(value("a2"), None);
+        assert!(content.cell("T", "A2").is_none());
+        let listed: Vec<_> = content.cells["S"]
+            .iter()
+            .map(|(column, row, shown)| (column, row, shown.value.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (3, 1, serde_json::json!("C1")),
+                (1, 2, serde_json::json!("A2")),
+                (2, 10, serde_json::json!("B10")),
+                (1, 1_048_577, serde_json::json!("far")),
+            ]
+        );
+    }
+
     #[test]
     fn a_changed_value_is_marked_with_the_original() {
         let mut out = Out::default();
         let shown = Shown {
             value: serde_json::json!("新"),
-            original: Some(serde_json::json!("旧")),
+            original: Some(Box::new(serde_json::json!("旧"))),
             formula: false,
             font: None,
             font_changed: false,

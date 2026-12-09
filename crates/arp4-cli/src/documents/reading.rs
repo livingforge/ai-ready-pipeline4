@@ -56,15 +56,16 @@ impl Store {
             string(&inspected.meta["extraction"])?,
             &inspected.axes,
         )?;
-        let interpretation = elements::interpret(&layout, &structure.elements)?;
-        let extraction =
-            crate::extraction::reading_hash(inspected.original_extraction(), &EXTRACTION_STORAGE)?;
+        // Hashed before it is interpreted, which lets each element go.
         let mut members = Lazy::members(&structure.fields, &STRUCTURE_STORAGE);
         members.push((
             "elements",
             Lazy::Items(Box::new(structure.elements.iter().map(|e| Ok(e.lazy())))),
         ));
-        let structure = hash_encoded_lazy(Lazy::Object(members))?;
+        let hashed = hash_encoded_lazy(Lazy::Object(members))?;
+        let interpretation = elements::interpret(&layout, structure.elements)?;
+        let extraction =
+            crate::extraction::reading_hash(inspected.original_extraction(), &EXTRACTION_STORAGE)?;
         let mut pages = vec![("pages", elements_pages(&layout, &interpretation)?)];
         // The titles and notes of the tables of each page, which the body
         // writes beside them.
@@ -113,7 +114,7 @@ impl Store {
             "reading":READING_VERSION,
             "source":inspected.meta["source"]["sha256"],
             "extraction":extraction,
-            "structure":structure,
+            "structure":hashed,
             "elements":elements,
             "content":content,
             "mappings":mappings,

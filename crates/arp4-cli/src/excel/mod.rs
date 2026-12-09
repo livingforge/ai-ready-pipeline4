@@ -1,6 +1,7 @@
 pub use coordinates::{
-    ComputedRanges, CoordinateMap, Merges, Origin, axis_key, column_name, column_number,
-    coordinate, key_position, map_coordinate, merges_after, origin_of, resolve_insertion,
+    ComputedRanges, CoordinateMap, Merges, Origin, axis_key, cell_coordinate, column_name,
+    column_number, coordinate, key_position, map_coordinate, merges_after, origin_of,
+    resolve_insertion,
 };
 mod coordinates;
 pub(crate) use coordinates::MergeState;

@@ -107,12 +107,6 @@ pub fn convert(
         bytes.extend_from_slice(b"\xEF\xBB\xBF");
     }
     bytes.extend_from_slice(text.as_bytes());
-    // UTF-8 takes three bytes for a kana or kanji the original wrote in two.
-    ensure!(
-        bytes.len() <= crate::document_source::MAX_PAGE,
-        "the original takes {} MiB in UTF-8, over the 32 MiB import reads; split it into smaller files",
-        bytes.len().div_ceil(1024 * 1024)
-    );
     Ok(Some(Converted {
         bytes,
         encoding,

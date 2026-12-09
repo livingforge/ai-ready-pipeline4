@@ -73,23 +73,20 @@ pub(super) fn stored(mut layout: Layout, extraction: &Extraction) -> Result<Vec<
         })?;
         typed["fonts"] = Value::Array(fonts.list);
         for element in &mut typed.metadata {
-            // A text or formula element stores all its members.
-            let Some(fields) = element.fields_mut() else {
-                continue;
-            };
-            let fields = fields
-                .as_object_mut()
-                .context("element must be an object")?;
-            match fields.get("type").and_then(Value::as_str) {
+            match element {
                 // The records' IDs go with their rows ([`stored_tables`]).
-                Some("table") => {
+                Meta::Table { fields, .. } => {
                     fields.remove("id");
-                    fields.remove("columns");
+                    fields.remove_columns();
                 }
-                Some("blank") => {
-                    fields.remove("id");
+                Meta::Other(fields) if fields["type"] == "blank" => {
+                    fields
+                        .as_object_mut()
+                        .context("element must be an object")?
+                        .remove("id");
                 }
-                _ => {}
+                // A text or formula element stores all its members.
+                Meta::Text(_) | Meta::Other(_) => {}
             }
         }
         let LayoutSheet {
@@ -275,7 +272,7 @@ fn sheet_axes<'a>(
         for (line, (axis, rows)) in lines.iter_mut().zip([(rows, true), (columns, false)]) {
             for (id, entry) in axis.iter() {
                 if let Some(position) = numbered(&entry.key, rows) {
-                    line.push((position, id.clone()));
+                    line.push((position, id.as_str()));
                 }
             }
         }
@@ -293,54 +290,229 @@ pub(super) fn stored_axes(
     dir: &Path,
     planned: &Planned,
 ) -> Result<(crate::document_structure::Axes, String)> {
-    let mut layout = read_planned(
-        "layout.yml",
-        &dir.join("layout.yml"),
-        planned,
-        "document-layout",
-    )
-    .context("Document element bindings missing; re-import the original")?;
-    let stored: BTreeMap<&str, (&Value, &Value)> = layout["sheets"]
-        .as_object()
-        .context("layout sheets missing")?
-        .values()
-        .map(|sheet| Ok((string(&sheet["name"])?, (&sheet["rows"], &sheet["columns"]))))
-        .collect::<Result<_>>()?;
-    let digest = crate::data::hash_encoded(&json!(stored));
-    let sheets = layout["sheets"]
-        .as_object_mut()
-        .context("layout sheets missing")?
-        .values()
-        .map(|sheet| {
-            Ok((
-                &sheet["name"],
-                expand_axis(&sheet["rows"], true)?,
-                expand_axis(&sheet["columns"], false)?,
-            ))
+    read_stored(dir, planned)?.axes()
+}
+
+/// A stored layout read and checked against its contract, with what the
+/// stored form leaves out of its rows, columns and sheets in place ([`Stored::parse`]),
+/// and the digest of its rows and columns as they are stored ([`stored_axes`]).
+pub(super) struct Stored {
+    layout: Layout,
+    axes_digest: String,
+}
+
+/// The JSON pointer of an element of the element metadata of a sheet in the
+/// contract of a stored layout.
+const STORED_ELEMENT: &str =
+    "/properties/sheets/additionalProperties/properties/element_metadata/items";
+
+impl Stored {
+    /// The stored layout `text`, read and checked against its contract with
+    /// the element metadata of each sheet taken apart an element at a time,
+    /// as a page of a large document has an element for each of its texts,
+    /// and a layout made whole as JSON first took several times the room of
+    /// the elements it holds. Each element is checked against its part of
+    /// the contract, and the rest of the layout, without them, against the
+    /// whole; the element metadata of each sheet is checked against its
+    /// digest. The tables are given back with their records ([`expand_element`]),
+    /// each row and column with its key, for [`update`] to place, and the
+    /// empty history, formulas, visuals, fonts and block titles in place.
+    /// [`restore_metadata`] completes the element metadata once the rows and
+    /// columns are placed.
+    fn parse(text: &str) -> Result<Self> {
+        let mut reader = YamlReader::new(text)?;
+        let mut fields = serde_json::Map::new();
+        let mut metadata: BTreeMap<String, (Vec<Meta>, String)> = BTreeMap::new();
+        match reader.node(0)? {
+            YamlNode::Mapping => {
+                while let Some(key) = reader.key()? {
+                    let node = reader.node(1)?;
+                    let value = match (key.as_ref(), node) {
+                        ("sheets", YamlNode::Mapping) => {
+                            Value::Object(stored_sheets(&mut reader, &mut metadata)?)
+                        }
+                        (_, node) => reader.value(node, 1)?,
+                    };
+                    ensure!(
+                        fields.insert(key.into_owned(), value).is_none(),
+                        "YAML: duplicate key"
+                    );
+                }
+            }
+            node => {
+                let value = reader.value(node, 0)?;
+                validate("document-layout", &value)?;
+                bail!("layout must be an object");
+            }
+        }
+        reader.end()?;
+        let mut layout = Value::Object(fields);
+        // The elements are checked already, each as it was read.
+        validate("document-layout", &layout)?;
+        if layout.get("history").is_none() {
+            layout["history"] = json!([]);
+        }
+        let Some(Value::Object(stored)) = layout
+            .as_object_mut()
+            .context("layout must be an object")?
+            .remove("sheets")
+        else {
+            bail!("layout sheets missing");
+        };
+        let mut axes = BTreeMap::new();
+        let mut sheets = BTreeMap::new();
+        for (page, mut sheet) in stored {
+            let members = sheet
+                .as_object_mut()
+                .context("layout sheet must be an object")?;
+            members.remove("element_metadata");
+            let digest = members.remove("metadata_sha256");
+            let (metadata, read) = metadata.remove(&page).context("element metadata missing")?;
+            ensure!(
+                digest.as_ref().and_then(Value::as_str) == Some(read.as_str()),
+                "element structure differs from bindings; use structure-save or row/column operations"
+            );
+            let stored_rows = members.remove("rows").context("layout rows missing")?;
+            let stored_columns = members
+                .remove("columns")
+                .context("layout columns missing")?;
+            let rows = expand_axis(&stored_rows, true)?;
+            let columns = expand_axis(&stored_columns, false)?;
+            axes.insert(
+                string(&sheet["name"])?.to_owned(),
+                json!([stored_rows, stored_columns]),
+            );
+            for (member, empty) in [
+                ("formulas", json!({})),
+                ("visuals", json!({})),
+                ("fonts", json!([])),
+                ("block_titles", json!({})),
+            ] {
+                if sheet.get(member).is_none() {
+                    sheet[member] = empty;
+                }
+            }
+            sheets.insert(
+                page,
+                LayoutSheet {
+                    fields: sheet,
+                    metadata,
+                    rows,
+                    columns,
+                    diagrams: Default::default(),
+                    readings: Default::default(),
+                },
+            );
+        }
+        Ok(Self {
+            layout: Layout {
+                fields: layout,
+                sheets,
+                operations: Default::default(),
+                placements: Default::default(),
+                pictures: Default::default(),
+                readings: Default::default(),
+            },
+            axes_digest: crate::data::hash_encoded(&Value::Object(axes.into_iter().collect())),
         })
-        .collect::<Result<Vec<_>>>()?;
-    let sheets = sheets
-        .iter()
-        .map(|(name, rows, columns)| (*name, rows, columns));
-    Ok((sheet_axes(sheets)?, digest))
+    }
+
+    /// The rows and columns of each sheet by its name, with the digest of
+    /// them as they are stored: what [`stored_axes`] gives.
+    pub(super) fn axes(&self) -> Result<(crate::document_structure::Axes, String)> {
+        let sheets = self
+            .layout
+            .sheets
+            .values()
+            .map(|sheet| (&sheet.fields["name"], &sheet.rows, &sheet.columns));
+        Ok((sheet_axes(sheets)?, self.axes_digest.clone()))
+    }
+}
+
+/// The sheets of a stored layout `reader` reads, each element of the element
+/// metadata of a sheet checked against its part of the contract and expanded
+/// as it is read into `metadata`, with its digest, by page, and the sheet
+/// left with no elements.
+fn stored_sheets(
+    reader: &mut YamlReader<'_>,
+    metadata: &mut BTreeMap<String, (Vec<Meta>, String)>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut sheets = serde_json::Map::new();
+    while let Some(page) = reader.key()? {
+        let page = page.into_owned();
+        let node = reader.node(2)?;
+        let sheet = match node {
+            YamlNode::Mapping => {
+                let mut sheet = serde_json::Map::new();
+                while let Some(member) = reader.key()? {
+                    let node = reader.node(3)?;
+                    let value = match (member.as_ref(), node) {
+                        ("element_metadata", YamlNode::Sequence) => {
+                            let mut digest = crate::data::ArrayDigest::new();
+                            let mut elements = vec![];
+                            while let Some(item) = reader.item(4)? {
+                                let value = reader.value(item, 4)?;
+                                let at =
+                                    format!("/sheets/{page}/element_metadata/{}", elements.len());
+                                crate::data::validate_part(
+                                    "document-layout",
+                                    STORED_ELEMENT,
+                                    &at,
+                                    &value,
+                                )?;
+                                digest.push(&value);
+                                elements.push(expand_element(value)?);
+                            }
+                            metadata.insert(page.clone(), (elements, digest.finish()));
+                            json!([])
+                        }
+                        (_, node) => reader.value(node, 3)?,
+                    };
+                    ensure!(
+                        sheet.insert(member.into_owned(), value).is_none(),
+                        "YAML: duplicate key"
+                    );
+                }
+                Value::Object(sheet)
+            }
+            node => reader.value(node, 2)?,
+        };
+        ensure!(sheets.insert(page, sheet).is_none(), "YAML: duplicate key");
+    }
+    Ok(sheets)
+}
+
+/// The text of the layout stored in `dir`, as planned.
+fn stored_text(dir: &Path, planned: &Planned) -> Result<String> {
+    Ok(match planned.get("layout.yml") {
+        Some(Some(bytes)) => String::from_utf8(bytes.clone())?,
+        _ => {
+            let path = dir.join("layout.yml");
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
+        }
+    })
+}
+
+/// The layout stored in `dir`, as planned, read and checked against its
+/// contract ([`Stored::parse`]): once for an inspection, which takes the axes
+/// and the layout of it.
+pub(super) fn read_stored(dir: &Path, planned: &Planned) -> Result<Stored> {
+    stored_text(dir, planned)
+        .and_then(|text| Stored::parse(&text))
+        .context("Document element bindings missing; re-import the original")
 }
 
 /// The identities of an axis with their keys, from its [`stored_axis`] form.
 fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
-    let mut entries = Lines::default();
+    let mut entries = vec![];
     let mut add = |id: String, key: String| -> Result<()> {
-        ensure!(
-            entries
-                .insert(
-                    id,
-                    Line {
-                        key,
-                        position: None
-                    }
-                )
-                .is_none(),
-            "duplicate layout identity"
-        );
+        entries.push((
+            Short::new(&id),
+            Line {
+                key: Short::new(&key),
+                position: None,
+            },
+        ));
         Ok(())
     };
     for item in array(stored)? {
@@ -371,7 +543,7 @@ fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
             add(name_of(number, rows)?, name_of(position, rows)?)?;
         }
     }
-    Ok(entries)
+    Lines::of(entries)
 }
 
 /// The notes on what the extraction leaves out, which every page of its
@@ -397,7 +569,7 @@ fn stored_tables(metadata: Vec<Meta>) -> Result<Value> {
     let mut stored = Vec::with_capacity(metadata.len());
     for element in metadata {
         let (mut element, rows) = match element {
-            Meta::Table { fields, rows } => (fields, rows),
+            Meta::Table { fields, rows } => (Value::Object(fields.into_map()), rows),
             other => {
                 stored.push(other.into_value());
                 continue;
@@ -414,7 +586,7 @@ fn stored_tables(metadata: Vec<Meta>) -> Result<Value> {
                 .first()
                 .context("table record without cells")?
                 .id()?;
-            if let (Some(id), Some((axis, _))) = (row["id"].as_str(), elements::cell_axes(first)) {
+            if let (Some(id), Some((axis, _))) = (row.id(), elements::cell_axes(first)) {
                 record_rows.insert(id.to_owned(), axis);
             }
         }
@@ -436,7 +608,7 @@ fn stored_tables(metadata: Vec<Meta>) -> Result<Value> {
             }
             let mut record = None;
             let mut columns = vec![];
-            let parent = row.get("parent").cloned();
+            let parent = row.parent().map(str::to_owned);
             for mut cell in row.cells {
                 let id = cell.remove("id").context("table cell ID missing")?;
                 let id = string(&id)?.to_owned();
@@ -458,7 +630,7 @@ fn stored_tables(metadata: Vec<Meta>) -> Result<Value> {
             }
             let record = record.context("table record without cells")?;
             lines.push(json!(format!("{record} {}", column_runs(&columns)?)));
-            if let Some(parent) = parent.as_ref().and_then(Value::as_str) {
+            if let Some(parent) = parent.as_deref() {
                 if element["categories"].get(parent).is_some() {
                     parents.insert(record, json!(parent));
                 } else {
@@ -528,112 +700,112 @@ fn expand_tables(metadata: Value) -> Result<Vec<Meta>> {
     let Value::Array(stored) = metadata else {
         bail!("element metadata missing");
     };
-    let mut expanded = Vec::with_capacity(stored.len());
-    for mut value in stored {
-        if value["type"] != "table" {
-            expanded.push(Meta::from_value(value)?);
-            continue;
-        }
-        let element = value.as_object_mut().context("table must be an object")?;
-        let mut marked = match element.remove("cells") {
-            Some(Value::Object(marked)) => marked,
-            Some(_) => bail!("table cells must be a map"),
-            None => serde_json::Map::new(),
-        };
-        let mut parents = match element.remove("parents") {
-            Some(Value::Object(parents)) => parents,
-            Some(_) => bail!("table parents must be a map"),
-            None => serde_json::Map::new(),
-        };
-        let categories = match element.get_mut("categories") {
-            Some(Value::Object(categories)) => {
-                let keys: BTreeSet<String> = categories.keys().cloned().collect();
-                for entry in categories.values_mut() {
-                    if let Some(parent) = entry["parent"].as_str()
-                        && !keys.contains(parent)
-                    {
-                        entry["parent"] = json!(elements::token("record", &[parent]));
-                    }
-                }
-                keys
-            }
-            Some(_) => bail!("table categories must be a map"),
-            None => BTreeSet::new(),
-        };
-        // The title and notes follow the records, the title first.
-        let mut written = vec![];
-        if let Some(title) = element.remove("title") {
-            written.push((elements::Description::Title, title));
-        }
-        if let Some(notes) = element.remove("notes") {
-            for note in array(&notes)? {
-                written.push((elements::Description::Note, note.clone()));
-            }
-        }
-        let lines = element.remove("rows").context("table rows missing")?;
-        let mut rows = vec![];
-        for line in array(&lines)? {
-            let mut items = string(line)?.split(' ');
-            let record = items.next().context("table record missing")?;
-            let mut cells = vec![];
-            for item in items {
-                let columns = match item.split_once("..") {
-                    Some((first, last)) => {
-                        let (Some(first), Some(last)) =
-                            (numbered(first, false), numbered(last, false))
-                        else {
-                            bail!("invalid table columns {item}");
-                        };
-                        ensure!(first < last, "reversed table columns {item}");
-                        (first..=last)
-                            .map(|column| name_of(column, false))
-                            .collect::<Result<Vec<_>>>()?
-                    }
-                    None => vec![item.to_owned()],
-                };
-                for column in columns {
-                    let id = elements::cell_id(record, &column);
-                    let mut cell = match marked.remove(&id) {
-                        Some(cell) => MetaCell::from_value(cell)?,
-                        None => MetaCell::default(),
-                    };
-                    cell.set_id(id);
-                    cells.push(cell);
-                }
-            }
-            ensure!(!cells.is_empty(), "table record {record} has no cells");
-            let mut row = MetaRow::new(cells);
-            if let Some(parent) = parents.remove(record) {
-                let parent = string(&parent)?;
-                row["parent"] = if categories.contains(parent) {
-                    json!(parent)
-                } else {
-                    json!(elements::token("record", &[parent]))
-                };
-            }
-            rows.push(row);
-        }
-        for (description, id) in written {
-            let id = string(&id)?;
-            let mut cell = match marked.remove(id) {
-                Some(cell) => MetaCell::from_value(cell)?,
-                None => MetaCell::default(),
-            };
-            cell.set_id(id);
-            let mut row = MetaRow::new(vec![cell]);
-            row["id"] = json!(elements::token(description.name(), &[id]));
-            row["description"] = json!(description.name());
-            rows.push(row);
-        }
-        if let Some(id) = marked.keys().next() {
-            bail!("table cell {id} is in no record of its table");
-        }
-        if let Some(record) = parents.keys().next() {
-            bail!("table parent of {record} is for no record of its table");
-        }
-        expanded.push(Meta::table(value, rows));
+    stored.into_iter().map(expand_element).collect()
+}
+
+/// An element of stored element metadata, a table with its records' cells in
+/// place ([`expand_tables`]).
+fn expand_element(mut value: Value) -> Result<Meta> {
+    if value["type"] != "table" {
+        return Meta::from_value(value);
     }
-    Ok(expanded)
+    let element = value.as_object_mut().context("table must be an object")?;
+    let mut marked = match element.remove("cells") {
+        Some(Value::Object(marked)) => marked,
+        Some(_) => bail!("table cells must be a map"),
+        None => serde_json::Map::new(),
+    };
+    let mut parents = match element.remove("parents") {
+        Some(Value::Object(parents)) => parents,
+        Some(_) => bail!("table parents must be a map"),
+        None => serde_json::Map::new(),
+    };
+    let categories = match element.get_mut("categories") {
+        Some(Value::Object(categories)) => {
+            let keys: BTreeSet<String> = categories.keys().cloned().collect();
+            for entry in categories.values_mut() {
+                if let Some(parent) = entry["parent"].as_str()
+                    && !keys.contains(parent)
+                {
+                    entry["parent"] = json!(elements::token("record", &[parent]));
+                }
+            }
+            keys
+        }
+        Some(_) => bail!("table categories must be a map"),
+        None => BTreeSet::new(),
+    };
+    // The title and notes follow the records, the title first.
+    let mut written = vec![];
+    if let Some(title) = element.remove("title") {
+        written.push((elements::Description::Title, title));
+    }
+    if let Some(notes) = element.remove("notes") {
+        for note in array(&notes)? {
+            written.push((elements::Description::Note, note.clone()));
+        }
+    }
+    let lines = element.remove("rows").context("table rows missing")?;
+    let mut rows = vec![];
+    for line in array(&lines)? {
+        let mut items = string(line)?.split(' ');
+        let record = items.next().context("table record missing")?;
+        let mut cells = vec![];
+        for item in items {
+            let columns = match item.split_once("..") {
+                Some((first, last)) => {
+                    let (Some(first), Some(last)) = (numbered(first, false), numbered(last, false))
+                    else {
+                        bail!("invalid table columns {item}");
+                    };
+                    ensure!(first < last, "reversed table columns {item}");
+                    (first..=last)
+                        .map(|column| name_of(column, false))
+                        .collect::<Result<Vec<_>>>()?
+                }
+                None => vec![item.to_owned()],
+            };
+            for column in columns {
+                let id = elements::cell_id(record, &column);
+                let mut cell = match marked.remove(&id) {
+                    Some(cell) => MetaCell::from_value(cell)?,
+                    None => MetaCell::default(),
+                };
+                cell.set_id(id);
+                cells.push(cell);
+            }
+        }
+        ensure!(!cells.is_empty(), "table record {record} has no cells");
+        let mut row = MetaRow::new(cells);
+        if let Some(parent) = parents.remove(record) {
+            let parent = string(&parent)?;
+            row.set_parent(if categories.contains(parent) {
+                json!(parent)
+            } else {
+                json!(elements::token("record", &[parent]))
+            });
+        }
+        rows.push(row);
+    }
+    for (description, id) in written {
+        let id = string(&id)?;
+        let mut cell = match marked.remove(id) {
+            Some(cell) => MetaCell::from_value(cell)?,
+            None => MetaCell::default(),
+        };
+        cell.set_id(id);
+        let mut row = MetaRow::new(vec![cell]);
+        row.set_id(elements::token(description.name(), &[id]));
+        row.set_description(description);
+        rows.push(row);
+    }
+    if let Some(id) = marked.keys().next() {
+        bail!("table cell {id} is in no record of its table");
+    }
+    if let Some(record) = parents.keys().next() {
+        bail!("table parent of {record} is for no record of its table");
+    }
+    Meta::table(value, rows)
 }
 
 /// Calls `visit` with each table cell of the element metadata of a layout
@@ -869,87 +1041,12 @@ fn resolved(sheet: &LayoutSheet) -> Result<Vec<Meta>> {
     Ok(metadata)
 }
 
-/// A stored layout with what [`stored`] leaves out of its rows, columns and
-/// sheets in place: each row and column with its key, for [`update`] to
-/// place, and the empty history, formulas, visuals, fonts and block titles.
-/// The element metadata is checked against its digest; [`restore_metadata`]
-/// completes it once the rows and columns are placed.
-/// The members of a layout `sheet` given as JSON.
-fn members_of(sheet: &mut Value) -> Result<&mut serde_json::Map<String, Value>> {
-    sheet
-        .as_object_mut()
-        .context("layout sheet must be an object")
-}
-
-fn expand(mut layout: Value) -> Result<Layout> {
-    if layout.get("history").is_none() {
-        layout["history"] = json!([]);
-    }
-    let Some(Value::Object(stored)) = layout
-        .as_object_mut()
-        .context("layout must be an object")?
-        .remove("sheets")
-    else {
-        bail!("layout sheets missing");
-    };
-    let mut sheets = BTreeMap::new();
-    for (page, mut sheet) in stored {
-        let Some(members) = sheet.as_object_mut() else {
-            bail!("layout sheet must be an object");
-        };
-        let digest = members.remove("metadata_sha256");
-        let metadata = members
-            .remove("element_metadata")
-            .context("element metadata missing")?;
-        ensure!(
-            digest.as_ref().and_then(Value::as_str)
-                == Some(crate::data::hash_encoded(&metadata).as_str()),
-            "element structure differs from bindings; use structure-save or row/column operations"
-        );
-        let metadata = expand_tables(metadata)?;
-        for (member, empty) in [
-            ("formulas", json!({})),
-            ("visuals", json!({})),
-            ("fonts", json!([])),
-            ("block_titles", json!({})),
-        ] {
-            if sheet.get(member).is_none() {
-                sheet[member] = empty;
-            }
-        }
-        let rows = expand_axis(&sheet["rows"], true)?;
-        let columns = expand_axis(&sheet["columns"], false)?;
-        for axis in ["rows", "columns"] {
-            members_of(&mut sheet)?.remove(axis);
-        }
-        sheets.insert(
-            page,
-            LayoutSheet {
-                fields: sheet,
-                metadata,
-                rows,
-                columns,
-                diagrams: Default::default(),
-                readings: Default::default(),
-            },
-        );
-    }
-    Ok(Layout {
-        fields: layout,
-        sheets,
-        operations: Default::default(),
-        placements: Default::default(),
-        pictures: Default::default(),
-        readings: Default::default(),
-    })
-}
-
-/// A stored layout with its rows and columns placed under the pending
-/// `operations` of the same version, as [`load`] places them with the
-/// `extraction` of that version, and its element metadata complete. Its
+/// The stored layout `text` with its rows and columns placed under the
+/// pending `operations` of the same version, as [`load`] places them with
+/// the `extraction` of that version, and its element metadata complete. Its
 /// elements keep only the fonts stored.
-pub(super) fn placed(layout: Value, extraction: &Extraction, mappings: &Value) -> Result<Layout> {
-    let mut layout = expand(layout)?;
+pub(super) fn placed(text: &str, extraction: &Extraction, mappings: &Value) -> Result<Layout> {
+    let mut layout = Stored::parse(text)?.layout;
     layout.readings = std::sync::Arc::new(super::visual_readings::Readings::of(
         extraction,
         &mappings["interpretation"],
@@ -1045,8 +1142,6 @@ pub(super) fn initial(extraction: &Extraction) -> Result<Layout> {
 /// up to the last cell has an identity, so they are stored as one run each.
 pub(super) fn initial_sheet(sheet: &Sheet) -> Result<LayoutSheet> {
     {
-        let mut rows = Lines::default();
-        let mut columns = Lines::default();
         let mut formulas = json!({});
         let (mut max_column, mut max_row) = (0, 0);
         for cell in &sheet.cells {
@@ -1058,26 +1153,25 @@ pub(super) fn initial_sheet(sheet: &Sheet) -> Result<LayoutSheet> {
                     json!({"row":format!("r{row}"),"column":excel::column_name(column)?});
             }
         }
-        for row in 1..=max_row {
-            let key = format!("r{row}");
-            rows.insert(
-                key.clone(),
-                Line {
-                    key,
-                    position: Some(u64::from(row)),
-                },
-            );
-        }
-        for column in 1..=max_column {
-            let key = excel::column_name(column)?;
-            columns.insert(
-                key.clone(),
-                Line {
-                    key,
-                    position: Some(u64::from(column)),
-                },
-            );
-        }
+        // Made at once ([`Lines::of`]): a large sheet has a row for each of
+        // its texts.
+        let line = |key: &str, position: u32| {
+            let line = Line {
+                key: Short::new(key),
+                position: Some(u64::from(position)),
+            };
+            (Short::new(key), line)
+        };
+        let rows = Lines::of(
+            (1..=max_row)
+                .map(|row| line(&format!("r{row}"), row))
+                .collect(),
+        )?;
+        let columns = Lines::of(
+            (1..=max_column)
+                .map(|column| Ok(line(&excel::column_name(column)?, column)))
+                .collect::<Result<_>>()?,
+        )?;
         let mut initial = json!({"name":sheet["name"],"fonts":[],"notes":{},"merges":sheet["merges"],"block_titles":{},"visuals":{}});
         initial["formulas"] = formulas;
         Ok(LayoutSheet {
@@ -1111,14 +1205,17 @@ pub(super) fn check_axes(layout: &Layout) -> Result<()> {
 }
 
 pub(super) fn load(dir: &Path, extraction: &Extraction, planned: &Planned) -> Result<Layout> {
-    let layout = read_planned(
-        "layout.yml",
-        &dir.join("layout.yml"),
-        planned,
-        "document-layout",
-    )
-    .context("Document element bindings missing; re-import the original")?;
-    let mut ordered = expand(layout)?;
+    load_stored(read_stored(dir, planned)?, dir, extraction, planned)
+}
+
+/// [`load`] of the layout `stored` [`read_stored`] read of `dir`.
+pub(super) fn load_stored(
+    stored: Stored,
+    dir: &Path,
+    extraction: &Extraction,
+    planned: &Planned,
+) -> Result<Layout> {
+    let mut ordered = stored.layout;
     let notes = notes(extraction);
     for sheet in ordered.sheets.values_mut() {
         sheet["notes"] = notes.clone();
@@ -1141,18 +1238,15 @@ pub(super) fn load(dir: &Path, extraction: &Extraction, planned: &Planned) -> Re
     Ok(ordered)
 }
 
-fn axis_keys(sheet: &LayoutSheet, axis: &str, to_runtime: bool) -> Result<BTreeMap<String, Name>> {
-    Ok(sheet
+/// The identity of the row or column (`axis` "rows" or "columns") of the
+/// layout `sheet` with each key: the last in order with it. The key of an
+/// identity is read from the sheet itself ([`crate::documents::Lines::key`]).
+fn axis_keys(sheet: &LayoutSheet, axis: &str) -> BTreeMap<String, Name> {
+    sheet
         .axis(axis)
         .iter()
-        .map(|(id, entry)| {
-            if to_runtime {
-                (id.clone(), entry.key.as_str().into())
-            } else {
-                (entry.key.clone(), id.as_str().into())
-            }
-        })
-        .collect())
+        .map(|(id, entry)| (entry.key.to_string(), id.as_str().into()))
+        .collect()
 }
 
 /// The row and column keys of the formulas of each page, by page and by the
@@ -1171,13 +1265,11 @@ pub(super) fn formula_places(layout: &Layout) -> Result<FormulaPlaces> {
         let Some(formulas) = sheet["formulas"].as_object().filter(|f| !f.is_empty()) else {
             continue;
         };
-        let rows = axis_keys(sheet, "rows", true)?;
-        let columns = axis_keys(sheet, "columns", true)?;
         let mut keyed = BTreeMap::new();
         for target in formulas.values() {
             let (Some(row), Some(column)) = (
-                rows.get(string(&target["row"])?),
-                columns.get(string(&target["column"])?),
+                sheet.rows.key(string(&target["row"])?),
+                sheet.columns.key(string(&target["column"])?),
             ) else {
                 continue;
             };
@@ -1260,10 +1352,7 @@ pub(super) fn identities_at(
     column: &str,
 ) -> Result<Option<(String, String)>> {
     let sheet = layout.sheet(page)?;
-    let (rows, columns) = (
-        axis_keys(sheet, "rows", false)?,
-        axis_keys(sheet, "columns", false)?,
-    );
+    let (rows, columns) = (axis_keys(sheet, "rows"), axis_keys(sheet, "columns"));
     Ok(rows
         .get(row)
         .zip(columns.get(column))
@@ -1279,14 +1368,11 @@ pub(super) fn keys_at(
     column: &str,
 ) -> Result<Option<(String, String)>> {
     let sheet = layout.sheet(page)?;
-    let (rows, columns) = (
-        axis_keys(sheet, "rows", true)?,
-        axis_keys(sheet, "columns", true)?,
-    );
-    Ok(rows
-        .get(row)
-        .zip(columns.get(column))
-        .map(|(row, column)| (row.to_string(), column.to_string())))
+    Ok(sheet
+        .rows
+        .key(row)
+        .zip(sheet.columns.key(column))
+        .map(|(row, column)| (row.to_owned(), column.to_owned())))
 }
 
 /// Takes the formula a page names by the key `key` back to an empty cell.
@@ -1317,18 +1403,18 @@ fn formula_keys(
     page: &str,
     to_runtime: bool,
 ) -> Result<BTreeMap<String, Name>> {
-    let rows = axis_keys(sheet, "rows", true)?;
-    let columns = axis_keys(sheet, "columns", true)?;
     sheet["formulas"]
         .as_object()
         .context("layout formulas missing")?
         .iter()
         .map(|(id, target)| {
-            let row = rows
-                .get(string(&target["row"])?)
+            let row = sheet
+                .rows
+                .key(string(&target["row"])?)
                 .context("formula row identity missing")?;
-            let col = columns
-                .get(string(&target["column"])?)
+            let col = sheet
+                .columns
+                .key(string(&target["column"])?)
                 .context("formula column identity missing")?;
             let key = formula_name(page, row, col);
             Ok(if to_runtime {
@@ -1346,8 +1432,8 @@ pub(super) fn key_identities(sheet: &LayoutSheet, axis: &str) -> HashMap<String,
     let mut identities = HashMap::default();
     for (id, entry) in sheet.axis(axis).iter() {
         identities
-            .entry(entry.key.clone())
-            .or_insert_with(|| id.clone());
+            .entry(entry.key.to_string())
+            .or_insert_with(|| id.to_string());
     }
     identities
 }
@@ -1440,8 +1526,7 @@ impl<'a> SheetLookup<'a> {
 pub(super) const GRID_VERSION: &str = "4";
 
 /// What [`grid`] places the values of a page by: the layout sheet of the
-/// page, and the identity of each row, column and formula key of it, or with
-/// `to_runtime` the key of each identity.
+/// page, and the identity of each row, column and formula key of it.
 pub(super) struct GridPlaces<'a> {
     pub(super) sheet: &'a LayoutSheet,
     pub(super) rows: BTreeMap<String, Name>,
@@ -1454,7 +1539,6 @@ pub(super) fn grid_places<'a>(
     layout: &'a Layout,
     page_id: &str,
     title: &Value,
-    to_runtime: bool,
 ) -> Result<GridPlaces<'a>> {
     let sheet = layout
         .sheets
@@ -1463,9 +1547,9 @@ pub(super) fn grid_places<'a>(
         .context("layout page mismatch")?;
     Ok(GridPlaces {
         sheet,
-        rows: axis_keys(sheet, "rows", to_runtime)?,
-        columns: axis_keys(sheet, "columns", to_runtime)?,
-        formulas: formula_keys(sheet, page_id, to_runtime)?,
+        rows: axis_keys(sheet, "rows"),
+        columns: axis_keys(sheet, "columns"),
+        formulas: formula_keys(sheet, page_id, false)?,
     })
 }
 
@@ -1486,7 +1570,7 @@ pub(super) fn stored_grid(
         rows,
         columns,
         formulas,
-    } = grid_places(layout, &page_id, &grid.fields["title"], false)?;
+    } = grid_places(layout, &page_id, &grid.fields["title"])?;
     let name = sheet["name"].as_str().unwrap_or("sheet");
     for value in grid.values.iter_mut().filter(|v| &*v.block == "table-1") {
         value.row = rows
@@ -1541,28 +1625,52 @@ pub(super) fn runtime_grid(
         None => super::elements::decode_grid(crate::document_body::Content::read(text)?, layout)?,
     };
     let page_id = string(&grid.fields["page_id"])?.to_owned();
-    let GridPlaces {
-        sheet,
-        rows,
-        columns,
-        formulas,
-    } = grid_places(layout, &page_id, &grid.fields["title"], true)?;
+    let sheet = layout
+        .sheets
+        .get(&page_id)
+        .filter(|sheet| sheet["name"] == grid.fields["title"])
+        .context("layout page mismatch")?;
+    let formulas = formula_keys(sheet, &page_id, true)?;
     let name = sheet["name"].as_str().unwrap_or("sheet");
-    // As grid gives them to the writer: the body's values first, then the formulas.
+    // As grid gives them to the writer: the body's values first, then the
+    // formulas. Each key is read from the sheet, not from a map of them all,
+    // which for a sheet of many rows took more room than the page; a key is
+    // shared by the values of its row, which follow each other, and of its
+    // column.
+    let mut row: Option<(Name, Name)> = None;
+    let mut columns: HashMap<Name, Name> = HashMap::default();
     for value in grid.values.iter_mut().filter(|v| &*v.block == "table-1") {
-        value.row = rows
-            .get(&*value.row)
-            .with_context(|| {
-                format!(
-                    "unknown row identity: deleted by operations or unmapped ({name} {})",
-                    value.row
-                )
-            })?
-            .clone();
-        value.column = columns
-            .get(&*value.column)
-            .context("unknown column identity")?
-            .clone();
+        let key = match &row {
+            Some((id, key)) if *id == value.row => key.clone(),
+            _ => {
+                let key: Name = sheet
+                    .rows
+                    .key(&value.row)
+                    .with_context(|| {
+                        format!(
+                            "unknown row identity: deleted by operations or unmapped ({name} {})",
+                            value.row
+                        )
+                    })?
+                    .into();
+                row = Some((value.row.clone(), key.clone()));
+                key
+            }
+        };
+        value.row = key;
+        let column = match columns.get(&value.column) {
+            Some(key) => key.clone(),
+            None => {
+                let key: Name = sheet
+                    .columns
+                    .key(&value.column)
+                    .context("unknown column identity")?
+                    .into();
+                columns.insert(value.column.clone(), key.clone());
+                key
+            }
+        };
+        value.column = column;
     }
     for value in grid.values.iter_mut().filter(|v| &*v.block == "formulas") {
         value.row = formulas
@@ -1922,7 +2030,7 @@ impl KeyLines {
         entries.insert(
             id.clone(),
             Line {
-                key: key.to_owned(),
+                key: Short::new(key),
                 position: Some(u64::from(position)),
             },
         );
@@ -2068,7 +2176,7 @@ pub(super) fn update(layout: &mut Layout, operations: &[excel::StructuralOperati
             let mut removed = vec![];
             entries.retain(|id, entry| {
                 if entry.position.is_none() {
-                    removed.push((id.clone(), entry.key.clone()));
+                    removed.push((id.to_string(), entry.key.to_string()));
                 }
                 entry.position.is_some()
             });
@@ -2100,7 +2208,7 @@ pub(super) fn update(layout: &mut Layout, operations: &[excel::StructuralOperati
                         entries.insert(
                             id.clone(),
                             Line {
-                                key: id,
+                                key: Short::new(&id),
                                 position: Some(u64::from(if rows { row } else { column })),
                             },
                         );
@@ -2229,11 +2337,11 @@ pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Re
         for (axis, rows) in [("rows", true), ("columns", false)] {
             for entry in sheet.axis_mut(axis).values_mut() {
                 let position = u32::try_from(entry.position.context("layout position missing")?)?;
-                entry.key = if rows {
+                entry.key = Short::new(&if rows {
                     format!("r{position}")
                 } else {
                     excel::column_name(position)?
-                };
+                });
             }
         }
         for (axis, rows) in [("rows", true), ("columns", false)] {
@@ -2250,6 +2358,7 @@ pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Re
                     let key = name_of(position, rows)?;
                     let id = fresh_identity(entries, &key);
                     let position = Some(u64::from(position));
+                    let key = Short::new(&key);
                     entries.insert(id, Line { key, position });
                 }
             }
@@ -2271,6 +2380,7 @@ pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Re
                     let key = name_of(u32::try_from(position)?, rows)?;
                     let id = fresh_identity(entries, &key);
                     let position = Some(position);
+                    let key = Short::new(&key);
                     entries.insert(id, Line { key, position });
                 }
             }
@@ -2279,7 +2389,12 @@ pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Re
             sheet
                 .axis(axis)
                 .iter()
-                .map(|(id, e)| Ok((e.position.context("layout position missing")?, id.clone())))
+                .map(|(id, e)| {
+                    Ok((
+                        e.position.context("layout position missing")?,
+                        id.to_string(),
+                    ))
+                })
                 .collect()
         };
         let rows = identities("rows")?;
@@ -2351,6 +2466,71 @@ mod tests {
         assert!(expand_tables(stray).is_err());
     }
 
+    /// A stored layout is read with the element metadata of each sheet taken
+    /// apart an element at a time: each element is checked against its part
+    /// of the contract, and the elements of a sheet against their digest.
+    #[test]
+    fn a_stored_layout_is_read_an_element_at_a_time() {
+        let metadata = json!([{"type":"text","id":"cell_r1_A"},
+            {"type":"table","headings":1,"labels":{"column_A":"cell_r2_A"},"rows":["r2 A B","r3 A B"],
+                "title":"cell_r1_B","cells":{"cell_r3_B":{"font":0}}}]);
+        let layout = |metadata: &Value, digest: &str| {
+            json!({"schema_version":LAYOUT_VERSION,"structure_sha256":"0".repeat(64),
+                "sheets":{"sheet-1":{"name":"Sheet","rows":["r1..r3"],"columns":["A..B"],
+                    "fonts":[{"latin":"Arial","east_asian":null,"size":11,"color":null}],"metadata_sha256":digest,"element_metadata":metadata}}})
+        };
+        let text = |layout: &Value| {
+            String::from_utf8(serialized(Path::new("layout.yml"), layout).unwrap()).unwrap()
+        };
+        let digest = crate::data::hash_encoded(&metadata);
+        let stored = Stored::parse(&text(&layout(&metadata, &digest))).unwrap();
+        let sheet = &stored.layout.sheets["sheet-1"];
+        assert_eq!(sheet.metadata, expand_tables(metadata.clone()).unwrap());
+        assert_eq!(sheet.rows, expand_axis(&json!(["r1..r3"]), true).unwrap());
+        assert_eq!(sheet.columns, expand_axis(&json!(["A..B"]), false).unwrap());
+        assert_eq!(sheet.fields["formulas"], json!({}));
+        assert_eq!(sheet.fields["fonts"][0]["latin"], "Arial");
+        assert!(sheet.fields.get("metadata_sha256").is_none());
+        assert_eq!(stored.layout.fields["history"], json!([]));
+        assert_eq!(
+            stored.axes_digest,
+            crate::data::hash_encoded(&json!({"Sheet":[["r1..r3"], ["A..B"]]}))
+        );
+        // An element the contract does not allow, named by its place.
+        let mut wrong = metadata.clone();
+        wrong[1]["width"] = json!(3);
+        let error = Stored::parse(&text(&layout(&wrong, &crate::data::hash_encoded(&wrong))))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("/sheets/sheet-1/element_metadata/1"),
+            "{error}"
+        );
+        // Elements other than those the digest is of.
+        let mut changed = metadata.clone();
+        changed[0]["id"] = json!("cell_r9_A");
+        let error = Stored::parse(&text(&layout(&changed, &digest)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("element structure differs"), "{error}");
+        // The rest of the layout is checked against the whole contract.
+        let mut missing = layout(&metadata, &digest);
+        missing["sheets"]["sheet-1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        assert!(Stored::parse(&text(&missing)).is_err());
+        // A member given twice.
+        let twice = text(&layout(&metadata, &digest)).replacen(
+            "    name: Sheet\n",
+            "    name: Sheet\n    name: Sheet\n",
+            1,
+        );
+        assert!(Stored::parse(&twice).is_err());
+    }
+
     #[test]
     fn axes_are_stored_as_runs_of_identities_by_their_keys() {
         let keys = |pairs: &[(&'static str, &'static str)]| -> BTreeMap<&str, &str> {
@@ -2359,7 +2539,7 @@ mod tests {
         let lines = |keys: &BTreeMap<&str, &str>| {
             let mut lines = Lines::default();
             for (id, key) in keys {
-                let key = key.to_string();
+                let key = Short::new(key);
                 lines.insert(
                     id.to_string(),
                     Line {

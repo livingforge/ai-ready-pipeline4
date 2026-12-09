@@ -156,14 +156,15 @@ fn ensure_row_editable(
 }
 
 /// The rows after `operations` (row insertions and deletions, in order) of a
-/// document whose rows are `rows`. A new row copies `style_from`, else the row
-/// above it.
-pub(super) fn placed_rows<T>(
-    rows: &BTreeMap<usize, T>,
+/// document whose rows run to `last`, those that `copyable` holds having a
+/// paragraph or table row to copy. A new row copies `style_from`, else the
+/// row above it.
+pub(super) fn placed_rows(
+    last: usize,
+    copyable: impl Fn(usize) -> bool,
     operations: &[&StructuralOperation],
     application: &str,
 ) -> Result<Vec<Placed>> {
-    let last = rows.keys().max().copied().unwrap_or(0);
     let mut placed: Vec<Placed> = (1..=last).map(Placed::Original).collect();
     for operation in operations {
         let (at, count) = (operation.at as usize, operation.count as usize);
@@ -184,7 +185,7 @@ pub(super) fn placed_rows<T>(
                     },
                 };
                 ensure!(
-                    rows.contains_key(&template),
+                    copyable(template),
                     "row {template} has no paragraph or table row to copy"
                 );
                 placed.splice(
@@ -256,7 +257,12 @@ impl Layout<'_, '_> {
         if operations.is_empty() {
             return Ok(vec![]);
         }
-        let placed = placed_rows(&self.rows, operations, "Word")?;
+        let placed = placed_rows(
+            self.rows.last_key_value().map_or(0, |(row, _)| *row),
+            |row| self.rows.contains_key(&row),
+            operations,
+            "Word",
+        )?;
         let (before_rows, after_rows) = original_neighbors(&placed);
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
         let mut nested = BTreeMap::new();
@@ -560,8 +566,10 @@ impl BlockCells {
             return Err(error);
         }
         let mut sheet = self.sheet.finish();
-        sheet.fields =
-            json!({"name":name,"part":part,"state":"visible","merges":merges,"tables":tables});
+        sheet.fields = json!({"name":name,"part":part,"state":"visible","merges":merges});
+        sheet
+            .lists
+            .set("tables", Some(crate::extraction::Lines::of(tables)));
         Ok(sheet)
     }
 }

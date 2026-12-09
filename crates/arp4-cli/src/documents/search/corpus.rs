@@ -145,7 +145,7 @@ fn ordered<'a>(
     let mut keyed = ids
         .into_iter()
         .map(|id| {
-            let (column, row) = excel::coordinate(&cells[id].address)?;
+            let (column, row) = excel::coordinate(cells[id].address())?;
             Ok(((header_level(id, cells, levels)?, row, column), id))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -395,33 +395,58 @@ pub(super) fn build(
     // the memory of the extraction.
     let date1904 = inspected.original_extraction()["date1904"] == true;
     let sheets = &inspected.original_extraction().sheets;
-    let mut shown: Vec<Vec<String>> = Vec::with_capacity(sheets.len());
-    let mut by_sheet: BTreeMap<&str, HashMap<&str, (usize, usize)>> = BTreeMap::new();
-    let mut uncalculated = BTreeSet::new();
+    // What a cell shows is held only where it is not the text it stores,
+    // which was held a second time for every text cell.
+    let mut shown: Vec<Vec<Option<Box<str>>>> = Vec::with_capacity(sheets.len());
+    // Each cell by its sheet's name and its address, as the sheet's index
+    // and its own.
+    let mut by_sheet: BTreeMap<&str, HashMap<&str, (u32, u32)>> = BTreeMap::new();
     for (si, sheet) in sheets.iter().enumerate() {
         let name = string(&sheet["name"])?;
         let mut texts = Vec::with_capacity(sheet.cells.len());
         let by_address = by_sheet.entry(name).or_default();
         for (ci, cell) in sheet.cells.iter().enumerate() {
             let value = &cell.value().to_json();
-            texts.push(if cell.kind() == CellKind::Error {
+            let display = if cell.kind() == CellKind::Error {
                 text(value)
             } else {
                 excel::number_format::display(value, cell.number_format(), date1904)
-            });
-            let address = cell.address();
-            if cell.formula().is_some() && value.is_null() {
-                uncalculated.insert((name.to_owned(), address.to_owned()));
-            }
-            by_address.insert(address, (si, ci));
+            };
+            texts.push((value.as_str() != Some(&*display)).then(|| display.into_boxed_str()));
+            by_address.insert(cell.address(), (si as u32, ci as u32));
         }
         shown.push(texts);
     }
+    // The cell `ci` of sheet `si`.
+    let cell_at = |(si, ci): (u32, u32)| -> Result<(&crate::extraction::Sheet, _)> {
+        let sheet = &sheets[si as usize];
+        Ok((
+            sheet,
+            sheet
+                .cells
+                .get(ci as usize)
+                .context("passage cell missing")?,
+        ))
+    };
+    // What the cell `ci` of sheet `si` shows.
+    let shown_at = |(si, ci): (u32, u32)| -> &str {
+        match &shown[si as usize][ci as usize] {
+            Some(shown) => shown,
+            None => cell_at((si, ci))
+                .ok()
+                .and_then(|(_, cell)| cell.value().as_str())
+                .unwrap_or_default(),
+        }
+    };
+    // Whether the cell is a formula no application has calculated.
+    let uncalculated = |at: (u32, u32)| {
+        cell_at(at).is_ok_and(|(_, cell)| cell.formula().is_some() && cell.value().is_null())
+    };
     // The source of the `ci`th cell of the `si`th sheet, as a passage holds it.
-    let source_of = |(si, ci): (usize, usize)| -> Result<Value> {
-        let sheet = &sheets[si];
-        let cell = sheet.cells.get(ci).context("passage cell missing")?;
-        let shown = &shown[si][ci];
+    let source_of = |at: (u32, u32)| -> Result<Value> {
+        let (sheet, cell) = cell_at(at)?;
+        let (si, ci) = at;
+        let shown = shown_at(at);
         let mut entry = source(
             format!("/sheets/{si}/cells/{ci}/value"),
             string(&sheet["name"])?,
@@ -433,7 +458,7 @@ pub(super) fn build(
         let stored = text(&value);
         // The runs of rich text lie in its value, which a number format's
         // text section may show with text around it.
-        let shift = if stored == *shown {
+        let shift = if stored == shown {
             Some(0)
         } else {
             shown
@@ -447,7 +472,7 @@ pub(super) fn build(
             shown.chars().count(),
             shift,
         );
-        if stored != *shown {
+        if stored != shown {
             entry["value"] = value;
         }
         if let Some(formula) = cell.formula() {
@@ -455,8 +480,8 @@ pub(super) fn build(
         }
         Ok(entry)
     };
-    let shown_at = |(si, ci): (usize, usize)| shown[si][ci].as_str();
-    let mut used = BTreeSet::new();
+    // The cells a table holds, which no passage of the sheet's other cells takes.
+    let mut used: Vec<Vec<bool>> = sheets.iter().map(|s| vec![false; s.cells.len()]).collect();
     let elements = &structure.elements;
     let tables: BTreeMap<&str, &Element> = elements
         .iter()
@@ -465,7 +490,7 @@ pub(super) fn build(
     let all_cells: BTreeMap<&str, &ElementCell> = elements
         .iter()
         .flat_map(|e| &e.cells)
-        .map(|c| (&*c.id, c))
+        .map(|c| (c.id(), c))
         .collect();
     // All linked headers are explicit cells in the interpretation, including merged
     // and multi-level headers; no first-row-is-a-header heuristic is added here.
@@ -479,7 +504,7 @@ pub(super) fn build(
             continue;
         };
         let text = |id: &str| -> Option<String> {
-            let address = &*all_cells.get(id)?.address;
+            let address = all_cells.get(id)?.address();
             Some(shown_at(*cells.get(address)?).to_owned())
         };
         // A nested table sits under the context its parents give it: their
@@ -517,7 +542,7 @@ pub(super) fn build(
             let mut placed = records
                 .iter()
                 .map(|id| {
-                    let (column, row) = excel::coordinate(&all_cells[id].address)?;
+                    let (column, row) = excel::coordinate(all_cells[id].address())?;
                     Ok(((row, column), *id))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -535,9 +560,11 @@ pub(super) fn build(
         }
         let mut rows: BTreeMap<u32, Vec<(u32, &ElementCell)>> = BTreeMap::new();
         for cell in &element.cells {
-            let address = &*cell.address;
+            let address = cell.address();
             let (column, row) = excel::coordinate(address)?;
-            used.insert((name.to_owned(), address.to_owned()));
+            if let Some(&(si, ci)) = cells.get(address) {
+                used[si as usize][ci as usize] = true;
+            }
             rows.entry(row).or_default().push((column, cell));
         }
         let title = format!(
@@ -553,12 +580,12 @@ pub(super) fn build(
         for (row, mut members) in rows {
             members.sort_by_key(|(column, _)| *column);
             // Headers within the row are values of the row; they head no column.
-            let in_row: BTreeSet<&str> = members.iter().map(|(_, cell)| &*cell.id).collect();
+            let in_row: BTreeSet<&str> = members.iter().map(|(_, cell)| cell.id()).collect();
             let mut row_headers = BTreeSet::new();
             let mut row_cells = vec![];
             let mut sources = vec![];
             for (_, cell) in members {
-                let address = &*cell.address;
+                let address = cell.address();
                 // A header in the row is passed over, so it is no part of
                 // what the cell shares with the cells of other rows.
                 let mut direct: Vec<&str> = header_ids(cell)
@@ -605,11 +632,7 @@ pub(super) fn build(
                 }
                 let unread = Some(cell.text_state.as_str())
                     .filter(|state| ["unreadable", "not_examined"].contains(state))
-                    .or_else(|| {
-                        uncalculated
-                            .contains(&(name.to_owned(), address.to_owned()))
-                            .then_some("uncalculated")
-                    });
+                    .or_else(|| original.is_some_and(uncalculated).then_some("uncalculated"));
                 let value = original
                     .map(shown_at)
                     .filter(|_| unread != Some("uncalculated"))
@@ -663,14 +686,13 @@ pub(super) fn build(
         // The cells of each row by column; their sources are made a row at
         // a time, as those of a sheet no table holds, a delimited file's,
         // together held several times the memory of the extraction.
-        let mut placed: Vec<(u32, u32, (usize, usize))> = vec![];
-        for cell in &sheet.cells {
-            let address = cell.address();
-            if used.contains(&(name.to_owned(), address.to_owned())) {
+        let mut placed: Vec<(u32, u32, (u32, u32))> = vec![];
+        for (ci, cell) in sheet.cells.iter().enumerate() {
+            if used[si][ci] {
                 continue;
             }
-            let (column, row) = excel::coordinate(address)?;
-            placed.push((row, column, by_sheet[name][address]));
+            let (column, row) = excel::coordinate(cell.address())?;
+            placed.push((row, column, (si as u32, ci as u32)));
         }
         placed.sort_by_key(|(row, column, _)| (*row, *column));
         for cells in placed.chunk_by(|a, b| a.0 == b.0) {

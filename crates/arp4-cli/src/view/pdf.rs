@@ -13,8 +13,12 @@ use std::collections::BTreeSet;
 /// Pixels of a point.
 const PX: f64 = 4.0 / 3.0;
 
-pub(super) fn pages(document: &Document<'_>, out: &mut Out) -> Result<Vec<Section>> {
-    let pages = document.original.pdf_pages()?.unwrap_or_default();
+pub(super) fn pages(
+    document: &Document<'_>,
+    original: &Source,
+    out: &mut Out,
+) -> Result<Vec<Section>> {
+    let pages = original.pdf_pages()?.unwrap_or_default();
     // The file of each image saved on import, by its name without extension.
     let files: BTreeMap<&str, &str> = document.extraction["assets"]
         .as_array()

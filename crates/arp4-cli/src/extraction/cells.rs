@@ -12,7 +12,6 @@ use serde::{Serialize, Serializer};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 
 /// A text in the buffer of a sheet's cells.
 #[derive(Clone, Copy, Debug)]
@@ -131,89 +130,109 @@ pub struct Cells {
     number_formats: Vec<Box<str>>,
     /// The formulas of the cells that have one, by cell index, in order.
     formulas: Vec<(u32, Span)>,
-    /// The places in a text original, by cell index, of the cells that have one.
-    positions: Vec<(u32, Place)>,
+    /// The places in a text original, by cell index, of the cells that have
+    /// one as native text gives it.
+    positions: Vec<(u32, TextPlace)>,
+    /// The kinds and the lists of headings and of columns of those places,
+    /// each once, which they name by index.
+    place_kinds: Vec<Box<str>>,
+    place_lists: Vec<Box<[String]>>,
+    /// The places given otherwise, by cell index: none that an original gives.
+    other_positions: Vec<(u32, Value)>,
 }
 
-/// Where a cell lies in a text original. A text document has a place for
-/// each cell, and the place native text gives is held by its members, the
-/// lists of headings and columns shared with the cell before: as JSON each
-/// took about a kilobyte, several times the text of a delimited file.
-#[derive(Clone, Debug, PartialEq)]
-enum Place {
-    Text(TextPlace),
-    Other(Value),
-}
-
-/// The place of a cell as native text gives it (`native_text::TextPosition`).
-#[derive(Clone, Debug, PartialEq)]
+/// Where a cell lies in a text original as native text gives it
+/// (`native_text::TextPosition`), in 36 bytes: its kind and lists as indexes
+/// into the tables of its cells, and its lines, bytes, record and column (0
+/// for none) as 32-bit numbers, which an original of at most 512 MiB keeps
+/// within. A text document has a place for each cell: with its members held
+/// apart, a place took 128 bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TextPlace {
-    kind: Arc<str>,
-    headings: Arc<[String]>,
-    columns: Arc<[String]>,
-    line_start: u64,
-    line_end: u64,
-    byte_start: u64,
-    byte_end: u64,
-    record: Option<u64>,
-    column: Option<u64>,
+    kind: u32,
+    headings: u32,
+    columns: u32,
+    line_start: u32,
+    line_end: u32,
+    byte_start: u32,
+    byte_end: u32,
+    record: u32,
+    column: u32,
 }
+
+/// The members a [`TextPlace`] holds.
+const TEXT_PLACE_MEMBERS: [&str; 9] = [
+    "kind",
+    "headings",
+    "columns",
+    "line_start",
+    "line_end",
+    "byte_start",
+    "byte_end",
+    "record",
+    "column",
+];
 
 impl TextPlace {
-    /// The place `value` gives when it holds these members and no other,
-    /// its kind and lists those of `last` where they are the same.
-    fn of(value: &Value, last: Option<&TextPlace>) -> Option<Self> {
-        let members = value.as_object()?;
-        let number = |key: &str| members.get(key).and_then(Value::as_u64);
-        let list = |key: &str, last: Option<&Arc<[String]>>| -> Option<Arc<[String]>> {
-            let items = members.get(key)?.as_array()?;
-            if let Some(last) = last
-                && last.len() == items.len()
-                && last.iter().zip(items).all(|(a, b)| b.as_str() == Some(a))
-            {
-                return Some(last.clone());
-            }
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        };
-        let kind = members.get("kind")?.as_str()?;
-        let place = Self {
-            kind: match last {
-                Some(last) if &*last.kind == kind => last.kind.clone(),
-                _ => kind.into(),
-            },
-            headings: list("headings", last.map(|last| &last.headings))?,
-            columns: list("columns", last.map(|last| &last.columns))?,
-            line_start: number("line_start")?,
-            line_end: number("line_end")?,
-            byte_start: number("byte_start")?,
-            byte_end: number("byte_end")?,
-            record: number("record"),
-            column: number("column"),
-        };
-        // Held so only when it reads back as it was given.
-        (place.to_value() == *value).then_some(place)
-    }
-
-    fn to_value(&self) -> Value {
+    fn to_value(self, cells: &Cells) -> Value {
         let mut members = serde_json::Map::new();
         let mut put = |key: &str, value: Value| members.insert(key.to_owned(), value);
-        put("kind", Value::from(&*self.kind));
-        put("headings", Value::from(self.headings.to_vec()));
-        put("columns", Value::from(self.columns.to_vec()));
+        put("kind", Value::from(&*cells.place_kinds[self.kind as usize]));
+        put(
+            "headings",
+            Value::from(cells.place_lists[self.headings as usize].to_vec()),
+        );
+        put(
+            "columns",
+            Value::from(cells.place_lists[self.columns as usize].to_vec()),
+        );
         put("line_start", Value::from(self.line_start));
         put("line_end", Value::from(self.line_end));
         put("byte_start", Value::from(self.byte_start));
         put("byte_end", Value::from(self.byte_end));
-        if let Some(record) = self.record {
-            put("record", Value::from(record));
+        if self.record != 0 {
+            put("record", Value::from(self.record));
         }
-        if let Some(column) = self.column {
-            put("column", Value::from(column));
+        if self.column != 0 {
+            put("column", Value::from(self.column));
         }
         Value::Object(members)
+    }
+}
+
+/// The headings or the columns of the place of a cell ([`Cells::place_lists`]):
+/// of a place given otherwise than native text gives it, the texts its list
+/// holds.
+#[derive(Clone, Copy, Debug)]
+pub enum PlaceList<'a> {
+    Texts(&'a [String]),
+    Values(&'a [Value]),
+}
+
+impl<'a> PlaceList<'a> {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            PlaceList::Texts(list) => list.is_empty(),
+            PlaceList::Values(list) => list.is_empty(),
+        }
+    }
+
+    pub fn texts(&self) -> Box<dyn Iterator<Item = &'a str> + 'a> {
+        match *self {
+            PlaceList::Texts(list) => Box::new(list.iter().map(String::as_str)),
+            PlaceList::Values(list) => Box::new(list.iter().filter_map(Value::as_str)),
+        }
+    }
+}
+
+/// Lists are alike when they hold the same texts; the lists of the places of
+/// cells one after another are mostly the same list.
+impl PartialEq for PlaceList<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PlaceList::Texts(a), PlaceList::Texts(b)) => std::ptr::eq(*a, *b) || a == b,
+            _ => self.texts().eq(other.texts()),
+        }
     }
 }
 
@@ -247,6 +266,31 @@ impl Cells {
             cells: self,
             range: start.min(end) as u32..end as u32,
         }
+    }
+
+    /// The headings and the columns of the place in a text original of each
+    /// cell that has one, by its index in order, without making the place.
+    pub fn place_lists(&self) -> impl Iterator<Item = (usize, [PlaceList<'_>; 2])> {
+        let mut texts = self.positions.iter().peekable();
+        let mut others = self.other_positions.iter().peekable();
+        std::iter::from_fn(move || {
+            let text_first = match (texts.peek(), others.peek()) {
+                (None, None) => return None,
+                (Some((a, _)), Some((b, _))) => a < b,
+                (text, _) => text.is_some(),
+            };
+            Some(if text_first {
+                let (index, place) = texts.next()?;
+                let lists = [place.headings, place.columns]
+                    .map(|list| PlaceList::Texts(&self.place_lists[list as usize]));
+                (*index as usize, lists)
+            } else {
+                let (index, place) = others.next()?;
+                let lists = ["headings", "columns"]
+                    .map(|key| PlaceList::Values(place[key].as_array().map_or(&[], Vec::as_slice)));
+                (*index as usize, lists)
+            })
+        })
     }
 
     fn text(&self, span: Span) -> &str {
@@ -373,25 +417,33 @@ impl<'a> Cell<'a> {
 
     /// Where the text of a text original lies.
     pub fn position(&self) -> Option<Cow<'a, Value>> {
-        let positions = &self.cells.positions;
-        let at = positions
-            .binary_search_by_key(&self.index, |(index, _)| *index)
+        let cells = self.cells;
+        match self.place()? {
+            Ok(place) => Some(Cow::Owned(place.to_value(cells))),
+            Err(place) => Some(Cow::Borrowed(place)),
+        }
+    }
+
+    /// Its place in a text original as native text gives it, or as given.
+    fn place(&self) -> Option<std::result::Result<TextPlace, &'a Value>> {
+        let cells = self.cells;
+        let find = |index: &u32| index.cmp(&self.index);
+        if let Ok(at) = cells.positions.binary_search_by(|(index, _)| find(index)) {
+            return Some(Ok(cells.positions[at].1));
+        }
+        let at = cells
+            .other_positions
+            .binary_search_by(|(index, _)| find(index))
             .ok()?;
-        Some(match &positions[at].1 {
-            Place::Text(place) => Cow::Owned(place.to_value()),
-            Place::Other(place) => Cow::Borrowed(place),
-        })
+        Some(Err(&cells.other_positions[at].1))
     }
 
     /// The kind of its place in a text original, without making the place.
     pub fn position_kind(&self) -> Option<&'a str> {
-        let positions = &self.cells.positions;
-        let at = positions
-            .binary_search_by_key(&self.index, |(index, _)| *index)
-            .ok()?;
-        match &positions[at].1 {
-            Place::Text(place) => Some(&place.kind),
-            Place::Other(place) => place["kind"].as_str(),
+        let cells = self.cells;
+        match self.place()? {
+            Ok(place) => Some(&cells.place_kinds[place.kind as usize]),
+            Err(place) => place["kind"].as_str(),
         }
     }
 
@@ -652,6 +704,9 @@ pub struct CellsBuilder {
     strings: HashMap<u64, Span>,
     hasher: foldhash::fast::RandomState,
     number_formats: HashMap<Box<str>, u32>,
+    /// The kinds and lists of places in the tables, by their indexes there.
+    place_kinds: HashMap<Box<str>, u32>,
+    place_lists: HashMap<Box<[String]>, u32>,
 }
 
 impl CellsBuilder {
@@ -720,17 +775,89 @@ impl CellsBuilder {
             style: table(cell.style)?,
         });
         if let Some(position) = cell.position {
-            let last = match self.cells.positions.last() {
-                Some((_, Place::Text(last))) => Some(last),
-                _ => None,
-            };
-            let place = match TextPlace::of(&position, last) {
-                Some(place) => Place::Text(place),
-                None => Place::Other(position),
-            };
-            self.cells.positions.push((index, place));
+            match self.text_place(&position) {
+                Some(place) => self.cells.positions.push((index, place)),
+                None => self.cells.other_positions.push((index, position)),
+            }
         }
         Ok(())
+    }
+
+    /// The place `position` gives as native text gives it: when it holds the
+    /// members of a [`TextPlace`] and no other, of the types and sizes one
+    /// holds, so that it reads back as it was given. Its kind and lists are
+    /// those of the place before where they are the same, and otherwise
+    /// those of the tables, which take them when they hold none alike.
+    fn text_place(&mut self, position: &Value) -> Option<TextPlace> {
+        let members = position.as_object()?;
+        if members
+            .keys()
+            .any(|key| !TEXT_PLACE_MEMBERS.contains(&key.as_str()))
+        {
+            return None;
+        }
+        let number = |key: &str| u32::try_from(members.get(key)?.as_u64()?).ok();
+        // A record or column of 0 stands for none.
+        let given = |key: &str| match members.get(key) {
+            None => Some(0),
+            Some(_) => number(key).filter(|&number| number != 0),
+        };
+        let (line_start, line_end) = (number("line_start")?, number("line_end")?);
+        let (byte_start, byte_end) = (number("byte_start")?, number("byte_end")?);
+        let (record, column) = (given("record")?, given("column")?);
+        let last = self.cells.positions.last().map(|(_, place)| *place);
+        let kind = members.get("kind")?.as_str()?;
+        let kind = match last {
+            Some(last) if &*self.cells.place_kinds[last.kind as usize] == kind => last.kind,
+            _ => match self.place_kinds.get(kind) {
+                Some(&at) => at,
+                None => {
+                    let at = u32::try_from(self.cells.place_kinds.len()).ok()?;
+                    self.cells.place_kinds.push(kind.into());
+                    self.place_kinds.insert(kind.into(), at);
+                    at
+                }
+            },
+        };
+        let mut list = |key: &str, last: Option<u32>| -> Option<u32> {
+            let items = members.get(key)?.as_array()?;
+            let same = |at: u32| {
+                let list = &self.cells.place_lists[at as usize];
+                list.len() == items.len()
+                    && list.iter().zip(items).all(|(a, b)| b.as_str() == Some(a))
+            };
+            if let Some(last) = last
+                && same(last)
+            {
+                return Some(last);
+            }
+            let texts: Box<[String]> = items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?;
+            Some(match self.place_lists.get(&texts) {
+                Some(&at) => at,
+                None => {
+                    let at = u32::try_from(self.cells.place_lists.len()).ok()?;
+                    self.cells.place_lists.push(texts.clone());
+                    self.place_lists.insert(texts, at);
+                    at
+                }
+            })
+        };
+        let headings = list("headings", last.map(|last| last.headings))?;
+        let columns = list("columns", last.map(|last| last.columns))?;
+        Some(TextPlace {
+            kind,
+            headings,
+            columns,
+            line_start,
+            line_end,
+            byte_start,
+            byte_end,
+            record,
+            column,
+        })
     }
 
     /// `text` added to the buffer.
@@ -766,6 +893,7 @@ impl CellsBuilder {
             text: crate::data::exact_text(cells.text),
             formulas: crate::data::exact(cells.formulas),
             positions: crate::data::exact(cells.positions),
+            place_lists: crate::data::exact(cells.place_lists),
             ..cells
         }
     }

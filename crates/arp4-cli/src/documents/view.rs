@@ -8,9 +8,10 @@
 //! holds them, and the values it changes listed after them.
 use super::*;
 use crate::data::{YamlNode, YamlReader};
+use crate::document_structure::Role;
 use crate::view::{
-    Addition, CellStructure, CheckboxStructure, Content, DiagramStructure, Shown, Structure,
-    TableStructure,
+    Addition, CellStructure, CheckboxStructure, Content, DiagramStructure, SheetCells, Shown,
+    Structure, TableStructure,
 };
 
 /// What a view is written as.
@@ -39,24 +40,59 @@ impl Store {
     /// of the values and fonts the content changes.
     pub fn view(&self, id: &str, proposal: bool, format: ViewFormat) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false)?;
         if format == ViewFormat::Markdown {
+            let inspected = self.inspect(&dir, false)?;
             return self.view_markdown(id, proposal, &dir, &inspected);
         }
-        let source_path = string(&inspected.meta["source"]["path"])?;
+        // An HTML page is laid out first, as nothing else is held yet, and
+        // only how browsers set off its blocks is kept: laid out last, it
+        // took as much as the rest of the view. What laying it out finds
+        // wrong is told once the inspection finds the page as imported.
+        let source = self.source_path(id)?;
+        let web = Path::new(&source)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                crate::document_source::HTML_FORMATS.contains(&&*extension.to_lowercase())
+            });
+        let shapes = match self.original(&source)? {
+            Some(path) if web => Some(crate::document_source::html_shapes(&path)),
+            _ => None,
+        };
+        // The layout is kept for the readings: read by an inspection of
+        // their own, it and the extraction were held twice.
+        let keep = inspection::Keep {
+            layout: true,
+            ..inspection::Keep::default()
+        };
+        let (mut inspected, kept) = self.inspect_layout(&dir, false, &Planned::new(), &keep)?;
+        let source_path = string(&inspected.meta["source"]["path"])?.to_owned();
         ensure!(
             inspected.source_current,
             "the original {source_path} changed or is missing since it was imported; run documents import {source_path}, then view again"
         );
+        let shapes = shapes.transpose()?;
         let content = shown(&inspected)?;
-        let structure = self.readings(id, proposal, &dir, &inspected, &content)?;
-        // Opened once the readings, which take the most room, are made.
-        let original = Source::open(&under(&self.root, source_path)?)?;
-        let page = crate::view::page(&crate::view::Document {
+        // The content holds the values and fonts now; the readings and the
+        // page read none of the entries.
+        inspected.release_content();
+        let layout = kept.layout.context("layout kept")?;
+        let structure = self.readings(&dir, &inspected, layout, &content)?;
+        // Another original is opened once the readings, which take the most
+        // room, are made.
+        let read;
+        let original = match &shapes {
+            Some(shapes) => crate::view::Original::Web(shapes),
+            None => {
+                read = Source::open(&under(&self.root, &source_path)?)?;
+                crate::view::Original::Read(&read)
+            }
+        };
+        let document = crate::view::Document {
             id,
-            source: source_path,
+            source: &source_path,
             proposal,
-            original: &original,
+            original,
             extraction: &inspected.extraction,
             content: &content,
             assets: &dir.join("assets"),
@@ -64,13 +100,17 @@ impl Store {
                 .map(Vec::len)
                 .unwrap_or(0),
             structure: &structure,
-        })?;
+        };
+        let page = crate::view::page(&document)?;
+        let differences = page.differences();
         let out = self.view_path(id, proposal, format)?;
         // A project made before views had their own folder ignores it from here on.
         crate::project::ensure_lines(&under(&self.arp, ".gitignore")?, &["/view/"])?;
-        replace_cache(&out, page.html.as_bytes())?;
+        // The page is written as it is made: held whole, it took the room of
+        // its parts once more.
+        crate::data::replace_cache_streamed(&out, |file| page.write(&document, file))?;
         Ok(json!({"state":"saved","document_id":id,"view":out,
-            "pages":inspected.extraction.sheets.len(),"differences":page.differences}))
+            "pages":inspected.extraction.sheets.len(),"differences":differences}))
     }
 
     /// The Markdown view of the document in `dir`: its content in reading
@@ -95,11 +135,27 @@ impl Store {
             }
             note.join(" / ")
         };
-        let changes: Vec<crate::transform::Change> = content
-            .cells
+        // The cells changed, by sheet and address as text, then the shapes.
+        let mut cells = vec![];
+        for (sheet, held) in &content.cells {
+            for (column, row, shown) in held.iter() {
+                if shown.changed() {
+                    cells.push((
+                        (sheet, format!("{}{row}", excel::column_name(column)?)),
+                        shown,
+                    ));
+                }
+            }
+        }
+        cells.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let shapes = content
+            .shapes
             .iter()
-            .chain(&content.shapes)
-            .filter(|(_, shown)| shown.original.is_some() || shown.font_changed)
+            .filter(|(_, shown)| shown.changed())
+            .map(|((sheet, place), shown)| ((sheet, place.clone()), shown));
+        let changes: Vec<crate::transform::Change> = cells
+            .into_iter()
+            .chain(shapes)
             .map(|((sheet, place), shown)| crate::transform::Change {
                 place: format!("{sheet} {place}"),
                 value: crate::transform::plain(&shown.value),
@@ -372,26 +428,22 @@ impl Store {
 impl Store {
     /// How each sheet of the document in `dir` is read, by sheet name: the
     /// tables, texts, diagrams and check boxes its structure interpretation
-    /// finds, and where the body puts each cell of a table.
+    /// finds, and where the body puts each cell of a table. `layout` is the
+    /// one `inspected` read, let go once they are made.
     fn readings(
         &self,
-        id: &str,
-        proposal: bool,
         dir: &Path,
         inspected: &Inspection,
+        layout: Layout,
         content: &Content,
     ) -> Result<BTreeMap<String, Structure>> {
-        let (layout, interpretation) = self.interpreted_layout(id, proposal)?;
-        // The cells of the extraction by sheet and address, their values read
-        // when asked for.
-        let mut cells = HashMap::default();
-        for sheet in &inspected.extraction.sheets {
-            let name = string(&sheet["name"])?;
-            for cell in &sheet.cells {
-                cells.insert((name, cell.address()), cell);
-            }
-        }
+        let interpretation = self.interpret(inspected, &layout)?;
+        // The cells of the extraction, their values read when asked for.
+        let cells = CellsByPlace::new(&inspected.extraction)?;
         let mut structures = BTreeMap::new();
+        // The headers of a cell, gathered here to be copied into a list of
+        // their number: collected, a list has room for four.
+        let mut gathered = Vec::new();
         // The elements are read as the layout holds them, with the roles and
         // headers of the interpretation: all of them as JSON, as
         // elements-read writes them, took more room than the rest of a view.
@@ -410,10 +462,9 @@ impl Store {
                     return Value::Null;
                 };
                 content
-                    .cells
-                    .get(&(name.to_owned(), at.clone()))
+                    .cell(name, &at)
                     .map(|shown| shown.value.clone())
-                    .or_else(|| cells.get(&(name, at.as_str())).map(|c| c.value().to_json()))
+                    .or_else(|| cells.get(name, &at).map(|c| c.value().to_json()))
                     .unwrap_or(Value::Null)
             };
             // Where the body holds its tables, diagrams and check boxes.
@@ -430,10 +481,7 @@ impl Store {
             let titles = &typed.fields["block_titles"];
             let mut structure = Structure::default();
             for element in &typed.metadata {
-                let table = element
-                    .records()
-                    .zip(element.fields())
-                    .filter(|(_, fields)| fields["type"] == "table");
+                let table = element.records().zip(element.table_fields());
                 let Some((rows, fields)) = table else {
                     let element = element.to_value();
                     if element["type"] == "text"
@@ -447,9 +495,7 @@ impl Store {
                 let number = structure.tables.len() + 1;
                 let headings = fields["headings"].as_u64().unwrap_or(0) as usize;
                 let heads = |cell: &str| {
-                    found.get(cell).is_some_and(|(role, _)| {
-                        matches!(role.as_str(), Some("row_header" | "column_header"))
-                    })
+                    matches!(found.role(cell), Some(Role::RowHeader | Role::ColumnHeader))
                 };
                 let read: HashMap<String, crate::document_body::CellReading> =
                     crate::document_body::table_reading(element, &value_of, &heads)?
@@ -462,34 +508,42 @@ impl Store {
                     .flat_map(|row| &row.cells)
                     .map(|cell| cell.id())
                     .collect::<Result<_>>()?;
-                let mut cells = vec![];
+                // Grown a cell at a time, the cells of the tables of a large
+                // sheet, a few each, had room for a third as many again.
+                let mut cells = Vec::with_capacity(rows.iter().map(|row| row.cells.len()).sum());
                 for cell in rows.iter().flat_map(|row| &row.cells) {
                     let id = cell.id()?;
                     let Some(at) = address(id) else {
                         continue;
                     };
-                    let (role, headers) = match found.get(id) {
-                        Some((role, headers)) => {
-                            (role.as_str().unwrap_or("unassigned"), headers.as_slice())
-                        }
-                        None => ("unassigned", &[][..]),
-                    };
+                    let (role, headers) = found.cell(id);
                     let reading = read.get(id);
+                    gathered.extend(
+                        headers
+                            .filter(|header| present.contains(header))
+                            .filter_map(address)
+                            .map(String::into_boxed_str),
+                    );
+                    let mut cell_headers = Vec::with_capacity(gathered.len());
+                    cell_headers.append(&mut gathered);
                     cells.push(CellStructure {
-                        address: at,
-                        role: role.to_owned(),
-                        headers: headers
-                            .iter()
-                            .filter(|header| present.contains(header.as_str()))
-                            .filter_map(|header| address(header))
-                            .collect(),
+                        address: at.into_boxed_str(),
+                        role,
+                        headers: cell_headers.into_boxed_slice(),
                         shown: reading.is_some(),
                         heading: reading.is_some_and(|r| r.heading),
-                        key: reading.and_then(|r| r.key.clone()),
+                        key: reading.and_then(|r| r.key.as_deref()).map(Box::from),
                         mark: reading.is_some_and(|r| r.mark),
                         category: reading.is_some_and(|r| r.category),
-                        description: reading.and_then(|r| r.description).map(|d| d.name()),
-                        nodes: reading.map(|r| r.nodes.clone()).unwrap_or_default(),
+                        description: reading.and_then(|r| r.description),
+                        nodes: reading
+                            .map(|r| {
+                                r.nodes
+                                    .iter()
+                                    .map(|node| Box::from(node.as_str()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     });
                 }
                 structure.tables.push(TableStructure {
@@ -619,12 +673,7 @@ fn plain_text(value: &Value) -> String {
 /// The values and fonts the content of `inspected` gives the cells and
 /// shapes of its original, each with the original's where it differs.
 fn shown(inspected: &Inspection) -> Result<Content> {
-    let mut cells = BTreeMap::new();
-    for sheet in &inspected.extraction.sheets {
-        for cell in &sheet.cells {
-            cells.insert((string(&sheet["name"])?, cell.address()), cell);
-        }
-    }
+    let cells = CellsByPlace::new(&inspected.extraction)?;
     let mut shapes = BTreeMap::new();
     for sheet in &inspected.extraction.sheets {
         for drawing in sheet["drawings"].as_array().into_iter().flatten() {
@@ -644,6 +693,18 @@ fn shown(inspected: &Inspection) -> Result<Content> {
         })
         .collect();
     let mut content = Content::default();
+    // The values of the cells of each sheet, by the column and row of each.
+    let mut held: BTreeMap<String, Placed<Shown>> = BTreeMap::new();
+    let mut hold = |sheet: &str, cell: &str, shown: Shown| -> Result<()> {
+        let place = excel::cell_coordinate(cell)?;
+        match held.get_mut(sheet) {
+            Some(cells) => cells.push((place, shown)),
+            None => {
+                held.insert(sheet.to_owned(), vec![(place, shown)]);
+            }
+        }
+        Ok(())
+    };
     for (index, entry) in inspected.entries().enumerate() {
         let entry = entry.json();
         let Some(field) = inspected.content.get(index) else {
@@ -657,36 +718,38 @@ fn shown(inspected: &Inspection) -> Result<Content> {
         ) {
             (Some("formula"), Some(MappingTarget::Cell { sheet, cell })) => {
                 let before = cells
-                    .get(&(sheet, cell))
+                    .get(sheet, cell)
                     .and_then(|c| c.formula())
                     .map(|f| json!(format!("={f}")));
                 let font_changed = fonts.contains(&(sheet.to_owned(), cell.to_owned()));
-                content.cells.insert(
-                    (sheet.to_owned(), cell.to_owned()),
+                hold(
+                    sheet,
+                    cell,
                     Shown {
-                        original: before.filter(|before| *before != value),
+                        original: before.filter(|before| *before != value).map(Box::new),
                         formula: true,
                         value,
                         font,
                         font_changed,
                     },
-                );
+                )?;
             }
             (_, Some(MappingTarget::Cell { sheet, cell })) => {
                 let before = cells
-                    .get(&(sheet, cell))
+                    .get(sheet, cell)
                     .map_or(CellValue::Null, |c| c.value());
                 let font_changed = fonts.contains(&(sheet.to_owned(), cell.to_owned()));
-                content.cells.insert(
-                    (sheet.to_owned(), cell.to_owned()),
+                hold(
+                    sheet,
+                    cell,
                     Shown {
-                        original: (before != value).then(|| before.to_json()),
+                        original: (before != value).then(|| Box::new(before.to_json())),
                         formula: entry["writeback"] == "new_formula",
                         value,
                         font,
                         font_changed,
                     },
-                );
+                )?;
             }
             (_, Some(MappingTarget::Shape { sheet, shape })) => {
                 let before = shapes.get(&(sheet, shape)).copied().unwrap_or(&Value::Null);
@@ -694,7 +757,7 @@ fn shown(inspected: &Inspection) -> Result<Content> {
                 content.shapes.insert(
                     (sheet.to_owned(), shape.to_owned()),
                     Shown {
-                        original: (*before != value).then(|| before.clone()),
+                        original: (*before != value).then(|| Box::new(before.clone())),
                         formula: false,
                         value,
                         font,
@@ -722,7 +785,55 @@ fn shown(inspected: &Inspection) -> Result<Content> {
             _ => {}
         }
     }
+    content.cells = held
+        .into_iter()
+        .map(|(sheet, cells)| (sheet, SheetCells::new(cells)))
+        .collect();
     Ok(content)
+}
+
+/// Each of a sheet's cells with its column and row.
+type Placed<T> = Vec<((u32, u32), T)>;
+
+/// The cells of an extraction by sheet name and place, to find each by its
+/// address. Held as the place and index of each: by sheet name and address,
+/// those of a large sheet took as much as the values of its content.
+struct CellsByPlace<'a> {
+    sheets: BTreeMap<&'a str, (&'a crate::extraction::Cells, Placed<u32>)>,
+}
+
+impl<'a> CellsByPlace<'a> {
+    fn new(extraction: &'a Extraction) -> Result<Self> {
+        let mut sheets = BTreeMap::new();
+        for sheet in &extraction.sheets {
+            let mut places = Vec::with_capacity(sheet.cells.len());
+            for cell in &sheet.cells {
+                let place = excel::cell_coordinate(cell.address())?;
+                places.push((place, u32::try_from(cell.index())?));
+            }
+            places.sort_unstable_by_key(|(place, _)| *place);
+            // A sheet names each of its cells once; of two, the later is found.
+            places.dedup_by(|later, earlier| {
+                let same = later.0 == earlier.0;
+                if same {
+                    earlier.1 = earlier.1.max(later.1);
+                }
+                same
+            });
+            sheets.insert(string(&sheet["name"])?, (&sheet.cells, places));
+        }
+        Ok(Self { sheets })
+    }
+
+    /// The cell `address` of `sheet`.
+    fn get(&self, sheet: &str, address: &str) -> Option<crate::extraction::Cell<'a>> {
+        let (cells, places) = self.sheets.get(sheet)?;
+        let place = excel::cell_coordinate(address).ok()?;
+        let at = places
+            .binary_search_by_key(&place, |(place, _)| *place)
+            .ok()?;
+        cells.get(places[at].1 as usize)
+    }
 }
 
 #[cfg(test)]

@@ -73,7 +73,7 @@ struct Style<'a, 'i> {
 /// The extras of the Word part `part` of `document`; none when the original
 /// is not a Word document or the part cannot be read.
 pub(super) fn read(document: &Document<'_>, part: &str) -> Option<Extras> {
-    let original = document.original;
+    let original = document.source()?;
     let styles_text = original.office_part("word/styles.xml");
     let styles_xml = styles_text.as_deref().and_then(|t| Xml::parse(t).ok());
     let numbering_text = original.office_part("word/numbering.xml");

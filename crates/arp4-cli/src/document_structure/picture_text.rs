@@ -249,7 +249,8 @@ mod tests {
                             {"address":"A3","text":"1","box":[0,0,1,1]},
                             {"address":"B3","text":"画田","box":[0,0,1,1]},
                             {"address":"A4","text":"合計","box":[0,0,1,1]}],
-                        "tables":[{"name":"table-1","range":"A2:B4","totals_rows":0}]}}}],
+                        "tables":[{"name":"table-1","range":"A2:B4","totals_rows":0}],
+                        "regions":[]}}}],
             "sheets":[{"name":"S","merges":[],"cells":[],"drawings":[
                 {"id":"d#1","kind":"picture","image":{"asset":"image-001.png","sha256":"a"}}]}]}));
         let mut visual = json!({"id":"image-0-0","kind":"image","sources":["/sheets/0/drawings/0"],

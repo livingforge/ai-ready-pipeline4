@@ -104,10 +104,8 @@ impl Store {
                 .sheets
                 .first()
                 .context("HTML extraction has no page")?;
-            let anchors = sheet["anchors"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let anchors = sheet
+                .items("anchors")
                 .filter_map(|a| {
                     Some((
                         a["name"].as_str()?.to_owned(),
@@ -116,8 +114,8 @@ impl Store {
                 })
                 .collect();
             if scoped.contains(&id) {
-                for link in sheet["links"].as_array().into_iter().flatten() {
-                    links.push((id.clone(), path.clone(), link.clone()));
+                for link in sheet.items("links") {
+                    links.push((id.clone(), path.clone(), link));
                 }
             }
             pages.insert(path.to_lowercase(), Page { id, anchors });

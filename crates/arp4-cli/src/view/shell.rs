@@ -10,13 +10,15 @@
 //! chosen cell its key, the cells heading it and the nodes it is under.
 use super::*;
 
-/// The page around `sections`, shown as `layout` shows them.
+/// Writes to `to` the page around `sections`, shown as `layout` shows them,
+/// letting each body go once it is written.
 pub(super) fn shell(
     document: &Document<'_>,
     layout: Layout,
     sections: &mut [Section],
     out: &Out,
-) -> String {
+    to: &mut dyn std::io::Write,
+) -> Result<()> {
     let (name, accent) = match layout {
         Layout::Sheets => ("sheets", "#217346"),
         Layout::Slides => ("slides", "#c43e1c"),
@@ -26,10 +28,9 @@ pub(super) fn shell(
         Layout::Records => ("records", "#3b5b7d"),
     };
     let file = document.id.rsplit('/').next().unwrap_or(document.id);
-    // Room for the bodies and how they are read, so that the page of a large
-    // sheet is not copied each time it outgrows its room.
-    let bodies: usize = sections.iter().map(|s| s.body.len() + s.notes.len()).sum();
-    let mut html = String::with_capacity(bodies * 2 + (1 << 16));
+    // The page goes straight to `to`: held whole, the page of a large sheet
+    // took the room of its bodies and how they are read once more.
+    let mut html = Sink { to, error: None };
     let _ = write!(
         html,
         r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>:root{{--accent:{accent}}}{STYLE}{}</style></head><body data-layout="{name}"><header class="bar"><span class="name" title="{}">{}</span>"#,
@@ -111,7 +112,7 @@ pub(super) fn shell(
         // How the part is read, and the other pages of the body drawn in it.
         if let Some(structure) = document.structure.get(&section.sheet) {
             html.push_str(r#"<script type="application/json" class="structure">"#);
-            script_json(&mut html, structure);
+            html.json(structure);
             html.push_str("</script>");
         }
         for part in &section.parts {
@@ -122,7 +123,7 @@ pub(super) fn shell(
                     escape(&part.prefix),
                     part.label
                 );
-                script_json(&mut html, structure);
+                html.json(structure);
                 html.push_str("</script>");
             }
         }
@@ -179,7 +180,40 @@ pub(super) fn shell(
         html,
         r#"<span class="grow"></span><div class="zoom"><button class="flat" data-zoom="-1" title="縮小">−</button><button id="zoom-label" class="flat" title="100% に戻す">100%</button><button class="flat" data-zoom="1" title="拡大">＋</button></div></footer><script>{SCRIPT}</script></body></html>"#
     );
-    html
+    html.error.map_or(Ok(()), |e| Err(e.into()))
+}
+
+/// Text written on to a writer, keeping the first error, after which
+/// nothing more is written.
+struct Sink<'a> {
+    to: &'a mut dyn std::io::Write,
+    error: Option<std::io::Error>,
+}
+
+impl Sink<'_> {
+    fn push_str(&mut self, text: &str) {
+        if self.error.is_none()
+            && let Err(e) = self.to.write_all(text.as_bytes())
+        {
+            self.error = Some(e);
+        }
+    }
+
+    /// `value` as the JSON of a script element, by [`script_json`].
+    fn json(&mut self, value: &impl serde::Serialize) {
+        if self.error.is_none()
+            && let Err(e) = script_json(&mut *self.to, value)
+        {
+            self.error = Some(e);
+        }
+    }
+}
+
+impl std::fmt::Write for Sink<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
 }
 
 /// The values of the rows and columns operations insert on the sheet of
@@ -193,40 +227,34 @@ fn classes(out: &Out) -> String {
     css
 }
 
-/// Writes `value` to `html` as the JSON of a script element, each `<` written
+/// Writes `value` to `to` as the JSON of a script element, each `<` written
 /// `\u003c` so that it closes no element and opens no comment or script within
-/// it, which would take the scripts after it for its text; nothing when it
-/// cannot be written.
+/// it, which would take the scripts after it for its text.
 /// It is written straight to the page: the JSON of a large sheet's reading
 /// and its copy with `<` replaced took twice its room besides the page.
-fn script_json(html: &mut String, value: &impl serde::Serialize) {
+fn script_json(to: &mut dyn std::io::Write, value: &impl serde::Serialize) -> std::io::Result<()> {
     struct Script<'a> {
-        html: &'a mut String,
+        to: &'a mut dyn std::io::Write,
     }
     impl std::io::Write for Script<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let mut parts = text.split('<');
-            self.html.push_str(parts.next().unwrap_or_default());
+            // `<` is a byte of no other character in UTF-8.
+            let mut parts = bytes.split(|&b| b == b'<');
+            self.to.write_all(parts.next().unwrap_or_default())?;
             for part in parts {
-                self.html.push_str("\\u003c");
-                self.html.push_str(part);
+                self.to.write_all(b"\\u003c")?;
+                self.to.write_all(part)?;
             }
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            self.to.flush()
         }
     }
-    let start = html.len();
-    let script = Script { html };
-    if serde_json::to_writer(script, value).is_err() {
-        html.truncate(start);
-    }
+    Ok(serde_json::to_writer(Script { to }, value)?)
 }
 
-fn additions(html: &mut String, document: &Document<'_>, section: &Section) {
+fn additions(html: &mut Sink<'_>, document: &Document<'_>, section: &Section) {
     let additions: Vec<&Addition> = document
         .content
         .additions
@@ -909,8 +937,9 @@ mod tests {
     #[test]
     fn the_json_of_a_script_element_writes_no_tag_comment_or_script_open() {
         let value = serde_json::json!({"text": "a</script><!--<script>b", "less": "1 < 2"});
-        let mut html = String::new();
-        script_json(&mut html, &value);
+        let mut bytes = Vec::new();
+        script_json(&mut bytes, &value).unwrap();
+        let html = String::from_utf8(bytes).unwrap();
         assert!(!html.contains('<'));
         assert_eq!(serde_json::from_str::<Value>(&html).unwrap(), value);
     }

@@ -291,9 +291,7 @@ impl Description {
     /// What the record `row` of a table holds as text written against the
     /// table, none for a record of the table's own.
     pub(crate) fn of(row: &MetaRow) -> Option<Self> {
-        row.get("description")
-            .and_then(Value::as_str)
-            .and_then(Self::named)
+        row.description()
     }
 }
 
@@ -444,7 +442,7 @@ pub(super) fn metadata_groups(metadata: &[Meta]) -> Result<Groups> {
         let mut record_rows = HashMap::default();
         for row in rows {
             let first = first_id(row)?;
-            if let (Some(id), Some((axis, _))) = (row["id"].as_str(), cell_axes(first)) {
+            if let (Some(id), Some((axis, _))) = (row.id(), cell_axes(first)) {
                 record_rows.insert(id, axis);
             }
         }
@@ -473,7 +471,7 @@ pub(super) fn metadata_groups(metadata: &[Meta]) -> Result<Groups> {
             }
             // The parent the record would have without the categories its
             // cells hold: that of the outermost of them.
-            let mut parent = row["parent"].as_str();
+            let mut parent = row.parent();
             while let Some(key) = parent.filter(|p| categories.contains_key(*p)) {
                 let first = |id: &str| cell_axes(id).map(|(row, _)| row);
                 if first(key) != first(first_id(row)?) {
@@ -485,7 +483,7 @@ pub(super) fn metadata_groups(metadata: &[Meta]) -> Result<Groups> {
             let parent = parent
                 .and_then(|p| record_rows.get(p))
                 .map(|axis| shared.get(axis));
-            let mut chain: Vec<&str> = match row["parent"].as_str() {
+            let mut chain: Vec<&str> = match row.parent() {
                 Some(p) if categories.contains_key(p) => {
                     let mut chain = around(p, categories, &within)?;
                     chain.push(p);
@@ -500,10 +498,10 @@ pub(super) fn metadata_groups(metadata: &[Meta]) -> Result<Groups> {
                 .filter_map(|c| node_cells.get(c.id().ok()?).copied())
                 .map(|key| Ok((key, around(key, categories, &within)?)))
                 .collect::<Result<_>>()?;
-            if let Some(id) = row["id"].as_str() {
+            if let Some(id) = row.id() {
                 within.insert(id, std::mem::take(&mut chain));
             }
-            let chain = row["id"].as_str().map_or(&chain, |id| &within[id]);
+            let chain = row.id().map_or(&chain, |id| &within[id]);
             let chain = shared.list(chain.iter().copied());
             let node_chains: HashMap<&str, Arc<[Arc<str>]>> = node_chains
                 .into_iter()
@@ -533,7 +531,7 @@ pub(super) fn metadata_groups(metadata: &[Meta]) -> Result<Groups> {
                 let column = cell.column()?;
                 group.label = cell["label"]
                     .as_str()
-                    .or_else(|| element["labels"][column].as_str())
+                    .or_else(|| element.table_fields()?.label(column))
                     .map(|label| shared.get(label));
                 groups.insert(cell.id()?, group);
             }
@@ -687,7 +685,7 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
             }
             proposed[i].1 = known;
         }
-        let mut labels = serde_json::Map::new();
+        let mut labels = BTreeMap::new();
         for (column, counts) in votes {
             let best = counts
                 .into_iter()
@@ -697,7 +695,7 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
                 })
                 .map(|(label, _)| label);
             if let Some(label) = best {
-                labels.insert(column, json!(label));
+                labels.insert(column, label);
             }
         }
         // A cell under another heading of its own column in the leading
@@ -721,7 +719,7 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
                     .label
                     .as_deref()
                     .filter(|l| heading_columns.get(*l).map(String::as_str) == Some(column))
-                    && labels.get(column).and_then(Value::as_str) != Some(label)
+                    && labels.get(column).map(String::as_str) != Some(label)
                 {
                     cell["label"] = json!(label);
                 }
@@ -770,7 +768,10 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
             assigned[i] = put(&mut path, &assigned, category(i), parent, MAX_TREE_DEPTH);
             path.push(Node::Record(i));
         }
-        let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        let ids: Vec<Value> = rows
+            .iter()
+            .map(|r| r.id().map_or(Value::Null, |id| json!(id)))
+            .collect();
         // A category is named by its first cell, as the cell of a column
         // deleted under it leaves another.
         let name = |key: &str| sorted.nodes[key].cells[0].clone();
@@ -780,7 +781,7 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
         };
         for (row, parent) in rows.iter_mut().zip(&assigned) {
             if let Some(parent) = parent {
-                row["parent"] = id_of(parent);
+                row.set_parent(id_of(parent));
             }
         }
         for &(i, at, ref key) in &sorted.covered {
@@ -790,7 +791,7 @@ fn arrange(sheet: &LayoutSheet, groups: &Groups, metadata: &mut [Meta]) -> Resul
             element["headings"] = json!(headings);
         }
         if !labels.is_empty() {
-            element["labels"] = Value::Object(labels);
+            element.set_labels(labels);
         }
         if !sorted.nodes.is_empty() {
             let mut categories = serde_json::Map::new();
@@ -1098,7 +1099,7 @@ pub(super) fn interpretation_digest(structure: &[Element]) -> Result<String> {
         .map(|element| {
             let cells = element.cells.iter().map(|cell| {
                 Ok(Lazy::Value(
-                    json!({"id":&*cell.id,"address":&*cell.address,"role":cell.role.as_str(),"headers":cell.headers}),
+                    json!({"id":cell.id(),"address":cell.address(),"role":cell.role.as_str(),"headers":cell.headers}),
                 ))
             });
             Ok(Lazy::Object(vec![
@@ -1113,54 +1114,233 @@ pub(super) fn interpretation_digest(structure: &[Element]) -> Result<String> {
 /// layout belongs to, gives each table cell of the element metadata of
 /// `layout`, by page and cell ID: the layout keeps only which table a cell
 /// is in. Cells are matched by the keys their rows and columns have in the
-/// extraction. [`interpret_cell`] puts them in a cell.
-pub(super) fn interpret(layout: &Layout, structure: &[Element]) -> Result<Interpretation> {
+/// extraction. [`interpret_cell`] puts them in a cell. `structure` is as its
+/// replay verifies it: no two of its cells have one ID, and each header of a
+/// cell is a cell of its element, where it is looked up.
+///
+/// Each element is let go once the last page of its sheet has read it: the
+/// structure of a large sheet has a cell for each of its values, and held
+/// whole until the end, it took several times the room of what is found.
+pub(super) fn interpret(layout: &Layout, structure: Vec<Element>) -> Result<Interpretation> {
+    use std::fmt::Write as _;
+    let names: Vec<&Value> = layout.sheets.values().map(|sheet| &sheet["name"]).collect();
+    let last: Vec<Option<usize>> = structure
+        .iter()
+        .map(|element| names.iter().rposition(|name| element["sheet"] == **name))
+        .collect();
+    let mut structure: Vec<Option<Element>> = structure.into_iter().map(Some).collect();
     let mut pages = BTreeMap::new();
-    for (page, sheet) in &layout.sheets {
-        let identities = |axis: &str| -> Result<HashMap<String, String>> {
-            Ok(sheet
-                .axis(axis)
-                .iter()
-                .map(|(id, entry)| (entry.key.clone(), id.clone()))
-                .collect())
-        };
-        let rows = identities("rows")?;
-        let columns = identities("columns")?;
-        let mut ids: HashMap<&str, String> = HashMap::default();
-        for element in structure.iter().filter(|e| e["sheet"] == sheet["name"]) {
-            for cell in &element.cells {
-                let (column, row) = excel::coordinate(&cell.address)?;
-                if let (Some(row), Some(column)) = (
-                    rows.get(&format!("r{row}")),
-                    columns.get(&excel::column_name(column)?),
-                ) {
-                    ids.insert(&cell.id, cell_id(row, column));
-                }
+    for (index, (page, sheet)) in layout.sheets.iter().enumerate() {
+        // The identity of each row by its number, and of each column by its
+        // key: a sheet has a row for each of its records. A row whose
+        // identity is its key (`r12`), as nearly every row's is, is held by
+        // its number alone, the others with their identities; of two rows
+        // with one key, the identity later in their order is the row's.
+        let mut plain: Vec<u32> = vec![];
+        let mut moved: Vec<(u32, &str)> = vec![];
+        for (id, line) in sheet.axis("rows").iter() {
+            let Some(number) = row_number(&line.key) else {
+                continue;
+            };
+            if id.as_str() == line.key.as_str() {
+                plain.push(number);
+            } else {
+                moved.push((number, id.as_str()));
             }
         }
+        plain.sort_unstable();
+        moved.sort_unstable();
+        let mut plain_id = String::new();
+        let columns: HashMap<&str, &str> = sheet
+            .axis("columns")
+            .iter()
+            .map(|(id, line)| (line.key.as_str(), id.as_str()))
+            .collect();
         // The cells of text elements too: a table holds the text written
-        // against it as its title and notes.
-        let mut found: HashMap<String, (Value, Vec<String>)> = HashMap::default();
-        for element in structure.iter().filter(|e| e["sheet"] == sheet["name"]) {
-            for cell in &element.cells {
-                if let Some(id) = ids.get(&*cell.id) {
-                    let headers = cell
-                        .headers
-                        .iter()
-                        .filter_map(|h| ids.get(&**h))
-                        .cloned()
-                        .collect();
-                    found.insert(id.clone(), (json!(cell.role.as_str()), headers));
+        // against it as its title and notes. Each cell found is listed, and
+        // where its headers start in one list of those of every cell, each
+        // header by its place among the cells found.
+        let on_page: Vec<usize> = (0..structure.len())
+            .filter(|&at| last[at].is_some_and(|last| last >= index))
+            .filter(|&at| {
+                structure[at]
+                    .as_ref()
+                    .is_some_and(|e| e["sheet"] == sheet["name"])
+            })
+            .collect();
+        let count = on_page
+            .iter()
+            .filter_map(|&at| structure[at].as_ref())
+            .map(|element| element.cells.len())
+            .sum();
+        let mut found = Vec::with_capacity(count);
+        let mut starts = Vec::with_capacity(count);
+        let mut headers = vec![];
+        for at in on_page {
+            let cells = &structure[at].as_ref().expect("an element not let go").cells;
+            // The place among the cells found of each cell of the element,
+            // by its place in it; none for a cell not found. Held as numbers:
+            // a table of a large sheet has a cell for each of its values.
+            let mut places = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let (column, row) = excel::coordinate(cell.address())?;
+                let other = moved[moved.partition_point(|(number, _)| *number < row)..]
+                    .iter()
+                    .take_while(|(number, _)| *number == row)
+                    .map(|(_, id)| *id)
+                    .last();
+                let row = if plain.binary_search(&row).is_ok() {
+                    plain_id.clear();
+                    let _ = write!(plain_id, "r{row}");
+                    Some(
+                        other
+                            .filter(|other| *other > plain_id.as_str())
+                            .unwrap_or(&plain_id),
+                    )
+                } else {
+                    other
+                };
+                let column = columns.get(excel::column_name(column)?.as_str());
+                let place = match row.zip(column) {
+                    Some((row, column)) => {
+                        let place = u32::try_from(found.len())?;
+                        found.push((Short::new(&cell_id(row, column)), cell.role, place));
+                        place
+                    }
+                    None => NOT_FOUND,
+                };
+                places.push(place);
+            }
+            // The cells of the element in the order of their IDs, read only
+            // when a cell has headers.
+            let mut by_id: Vec<u32> = vec![];
+            for (cell, _) in cells.iter().zip(&places).filter(|(_, p)| **p != NOT_FOUND) {
+                if by_id.is_empty() && !cell.headers.is_empty() {
+                    by_id = (0..u32::try_from(cells.len())?).collect();
+                    by_id.sort_unstable_by(|&a, &b| {
+                        cells[a as usize].id().cmp(cells[b as usize].id())
+                    });
+                }
+                starts.push(u32::try_from(headers.len())?);
+                for header in &cell.headers {
+                    let at = by_id
+                        .binary_search_by(|&at| cells[at as usize].id().cmp(header))
+                        .ok()
+                        .map(|at| places[by_id[at] as usize]);
+                    if let Some(place) = at.filter(|place| *place != NOT_FOUND) {
+                        headers.push(place);
+                    }
                 }
             }
+            if last[at] == Some(index) {
+                structure[at] = None;
+            }
         }
-        pages.insert(page.clone(), found);
+        drop((plain, moved));
+        drop(columns);
+        pages.insert(page.clone(), Found::of(found, &starts, &headers)?);
     }
     Ok(pages)
 }
 
-/// What [`interpret`] gives the table cells of a layout, by page and cell ID.
-pub(super) type Interpretation = BTreeMap<String, HashMap<String, (Value, Vec<String>)>>;
+/// The place among the cells found of a cell not found.
+const NOT_FOUND: u32 = u32::MAX;
+
+/// The number of the row whose key in the extraction is `key`, as `r12`.
+fn row_number(key: &str) -> Option<u32> {
+    let digits = key.strip_prefix('r')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// What [`interpret`] gives the table cells of a layout, by page.
+pub(super) type Interpretation = BTreeMap<String, Found>;
+
+/// What [`interpret`] gives the table cells of a page: the role of each cell,
+/// in the order of the cells' IDs, and its headers by their places in that
+/// order, those of every cell in one list, each cell's from where it says. A
+/// large sheet has a cell for each of its values, and each held as JSON with
+/// its headers as texts took several times this room.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    cells: Vec<(Short, Role, u32)>,
+    headers: Vec<u32>,
+}
+
+impl Found {
+    /// The cells `found`, each with its place among them as found, by ID; a
+    /// cell found twice is as it was found last. The headers of the cell
+    /// found `n`th start at `starts[n]` in `headers`, each by its place among
+    /// the cells as found. Made in the room of `found`: a large sheet has a
+    /// cell for each of its values.
+    fn of(mut found: Vec<(Short, Role, u32)>, starts: &[u32], headers: &[u32]) -> Result<Self> {
+        // The last of each ID kept: the first of each run, the later first.
+        found.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
+        // The place by ID of each cell as found: that of the one kept.
+        let mut place_of = vec![0; found.len()];
+        let mut place = 0;
+        for at in 0..found.len() {
+            if at > 0 && found[at].0 != found[at - 1].0 {
+                place += 1;
+            }
+            place_of[found[at].2 as usize] = place;
+        }
+        found.dedup_by(|a, b| a.0 == b.0);
+        let mut placed = Vec::new();
+        for cell in &mut found {
+            let as_found = cell.2 as usize;
+            let start = starts[as_found] as usize;
+            let end = starts
+                .get(as_found + 1)
+                .map_or(headers.len(), |&end| end as usize);
+            let first = u32::try_from(placed.len())?;
+            placed.extend(
+                headers[start..end]
+                    .iter()
+                    .map(|&header| place_of[header as usize]),
+            );
+            cell.2 = first;
+        }
+        Ok(Self {
+            cells: crate::data::exact(found),
+            headers: crate::data::exact(placed),
+        })
+    }
+
+    /// The place of the cell `id`.
+    fn place(&self, id: &str) -> Option<usize> {
+        self.cells
+            .binary_search_by(|cell| cell.0.as_str().cmp(id))
+            .ok()
+    }
+
+    /// The role of the cell `id`, none for a cell not found.
+    pub(crate) fn role(&self, id: &str) -> Option<Role> {
+        self.place(id).map(|at| self.cells[at].1)
+    }
+
+    /// The role and the headers, in their order, of the cell `id`: unassigned
+    /// and none for a cell not found.
+    pub(crate) fn cell(&self, id: &str) -> (Role, impl Iterator<Item = &str>) {
+        let (role, headers) = match self.place(id) {
+            Some(at) => {
+                let end = self
+                    .cells
+                    .get(at + 1)
+                    .map_or(self.headers.len(), |next| next.2 as usize);
+                (
+                    self.cells[at].1,
+                    &self.headers[self.cells[at].2 as usize..end],
+                )
+            }
+            None => (Role::Unassigned, &[][..]),
+        };
+        let headers = headers.iter().map(|&at| self.cells[at as usize].0.as_str());
+        (role, headers)
+    }
+}
 
 /// Puts in the table cell `cell`, given as JSON, of a table whose cells are
 /// `present` the role and headers `found` gives it, the headers among those
@@ -1168,16 +1348,13 @@ pub(super) type Interpretation = BTreeMap<String, HashMap<String, (Value, Vec<St
 /// a row an insertion adds, is `unassigned`.
 pub(super) fn interpret_cell(
     cell: &mut Value,
-    found: &HashMap<String, (Value, Vec<String>)>,
+    found: &Found,
     present: &HashSet<&str>,
 ) -> Result<()> {
-    let (role, mut headers) = found
-        .get(string(&cell["id"])?)
-        .cloned()
-        .unwrap_or_else(|| (json!("unassigned"), vec![]));
-    headers.retain(|h| present.contains(h.as_str()));
-    cell["role"] = role;
-    cell["headers"] = json!(headers);
+    let (role, headers) = found.cell(string(&cell["id"])?);
+    let headers = json!(headers.filter(|h| present.contains(h)).collect::<Vec<_>>());
+    cell["role"] = json!(role.as_str());
+    cell["headers"] = headers;
     Ok(())
 }
 
@@ -1279,12 +1456,12 @@ pub(super) fn interpreted_groups<'e>(
             Vec::with_capacity(on_page().map(|e| e.cells.len()).sum());
         for element in on_page() {
             for cell in &element.cells {
-                let (column, row) = excel::coordinate(&cell.address)?;
+                let (column, row) = excel::coordinate(cell.address())?;
                 if let (Some(&row), Some(&column)) = (
                     rows.get(format!("r{row}").as_str()),
                     columns.get(excel::column_name(column)?.as_str()),
                 ) {
-                    ids.push((&cell.id, (row, column)));
+                    ids.push((cell.id(), (row, column)));
                 }
             }
         }
@@ -1319,7 +1496,7 @@ pub(super) fn interpreted_groups<'e>(
             .filter(|e| e["sheet"] == sheet["name"] && e["kind"] == "table")
         {
             let cells = &element.cells;
-            let Some((row, column)) = cells.iter().find_map(|c| ids.get(&c.id)).map(lines) else {
+            let Some((row, column)) = cells.iter().find_map(|c| ids.get(c.id())).map(lines) else {
                 continue;
             };
             let table: Option<Arc<str>> = Some(token("table", &[&cell_id(row, column)]).into());
@@ -1329,10 +1506,10 @@ pub(super) fn interpreted_groups<'e>(
             // The names of each row, by column.
             let mut names: HashMap<u32, Vec<(u32, &str)>> = HashMap::default();
             for cell in cells {
-                let (x, y) = excel::coordinate(&cell.address)?;
-                places.push((&*cell.id, (cell.role, y, x)));
+                let (x, y) = excel::coordinate(cell.address())?;
+                places.push((cell.id(), (cell.role, y, x)));
                 if cell.role == Role::RowHeader {
-                    names.entry(y).or_default().push((x, &*cell.id));
+                    names.entry(y).or_default().push((x, cell.id()));
                 }
             }
             places.sort_by(|a, b| a.0.cmp(b.0));
@@ -1342,11 +1519,11 @@ pub(super) fn interpreted_groups<'e>(
             let mut headed: HashMap<&str, Option<Headed>> = HashMap::default();
             let mut labels: HashMap<(u32, u32), Arc<str>> = HashMap::default();
             for cell in cells {
-                let Some((row, column)) = ids.get(&cell.id).map(lines) else {
+                let Some((row, column)) = ids.get(cell.id()).map(lines) else {
                     continue;
                 };
                 // A cell's own place: the IDs of an interpretation are unique.
-                let (x, y) = excel::coordinate(&cell.address)?;
+                let (x, y) = excel::coordinate(cell.address())?;
                 let own = (cell.role, y, x);
                 let mut group = Group {
                     table: table.clone(),
@@ -1426,7 +1603,7 @@ pub(super) fn interpreted_groups<'e>(
             starts.sort_by_key(|&i| found[i].1.row);
             let mut rows = BTreeSet::new();
             for cell in cells {
-                rows.insert(excel::coordinate(&cell.address)?.1);
+                rows.insert(excel::coordinate(cell.address())?.1);
             }
             let mut covering: HashMap<u32, Vec<usize>> = HashMap::default();
             let (mut next, mut active) = (0, BTreeSet::new());
@@ -1439,15 +1616,15 @@ pub(super) fn interpreted_groups<'e>(
                 covering.insert(y, active.iter().copied().collect());
             }
             for cell in cells {
-                let Some((row, column)) = ids.get(&cell.id).map(lines) else {
+                let Some((row, column)) = ids.get(cell.id()).map(lines) else {
                     continue;
                 };
                 if cell.role == Role::ColumnHeader {
                     continue;
                 }
-                let (x, y) = excel::coordinate(&cell.address)?;
+                let (x, y) = excel::coordinate(cell.address())?;
                 let own = owners
-                    .get(&*cell.id)
+                    .get(cell.id())
                     .and_then(|list| list.iter().find(|&&i| found[i].1.row == y))
                     .map(|&i| &found[i]);
                 let within: Vec<&(String, Category)> = covering[&y]
@@ -1459,7 +1636,7 @@ pub(super) fn interpreted_groups<'e>(
                     within.iter().copied().find(|(_, c)| {
                         c.row < y
                             && c.cells.iter().any(|&(at, _)| at == x)
-                            && blank(value_at(&cell.address))
+                            && blank(value_at(cell.address()))
                     })
                 });
                 groups.update_at(row, column, |group| {
@@ -1475,7 +1652,7 @@ pub(super) fn interpreted_groups<'e>(
             // first row is its title, and the rest are notes on it.
             let mut top = None;
             for cell in cells {
-                let y = excel::coordinate(&cell.address)?.1;
+                let y = excel::coordinate(cell.address())?.1;
                 top = Some(top.map_or(y, |t: u32| t.min(y)));
             }
             let mut written = vec![];
@@ -1489,8 +1666,8 @@ pub(super) fn interpreted_groups<'e>(
             {
                 for text in texts.get(id).into_iter().flatten() {
                     for cell in &text.cells {
-                        let (x, y) = excel::coordinate(&cell.address)?;
-                        written.push(((y, x), &*cell.id));
+                        let (x, y) = excel::coordinate(cell.address())?;
+                        written.push(((y, x), cell.id()));
                     }
                 }
             }
@@ -1696,7 +1873,7 @@ pub(super) fn orphaned_category(
         let mut within: HashMap<&str, Vec<&str>> = HashMap::default();
         let mut kept: BTreeSet<&str> = BTreeSet::new();
         for row in element.rows()? {
-            let chain = match row["parent"].as_str() {
+            let chain = match row.parent() {
                 Some(p) if categories.contains_key(p) => {
                     let mut chain = around(p, categories, &within)?;
                     chain.push(p);
@@ -1712,7 +1889,7 @@ pub(super) fn orphaned_category(
             {
                 kept.extend(&chain);
             }
-            if let Some(id) = row["id"].as_str() {
+            if let Some(id) = row.id() {
                 within.insert(id, chain);
             }
         }
@@ -1784,13 +1961,13 @@ fn categories<'a, 'v>(
     let mut written = BTreeSet::new();
     let mut heads: HashMap<&str, Vec<usize>> = HashMap::default();
     for cell in cells {
-        let (x, y) = excel::coordinate(&cell.address)?;
-        let id = &*cell.id;
+        let (x, y) = excel::coordinate(cell.address())?;
+        let id = cell.id();
         let headers: Vec<&str> = cell.headers.iter().map(|h| &**h).collect();
         if cell.role == Role::RowHeader {
             names.entry(y).or_default().push((x, id));
         }
-        if !blank(value_at(&cell.address)) {
+        if !blank(value_at(cell.address())) {
             written.insert((x, y));
         }
         for header in &headers {
@@ -1798,7 +1975,7 @@ fn categories<'a, 'v>(
         }
         seen.push(Seen {
             id,
-            address: &cell.address,
+            address: cell.address(),
             role: cell.role,
             x,
             y,
@@ -2032,7 +2209,7 @@ pub(super) fn complete(sheet: &LayoutSheet, metadata: &mut [Meta]) -> Result<()>
             let first = first_id(row)?;
             let (id, _) =
                 cell_axes(first).with_context(|| format!("table cell {first} names no cell"))?;
-            row["id"] = json!(token("record", &[&id]));
+            row.set_id(token("record", &[&id]));
             for cell in &mut row.cells {
                 let id = cell.id()?;
                 let (row, column) =
@@ -2049,9 +2226,9 @@ pub(super) fn complete(sheet: &LayoutSheet, metadata: &mut [Meta]) -> Result<()>
         }
         let logical = logical_columns(&places, &merged);
         let logical_rows: BTreeSet<u64> = places.iter().map(|(_, (y, _))| *y).collect();
-        let logical_columns: BTreeMap<u64, Value> = logical
+        let logical_columns: BTreeMap<u64, Name> = logical
             .values()
-            .map(|first| (*first, json!({"id":&*names[first]})))
+            .map(|first| (*first, names[first].clone()))
             .collect();
         let cells = rows.iter_mut().flat_map(|row| row.cells.iter_mut());
         for (cell, &(_, (y, x))) in cells.zip(&places) {
@@ -2070,7 +2247,7 @@ pub(super) fn complete(sheet: &LayoutSheet, metadata: &mut [Meta]) -> Result<()>
                 }
             }
         }
-        element["columns"] = json!(logical_columns.into_values().collect::<Vec<_>>());
+        element.set_columns(logical_columns.into_values().collect());
         let first = match rows.first() {
             Some(row) => first_id(row)?,
             None => string(&Value::Null)?,
@@ -2396,8 +2573,8 @@ fn description_record(description: Description, text: MetaText) -> Result<MetaRo
         (None, None) => bail!("text of {id} missing"),
     };
     let mut row = MetaRow::new(vec![cell]);
-    row["id"] = json!(token(description.name(), &[&id]));
-    row["description"] = json!(description.name());
+    row.set_id(token(description.name(), &[&id]));
+    row.set_description(description);
     Ok(row)
 }
 
@@ -2669,7 +2846,7 @@ pub(super) fn encode_grid(
             end = end.max(last);
             records.push(description_record(description, text)?);
         }
-        let table = Meta::table(json!({"id":id,"type":"table"}), records);
+        let table = Meta::table(json!({"id":id,"type":"table"}), records)?;
         placed.push(((top, left), end, table));
     }
     // A title or a note of a table that holds no cell any more is a text.
@@ -2966,6 +3143,83 @@ mod tests {
     use super::{GridPage, GridValue, Group, Groups, categories, parts, token};
     use crate::document_structure::{Element, ElementCell};
     use serde_json::{Value, json};
+
+    /// Each cell of the structure is placed by the keys of its row and column,
+    /// row 10 among them, with the headers of its element that are placed;
+    /// a cell in a row or column the layout lacks is not found. Of two rows
+    /// with one key, the identity later in their order is the row's, and of
+    /// two cells found at one place, the later. Each page reads the elements
+    /// of its sheet, those of a sheet two pages show included, and of no
+    /// other.
+    #[test]
+    fn cells_take_their_roles_and_headers_by_their_rows_and_columns() {
+        use crate::document_structure::Role;
+        let page = |name: &str| {
+            json!({"name":name,"element_metadata":[],
+            "rows":{"r1":{"key":"r1","position":1},"r2":{"key":"r2","position":2},
+                "rx":{"key":"r10","position":10},"ins":{"key":"op-1","position":11},
+                "a4":{"key":"r4","position":4},"r4":{"key":"r4","position":12},
+                "r5":{"key":"r5","position":5},"r5_1":{"key":"r5","position":13}},
+            "columns":{"A":{"key":"A","position":1},"B":{"key":"B","position":2}}})
+        };
+        let layout = super::Layout::from_value(json!({"sheets":{
+            "sheet-1":page("S"),"sheet-2":page("Other"),"sheet-3":page("S")}}))
+        .unwrap();
+        let cell = |address: &str, id: &str, role: &str, headers: &[&str]| json!({"address":address,"id":id,"role":role,"headers":headers,"text_state":"read"});
+        let structure = [
+            Element::from_value(json!({"id":"t1","kind":"table","sheet":"S","cells":[
+                cell("A1", "c1", "column_header", &[]),
+                cell("B1", "c2", "column_header", &[]),
+                cell("A10", "c3", "data", &["c1"]),
+                cell("B10", "c4", "data", &["c2", "c5"]),
+                cell("C10", "c5", "column_header", &[]),
+            ]}))
+            .unwrap(),
+            Element::from_value(json!({"id":"x1","kind":"text","sheet":"S",
+                "cells":[cell("A2", "c6", "text", &[])]}))
+            .unwrap(),
+            Element::from_value(json!({"id":"o1","kind":"text","sheet":"Other",
+                "cells":[cell("A1", "c7", "text", &[])]}))
+            .unwrap(),
+            Element::from_value(json!({"id":"x2","kind":"text","sheet":"S",
+                "cells":[cell("B2", "c8", "text", &[])]}))
+            .unwrap(),
+            Element::from_value(json!({"id":"n1","kind":"text","sheet":"None",
+                "cells":[cell("B1", "c9", "text", &[])]}))
+            .unwrap(),
+            Element::from_value(json!({"id":"t2","kind":"table","sheet":"S","cells":[
+                cell("A4", "c10", "column_header", &[]),
+                cell("A5", "c11", "data", &["c10"]),
+                cell("B2", "c12", "data", &[]),
+            ]}))
+            .unwrap(),
+        ];
+        let interpretation = super::interpret(&layout, structure.into()).unwrap();
+        let id = |row: &str, column: &str| super::cell_id(row, column);
+        for page in ["sheet-1", "sheet-3"] {
+            let found = &interpretation[page];
+            let read = |row: &str, column: &str| {
+                let cell = id(row, column);
+                let (role, headers) = found.cell(&cell);
+                (role, headers.map(str::to_owned).collect::<Vec<_>>())
+            };
+            assert_eq!(read("r1", "A"), (Role::ColumnHeader, vec![]));
+            assert_eq!(read("rx", "A"), (Role::Data, vec![id("r1", "A")]));
+            assert_eq!(read("rx", "B"), (Role::Data, vec![id("r1", "B")]));
+            assert_eq!(read("r2", "A"), (Role::Text, vec![]));
+            assert_eq!(read("r2", "B"), (Role::Data, vec![]));
+            assert_eq!(read("rx", "C"), (Role::Unassigned, vec![]));
+            assert_eq!(found.role(&id("ins", "A")), None);
+            assert_eq!(read("r4", "A"), (Role::ColumnHeader, vec![]));
+            assert_eq!(read("r5_1", "A"), (Role::Data, vec![id("r4", "A")]));
+            assert_eq!(found.role(&id("a4", "A")), None);
+            assert_eq!(found.role(&id("r5", "A")), None);
+        }
+        let other = &interpretation["sheet-2"];
+        assert_eq!(other.role(&id("r1", "A")), Some(Role::Text));
+        assert_eq!(other.role(&id("r1", "B")), None);
+        assert_eq!(other.role(&id("r2", "A")), None);
+    }
 
     /// A page has a value for each cell of its sheet: one holds its place,
     /// value and font index in no more than 64 bytes.

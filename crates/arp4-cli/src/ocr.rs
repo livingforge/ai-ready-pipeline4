@@ -14,10 +14,13 @@
 //! without rulings. The text of the result is read in that order, a row a
 //! line and its cells a tab apart; the layout records each cell with where
 //! it stands.
+mod edges;
 mod forms;
 mod mend;
 mod model;
+mod regions;
 mod signs;
+mod tilted;
 mod words;
 
 use crate::document_source::page_layout::{self, Rule, Shown};
@@ -184,6 +187,20 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     if slant != 0.0 {
         means.push(format!("turned level by {slant:.1} degrees"));
     }
+    // A table drawn slanted in the picture turned level is turned level
+    // where it stands, before its lines and words are looked for.
+    let tilts = level_tilted(&mut read);
+    if !tilts.is_empty() {
+        let angles: Vec<String> = tilts
+            .iter()
+            .map(|tilt| format!("{:.1}", tilt.angle))
+            .collect();
+        means.push(format!(
+            "{} table(s) drawn slanted turned level where they stand, by {} degrees",
+            tilts.len(),
+            angles.join(", ")
+        ));
+    }
     // A metafile says what it writes: its strings take the place of the
     // words read where they stand.
     let written = match &read.records {
@@ -346,12 +363,17 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
         result["layout"] = layout;
     }
     // What was found in the picture turned level stands in the picture as
-    // it was given where it is turned back.
+    // it was given where it is turned back: in a table turned level where
+    // it stands, then in the picture.
+    // A region of the layout is turned as far as what it was turned level
+    // with.
+    back_from_tilts(&tilts, picture.as_mut(), result.get_mut("layout"));
     if slant != 0.0 {
         if let Some(picture) = &mut picture {
             stand_back(picture, slant, frame);
         }
         if let Some(layout) = result.get_mut("layout") {
+            turn_regions(layout, &|_| slant);
             stand_back(layout, slant, frame);
         }
     }
@@ -562,66 +584,107 @@ const SLANT_PIXELS: usize = 300_000;
 /// it gathers them little more than the picture as it stands, as a level
 /// picture and one without lines do, or within [`MIN_SLANT`].
 fn slant(width: usize, height: usize, pixels: &[u8]) -> f64 {
-    if width < 16 || height < 16 || pixels.len() < width * height * 4 {
+    let Some(dark) = Dark::of(width, height, pixels) else {
         return 0.0;
-    }
-    let step = width.max(height).div_ceil(SLANT_SIDE).max(1);
-    let (wide, high) = (width / step, height / step);
-    // The lightness of each block of pixels.
-    let mut light = vec![0u8; wide * high];
-    for y in 0..high {
-        for x in 0..wide {
-            let mut sum = 0usize;
-            for by in 0..step {
-                for bx in 0..step {
-                    let at = ((y * step + by) * width + x * step + bx) * 4;
-                    sum += (114 * usize::from(pixels[at])
-                        + 587 * usize::from(pixels[at + 1])
-                        + 299 * usize::from(pixels[at + 2]))
-                        / 1000;
-                }
-            }
-            light[y * wide + x] = (sum / (step * step)) as u8;
-        }
-    }
-    let mut shades = [0usize; 256];
-    for value in &light {
-        shades[usize::from(*value)] += 1;
-    }
-    let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as i32;
-    let dark = |value: u8| {
-        if ground >= 128 {
-            i32::from(value) < ground - 40
-        } else {
-            i32::from(value) > ground + 40
-        }
     };
-    let total = light.iter().filter(|value| dark(**value)).count();
-    if total < 50 {
+    let (most, angle) = dark.most();
+    if angle.abs() < MIN_SLANT || most < SLANT_GAIN * dark.gathered(0.0) {
         return 0.0;
     }
-    let every = total.div_ceil(SLANT_PIXELS).max(1);
-    let centre = [wide as f64 / 2.0, high as f64 / 2.0];
-    let mut points: Vec<[f64; 2]> = Vec::with_capacity(total / every + 1);
-    let mut seen = 0;
-    for y in 0..high {
-        for x in 0..wide {
-            if dark(light[y * wide + x]) {
-                if seen % every == 0 {
-                    points.push([x as f64 - centre[0], y as f64 - centre[1]]);
+    angle
+}
+
+/// The angle a picture of `width` by `height` opaque BGRA `pixels` gathers
+/// its dark pixels in the fewest rows at, 0 within [`MIN_SLANT`] of level,
+/// where it gathers them there clearly more than at the angle `than`:
+/// none where it does not, or draws too little to tell.
+fn slant_rather(width: usize, height: usize, pixels: &[u8], than: f64) -> Option<f64> {
+    let dark = Dark::of(width, height, pixels)?;
+    let (_, angle) = dark.most();
+    let angle = if angle.abs() < MIN_SLANT { 0.0 } else { angle };
+    ((angle - than).abs() >= MIN_SLANT && dark.gathered(angle) >= SLANT_GAIN * dark.gathered(than))
+        .then_some(angle)
+}
+
+/// The dark pixels of a picture, as [`slant`] measures them: from the
+/// middle of the picture made at most [`SLANT_SIDE`] long, no more than
+/// [`SLANT_PIXELS`] of them.
+struct Dark {
+    points: Vec<[f64; 2]>,
+    /// How far from the middle they reach along either side, at most.
+    reach: usize,
+}
+
+impl Dark {
+    /// The dark pixels of a picture of `width` by `height` opaque BGRA
+    /// `pixels`: none where it draws too few to tell an angle by.
+    fn of(width: usize, height: usize, pixels: &[u8]) -> Option<Self> {
+        if width < 16 || height < 16 || pixels.len() < width * height * 4 {
+            return None;
+        }
+        let step = width.max(height).div_ceil(SLANT_SIDE).max(1);
+        let (wide, high) = (width / step, height / step);
+        // The lightness of each block of pixels.
+        let mut light = vec![0u8; wide * high];
+        for y in 0..high {
+            for x in 0..wide {
+                let mut sum = 0usize;
+                for by in 0..step {
+                    for bx in 0..step {
+                        let at = ((y * step + by) * width + x * step + bx) * 4;
+                        sum += (114 * usize::from(pixels[at])
+                            + 587 * usize::from(pixels[at + 1])
+                            + 299 * usize::from(pixels[at + 2]))
+                            / 1000;
+                    }
                 }
-                seen += 1;
+                light[y * wide + x] = (sum / (step * step)) as u8;
             }
         }
+        let mut shades = [0usize; 256];
+        for value in &light {
+            shades[usize::from(*value)] += 1;
+        }
+        let ground = (0..256).max_by_key(|shade| shades[*shade]).unwrap_or(255) as i32;
+        let dark = |value: u8| {
+            if ground >= 128 {
+                i32::from(value) < ground - 40
+            } else {
+                i32::from(value) > ground + 40
+            }
+        };
+        let total = light.iter().filter(|value| dark(**value)).count();
+        if total < 50 {
+            return None;
+        }
+        let every = total.div_ceil(SLANT_PIXELS).max(1);
+        let centre = [wide as f64 / 2.0, high as f64 / 2.0];
+        let mut points: Vec<[f64; 2]> = Vec::with_capacity(total / every + 1);
+        let mut seen = 0;
+        for y in 0..high {
+            for x in 0..wide {
+                if dark(light[y * wide + x]) {
+                    if seen % every == 0 {
+                        points.push([x as f64 - centre[0], y as f64 - centre[1]]);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        Some(Self {
+            points,
+            reach: wide + high,
+        })
     }
-    let reach = wide + high;
-    // How much the rows gather the pixels with the picture turned level
-    // from `angle`: each pixel shared between the two rows it lies in, the
-    // rows smoothed, so that a row is no sharper for lying on whole pixels.
-    let gathered = |angle: f64| -> f64 {
+
+    /// How much the rows gather the pixels with the picture turned level
+    /// from `angle`: each pixel shared between the two rows it lies in, the
+    /// rows smoothed, so that a row is no sharper for lying on whole pixels.
+    fn gathered(&self, angle: f64) -> f64 {
+        let reach = self.reach;
         let (sin, cos) = angle.to_radians().sin_cos();
         let mut rows = vec![0.0f64; 2 * reach + 3];
-        for [dx, dy] in &points {
+        for [dx, dy] in &self.points {
             let at = dy * cos - dx * sin + reach as f64;
             let low = at.floor();
             let part = at - low;
@@ -634,20 +697,21 @@ fn slant(width: usize, height: usize, pixels: &[u8]) -> f64 {
                 smooth * smooth
             })
             .sum()
-    };
-    let best = |angles: &mut dyn Iterator<Item = f64>| {
-        angles
-            .map(|angle| (gathered(angle), angle))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .expect("an angle")
-    };
-    let quarters = (MAX_SLANT * 4.0) as i32;
-    let (_, coarse) = best(&mut (-quarters..=quarters).map(|quarter| f64::from(quarter) / 4.0));
-    let (most, angle) = best(&mut (-5..=5).map(|part| coarse + f64::from(part) / 20.0));
-    if angle.abs() < MIN_SLANT || most < SLANT_GAIN * gathered(0.0) {
-        return 0.0;
     }
-    angle
+
+    /// The angle within [`MAX_SLANT`] at which the rows gather the pixels
+    /// most, to a twentieth of a degree, and how much they gather them.
+    fn most(&self) -> (f64, f64) {
+        let best = |angles: &mut dyn Iterator<Item = f64>| {
+            angles
+                .map(|angle| (self.gathered(angle), angle))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("an angle")
+        };
+        let quarters = (MAX_SLANT * 4.0) as i32;
+        let (_, coarse) = best(&mut (-quarters..=quarters).map(|quarter| f64::from(quarter) / 4.0));
+        best(&mut (-5..=5).map(|part| coarse + f64::from(part) / 20.0))
+    }
 }
 
 /// Turns the picture `read` level where it is slanted ([`slant`]): the
@@ -655,17 +719,71 @@ fn slant(width: usize, height: usize, pixels: &[u8]) -> f64 {
 /// in from beyond the picture is its ground, and the words stand in them
 /// where the engine read them. The angle it was slanted by, 0 when it is
 /// left as it is: a metafile, or a picture that is level.
+///
+/// A table pasted on a page at an angle of its own draws more lines than
+/// the text about it, and slants the picture by its own angle. Where the
+/// picture is slanted as one of its tables is ([`tilted::tables`]) and,
+/// without the lines of its tables, clearly tells another angle, it is
+/// turned level by that, and its tables are turned level where they stand
+/// ([`level_tilted`]). The words in a table slanted with the picture tell
+/// its angle as its lines do, and a picture left level is not measured so:
+/// the few words about a table tell an angle less surely than its lines.
 fn levelled(read: &mut Read) -> f64 {
     let (width, height) = (read.width as usize, read.height as usize);
     if read.records.is_some() {
         return 0.0;
     }
-    let angle = slant(width, height, &read.pixels);
+    let mut angle = slant(width, height, &read.pixels);
+    if angle == 0.0 {
+        return 0.0;
+    }
+    let ground = edge_ground(width, height, &read.pixels);
+    if let Some(em) = text_height(read) {
+        let tables = tilted::tables(width, height, &read.pixels, em);
+        if tables
+            .found
+            .iter()
+            .any(|table| (table.angle - angle).abs() < MIN_SLANT)
+            && let Some(rest) =
+                slant_rather(width, height, &tables.without(&read.pixels, ground), angle)
+        {
+            angle = rest;
+        }
+    }
     if angle == 0.0 {
         return 0.0;
     }
     let pixels = &read.pixels;
-    // The ground: the colour most of the picture's edge shows.
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let centre = [width as f64 / 2.0, height as f64 / 2.0];
+    let mut out = vec![255u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f64 + 0.5 - centre[0], y as f64 + 0.5 - centre[1]);
+            // Where the pixel stands in the picture as it was given.
+            let from = [
+                centre[0] + dx * cos - dy * sin - 0.5,
+                centre[1] + dx * sin + dy * cos - 0.5,
+            ];
+            let at = (y * width + x) * 4;
+            out[at..at + 3].copy_from_slice(&sampled(width, height, pixels, from, ground));
+        }
+    }
+    // The words where they stand in the picture turned level: from where
+    // the engine gives them, in the picture as far as it turned it.
+    let frame = [width as f64, height as f64];
+    let given = read.angle;
+    for (_, rect) in read.lines.iter_mut().flatten() {
+        *rect = turned(&turned(rect, given, frame), -angle, frame);
+    }
+    read.pixels = out;
+    read.angle = 0.0;
+    angle
+}
+
+/// The ground of a picture of `width` by `height` opaque BGRA `pixels`: the
+/// colour most of its edge shows.
+fn edge_ground(width: usize, height: usize, pixels: &[u8]) -> [u8; 3] {
     let mut edge: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
     let mut count = |x: usize, y: usize| {
         let at = (y * width + x) * 4;
@@ -685,52 +803,91 @@ fn levelled(read: &mut Read) -> f64 {
         count(0, y);
         count(width - 1, y);
     }
-    let ground = edge
-        .into_iter()
+    edge.into_iter()
         .max_by_key(|(colour, count)| (*count, *colour))
         .map_or([255, 255, 255], |(colour, _)| {
             [colour[0] | 0x0F, colour[1] | 0x0F, colour[2] | 0x0F]
-        });
-    let (sin, cos) = angle.to_radians().sin_cos();
-    let centre = [width as f64 / 2.0, height as f64 / 2.0];
-    let mut out = vec![255u8; width * height * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let (dx, dy) = (x as f64 + 0.5 - centre[0], y as f64 + 0.5 - centre[1]);
-            // Where the pixel stands in the picture as it was given.
-            let from = [
-                centre[0] + dx * cos - dy * sin - 0.5,
-                centre[1] + dx * sin + dy * cos - 0.5,
-            ];
-            let (x0, y0) = (from[0].floor(), from[1].floor());
-            let (fx, fy) = (from[0] - x0, from[1] - y0);
-            let at = (y * width + x) * 4;
-            for channel in 0..3 {
-                let sample = |x: f64, y: f64| -> f64 {
-                    if x < 0.0 || y < 0.0 || x >= width as f64 || y >= height as f64 {
-                        f64::from(ground[channel])
-                    } else {
-                        f64::from(pixels[(y as usize * width + x as usize) * 4 + channel])
-                    }
-                };
-                let value = sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
-                    + sample(x0 + 1.0, y0) * fx * (1.0 - fy)
-                    + sample(x0, y0 + 1.0) * (1.0 - fx) * fy
-                    + sample(x0 + 1.0, y0 + 1.0) * fx * fy;
-                out[at + channel] = value.round().clamp(0.0, 255.0) as u8;
+        })
+}
+
+/// The colour a picture of `width` by `height` opaque BGRA `pixels` shows
+/// at `[x, y]`, between the middles of its pixels, as the four nearest
+/// show it: beyond the picture it shows its `ground`.
+fn sampled(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    [x, y]: [f64; 2],
+    ground: [u8; 3],
+) -> [u8; 3] {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let mut out = [0u8; 3];
+    for (channel, shade) in out.iter_mut().enumerate() {
+        let sample = |x: f64, y: f64| -> f64 {
+            if x < 0.0 || y < 0.0 || x >= width as f64 || y >= height as f64 {
+                f64::from(ground[channel])
+            } else {
+                f64::from(pixels[(y as usize * width + x as usize) * 4 + channel])
             }
-        }
+        };
+        let value = sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
+            + sample(x0 + 1.0, y0) * fx * (1.0 - fy)
+            + sample(x0, y0 + 1.0) * (1.0 - fx) * fy
+            + sample(x0 + 1.0, y0 + 1.0) * fx * fy;
+        *shade = value.round().clamp(0.0, 255.0) as u8;
     }
-    // The words where they stand in the picture turned level: from where
-    // the engine gives them, in the picture as far as it turned it.
-    let frame = [width as f64, height as f64];
+    out
+}
+
+/// How high the words of what was `read` are, as most of them are: none
+/// where no word was read.
+fn text_height(read: &Read) -> Option<f64> {
+    let mut heights: Vec<f64> = read
+        .lines
+        .iter()
+        .flatten()
+        .map(|(_, rect)| rect[3])
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    heights.get(heights.len() / 2).copied()
+}
+
+/// Turns the tables drawn slanted in the picture `read` level where they
+/// stand ([`tilted`]): its words stand in the picture as it was given
+/// rather than as the engine turned it, and those of a table where the
+/// table stands turned level. The tables turned, none where each is level.
+fn level_tilted(read: &mut Read) -> Vec<tilted::Tilt> {
+    if read.records.is_some() {
+        return vec![];
+    }
+    let Some(em) = text_height(read) else {
+        return vec![];
+    };
+    let (width, height) = (read.width as usize, read.height as usize);
+    let tilts = tilted::find(width, height, &read.pixels, em);
+    if tilts.is_empty() {
+        return tilts;
+    }
+    let frame = [f64::from(read.width), f64::from(read.height)];
     let given = read.angle;
     for (_, rect) in read.lines.iter_mut().flatten() {
-        *rect = turned(&turned(rect, given, frame), -angle, frame);
+        let stood = turned(rect, given, frame);
+        let middle = [stood[0] + stood[2] / 2.0, stood[1] + stood[3] / 2.0];
+        *rect = match tilts.iter().find_map(|tilt| tilt.levelled(middle)) {
+            Some(at) => [
+                at[0] - stood[2] / 2.0,
+                at[1] - stood[3] / 2.0,
+                stood[2],
+                stood[3],
+            ],
+            None => stood,
+        };
     }
-    read.pixels = out;
     read.angle = 0.0;
-    angle
+    let ground = edge_ground(width, height, &read.pixels);
+    read.pixels = tilted::level(width, height, &read.pixels, &tilts, ground);
+    tilts
 }
 
 /// Turns the places a picture's record gives (the boxes of its shapes,
@@ -739,6 +896,55 @@ fn levelled(read: &mut Read) -> f64 {
 /// `size`, back to where they stand in the picture that was turned level
 /// by as much. A box keeps its size.
 fn stand_back(value: &mut Value, angle: f64, size: [f64; 2]) {
+    placed_back(value, &|[x, y]| {
+        let stood = turned(&[x, y, 0.0, 0.0], angle, size);
+        [stood[0], stood[1]]
+    });
+}
+
+/// Tells what was found in a picture whose `tilts` were turned level where
+/// they stand ([`level_tilted`]) where it stands in the picture as it was
+/// given: the places of its `picture` record and of its `layout`, and the
+/// angle of each region of the layout in a table turned.
+fn back_from_tilts(
+    tilts: &[tilted::Tilt],
+    picture: Option<&mut Value>,
+    layout: Option<&mut Value>,
+) {
+    if tilts.is_empty() {
+        return;
+    }
+    let place = |p: [f64; 2]| tilts.iter().find_map(|tilt| tilt.given(p)).unwrap_or(p);
+    if let Some(picture) = picture {
+        placed_back(picture, &place);
+    }
+    if let Some(layout) = layout {
+        turn_regions(layout, &|middle| {
+            tilts
+                .iter()
+                .find(|tilt| tilt.given(middle).is_some())
+                .map_or(0.0, |tilt| tilt.angle)
+        });
+        placed_back(layout, &place);
+    }
+}
+
+/// Turns each region of a `layout` ([`regions`]) as far again as `by` gives
+/// for the middle of its box, in degrees as [`turned`] turns.
+fn turn_regions(layout: &mut Value, by: &dyn Fn([f64; 2]) -> f64) {
+    for region in layout["regions"].as_array_mut().into_iter().flatten() {
+        let Ok([x, y, w, h]) = serde_json::from_value::<[f64; 4]>(region["box"].clone()) else {
+            continue;
+        };
+        let angle = region["angle"].as_f64().unwrap_or(0.0) + by([x + w / 2.0, y + h / 2.0]);
+        region["angle"] = json!((angle * 10.0).round() / 10.0);
+    }
+}
+
+/// Moves the places a picture's record gives, as [`stand_back`] names them,
+/// to where `place` puts the point each stands at: a box by its middle,
+/// its size kept.
+fn placed_back(value: &mut Value, place: &dyn Fn([f64; 2]) -> [f64; 2]) {
     let numbers = |value: &Value| -> Option<Vec<f64>> {
         value.as_array()?.iter().map(Value::as_f64).collect()
     };
@@ -747,29 +953,29 @@ fn stand_back(value: &mut Value, angle: f64, size: [f64; 2]) {
             for (key, item) in map.iter_mut() {
                 match (key.as_str(), numbers(item).as_deref()) {
                     ("box" | "plot", Some([x, y, w, h])) => {
-                        let stood = turned(&[*x, *y, *w, *h], angle, size);
+                        let middle = place([x + w / 2.0, y + h / 2.0]);
                         *item = json!([
-                            stood[0].round() as i64,
-                            stood[1].round() as i64,
-                            stood[2].round() as i64,
-                            stood[3].round() as i64
+                            (middle[0] - w / 2.0).round() as i64,
+                            (middle[1] - h / 2.0).round() as i64,
+                            w.round() as i64,
+                            h.round() as i64
                         ]);
                     }
                     ("points", _) => {
                         for point in item.as_array_mut().into_iter().flatten() {
                             if let Some([x, y]) = numbers(point).as_deref() {
-                                let stood = turned(&[*x, *y, 0.0, 0.0], angle, size);
-                                *point = json!([stood[0].round() as i64, stood[1].round() as i64]);
+                                let at = place([*x, *y]);
+                                *point = json!([at[0].round() as i64, at[1].round() as i64]);
                             }
                         }
                     }
-                    _ => stand_back(item, angle, size),
+                    _ => placed_back(item, place),
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                stand_back(item, angle, size);
+                placed_back(item, place);
             }
         }
         _ => {}
@@ -1874,90 +2080,40 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
     heights.sort_by(f64::total_cmp);
     let em = heights[heights.len() / 2].max(1.0);
     let scale = TEXT_SIZE / em;
-    // The lines a picture rules are looked for where its text is level.
-    let ruled = if level {
-        pixel_rules(read.width as usize, read.height as usize, &read.pixels, em)
+    // What parts the cells of a picture is looked for where its text is
+    // level: the lines darker than its ground, and where it changes from
+    // one shade to another along a straight line, which a line darker than
+    // the ground does too.
+    let (width, height) = (read.width as usize, read.height as usize);
+    let dark = if level {
+        pixel_rules(width, height, &read.pixels, em)
     } else {
         vec![]
     };
-    let words = if ruled.iter().any(|rule| !rule.level) {
-        parted(words, &ruled, em, &drawn_of(read))
+    // A change of shade where a dark line is drawn is that line. Where most
+    // of it is, the rest of it rules by itself where it is long enough to be
+    // the side of a cell: a dark line is too short to be found along a
+    // narrow cell, as that of a column of single digits is.
+    let changes: Vec<Rule> = if level {
+        let boxes: Vec<[f64; 4]> = words.iter().map(|word| word.1).collect();
+        edges::separators(width, height, &read.pixels, em, &boxes)
+            .into_iter()
+            .flat_map(|change| {
+                let long = change.to - change.from;
+                let rest = uncovered(&change, &dark, 0.35 * em);
+                let drawn = long - rest.iter().map(|piece| piece.to - piece.from).sum::<f64>();
+                if drawn < 0.9 * long {
+                    vec![change]
+                } else {
+                    rest.into_iter()
+                        .filter(|piece| piece.to - piece.from >= 1.5 * em)
+                        .collect()
+                }
+            })
+            .collect()
     } else {
-        words
+        vec![]
     };
-    // The words of one row of the picture stand on one line: the lines the
-    // engine reads side by side reach a little higher or lower each, by the
-    // letters they hold (a comma, a letter with a tail), which is no
-    // difference of the page. Lines that share half their height are of one
-    // row, as high as most of them are, and its words stand with its middle
-    // at theirs. A line of low marks alone, as
-    // a dash is, is as high as text is.
-    let middle = |(_, _, bottom, height): &(&str, [f64; 4], f64, f64)| bottom - height / 2.0;
-    let mut order: Vec<usize> = (0..words.len()).collect();
-    order.sort_by(|a, b| middle(&words[*a]).total_cmp(&middle(&words[*b])));
-    let mut rows: Vec<Vec<usize>> = vec![];
-    // Where the row being gathered reaches from and to, as its lines do
-    // on average.
-    let mut reach = (f64::MIN, f64::MIN);
-    for i in order {
-        let (bottom, height) = (words[i].2, words[i].3.max(0.6 * em));
-        let top = bottom - height;
-        let shared = bottom.min(reach.1) - top.max(reach.0);
-        match rows.last_mut() {
-            Some(row) if shared >= 0.5 * height.min(reach.1 - reach.0) => {
-                let n = (row.len() + 1) as f64;
-                reach = (
-                    reach.0 + (top - reach.0) / n,
-                    reach.1 + (bottom - reach.1) / n,
-                );
-                row.push(i);
-            }
-            _ => {
-                reach = (top, bottom);
-                rows.push(vec![i]);
-            }
-        }
-    }
-    let mut placed_at = vec![(0.0, 0.0); words.len()];
-    for row in rows {
-        let mut high: Vec<f64> = row.iter().map(|i| words[*i].3.max(0.6 * em)).collect();
-        high.sort_by(f64::total_cmp);
-        let size = if high[0] < 0.61 * em && high[high.len() - 1] < 0.61 * em {
-            em
-        } else {
-            high[high.len() / 2]
-        };
-        let at = row.iter().map(|i| middle(&words[*i])).sum::<f64>() / row.len() as f64;
-        for i in row {
-            // The line the letters stand on lies under their middle by
-            // their height, not by that of the box a line was found in:
-            // the models box a line of the usual text taller than it is.
-            placed_at[i] = (size, at + 0.3 * size.min(1.15 * em));
-        }
-    }
-    let shown: Vec<Shown<'_>> = words
-        .iter()
-        .zip(&placed_at)
-        .map(|((text, rect, ..), (size, baseline))| Shown {
-            text,
-            x: rect[0] * scale,
-            y: baseline * scale,
-            width: rect[2] * scale,
-            size: size * scale,
-            upright: true,
-            invisible: false,
-            unit: None,
-        })
-        .collect();
-    let rules = ruled
-        .into_iter()
-        .map(|rule| Rule {
-            level: rule.level,
-            at: rule.at * scale,
-            from: rule.from * scale,
-            to: rule.to * scale,
-        })
-        .collect();
     // The diagram is where the picture is, as the words are when level.
     let figures: Vec<([f64; 4], bool)> = diagram
         .filter(|_| level)
@@ -1969,7 +2125,145 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
         })
         .into_iter()
         .collect();
-    let layout = page_layout::ruled_layout(&shown, rules, &[], &[], &figures, None);
+    let scaled = |rules: &[Rule]| -> Vec<Rule> {
+        rules
+            .iter()
+            .map(|rule| Rule {
+                level: rule.level,
+                at: rule.at * scale,
+                from: rule.from * scale,
+                to: rule.to * scale,
+            })
+            .collect()
+    };
+    // The words laid out as the lines `rules` part them, with the changes
+    // of shade `more` that rule cells where those lines do not
+    // ([`page_layout::ruling_edges`]).
+    let arrange = |rules: &[Rule], more: &[Rule]| {
+        let all: Vec<Rule> = rules.iter().chain(more).copied().collect();
+        let words = if all.iter().any(|rule| !rule.level) {
+            parted(words.clone(), &all, em, &drawn_of(read))
+        } else {
+            words.clone()
+        };
+        // The words of one row of the picture stand on one line: the lines
+        // the engine reads side by side reach a little higher or lower
+        // each, by the letters they hold (a comma, a letter with a tail),
+        // which is no difference of the page. Lines that share half their
+        // height are of one row, as high as most of them are, and its words
+        // stand with its middle at theirs. A line of low marks alone, as a
+        // dash is, is as high as text is.
+        let middle = |(_, _, bottom, height): &(&str, [f64; 4], f64, f64)| bottom - height / 2.0;
+        let mut order: Vec<usize> = (0..words.len()).collect();
+        order.sort_by(|a, b| middle(&words[*a]).total_cmp(&middle(&words[*b])));
+        let mut rows: Vec<Vec<usize>> = vec![];
+        // Where the row being gathered reaches from and to, as its lines do
+        // on average.
+        let mut reach = (f64::MIN, f64::MIN);
+        for i in order {
+            let (bottom, height) = (words[i].2, words[i].3.max(0.6 * em));
+            let top = bottom - height;
+            let shared = bottom.min(reach.1) - top.max(reach.0);
+            match rows.last_mut() {
+                Some(row) if shared >= 0.5 * height.min(reach.1 - reach.0) => {
+                    let n = (row.len() + 1) as f64;
+                    reach = (
+                        reach.0 + (top - reach.0) / n,
+                        reach.1 + (bottom - reach.1) / n,
+                    );
+                    row.push(i);
+                }
+                _ => {
+                    reach = (top, bottom);
+                    rows.push(vec![i]);
+                }
+            }
+        }
+        let mut placed_at = vec![(0.0, 0.0); words.len()];
+        for row in rows {
+            let mut high: Vec<f64> = row.iter().map(|i| words[*i].3.max(0.6 * em)).collect();
+            high.sort_by(f64::total_cmp);
+            let size = if high[0] < 0.61 * em && high[high.len() - 1] < 0.61 * em {
+                em
+            } else {
+                high[high.len() / 2]
+            };
+            let at = row.iter().map(|i| middle(&words[*i])).sum::<f64>() / row.len() as f64;
+            for i in row {
+                // The line the letters stand on lies under their middle by
+                // their height, not by that of the box a line was found in:
+                // the models box a line of the usual text taller than it is.
+                placed_at[i] = (size, at + 0.3 * size.min(1.15 * em));
+            }
+        }
+        let shown: Vec<Shown<'_>> = words
+            .iter()
+            .zip(&placed_at)
+            .map(|((text, rect, ..), (size, baseline))| Shown {
+                text,
+                x: rect[0] * scale,
+                y: baseline * scale,
+                width: rect[2] * scale,
+                size: size * scale,
+                upright: true,
+                invisible: false,
+                unit: None,
+            })
+            .collect();
+        let mut rules = scaled(rules);
+        if !more.is_empty() {
+            let more = page_layout::ruling_edges(&rules, scaled(more), &shown);
+            rules.extend(more);
+        }
+        let layout = page_layout::ruled_layout(&shown, rules, &[], &[], &figures, None);
+        drop(shown);
+        (words, layout)
+    };
+    // The picture is laid out by the dark lines alone, by all that parts
+    // its shades, and by the dark lines with the changes of shade that rule
+    // cells of their own; the layout the picture bears out best is its
+    // layout, the first of those that do alike.
+    let both: Vec<Rule> = dark.iter().chain(&changes).copied().collect();
+    let mut ways = vec![arrange(&dark, &[])];
+    if !changes.is_empty() {
+        ways.push(arrange(&both, &[]));
+        ways.push(arrange(&dark, &changes));
+    }
+    // A way of laying the words out: the words, as each is placed, and the
+    // layout of them.
+    type Way<'a> = (Vec<(&'a str, [f64; 4], f64, f64)>, page_layout::Layout);
+    let far = |(words, layout): &Way<'_>| {
+        let mut cell_of = vec![usize::MAX; words.len()];
+        for (n, cell) in layout.cells.iter().enumerate() {
+            for piece in &cell.pieces {
+                cell_of[piece.string] = n;
+            }
+        }
+        let placed: Vec<edges::Placed> = words
+            .iter()
+            .zip(&cell_of)
+            .enumerate()
+            .map(|(i, (word, cell))| edges::Placed {
+                rect: word.1,
+                cell: if *cell == usize::MAX {
+                    usize::MAX - i
+                } else {
+                    *cell
+                },
+            })
+            .collect();
+        let tables: Vec<[f64; 4]> = layout
+            .table_bounds
+            .iter()
+            .map(|bounds| bounds.map(|n| n / scale))
+            .collect();
+        edges::disagreement(&placed, &both, &tables, em)
+    };
+    let amiss: Vec<Vec<(usize, usize, &str)>> = ways.iter().map(far).collect();
+    let best = (0..ways.len())
+        .min_by_key(|way| amiss[*way].len())
+        .unwrap_or(0);
+    let (words, layout) = ways.swap_remove(best);
     // The lines of a cell are one text on its row.
     let flat = |text: &str| {
         let mut out = String::new();
@@ -1988,6 +2282,7 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
     };
     let mut text = String::new();
     let mut cells = vec![];
+    let mut placed = vec![];
     let (mut row, mut column) = (0, 1);
     for cell in &layout.cells {
         let value = page_layout::composed(&cell.pieces, |i| words[i].0);
@@ -2019,6 +2314,11 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
                     b[3].max(r[1] + r[3]),
                 ]
             });
+        placed.push(regions::Placed {
+            row: cell.row,
+            column: cell.column,
+            bounds,
+        });
         let name = crate::excel::column_name(cell.column).expect("a column of a sheet");
         cells.push(json!({
             "address":format!("{name}{}", cell.row),
@@ -2066,13 +2366,62 @@ fn laid(read: &Read, diagram: Option<[f64; 4]>) -> (String, Option<Value>, Table
             tabled.bounds.push((bounds.map(|n| n / scale), ruled));
         }
     }
+    // The parts of the picture: its tables where they lie where the text
+    // is level, the figure it draws and the blocks of the rest of its text.
+    let ruled: Vec<regions::Ruled> = layout
+        .tables
+        .iter()
+        .zip(&layout.table_bounds)
+        .filter_map(|(table, bounds)| {
+            let (first, last) = table["range"].as_str()?.split_once(':')?;
+            let (left, top) = crate::excel::coordinate(first).ok()?;
+            let (right, bottom) = crate::excel::coordinate(last).ok()?;
+            Some(regions::Ruled {
+                range: [left, top, right, bottom],
+                bounds: level.then(|| bounds.map(|n| n / scale)),
+            })
+        })
+        .collect();
+    let parts = regions::regions(&placed, &ruled, diagram.filter(|_| level), em);
     let layout = json!({
         "size":[read.width, read.height],
         "cells":cells,
         "merges":layout.merges,
-        "tables":layout.tables
+        "tables":layout.tables,
+        "regions":parts
     });
     (text, Some(layout), tabled)
+}
+
+/// The stretches of `rule` that no line of `by` runs along: one lying the
+/// same way within `near` of it across.
+fn uncovered(rule: &Rule, by: &[Rule], near: f64) -> Vec<Rule> {
+    let mut covered: Vec<(f64, f64)> = by
+        .iter()
+        .filter(|other| other.level == rule.level && (other.at - rule.at).abs() <= near)
+        .map(|other| (other.from.max(rule.from), other.to.min(rule.to)))
+        .filter(|(from, to)| from < to)
+        .collect();
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rest = vec![];
+    let mut along = rule.from;
+    for (from, to) in covered {
+        if from > along {
+            rest.push(Rule {
+                from: along,
+                to: from,
+                ..*rule
+            });
+        }
+        along = along.max(to);
+    }
+    if along < rule.to {
+        rest.push(Rule {
+            from: along,
+            ..*rule
+        });
+    }
+    rest
 }
 
 /// The lines a picture of `width` by `height` opaque BGRA `pixels` rules:
@@ -2800,10 +3149,46 @@ fn flatten(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Read, enlarged, flatten, known_text, laid, lie_back, model, pixel_rules, recognize, reread,
-        signed, slant, stand_back, turned,
+        Read, back_from_tilts, enlarged, flatten, known_text, laid, level_tilted, levelled,
+        lie_back, model, pixel_rules, recognize, reread, signed, slant, stand_back, tilted, turned,
+        uncovered,
     };
+    use crate::document_source::page_layout::Rule;
     use serde_json::json;
+
+    /// A change of shade under a dark line that the line leaves a narrow
+    /// cell of rules that cell by itself: the stretches no line runs along,
+    /// wherever they are.
+    #[test]
+    fn the_stretches_of_a_line_no_other_runs_along_are_its_rest() {
+        let rule = |level: bool, at: f64, from: f64, to: f64| Rule {
+            level,
+            at,
+            from,
+            to,
+        };
+        let change = rule(true, 148.0, 37.0, 817.0);
+        // Dark lines along all but the first cell, one of them beside it
+        // across, and an upright line and one far off that run along none of
+        // it.
+        let dark = [
+            rule(true, 148.5, 100.0, 303.0),
+            rule(true, 148.5, 306.0, 508.0),
+            rule(true, 147.5, 500.0, 816.0),
+            rule(false, 148.0, 0.0, 900.0),
+            rule(true, 160.0, 0.0, 900.0),
+        ];
+        assert_eq!(
+            uncovered(&change, &dark, 7.0),
+            [
+                rule(true, 148.0, 37.0, 100.0),
+                rule(true, 148.0, 303.0, 306.0),
+                rule(true, 148.0, 816.0, 817.0)
+            ]
+        );
+        assert!(uncovered(&change, &[rule(true, 148.0, 0.0, 900.0)], 7.0).is_empty());
+        assert_eq!(uncovered(&change, &[], 7.0), [change]);
+    }
 
     /// What is found in a picture stood upright is told where it stands in
     /// the picture as it was given, whichever way it was turned, and the
@@ -3137,6 +3522,85 @@ mod tests {
         }
     }
 
+    /// A table drawn 3 degrees off level in a picture whose text is level,
+    /// its words read where they stand in it: turned level where it stands,
+    /// its words are read as its cells, and their places are told back in
+    /// the picture as it was given.
+    #[test]
+    fn a_table_drawn_slanted_in_a_level_picture_is_read_as_a_table() {
+        let (width, height) = (700usize, 400usize);
+        let (centre, cell, angle) = ([350.0, 230.0], [150.0, 50.0], 3.0);
+        let pixels = tilted::tests::table_picture((width, height), centre, (3, 3), cell, angle);
+        let (sin, cos) = f64::to_radians(angle).sin_cos();
+        let texts = [
+            ["Code", "Name", "Qty"],
+            ["A-1", "Bolt", "120"],
+            ["B-2", "Nut", "300"],
+        ];
+        let mut placed = vec![];
+        for (row, cells) in texts.iter().enumerate() {
+            for (column, text) in cells.iter().enumerate() {
+                // The middle of the cell, as the table is drawn.
+                let (u, v) = (
+                    (column as f64 - 1.0) * cell[0],
+                    (row as f64 - 1.0) * cell[1],
+                );
+                let (x, y) = (centre[0] + u * cos - v * sin, centre[1] + u * sin + v * cos);
+                let wide = text.chars().count() as f64 * 12.0;
+                placed.push((*text, x - wide / 2.0, y - 10.0));
+            }
+        }
+        let mut read = Read {
+            language: "en-US".into(),
+            width: width as u32,
+            height: height as u32,
+            lines: words(&placed),
+            angle: 0.0,
+            pixels,
+            records: None,
+        };
+        let (_, layout, _) = laid(&read, None);
+        assert_eq!(layout.unwrap()["tables"], json!([]));
+        // The lines of the table slant the picture as a whole by its angle;
+        // without them, its text tells it level, and it is left so.
+        assert!((slant(width, height, &read.pixels) - angle).abs() <= 0.1);
+        assert_eq!(levelled(&mut read), 0.0);
+        let tilts = level_tilted(&mut read);
+        assert_eq!(tilts.len(), 1);
+        let (text, layout, _) = laid(&read, None);
+        assert_eq!(text, "Code\tName\tQty\nA-1\tBolt\t120\nB-2\tNut\t300");
+        let mut layout = layout.unwrap();
+        assert_eq!(
+            layout["tables"],
+            json!([{"name":"table-1","range":"A1:C3","totals_rows":0}])
+        );
+        // Each word is told where the engine read it, and the table as a
+        // region turned as it is drawn about its middle.
+        back_from_tilts(&tilts, None, Some(&mut layout));
+        let regions = layout["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert_eq!(regions[0]["kind"], "table");
+        assert_eq!(regions[0]["angle"], json!(3.0));
+        let b: [f64; 4] = serde_json::from_value(regions[0]["box"].clone()).unwrap();
+        let middle = [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0];
+        assert!(
+            (middle[0] - centre[0]).abs() <= 2.0 && (middle[1] - centre[1]).abs() <= 2.0,
+            "{b:?}"
+        );
+        assert!(
+            (b[2] - 450.0).abs() <= 4.0 && (b[3] - 150.0).abs() <= 4.0,
+            "{b:?}"
+        );
+        for (cell, (text, x, y)) in layout["cells"].as_array().unwrap().iter().zip(&placed) {
+            assert_eq!(cell["text"], *text);
+            let b: Vec<f64> = serde_json::from_value(cell["box"].clone()).unwrap();
+            assert!(
+                (b[0] - x).abs() <= 1.0 && (b[1] - y).abs() <= 1.0,
+                "{cell} {x} {y}"
+            );
+        }
+    }
+
     #[test]
     fn words_in_a_ruled_picture_are_read_as_the_cells_of_its_table() {
         // A table of three columns and rows under a heading, its words read
@@ -3185,6 +3649,17 @@ mod tests {
             json!({"address":"B3","text":"Hex bolt","box":[260, 158, 98, 20]})
         );
         assert_eq!(layout["cells"].as_array().unwrap().len(), 9);
+        // The heading is a block of text and the table a region of its
+        // own, over its rulings.
+        let regions = layout["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 2, "{regions:?}");
+        assert_eq!(regions[0]["kind"], "text");
+        assert_eq!(regions[0]["range"], "A1:A1");
+        assert_eq!(regions[1]["kind"], "table");
+        assert_eq!(regions[1]["range"], "A2:C4");
+        let b: [i64; 4] = serde_json::from_value(regions[1]["box"].clone()).unwrap();
+        assert!(b[0].abs_diff(40) <= 2 && b[1].abs_diff(100) <= 2, "{b:?}");
+        assert!(b[2].abs_diff(600) <= 3 && b[3].abs_diff(150) <= 3, "{b:?}");
     }
 
     #[test]

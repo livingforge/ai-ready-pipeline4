@@ -419,9 +419,12 @@ impl Store {
     ) -> Result<Option<Value>> {
         let raw = fs::read(path)?;
         let format = extension(path);
+        let limit = self.text_original_limit()?;
         let Some(converted) = crate::text_conversion::convert(&raw, &format, encoding)? else {
             return Ok(None);
         };
+        // UTF-8 takes three bytes for a kana or kanji the original wrote in two.
+        limit.ensure_within(id, converted.bytes.len() as u64)?;
         ensure!(
             fs::read(path)? == raw,
             "source changed while it was converted"
@@ -818,6 +821,13 @@ impl Store {
             self.original(&source_path)?.as_deref() == Some(source),
             "original does not match document ID {id}"
         );
+        if crate::document_source::is_text_original(&ext) {
+            let size = match &raw {
+                Some(raw) => raw.len() as u64,
+                None => fs::metadata(source)?.len(),
+            };
+            self.text_original_limit()?.ensure_within(id, size)?;
+        }
         let book = match raw {
             Some(raw) => Source::from_bytes(source, raw)?,
             None => Source::open(source)?,
@@ -1169,7 +1179,7 @@ pub(super) fn initial_grid(
     note: &Value,
     layout: &Layout,
 ) -> Result<elements::GridPage> {
-    let places = identity::grid_places(layout, page, &sheet["name"], false)?;
+    let places = identity::grid_places(layout, page, &sheet["name"])?;
     let name = places.sheet["name"].as_str().unwrap_or("sheet");
     // Formula caches are extraction metadata, not editable body values.
     let formula_cells: HashSet<(&str, &str)> = places.sheet["formulas"]

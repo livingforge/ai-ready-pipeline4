@@ -14,6 +14,18 @@ pub(super) fn moved_column(column: u32, from: u32, count: u32, to: u32) -> u32 {
 }
 
 pub fn coordinate(address: &str) -> Result<(u32, u32)> {
+    let (column, row) = cell_coordinate(address)?;
+    ensure!(
+        (1..=1048576).contains(&row),
+        "Excel coordinate outside bounds"
+    );
+    Ok((column, row))
+}
+
+/// The column and row of the cell `address` as an extraction names its
+/// cells: [`coordinate`] without the bound on rows, which the sheet of a text
+/// original or an HTML page passes.
+pub fn cell_coordinate(address: &str) -> Result<(u32, u32)> {
     let split = address
         .find(|c: char| c.is_ascii_digit())
         .context("invalid Excel coordinate")?;
@@ -32,7 +44,7 @@ pub fn coordinate(address: &str) -> Result<(u32, u32)> {
     }
     let row: u32 = row.parse()?;
     ensure!(
-        (1..=16384).contains(&column) && (1..=1048576).contains(&row),
+        (1..=16384).contains(&column),
         "Excel coordinate outside bounds"
     );
     Ok((column, row))
@@ -917,6 +929,18 @@ pub fn resolve_insertion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cell of an extraction may lie past the last row of a workbook, as
+    /// the line of a long text original does; a workbook's may not.
+    #[test]
+    fn an_extraction_cell_lies_past_the_rows_of_a_workbook() {
+        assert_eq!(cell_coordinate("B1048577").unwrap(), (2, 1_048_577));
+        assert!(coordinate("B1048577").is_err());
+        assert_eq!(coordinate("XFD1048576").unwrap(), (16384, 1_048_576));
+        for invalid in ["", "A", "1", "A0", "A01", "a1", "XFE1", "A1B"] {
+            assert!(cell_coordinate(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn incremental_merges_match_prefix_recalculation() {

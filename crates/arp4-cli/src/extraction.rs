@@ -43,11 +43,18 @@ use std::path::Path;
 mod cells;
 use cells::CellsBuilder;
 pub use cells::{Cell, CellNumber, CellValue, Cells, NewCell};
+mod lists;
+pub use lists::{LISTED, Lines, Lists};
 
 /// The members whose items the stored encoding writes one per line: of a
-/// sheet, and the runs of its grid (`columns`, `rows`).
+/// sheet, and the runs of its grid (`columns`, `rows`). Written over several
+/// lines, the links of a page of links were most of what it stored.
 const LINES: &[&str] = &[
     "cells",
+    CELL_HEADING_LISTS,
+    CELL_COLUMN_LISTS,
+    "links",
+    "anchors",
     "drawings",
     "fonts",
     "styles",
@@ -127,20 +134,22 @@ impl Cell<'_> {
 }
 
 /// A sheet of an extraction: its cells, the fonts and styles they refer to,
-/// and its other members (`fields`), such as its name, merges and drawings.
+/// its links and anchors as lines ([`Lists`]), and its other members
+/// (`fields`), such as its name, merges and drawings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sheet {
     pub fields: Value,
     pub cells: Cells,
     pub fonts: Vec<Value>,
     pub styles: Vec<Value>,
+    pub lists: Lists,
 }
 
 impl Index<&str> for Sheet {
     type Output = Value;
     fn index(&self, key: &str) -> &Value {
         debug_assert!(
-            !matches!(key, "cells" | "fonts" | "styles"),
+            !matches!(key, "cells" | "fonts" | "styles") && !LISTED.contains(&key),
             "sheet {key} are typed"
         );
         &self.fields[key]
@@ -150,7 +159,7 @@ impl Index<&str> for Sheet {
 impl IndexMut<&str> for Sheet {
     fn index_mut(&mut self, key: &str) -> &mut Value {
         debug_assert!(
-            !matches!(key, "cells" | "fonts" | "styles"),
+            !matches!(key, "cells" | "fonts" | "styles") && !LISTED.contains(&key),
             "sheet {key} are typed"
         );
         &mut self.fields[key]
@@ -170,6 +179,10 @@ pub trait Fields: Clone {
     /// Excel workbook (`c-<page>-<address>`, the page without `sheet-`) and
     /// hold the formulas `formula` makes of theirs.
     fn copied(&self, page: &str, formula: &dyn Fn(&str) -> Result<String>) -> Result<Self>;
+    /// Its tables (`tables`), in order: none for a sheet without.
+    fn tables(&self) -> Box<dyn Iterator<Item = std::borrow::Cow<'_, Value>> + '_>;
+    /// Sets its tables.
+    fn set_tables(&mut self, tables: Vec<Value>);
 }
 
 impl Fields for Value {
@@ -193,6 +206,18 @@ impl Fields for Value {
             }
         }
         Ok(copy)
+    }
+    fn tables(&self) -> Box<dyn Iterator<Item = std::borrow::Cow<'_, Value>> + '_> {
+        Box::new(
+            self["tables"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(std::borrow::Cow::Borrowed),
+        )
+    }
+    fn set_tables(&mut self, tables: Vec<Value>) {
+        self["tables"] = Value::Array(tables);
     }
 }
 
@@ -229,7 +254,14 @@ impl Fields for Sheet {
             cells: builder.finish(),
             fonts: self.fonts.clone(),
             styles: self.styles.clone(),
+            lists: self.lists.clone(),
         })
+    }
+    fn tables(&self) -> Box<dyn Iterator<Item = std::borrow::Cow<'_, Value>> + '_> {
+        Box::new(self.items("tables").map(std::borrow::Cow::Owned))
+    }
+    fn set_tables(&mut self, tables: Vec<Value>) {
+        self.lists.set("tables", Some(Lines::of(&tables)));
     }
 }
 
@@ -307,6 +339,83 @@ struct Defaults {
     /// The kind of the place of a cell whose stored place names none
     /// ([`CELL_KIND`]).
     kind: Option<std::sync::Arc<str>>,
+    lists: PlaceLists,
+}
+
+/// The lists of headings and of columns that the stored places of the cells
+/// of a sheet name by their index ([`CELL_HEADING_LISTS`],
+/// [`CELL_COLUMN_LISTS`]), and as the sheet is stored the indexes of each
+/// cell's. Written out in every place, the headings of a document were
+/// more than a third of what it stored.
+#[derive(Clone, Default)]
+struct PlaceLists {
+    /// The lists of headings, then those of columns.
+    lists: [std::sync::Arc<[Value]>; 2],
+    /// By cell index, the indexes of its headings and its columns in
+    /// `lists`, [`NO_LIST`] for none: made only as a sheet is stored, and
+    /// empty for a sheet whose cells have no place.
+    of_cells: std::sync::Arc<[[u32; 2]]>,
+}
+
+/// The index of no list of [`PlaceLists`].
+const NO_LIST: u32 = u32::MAX;
+
+/// The members of a place whose lists [`PlaceLists`] holds, and the members
+/// of a stored sheet holding them.
+const PLACE_LISTS: [(&str, &str); 2] = [
+    ("headings", CELL_HEADING_LISTS),
+    ("columns", CELL_COLUMN_LISTS),
+];
+const CELL_HEADING_LISTS: &str = "cell_heading_lists";
+const CELL_COLUMN_LISTS: &str = "cell_column_lists";
+
+impl PlaceLists {
+    /// The lists of headings and of columns of the places of the cells of
+    /// `sheet`, each once in order of first use, with the indexes of each
+    /// cell's.
+    fn of(sheet: &Sheet) -> Self {
+        let mut lists: [Vec<Value>; 2] = Default::default();
+        let mut known: [std::collections::HashMap<Vec<&str>, u32>; 2] = Default::default();
+        // The places of cells one after another mostly share their lists.
+        let mut last: [Option<(cells::PlaceList<'_>, u32)>; 2] = [None, None];
+        let mut of_cells = Vec::new();
+        for (cell, places) in sheet.cells.place_lists() {
+            let mut indexes = [NO_LIST; 2];
+            for (at, list) in places.into_iter().enumerate() {
+                if list.is_empty() {
+                    continue;
+                }
+                indexes[at] = match last[at] {
+                    Some((previous, index)) if previous == list => index,
+                    _ => {
+                        let table = &mut lists[at];
+                        let texts: Vec<&str> = list.texts().collect();
+                        let index = *known[at].entry(texts).or_insert_with_key(|texts| {
+                            table.push(json!(texts));
+                            (table.len() - 1) as u32
+                        });
+                        last[at] = Some((list, index));
+                        index
+                    }
+                };
+            }
+            if indexes != [NO_LIST; 2] {
+                if of_cells.is_empty() {
+                    of_cells = vec![[NO_LIST; 2]; sheet.cells.len()];
+                }
+                of_cells[cell] = indexes;
+            }
+        }
+        Self {
+            lists: lists.map(Into::into),
+            of_cells: of_cells.into(),
+        }
+    }
+
+    /// The indexes of the headings and the columns of the cell `cell`.
+    fn of_cell(&self, cell: usize) -> [u32; 2] {
+        self.of_cells.get(cell).copied().unwrap_or([NO_LIST; 2])
+    }
 }
 
 /// The members of a stored sheet naming the font and the style of its tables
@@ -327,22 +436,36 @@ impl Defaults {
             font: None,
             style: None,
             kind: None,
+            lists: PlaceLists::default(),
         }
     }
 
-    /// These defaults with the font and style that the members `fields` of a
-    /// stored sheet name.
-    fn with_formats(self, fields: &Map<String, Value>) -> Result<Self> {
+    /// These defaults with the font, style, kind and lists of places that
+    /// the members `fields` of a stored sheet name, which are taken out of
+    /// them.
+    fn with_formats(self, fields: &mut Map<String, Value>) -> Result<Self> {
         let index = |key: &str| fields.get(key).map(table_index).transpose();
-        let kind = match fields.get(CELL_KIND) {
+        let (font, style) = (index(CELL_FONT)?, index(CELL_STYLE)?);
+        let kind = match fields.remove(CELL_KIND) {
             None => None,
             Some(Value::String(kind)) => Some(kind.as_str().into()),
             Some(_) => bail!("sheet {CELL_KIND} must be a string"),
         };
+        fields.remove(CELL_FONT);
+        fields.remove(CELL_STYLE);
+        let mut lists = PlaceLists::default();
+        for (slot, (_, key)) in lists.lists.iter_mut().zip(PLACE_LISTS) {
+            match fields.remove(key) {
+                None => {}
+                Some(Value::Array(items)) => *slot = items.into(),
+                Some(_) => bail!("sheet {key} must be a list"),
+            }
+        }
         Ok(Self {
-            font: index(CELL_FONT)?,
-            style: index(CELL_STYLE)?,
+            font,
+            style,
             kind,
+            lists,
             ..self
         })
     }
@@ -385,6 +508,7 @@ impl Sheet {
                 font: None,
                 style: None,
                 kind: None,
+                lists: PlaceLists::default(),
             },
         )
     }
@@ -409,21 +533,26 @@ impl Sheet {
                     _ => bail!("sheet {key} must be a list"),
                 }
             }
-            defaults = defaults.with_formats(&fields)?;
-            fields.remove(CELL_FONT);
-            fields.remove(CELL_STYLE);
-            fields.remove(CELL_KIND);
+            defaults = defaults.with_formats(&mut fields)?;
         }
         let mut built = CellsBuilder::default();
         for cell in cells {
             typed_cell(cell, &defaults, tabled, &mut built, &mut fonts, &mut styles)?;
         }
+        let mut fields = Value::Object(fields);
+        let lists = Lists::take(&mut fields);
         Ok(Self {
-            fields: Value::Object(fields),
+            fields,
             cells: built.finish(),
             fonts: fonts.list,
             styles: styles.list,
+            lists,
         })
+    }
+
+    /// The items of its list `key` of [`LISTED`], none when it has none.
+    pub fn items(&self, key: &str) -> impl Iterator<Item = Value> + '_ {
+        self.lists.get(key).into_iter().flat_map(Lines::items)
     }
 
     /// A sheet with `fields` and no cells yet, to [`SheetBuilder::push`] them
@@ -443,6 +572,7 @@ impl Sheet {
         sheet["cells"] = Value::Array(self.cells.iter().map(|c| c.to_value()).collect());
         sheet["fonts"] = Value::Array(self.fonts.clone());
         sheet["styles"] = Value::Array(self.styles.clone());
+        self.lists.put(&mut sheet);
         sheet
     }
 }
@@ -466,7 +596,7 @@ fn typed_cell(
     let address = address.as_str();
     let position = cell
         .remove("position")
-        .map(|position| expand_position(position, address, defaults.kind.as_deref()))
+        .map(|position| expand_position(position, address, defaults))
         .transpose()?;
     let derived;
     let id = match cell.get("id") {
@@ -566,11 +696,14 @@ impl SheetBuilder {
     }
 
     pub fn finish(self) -> Sheet {
+        let mut fields = self.fields;
+        let lists = Lists::take(&mut fields);
         Sheet {
-            fields: self.fields,
+            fields,
             cells: self.cells.finish(),
             fonts: self.fonts.list,
             styles: self.styles.list,
+            lists,
         }
     }
 }
@@ -585,6 +718,7 @@ impl Extraction {
             font: None,
             style: None,
             kind: None,
+            lists: PlaceLists::default(),
         })
     }
 
@@ -708,15 +842,174 @@ pub fn cell(sheet: &Sheet, cell: Cell<'_>) -> Result<Value> {
 /// The cells of a sheet [`StoredForm::check`] checks together.
 const VIEW_PART: usize = 4096;
 
-/// The cells in parts of at most [`VIEW_PART`], one empty part for none.
-fn parts(cells: &Cells) -> impl Iterator<Item = cells::Iter<'_>> {
-    (0..cells.len().div_ceil(VIEW_PART).max(1))
-        .map(move |part| cells.range(part * VIEW_PART, (part + 1) * VIEW_PART))
+/// Empties the lists of the sheet `sheet` besides its cells once they are
+/// checked with its first part of cells, so the later parts check the cells
+/// alone: the links, merges and drawings of a large sheet were checked again
+/// with each part. No list of a sheet is required to hold an item, and no
+/// part of the contract relates the members of a sheet to each other.
+fn checked_besides_cells(sheet: &mut Value) {
+    for (key, value) in sheet.as_object_mut().into_iter().flatten() {
+        if key != "cells"
+            && let Value::Array(items) = value
+        {
+            items.clear();
+        }
+    }
+}
+
+/// The number of parts of at most [`VIEW_PART`] of `cells`, one empty part
+/// for none.
+fn part_count(cells: &Cells) -> usize {
+    cells.len().div_ceil(VIEW_PART).max(1)
+}
+
+/// The `part`th part of at most [`VIEW_PART`] of `cells`.
+fn part(cells: &Cells, part: usize) -> cells::Iter<'_> {
+    cells.range(part * VIEW_PART, (part + 1) * VIEW_PART)
+}
+
+/// The items of `lines` from the `at`th part of at most [`VIEW_PART`], read
+/// again as JSON.
+fn list_part(lines: &Lines, at: usize) -> Result<Value> {
+    lines
+        .range(at * VIEW_PART, (at + 1) * VIEW_PART)
+        .map(|line| Ok(serde_json::from_str::<Value>(line)?))
+        .collect()
+}
+
+/// A part [`check_parts`] checks after the first of each sheet: the cells of
+/// a sheet, or the items of its `.0`th list of [`Lines`], from the `.1`th
+/// part of at most [`VIEW_PART`].
+enum Part {
+    Cells(usize),
+    List(usize, usize),
+}
+
+/// Checks the extraction with the members `top` and the sheets of
+/// `extraction`, their members besides their cells and lists `sheets`, the
+/// members of [`LISTED`] each holds as `lists` names them and each cell as
+/// `cell` gives it with the index of its sheet, against the contract `name` a
+/// part at a time: without sheets, then with one sheet holding a part of its
+/// cells or of a list, as no part of the contract relates the items of a
+/// list. The first part of a sheet is checked with all its members, and the
+/// later parts with its lists emptied ([`checked_besides_cells`]) on several
+/// threads: the parts of a large sheet took seconds one after another.
+fn check_parts(
+    name: &str,
+    mut top: Value,
+    extraction: &Extraction,
+    sheets: Vec<Value>,
+    lists: &[Vec<&'static str>],
+    cell: impl Fn(usize, Cell<'_>) -> Result<Value> + Sync,
+) -> Result<()> {
+    let cells = |index: usize, at: usize| -> Result<Value> {
+        part(&extraction.sheets[index].cells, at)
+            .map(|c| cell(index, c))
+            .collect()
+    };
+    let list = |index: usize, key: &str| {
+        extraction.sheets[index]
+            .lists
+            .get(key)
+            .expect("a list the sheet has")
+    };
+    top["sheets"] = json!([]);
+    data::validate(name, &top)?;
+    let mut bare = Vec::with_capacity(sheets.len());
+    for (index, mut sheet) in sheets.into_iter().enumerate() {
+        sheet["cells"] = cells(index, 0)?;
+        for key in &lists[index] {
+            sheet[*key] = list_part(list(index, key), 0)?;
+        }
+        top["sheets"] = Value::Array(vec![sheet]);
+        data::validate(name, &top)?;
+        let mut sheet = top["sheets"][0].take();
+        checked_besides_cells(&mut sheet);
+        bare.push(sheet);
+    }
+    let mut parts = vec![];
+    for (index, sheet) in extraction.sheets.iter().enumerate() {
+        parts.extend((1..part_count(&sheet.cells)).map(|at| (index, Part::Cells(at))));
+        for (at_list, key) in lists[index].iter().enumerate() {
+            let count = list(index, key).len().div_ceil(VIEW_PART);
+            parts.extend((1..count).map(|at| (index, Part::List(at_list, at))));
+        }
+    }
+    let checked = data::in_order_with(
+        &parts,
+        || top.clone(),
+        |whole, (index, at)| {
+            let mut sheet = bare[*index].clone();
+            match *at {
+                Part::Cells(at) => sheet["cells"] = cells(*index, at)?,
+                Part::List(at_list, at) => {
+                    let key = lists[*index][at_list];
+                    sheet["cells"] = json!([]);
+                    sheet[key] = list_part(list(*index, key), at)?;
+                }
+            }
+            whole["sheets"] = Value::Array(vec![sheet]);
+            data::validate(name, whole)
+        },
+    );
+    checked.into_iter().collect()
+}
+
+/// The lists `keys` of `sheet`, its items as `whole` asks: each as the line
+/// it is stored on, or read again as JSON, as the hash of a reading takes
+/// them, which writes a list held by a member besides those of [`LINES`]
+/// over several lines.
+fn list_members<'a>(
+    sheet: &'a Sheet,
+    keys: &[&'static str],
+    whole: bool,
+) -> Vec<(&'static str, data::Lazy<'a>)> {
+    keys.iter()
+        .map(|&key| {
+            let lines = sheet.lists.get(key).expect("a list the sheet has");
+            let items: Box<dyn Iterator<Item = Result<data::Lazy<'a>>> + 'a> = if whole {
+                Box::new(lines.items().map(|item| Ok(data::Lazy::Value(item))))
+            } else {
+                Box::new(
+                    lines
+                        .lines()
+                        .map(|line| Ok(data::Lazy::Rendered(line.to_owned()))),
+                )
+            };
+            (key, data::Lazy::Items(items))
+        })
+        .collect()
+}
+
+/// The parts of [`VIEW_PART`] cells [`cell_lines`] writes together.
+const LINES_AT_ONCE: usize = 16;
+
+/// Each of `cells` as `cell` gives it, written on one line ([`data::line`]):
+/// [`LINES_AT_ONCE`] parts at a time on several threads, as writing the
+/// cells of a large sheet one after another took seconds.
+fn cell_lines<'a>(
+    cells: &'a Cells,
+    cell: impl Fn(Cell<'_>) -> Result<Value> + Sync + 'a,
+) -> impl Iterator<Item = Result<data::Lazy<'a>>> + 'a {
+    let count = cells.len().div_ceil(VIEW_PART);
+    (0..count.div_ceil(LINES_AT_ONCE)).flat_map(move |batch| {
+        let parts: Vec<_> =
+            (batch * LINES_AT_ONCE..count.min((batch + 1) * LINES_AT_ONCE)).collect();
+        data::in_order(&parts, |&at| {
+            part(cells, at)
+                .map(|c| Ok(data::line(&cell(c)?)))
+                .collect::<Vec<Result<_>>>()
+        })
+        .into_iter()
+        .flatten()
+        .map(|line| line.map(data::Lazy::Rendered))
+    })
 }
 
 /// `sheet` as JSON with every cell as [`cell`] gives it.
 pub fn sheet_view(sheet: &Sheet) -> Result<Value> {
     let mut copy = sheet.fields.clone();
+    sheet.lists.put(&mut copy);
     copy["cells"] = Value::Array(
         sheet
             .cells
@@ -977,13 +1270,20 @@ const PLACE_MEMBERS: [&str; 5] = ["kind", "headings", "columns", "record", "colu
 /// The place of the cell at `address` in a text original as it is stored: a
 /// list of its first and last byte and its first line, then its last line
 /// when that is another, then an object of what the cell does not give: its
-/// `kind` when it is not the one most cells of its sheet have (`kind`), its
-/// `headings` and `columns` when it has any, and its `record` and `column`
-/// when it is not a field of a delimited file whose address gives them. A
-/// text document has a place for each cell, and written out with its
-/// members named it was half of what a delimited file stored. A place that
+/// `kind` when it is not the one most cells of its sheet have (`defaults`), the
+/// indexes `lists` of its `headings` and `columns` in the lists of its sheet
+/// ([`PlaceLists`]) when it has any, and its `record` and `column` when it
+/// is not a field of a delimited file whose address gives them. A text
+/// document has a place for each cell, and written out with its members
+/// named it was half of what a delimited file stored. A place that
 /// [`expand_position`] would not give back is refused.
-fn stored_position(position: &Value, address: &str, kind: Option<&str>) -> Result<Value> {
+fn stored_position(
+    position: &Value,
+    address: &str,
+    defaults: &Defaults,
+    lists: [u32; 2],
+) -> Result<Value> {
+    let kind = defaults.kind.as_deref();
     let members = position
         .as_object()
         .context("cell position must be an object")?;
@@ -1009,11 +1309,15 @@ fn stored_position(position: &Value, address: &str, kind: Option<&str>) -> Resul
     {
         rest.insert("kind".into(), json!(own));
     }
-    for key in ["headings", "columns"] {
+    for ((key, _), index) in PLACE_LISTS.into_iter().zip(lists) {
         if let Some(list) = members.get(key)
             && !list.as_array().is_some_and(Vec::is_empty)
         {
-            rest.insert(key.into(), list.clone());
+            ensure!(
+                index != NO_LIST,
+                "the {key} of the place of cell {address} are in no list of its sheet"
+            );
+            rest.insert(key.into(), json!(index));
         }
     }
     let of = |key: &str| members.get(key).and_then(Value::as_u64);
@@ -1033,16 +1337,18 @@ fn stored_position(position: &Value, address: &str, kind: Option<&str>) -> Resul
     }
     let stored = Value::Array(stored);
     ensure!(
-        expand_position(stored.clone(), address, kind)? == *position,
+        expand_position(stored.clone(), address, defaults)? == *position,
         "the place of cell {address} cannot be stored: it reads back as another"
     );
     Ok(stored)
 }
 
 /// The place [`stored_position`] stored as `position` for the cell at
-/// `address` of a sheet most of whose cells have a place of `kind`. A place
-/// given whole, as an object, is the place.
-fn expand_position(position: Value, address: &str, kind: Option<&str>) -> Result<Value> {
+/// `address` of a sheet with `defaults`: the kind most of its cells have,
+/// and the lists its places name. A place given whole, as an object, is the
+/// place.
+fn expand_position(position: Value, address: &str, defaults: &Defaults) -> Result<Value> {
+    let kind = defaults.kind.as_deref();
     let Value::Array(mut stored) = position else {
         ensure!(position.is_object(), "cell position must be a list");
         return Ok(position);
@@ -1069,10 +1375,20 @@ fn expand_position(position: Value, address: &str, kind: Option<&str>) -> Result
         let kind = kind.with_context(|| format!("the place of cell {address} names no kind"))?;
         place.insert("kind".into(), json!(kind));
     }
-    for key in ["headings", "columns"] {
-        if !place.contains_key(key) {
-            place.insert(key.into(), json!([]));
-        }
+    for ((key, _), lists) in PLACE_LISTS.into_iter().zip(&defaults.lists.lists) {
+        let list = match place.get(key) {
+            None => json!([]),
+            Some(index) => index
+                .as_u64()
+                .and_then(|index| lists.get(usize::try_from(index).ok()?))
+                .with_context(|| {
+                    format!(
+                        "the place of cell {address} names {key} {index}, which its sheet lists not"
+                    )
+                })?
+                .clone(),
+        };
+        place.insert(key.into(), list);
     }
     if place["kind"] == FIELD
         && !place.contains_key("record")
@@ -1123,7 +1439,12 @@ fn stored_cell(cell: Cell<'_>, defaults: &Defaults) -> Result<Value> {
         }
     }
     if let Some(position) = position {
-        stored["position"] = stored_position(&position, cell.address(), defaults.kind.as_deref())?;
+        stored["position"] = stored_position(
+            &position,
+            cell.address(),
+            defaults,
+            defaults.lists.of_cell(cell.index()),
+        )?;
     }
     Ok(stored)
 }
@@ -1195,9 +1516,12 @@ fn sheet_members(fields: &Value) -> Vec<(&str, data::Lazy<'_>)> {
 struct StoredForm {
     /// The members of the extraction besides its sheets.
     top: Map<String, Value>,
-    /// The members of each sheet besides its cells, fonts and styles.
+    /// The members of each sheet besides its cells, fonts, styles, the lists
+    /// its places name, which its defaults hold, and its lists of [`LISTED`].
     sheets: Vec<Value>,
     defaults: Vec<Defaults>,
+    /// The lists of [`LISTED`] stored of each sheet.
+    lists: Vec<Vec<&'static str>>,
 }
 
 impl StoredForm {
@@ -1218,15 +1542,23 @@ impl StoredForm {
                         let mut members = sheet_members(fields);
                         members.push((
                             "cells",
-                            Lazy::Items(Box::new(
-                                sheet
-                                    .cells
-                                    .iter()
-                                    .map(move |c| Ok(Lazy::Value(stored_cell(c, defaults)?))),
-                            )),
+                            Lazy::Items(Box::new(cell_lines(&sheet.cells, move |c| {
+                                stored_cell(c, defaults)
+                            }))),
                         ));
                         members.push(("fonts", Lazy::Value(Value::Array(sheet.fonts.clone()))));
                         members.push(("styles", Lazy::Value(Value::Array(sheet.styles.clone()))));
+                        members.extend(list_members(sheet, &self.lists[index], false));
+                        for (list, (_, key)) in defaults.lists.lists.iter().zip(PLACE_LISTS) {
+                            if !list.is_empty() {
+                                members.push((
+                                    key,
+                                    Lazy::Items(Box::new(
+                                        list.iter().map(|l| Ok(Lazy::Borrowed(l))),
+                                    )),
+                                ));
+                            }
+                        }
                         Ok(Lazy::Object(members))
                     },
                 ),
@@ -1240,26 +1572,31 @@ impl StoredForm {
     /// [`VIEW_PART`] of its cells, as no part of the contract relates the
     /// cells of a sheet.
     fn check(&self, extraction: &Extraction) -> Result<()> {
-        let mut part = Value::Object(self.top.clone());
-        part["sheets"] = json!([]);
-        data::validate("extraction", &part)?;
-        for (index, (sheet, fields)) in extraction.sheets.iter().zip(&self.sheets).enumerate() {
-            let defaults = &self.defaults[index];
-            let mut copy = fields.clone();
-            copy["fonts"] = Value::Array(sheet.fonts.clone());
-            copy["styles"] = Value::Array(sheet.styles.clone());
-            for chunk in parts(&sheet.cells) {
-                copy["cells"] = Value::Array(
-                    chunk
-                        .map(|c| stored_cell(c, defaults))
-                        .collect::<Result<_>>()?,
-                );
-                part["sheets"] = Value::Array(vec![copy]);
-                data::validate("extraction", &part)?;
-                copy = part["sheets"][0].take();
-            }
-        }
-        Ok(())
+        let sheets: Vec<_> = extraction
+            .sheets
+            .iter()
+            .zip(&self.sheets)
+            .zip(&self.defaults)
+            .map(|((sheet, fields), defaults)| {
+                let mut copy = fields.clone();
+                copy["fonts"] = Value::Array(sheet.fonts.clone());
+                copy["styles"] = Value::Array(sheet.styles.clone());
+                for (list, (_, key)) in defaults.lists.lists.iter().zip(PLACE_LISTS) {
+                    if !list.is_empty() {
+                        copy[key] = Value::Array(list.to_vec());
+                    }
+                }
+                copy
+            })
+            .collect();
+        check_parts(
+            "extraction",
+            Value::Object(self.top.clone()),
+            extraction,
+            sheets,
+            &self.lists,
+            |index, cell| stored_cell(cell, &self.defaults[index]),
+        )
     }
 
     /// The members of the reading form of `extraction` besides its sheets:
@@ -1297,12 +1634,14 @@ impl StoredForm {
     }
 
     /// The reading form of `extraction` from its members `top` and its
-    /// sheets' `sheets`, made a cell at a time.
+    /// sheets' `sheets`, made a cell at a time, the items of its lists of
+    /// [`LISTED`] as [`list_members`] makes them as `whole` asks.
     fn reading<'a>(
         &'a self,
         extraction: &'a Extraction,
         top: &'a Value,
         sheets: &'a [Value],
+        whole: bool,
     ) -> data::Lazy<'a> {
         use data::Lazy;
         let mut members = Lazy::members(top, &[]);
@@ -1315,12 +1654,11 @@ impl StoredForm {
                         let mut members = sheet_members(fields);
                         members.push((
                             "cells",
-                            Lazy::Items(Box::new(
-                                sheet.cells.iter().map(move |c| {
-                                    Ok(Lazy::Value(reading_cell(sheet, c, defaults)?))
-                                }),
-                            )),
+                            Lazy::Items(Box::new(cell_lines(&sheet.cells, move |c| {
+                                reading_cell(sheet, c, defaults)
+                            }))),
                         ));
+                        members.extend(list_members(sheet, &self.lists[index], whole));
                         Ok(Lazy::Object(members))
                     },
                 ),
@@ -1333,22 +1671,14 @@ impl StoredForm {
     /// the extraction-view contract a part at a time, as [`StoredForm::check`]
     /// checks the stored form.
     fn check_reading(&self, extraction: &Extraction, top: &Value, sheets: &[Value]) -> Result<()> {
-        let mut part = top.clone();
-        part["sheets"] = json!([]);
-        data::validate("extraction-view", &part)?;
-        for (index, (sheet, fields)) in extraction.sheets.iter().zip(sheets).enumerate() {
-            let defaults = &self.defaults[index];
-            let mut copy = fields.clone();
-            for chunk in parts(&sheet.cells) {
-                copy["cells"] = chunk
-                    .map(|c| reading_cell(sheet, c, defaults))
-                    .collect::<Result<_>>()?;
-                part["sheets"] = Value::Array(vec![copy]);
-                data::validate("extraction-view", &part)?;
-                copy = part["sheets"][0].take();
-            }
-        }
-        Ok(())
+        check_parts(
+            "extraction-view",
+            top.clone(),
+            extraction,
+            sheets.to_vec(),
+            &self.lists,
+            |index, cell| reading_cell(&extraction.sheets[index], cell, &self.defaults[index]),
+        )
     }
 }
 
@@ -1372,13 +1702,13 @@ fn reading_form(extraction: &Extraction) -> Result<(StoredForm, Value, Vec<Value
 pub fn write_reading(extraction: &Extraction, out: &Path) -> Result<()> {
     let (form, top, sheets) = reading_form(extraction)?;
     form.check_reading(extraction, &top, &sheets)?;
-    data::write_lazy_lines(out, form.reading(extraction, &top, &sheets), LINES)
+    data::write_lazy_lines(out, form.reading(extraction, &top, &sheets, false), LINES)
 }
 
 /// The reading form [`write_reading`] writes of `extraction`, as JSON.
 pub fn reading(extraction: &Extraction) -> Result<Value> {
     let (form, top, sheets) = reading_form(extraction)?;
-    form.reading(extraction, &top, &sheets).into_value()
+    form.reading(extraction, &top, &sheets, false).into_value()
 }
 
 /// The hash of the reading form of `extraction` without its members `skip`,
@@ -1388,7 +1718,7 @@ pub fn reading_hash(extraction: &Extraction, skip: &[&str]) -> Result<String> {
     if let Some(top) = top.as_object_mut() {
         top.retain(|key, _| !skip.contains(&key.as_str()));
     }
-    data::hash_encoded_lazy(form.reading(extraction, &top, &sheets))
+    data::hash_encoded_lazy(form.reading(extraction, &top, &sheets, true))
 }
 
 /// The extraction its reading form `reading` gives back: each cell's font
@@ -1457,7 +1787,16 @@ fn stored_form(extraction: &Extraction) -> Result<StoredForm> {
     }
     let mut sheets = vec![];
     let mut defaults = vec![];
+    let mut lists = vec![];
     for (index, sheet) in extraction.sheets.iter().enumerate() {
+        lists.push(
+            sheet
+                .lists
+                .iter()
+                .filter(|(_, lines)| !(excel && lines.is_empty()))
+                .map(|(key, _)| key)
+                .collect(),
+        );
         let mut stored = sheet.fields.clone();
         let members = stored.as_object_mut().context("sheet must be an object")?;
         let (font, style) = most_used(sheet);
@@ -1470,10 +1809,13 @@ fn stored_form(extraction: &Extraction) -> Result<StoredForm> {
         if let Some(kind) = &kind {
             members.insert(CELL_KIND.into(), json!(&**kind));
         }
+        // Held once, by the defaults, which the stored form writes them from.
+        let lists = PlaceLists::of(sheet);
         defaults.push(Defaults {
             font,
             style,
             kind,
+            lists,
             ..Defaults::of(fields, index)
         });
         if excel {
@@ -1497,6 +1839,7 @@ fn stored_form(extraction: &Extraction) -> Result<StoredForm> {
         top: form,
         sheets,
         defaults,
+        lists,
     })
 }
 
@@ -1660,6 +2003,8 @@ fn typed_record(path: &Path, text: &str) -> Result<Extraction> {
     };
     for (sheet, members) in sheets.iter_mut().zip(members) {
         sheet.fields = members;
+        // The empty lists of an Excel sheet, which its record leaves out.
+        sheet.lists.take_more(&mut sheet.fields);
     }
     Ok(Extraction { fields, sheets })
 }
@@ -1741,14 +2086,17 @@ mod known {
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
             let mut fields = Map::new();
             let mut cells = None;
+            let mut lists = Lists::default();
             while let Some(key) = access.next_key::<String>()? {
-                if key == "cells" {
+                if let Some(listed) = LISTED.into_iter().find(|listed| *listed == key) {
+                    lists.set(listed, Some(access.next_value_seed(ListLines)?));
+                } else if key == "cells" {
                     // Stored in order of their names, the members naming the
                     // font and style its cells take are read by now.
                     let defaults = self
                         .0
                         .clone()
-                        .with_formats(&fields)
+                        .with_formats(&mut fields)
                         .map_err(de::Error::custom)?;
                     cells = Some(access.next_value_seed(Cells(defaults))?);
                 } else {
@@ -1764,15 +2112,38 @@ mod known {
                 _ => Err(de::Error::custom(format!("sheet {key} must be a list"))),
             };
             let (fonts, styles) = (list("fonts")?, list("styles")?);
-            fields.remove(CELL_FONT);
-            fields.remove(CELL_STYLE);
-            fields.remove(CELL_KIND);
             Ok(Sheet {
                 fields: Value::Object(fields),
                 cells,
                 fonts,
                 styles,
+                lists,
             })
+        }
+    }
+
+    /// A list of [`LISTED`], each item held as the line it is written on as
+    /// it is read.
+    struct ListLines;
+
+    impl<'de> DeserializeSeed<'de> for ListLines {
+        type Value = Lines;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for ListLines {
+        type Value = Lines;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of a sheet")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut lines = Lines::default();
+            while let Some(item) = access.next_element::<Value>()? {
+                lines.push(&item);
+            }
+            Ok(lines.finished())
         }
     }
 
@@ -1833,7 +2204,7 @@ fn read_file(path: &Path) -> Result<String> {
 }
 
 /// The version of the stored extraction this program writes and reads.
-pub(crate) const SCHEMA_VERSION: &str = "6";
+pub(crate) const SCHEMA_VERSION: &str = "7";
 
 /// Refuses an extraction another version of ARP4 stored before anything is
 /// read of its form: it is made anew from its original, never read in a
@@ -1870,6 +2241,54 @@ fn read_text(path: &Path, text: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lists_of_a_sheet_are_valid_empty_and_unrelated_to_its_cells() {
+        // What checked_besides_cells relies on: emptied once checked, the
+        // lists of a sheet leave the check of its later cells as it was.
+        for contract in ["extraction", "extraction-view"] {
+            let schema = crate::schema(contract).unwrap();
+            let sheet = &schema["properties"]["sheets"]["items"];
+            for key in sheet.as_object().unwrap().keys() {
+                assert!(
+                    [
+                        "type",
+                        "description",
+                        "required",
+                        "properties",
+                        "additionalProperties"
+                    ]
+                    .contains(&key.as_str()),
+                    "{contract}: a sheet's {key} may relate its members"
+                );
+            }
+            // The sheets alone, of a sheet holding what it must.
+            let mut whole = schema.clone();
+            whole["required"] = json!([]);
+            whole["properties"] = json!({"sheets":schema["properties"]["sheets"]});
+            let mut base = json!({"name":"s","part":"p","state":"visible"});
+            for key in sheet["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                if base.get(key).is_none() {
+                    base[key] = json!([]);
+                }
+            }
+            assert!(
+                jsonschema::is_valid(&whole, &json!({"sheets":[base]})),
+                "{contract}"
+            );
+            for (name, member) in sheet["properties"].as_object().unwrap() {
+                if member["type"] == "array" || member.get("items").is_some() {
+                    let mut part = base.clone();
+                    part[name] = json!([]);
+                    assert!(
+                        jsonschema::is_valid(&whole, &json!({"sheets":[part]})),
+                        "{contract}: an empty {name} is not valid"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn print_settings_are_stored_once_for_the_parts_that_have_the_same() {
@@ -1937,6 +2356,99 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    #[test]
+    fn the_cells_of_a_large_sheet_are_written_in_order_and_each_part_is_checked() {
+        // More cells than cell_lines writes at once, in more parts than
+        // threads check them.
+        let rows = LINES_AT_ONCE * VIEW_PART / 2 + 3;
+        let csv: String = (0..rows).map(|row| format!("{row},x{row}\n")).collect();
+        let sheet = crate::native_text::delimited(&csv, b',').unwrap();
+        let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
+        let extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"data.csv",
+            "source":source,"parser":"arp4-rust/test;native-text/1",
+            "findings":[{"level":"warning","code":"R001","message":crate::document_source::base_note("csv")}],
+            "assets":[],"sheets":[sheet.to_value()]}))
+        .unwrap();
+        assert!(extraction.sheets[0].cells.len() > LINES_AT_ONCE * VIEW_PART);
+        let text = stored_and_read_back(&extraction);
+        let written: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains("\"x"))
+            .map(|line| {
+                let cell: Value = serde_json::from_str(line.trim().trim_end_matches(',')).unwrap();
+                cell["value"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let expected: Vec<String> = (0..rows).map(|row| format!("x{row}")).collect();
+        assert_eq!(written, expected);
+        // A cell the contract refuses in the last part is found, whichever
+        // thread checks it.
+        let form = stored_form(&extraction).unwrap();
+        let mut fields = form.sheets[0].clone();
+        fields["fonts"] = Value::Array(extraction.sheets[0].fonts.clone());
+        fields["styles"] = Value::Array(extraction.sheets[0].styles.clone());
+        let last = json!(format!("x{}", rows - 1));
+        let error = check_parts(
+            "extraction",
+            Value::Object(form.top.clone()),
+            &extraction,
+            vec![fields],
+            &form.lists,
+            |index, cell| {
+                let mut stored = stored_cell(cell, &form.defaults[index])?;
+                if stored["value"] == last {
+                    stored["unknown"] = json!(1);
+                }
+                Ok(stored)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown"), "{error}");
+    }
+
+    #[test]
+    fn the_links_of_a_sheet_are_held_as_lines_and_each_part_is_checked() {
+        let sheet = crate::native_text::delimited("1,x\n", b',').unwrap();
+        let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
+        let mut extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"data.csv",
+            "source":source,"parser":"arp4-rust/test;native-text/1",
+            "findings":[{"level":"warning","code":"R001","message":crate::document_source::base_note("csv")}],
+            "assets":[],"sheets":[sheet.to_value()]}))
+        .unwrap();
+        // More links than one part holds, and anchors kept though empty, as
+        // only an Excel sheet leaves its empty lists out.
+        let links: Vec<Value> = (0..2 * VIEW_PART + 1)
+            .map(|at| json!({"range":"A1","url":format!("https://example.com/{at}"),"text":"リンク"}))
+            .collect();
+        extraction.sheets[0]
+            .lists
+            .set("links", Some(Lines::of(&links)));
+        extraction.sheets[0]
+            .lists
+            .set("anchors", Some(Lines::default()));
+        let text = stored_and_read_back(&extraction);
+        assert!(text.contains("\"anchors\": []"), "{text:.300}");
+        assert!(
+            text.contains(
+                r#"{"range": "A1", "text": "リンク", "url": "https://example.com/8192"}"#
+            )
+        );
+        assert_eq!(
+            extraction.sheets[0].items("links").collect::<Vec<_>>(),
+            links
+        );
+        let view = sheet_view(&extraction.sheets[0]).unwrap();
+        assert_eq!(view["links"], Value::Array(links.clone()));
+        // A link the contract refuses in the last part is found.
+        let mut refused = links;
+        refused[2 * VIEW_PART]["unknown"] = json!(1);
+        extraction.sheets[0]
+            .lists
+            .set("links", Some(Lines::of(&refused)));
+        let error = stored(&extraction).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown"), "{error:#}");
+    }
+
     /// A cell given as JSON with its cached result, as an original gives it.
     fn cell(
         id: &str,
@@ -1957,7 +2469,7 @@ mod tests {
         let drawing = json!({"id":"xl/drawings/drawing1.xml#2","part":"xl/drawings/drawing1.xml","kind":"shape",
             "macro":null,"control":null,"name":"","description":"","text":"","anchor":{"kind":"twoCellAnchor"},
             "group":null,"transform":null,"geometry":"rect","connections":[],"image":null,"linked_image":null});
-        let extraction = json!({"schema_version":"6","document_id":"book.xlsx","source":source,"parser":"arp4-rust/test;cells/1",
+        let extraction = json!({"schema_version":"7","document_id":"book.xlsx","source":source,"parser":"arp4-rust/test;cells/1",
             "findings":[{"level":"warning","code":"R001","message":note}],"assets":[],
             "print_settings":[setting("xl/worksheets/sheet1.xml","<a/>"),setting("xl/worksheets/sheet1.xml","<b/>"),
                 setting("xl/worksheets/sheet2.xml","<a/>"),setting("xl/worksheets/sheet2.xml","<b/>")],
@@ -2015,7 +2527,7 @@ mod tests {
     fn stored_cells_of_other_originals_leave_out_the_ids_of_their_places() {
         let source = json!({"path":"spec.docx","sha256":"b".repeat(64)});
         let note = crate::document_source::base_note("docx");
-        let extraction = json!({"schema_version":"6","document_id":"spec.docx","source":source,
+        let extraction = json!({"schema_version":"7","document_id":"spec.docx","source":source,
             "parser":"arp4-rust/test;word-blocks/1","findings":[{"level":"warning","code":"R001","message":note}],"assets":[],
             "sheets":[
                 {"name":"document","part":"word/document.xml","state":"visible","merges":[],"cells":[
@@ -2042,7 +2554,7 @@ mod tests {
         let text_extraction = |name: &str, sheet: Sheet| {
             let source = json!({"path":name,"sha256":"c".repeat(64)});
             let note = crate::document_source::base_note(name.rsplit('.').next().unwrap());
-            Extraction::from_value(json!({"schema_version":"6","document_id":name,"source":source,
+            Extraction::from_value(json!({"schema_version":"7","document_id":name,"source":source,
                 "parser":"arp4-rust/test;native-text/1","findings":[{"level":"warning","code":"R001","message":note}],
                 "assets":[],"sheets":[sheet.to_value()]}))
             .unwrap()
@@ -2073,22 +2585,37 @@ y\"
         assert!(text.contains("\"cell_kind\": \"field\""), "{text}");
         assert!(text.contains("\"position\": [0, 1, 1]"), "{text}");
         assert!(text.contains("\"position\": [6, 11, 2, 3]"), "{text}");
-        // The headings a block lies under are kept, with the kind of a
-        // block that is not the one most have, and no empty list.
+        // The headings a block lies under are kept as the index of their
+        // list in the sheet's, each list once however many blocks lie under
+        // it, with the kind of a block that is not the one most have, and no
+        // empty list.
         let blocks = crate::native_text::markdown(
             "# 題
 
 本文
 
 続き
+
+| 列 |
+|---|
+| 値 |
 ",
         )
         .unwrap();
         let text = stored_and_read_back(&text_extraction("spec.md", blocks));
         assert!(text.contains("\"cell_kind\": \"paragraph\""), "{text}");
-        assert!(text.contains("{\"headings\": [\"題\"]}]"), "{text}");
+        assert!(
+            text.contains("\"cell_heading_lists\": [\n        [\"題\"]\n      ],"),
+            "{text}"
+        );
+        assert_eq!(text.matches("[\"題\"]").count(), 1, "{text}");
+        assert!(text.contains("{\"headings\": 0}]"), "{text}");
         assert!(text.contains("\"kind\": \"heading\""), "{text}");
-        assert!(!text.contains("\"headings\": []") && !text.contains("\"columns\""));
+        assert!(
+            text.contains("\"cell_column_lists\": [\n        [\"列\"]\n      ],"),
+            "{text}"
+        );
+        assert!(!text.contains("\"headings\": []") && !text.contains("\"columns\": []"));
         // A record or column the address does not give is kept, and a field
         // without them, which would read back with those of its address, is
         // refused, as is a place of no kind in a sheet that names none.
@@ -2101,22 +2628,50 @@ y\"
             }
             place
         };
-        let field = Some("field");
+        let defaults = |kind: Option<&str>| Defaults {
+            kind: kind.map(Into::into),
+            ..Defaults::of(&json!({}), 0)
+        };
+        let (field, none) = (defaults(Some("field")), [NO_LIST; 2]);
         assert_eq!(
-            stored_position(&place(json!(1)), "A1", field).unwrap(),
+            stored_position(&place(json!(1)), "A1", &field, none).unwrap(),
             json!([0, 1, 1])
         );
         assert_eq!(
-            stored_position(&place(json!(1)), "A1", Some("line")).unwrap(),
+            stored_position(&place(json!(1)), "A1", &defaults(Some("line")), none).unwrap(),
             json!([0, 1, 1, {"kind":"field"}])
         );
         assert_eq!(
-            stored_position(&place(json!(5)), "A1", field).unwrap(),
+            stored_position(&place(json!(5)), "A1", &field, none).unwrap(),
             json!([0, 1, 1, {"record":5,"column":1}])
         );
-        assert!(stored_position(&place(Value::Null), "A1", field).is_err());
-        assert!(expand_position(json!([0, 1, 1]), "A1", None).is_err());
-        assert!(expand_position(json!([0, 1, 1, {"line":2}]), "A1", field).is_err());
+        assert!(stored_position(&place(Value::Null), "A1", &field, none).is_err());
+        assert!(expand_position(json!([0, 1, 1]), "A1", &defaults(None)).is_err());
+        assert!(expand_position(json!([0, 1, 1, {"line":2}]), "A1", &field).is_err());
+        // Headings are named by the index of their list in the sheet's: a
+        // place whose headings its sheet lists not is refused, stored or
+        // read, and one naming a list is read with it.
+        let mut headed = place(json!(1));
+        headed["headings"] = json!(["題"]);
+        assert!(stored_position(&headed, "A1", &field, none).is_err());
+        assert!(expand_position(json!([0, 1, 1, {"headings":0}]), "A1", &field).is_err());
+        let listed = Defaults {
+            lists: PlaceLists {
+                lists: [vec![json!(["題"])].into(), Default::default()],
+                ..PlaceLists::default()
+            },
+            ..defaults(Some("field"))
+        };
+        assert_eq!(
+            stored_position(&headed, "A1", &listed, [0, NO_LIST]).unwrap(),
+            json!([0, 1, 1, {"headings":0}])
+        );
+        assert_eq!(
+            expand_position(json!([0, 1, 1, {"headings":0}]), "A1", &listed).unwrap(),
+            headed
+        );
+        assert!(expand_position(json!([0, 1, 1, {"headings":1}]), "A1", &listed).is_err());
+        assert!(expand_position(json!([0, 1, 1, {"headings":["題"]}]), "A1", &listed).is_err());
     }
 
     #[test]
@@ -2154,7 +2709,7 @@ y\"
         for list in SHEET_LISTS {
             sheet[list] = json!([]);
         }
-        let extraction = Extraction::from_value(json!({"schema_version":"6","document_id":"book.xlsx",
+        let extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"book.xlsx",
             "source":source,"parser":"arp4-rust/test;cells/1",
             "findings":[{"level":"warning","code":"R001","message":note}],"assets":[],"sheets":[sheet]}))
         .unwrap();
@@ -2200,7 +2755,7 @@ y\"
         .unwrap();
         for error in [read_record(&path).unwrap_err(), read(&path).unwrap_err()] {
             let message = error.to_string();
-            assert!(message.contains("extraction schema 2, not 6"), "{message}");
+            assert!(message.contains("extraction schema 2, not 7"), "{message}");
             assert!(message.contains("documents import --force"), "{message}");
         }
     }
