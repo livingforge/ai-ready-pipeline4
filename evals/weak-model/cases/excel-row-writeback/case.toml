@@ -1,0 +1,8 @@
+description = "Add a row with a formula like its neighbours to an Excel original and write it back."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の行のすぐ下に新しい行を追加してください。商品は「追加の商品」、数量 4、単価 250、承認は TRUE、備考は「追加した行」とし、金額は他の行と同じ形の数式にしてください。終わったら原本のファイルに反映してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

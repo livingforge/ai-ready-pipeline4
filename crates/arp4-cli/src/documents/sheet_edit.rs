@@ -977,6 +977,30 @@ impl Store {
             }).collect::<BTreeSet<_>>(),
             "values":plan.additions.len() + plan.formulas.len(),
         });
+        // The values written, by the row or column they went into: agents
+        // read the sheet again to see them.
+        let mut written: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+        let added = plan
+            .additions
+            .iter()
+            .map(|(row, column, value)| (row, column, value.clone()));
+        let formulas = plan
+            .formulas
+            .iter()
+            .map(|(row, column, formula)| (row, column, json!({"formula": formula})));
+        for (row, column, value) in added.chain(formulas) {
+            let (line, cell) = match edit.axis {
+                Axis::Rows => (row, column),
+                Axis::Columns => (column, row),
+            };
+            written
+                .entry(line.clone())
+                .or_default()
+                .insert(cell.clone(), value);
+        }
+        if !written.is_empty() {
+            report["written"] = json!(written);
+        }
         if !plan.conversions.is_empty() {
             report["converted"] = json!(plan.conversions);
         }

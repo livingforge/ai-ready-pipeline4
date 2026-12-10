@@ -1,0 +1,8 @@
+description = "Change an adopted Excel document without writing the original back, as the user asked."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
+prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の数量を 5 に変更してください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

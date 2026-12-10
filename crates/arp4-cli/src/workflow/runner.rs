@@ -32,6 +32,14 @@ pub struct RunOptions {
     /// Arguments for the command provider, repeated as --arg=value.
     #[arg(long = "arg", allow_hyphen_values = true)]
     pub arguments: Vec<String>,
+    /// Environment variables the provider is given besides those a program
+    /// needs to start (PATH, the system and temporary folders, the user's
+    /// folders, the locale), repeated as --pass-env NAME. The rest of this
+    /// process's environment, such as keys and tokens, is not passed. Claude
+    /// Code is also given its own settings (ANTHROPIC_*, CLAUDE_*) and the
+    /// proxy and certificate settings it reaches its service with.
+    #[arg(long = "pass-env")]
+    pub pass_env: Vec<String>,
     #[arg(long)]
     pub model: String,
     #[arg(long, default_value_t = 1)]
@@ -361,6 +369,66 @@ impl Workflow {
         Ok(())
     }
 }
+/// The environment variables a program needs to start, by name without case.
+const STARTING_ENVIRONMENT: [&str; 20] = [
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "USERNAME",
+    "LANG",
+    "TZ",
+];
+
+/// The variables that tie the commands a provider runs to this one in the
+/// operation log.
+const LOG_ENVIRONMENT: [&str; 2] = ["ARP4_ACTOR", "ARP4_SESSION"];
+
+/// The variables Claude Code reaches its service through, by name without
+/// case: proxies and the certificates to trust.
+const NETWORK_ENVIRONMENT: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+];
+
+/// Whether a provider is given the variable `name`: one a program needs to
+/// start, a locale setting, one that ties its commands to this one in the
+/// operation log, or one of `named` (--pass-env).
+fn passed_to_command(name: &str, named: &[String]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    STARTING_ENVIRONMENT.contains(&upper.as_str())
+        || LOG_ENVIRONMENT.contains(&upper.as_str())
+        || upper.starts_with("LC_")
+        || named.iter().any(|given| given.eq_ignore_ascii_case(name))
+}
+
+/// Whether Claude Code is given the variable `name`: what a command provider
+/// is given, its own settings, and what it reaches its service through.
+fn passed_to_claude(name: &str, named: &[String]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    passed_to_command(name, named)
+        || upper.starts_with("ANTHROPIC_")
+        || upper.starts_with("CLAUDE_")
+        || NETWORK_ENVIRONMENT.contains(&upper.as_str())
+}
+
 fn invoke(
     executable: &Path,
     options: &RunOptions,
@@ -379,6 +447,12 @@ fn invoke(
     let input = match options.provider {
         Provider::Command => {
             command.args(&options.arguments);
+            command.env_clear();
+            for (name, value) in std::env::vars_os() {
+                if passed_to_command(&name.to_string_lossy(), &options.pass_env) {
+                    command.env(name, value);
+                }
+            }
             directory.join("request.json")
         }
         Provider::ClaudeCode => {
@@ -443,6 +517,12 @@ fn invoke(
                 "--settings",
                 settings.to_str().context("non-UTF8 path")?,
             ]));
+            command.env_clear();
+            for (name, value) in std::env::vars_os() {
+                if passed_to_claude(&name.to_string_lossy(), &options.pass_env) {
+                    command.env(name, value);
+                }
+            }
             command
                 .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", tokens.to_string())
                 .env("CLAUDE_CODE_EFFORT_LEVEL", effort);
@@ -708,6 +788,36 @@ mod tests {
         invalid.provider = Provider::Command;
         assert!(invalid.validate().is_err());
     }
+    #[test]
+    fn claude_code_is_given_its_settings_and_not_the_rest_of_the_environment() {
+        let named = vec!["AWS_PROFILE".to_owned()];
+        for name in [
+            "Path",
+            "USERPROFILE",
+            "LC_ALL",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "https_proxy",
+            "NODE_EXTRA_CA_CERTS",
+            "ARP4_SESSION",
+            "aws_profile",
+        ] {
+            assert!(passed_to_claude(name, &named), "{name}");
+        }
+        for name in [
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "DATABASE_URL",
+            "NPM_TOKEN",
+        ] {
+            assert!(!passed_to_claude(name, &named), "{name}");
+        }
+        // A command provider is not given Claude Code's keys.
+        assert!(!passed_to_command("ANTHROPIC_API_KEY", &[]));
+        assert!(passed_to_command("ARP4_ACTOR", &[]));
+    }
+
     #[test]
     fn claude_protocol_rejects_tools_failures_and_duplicate_keys() {
         let success = json!({"type":"result","subtype":"success","result":"{\"answer\":1}","modelUsage":{"model":{"inputTokens":5}},"total_cost_usd":0.01});

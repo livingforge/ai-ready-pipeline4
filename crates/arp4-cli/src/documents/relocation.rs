@@ -461,6 +461,11 @@ impl Store {
             let path = dir.join("proposal.json");
             let mut proposal = read(&path, Some("proposal"))?;
             proposal["document_id"] = json!(kept.to);
+            // A proposal holding what import extracted still does under its
+            // new ID, whose document.yml names it.
+            if proposal["extracted"] == kept.fingerprint.as_str() {
+                proposal["extracted"] = json!(self.fingerprint(&dir)?);
+            }
             if kept.based {
                 proposal["base"] = json!(
                     adopted

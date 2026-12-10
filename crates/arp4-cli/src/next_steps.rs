@@ -38,22 +38,24 @@ fn without_option(arguments: &[String], name: &str) -> Vec<String> {
 }
 
 /// The document the command names, as the arguments another documents
-/// command names it by: its ID, or `--proposal` and its ID.
+/// command names it by: its ID, and `--proposal` or `--adopted` when it
+/// says which of the two it names.
 fn document(arguments: &[String]) -> Option<Vec<String>> {
-    if let Some(at) = arguments
+    let which = arguments
         .iter()
-        .position(|argument| argument == "--proposal")
-    {
-        return Some(vec!["--proposal".into(), arguments.get(at + 1)?.clone()]);
-    }
+        .find(|argument| *argument == "--proposal" || *argument == "--adopted");
     // The ID stands before the options, after the words of the command,
-    // which hold no period.
-    arguments
+    // which hold no period; --proposal, which takes no value, may stand
+    // before it.
+    let mut named: Vec<String> = arguments
         .iter()
         .skip(1)
+        .filter(|argument| *argument != "--proposal" && *argument != "--adopted")
         .take_while(|argument| !argument.starts_with('-'))
         .find(|argument| argument.contains('.') || argument.contains('/'))
-        .map(|id| vec![id.clone()])
+        .map(|id| vec![id.clone()])?;
+    named.extend(which.cloned());
+    Some(named)
 }
 
 /// The refusal `payload` of the command `arguments` (without the program)
@@ -78,9 +80,37 @@ pub fn after_refusal(mut payload: Value, arguments: &[String]) -> Value {
     let mut next: Vec<String> = vec![];
     match payload["code"].as_str().unwrap_or_default() {
         "base_changed" => next.extend(other(&["check"], &["--include-hashes"])),
+        // The command again, naming the proposal, then the adopted document.
+        "ambiguous_document" => {
+            for which in ["--proposal", "--adopted"] {
+                let mut named = arguments.to_vec();
+                named.push(which.into());
+                next.push(written(&named));
+            }
+        }
         "no_git_baseline" => {
             next.extend(other(&["operations", "list"], &[]));
             next.extend(other(&["review"], &["--reviewer", "<reviewer>"]));
+        }
+        // An export records the review itself when given a reviewer.
+        "not_reviewed" if arguments.get(1).map(String::as_str) == Some("export") => {
+            next.push(written(&with_option(
+                arguments,
+                "--reviewer",
+                "<your-own-name>",
+            )));
+        }
+        // Apply writes what an export wrote, and the export records the review.
+        "not_reviewed" if arguments.get(1).map(String::as_str) == Some("apply") => {
+            next.extend(other(
+                &["export"],
+                &[
+                    "--reviewer",
+                    "<your-own-name>",
+                    "--out",
+                    ".arp/cache/export/<file>",
+                ],
+            ));
         }
         "not_reviewed" => next.extend(other(&["review"], &["--reviewer", "<reviewer>"])),
         "operation_has_dependents" => {
@@ -158,6 +188,54 @@ mod tests {
     }
 
     #[test]
+    fn a_document_with_a_proposal_too_is_told_to_name_one_of_the_two() {
+        let refused = after_refusal(
+            json!({"code":"ambiguous_document"}),
+            &arguments("documents extraction-read a.xlsx --out r.json"),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!([
+                "arp4 documents extraction-read a.xlsx --out r.json --proposal",
+                "arp4 documents extraction-read a.xlsx --out r.json --adopted"
+            ])
+        );
+        // A refusal of a command naming the adopted document keeps naming it.
+        let stale = after_refusal(
+            json!({"code":"base_changed"}),
+            &arguments("documents values a.xlsx --adopted --input e.json"),
+        );
+        assert_eq!(
+            stale["next_actions"],
+            json!(["arp4 documents check a.xlsx --adopted --include-hashes"])
+        );
+    }
+
+    #[test]
+    fn an_unreviewed_export_or_apply_is_told_to_export_with_a_reviewer() {
+        let refused = after_refusal(
+            json!({"code":"not_reviewed"}),
+            &arguments("documents export 資料/a.xlsx --out .arp/cache/export/a.xlsx"),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!([
+                "arp4 documents export 資料/a.xlsx --out .arp/cache/export/a.xlsx --reviewer <your-own-name>"
+            ])
+        );
+        let refused = after_refusal(
+            json!({"code":"not_reviewed"}),
+            &arguments("documents apply 資料/a.xlsx --reviewer me --reason seen --layout-reviewed"),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!([
+                "arp4 documents export 資料/a.xlsx --reviewer <your-own-name> --out .arp/cache/export/<file>"
+            ])
+        );
+    }
+
+    #[test]
     fn other_commands_name_the_document_as_the_refused_one_does() {
         let stale = after_refusal(
             json!({"code":"base_changed"}),
@@ -165,7 +243,7 @@ mod tests {
         );
         assert_eq!(
             stale["next_actions"],
-            json!(["arp4 documents check --proposal a/b.xlsx --include-hashes"])
+            json!(["arp4 documents check a/b.xlsx --proposal --include-hashes"])
         );
         let depended = after_refusal(
             json!({"code":"operation_has_dependents","dependents":["x","y"]}),

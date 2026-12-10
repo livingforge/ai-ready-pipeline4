@@ -10,7 +10,7 @@
 arp4 spec workflow --root C:/my-project run --provider claude-code --executable C:/tools/claude.exe --model <モデル名> --max-calls 1 --max-budget-usd 2 --timeout 900
 ```
 
-新しい一時ディレクトリでツール・hooks・MCP・セッション保存を無効にして起動します。段階別effortと出力トークン設定を渡し、stream-jsonの成功結果だけを受け取ります。ツール呼び出しや不完全なJSONは拒否し、既定では有料の整形し直しを行いません。通常の予算は1呼び出しごとの設定です。出力上限・予算の停止動作はサービス側の実装に依存します。実行記録の `usage` はClaude Codeの `modelUsage` を合計した `inputTokens`・`outputTokens` などで保存するため、`token_usage_complete` ではトークン未計測に数えます。
+新しい一時ディレクトリでツール・hooks・MCP・セッション保存を無効にして起動します。渡す環境変数は、起動に必要なもの、Claude Code 自身の設定（`ANTHROPIC_`・`CLAUDE_` で始まるもの）、プロキシと証明書の設定、`--pass-env` で名指ししたものだけです。Bedrock や Vertex の認証情報など、ほかの環境変数が必要な場合は `--pass-env <名前>` を追加します。段階別effortと出力トークン設定を渡し、stream-jsonの成功結果だけを受け取ります。ツール呼び出しや不完全なJSONは拒否し、既定では有料の整形し直しを行いません。通常の予算は1呼び出しごとの設定です。出力上限・予算の停止動作はサービス側の実装に依存します。実行記録の `usage` はClaude Codeの `modelUsage` を合計した `inputTokens`・`outputTokens` などで保存するため、`token_usage_complete` ではトークン未計測に数えます。
 
 ## 共通JSON方式の外部プログラム
 

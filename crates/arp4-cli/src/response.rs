@@ -11,8 +11,9 @@ pub struct Output {
     /// Return all details (not supported by spec workflow; use read pagination there).
     #[arg(long, global = true, conflicts_with_all = ["limit", "offset"])]
     pub full: bool,
-    /// Maximum items per page (default: 20).
-    #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..=100))]
+    /// Maximum items per page (default: 20); at most 100, which a larger
+    /// limit reads as. page.next_offset tells where the next page starts.
+    #[arg(long, global = true, value_parser = page_limit)]
     pub limit: Option<u32>,
     /// Zero-based item offset (default: 0); use page.next_offset for the next page.
     #[arg(long, global = true)]
@@ -20,6 +21,15 @@ pub struct Output {
     /// Options the command took without effect, reported with each response.
     #[arg(skip)]
     pub ignored: Vec<Value>,
+}
+
+/// A page's limit: a whole number from 1, read as 100 above it, as a page
+/// holds at most 100 items.
+fn page_limit(text: &str) -> Result<u32, String> {
+    match text.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!("{text} is not a whole number of items from 1")),
+        Ok(limit) => Ok(limit.min(100) as u32),
+    }
 }
 
 /// The length of the JSON of `value`, counted without writing it out.
@@ -556,11 +566,32 @@ impl Output {
         println!("{}", self.render(value, ok));
     }
 
-    /// List in a response written without [`Output::emit`] the options it ignored.
+    /// List in a response written without [`Output::emit`] the options it
+    /// ignored, and tell that the project's skills are not this build's.
     pub fn note_ignored(&self, value: &mut Value) {
         if !self.ignored.is_empty() {
             value["ignored_options"] = json!(self.ignored);
         }
+        note_outdated_skills(value);
+    }
+}
+
+/// Whether the skills of the project the command runs in are not those of
+/// this build, as found once before the command runs.
+static SKILLS_OUTDATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Records whether the project's skills are not this build's: each response
+/// then tells it, refusals too, as an agent that follows old skills is
+/// likely to be refused.
+pub fn set_skills_outdated(outdated: bool) {
+    let _ = SKILLS_OUTDATED.set(outdated);
+}
+
+fn note_outdated_skills(value: &mut Value) {
+    if SKILLS_OUTDATED.get() == Some(&true) {
+        value["skills_outdated"] = json!(
+            "The arp4 skills and agents of this project are not this arp4's. Run arp4 upgrade, show the user what it would change, run arp4 upgrade --apply once they agree, and reload the skills."
+        );
     }
 }
 
@@ -588,6 +619,7 @@ fn rejection(payload: &Value, ignored: &[Value]) -> Value {
     if !ignored.is_empty() {
         response["ignored_options"] = json!(ignored);
     }
+    note_outdated_skills(&mut response);
     if let Some(diagnostics) = payload["diagnostics"].as_array() {
         let mut kept = Vec::new();
         let mut base = error.clone();

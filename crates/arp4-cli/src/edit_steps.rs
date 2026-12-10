@@ -45,7 +45,7 @@ fn resolved(value: &Value, results: &[Value]) -> Result<Value> {
 }
 
 /// The command line of the step `step` on the document named by
-/// `document` (its ID, or `--proposal` and its ID): the words of its
+/// `document` (its ID, and `--proposal` for its proposal): the words of its
 /// command, the document and its members as options. Returns the words of
 /// the command with it.
 pub fn command_line(

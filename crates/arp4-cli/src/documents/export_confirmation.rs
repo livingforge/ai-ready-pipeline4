@@ -1,3 +1,6 @@
+//! The confirmation apply records of the candidate it writes to the original:
+//! the latest export of the document as it stands, whose layout the reviewer
+//! looked at, with what they saw.
 use super::*;
 
 impl Store {
@@ -6,62 +9,42 @@ impl Store {
         under(&self.arp, &format!("cache/confirmations/{id}/layout.json"))
     }
 
-    pub fn confirm_export(
+    /// Confirms the latest export of the document `id` as `inspected` finds
+    /// it, for the `reviewer` who looked at its layout and found what
+    /// `reason` says, and records the confirmation: the candidate's bytes and
+    /// its report are returned for apply to write.
+    pub(super) fn confirm_export(
         &self,
         id: &str,
-        candidate: &Path,
-        output_sha256: &str,
+        inspected: &Inspection,
         reviewer: &str,
         reason: &str,
         layout_reviewed: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Vec<u8>, Value)> {
         ensure!(
             layout_reviewed,
-            "layout is unconfirmed; open the exported candidate, verify changed cells and surrounding layout, then use --layout-reviewed with its exact output hash"
+            "layout is unconfirmed; open the images export rendered (or the exported file), check the changed places and the layout around them, then apply with --layout-reviewed"
         );
         nonempty(reviewer)?;
         nonempty(reason)?;
-        let inspected = self.inspect(&self.document(id)?, true)?;
-        ensure!(
-            inspected.source_current,
-            "source changed; re-import before confirming export"
-        );
-        let candidate = if candidate.is_absolute() {
-            candidate.to_owned()
-        } else {
-            std::env::current_dir()?.join(candidate)
+        let Some((report_path, report_bytes, report)) = self.latest_export(id, inspected)? else {
+            anyhow::bail!(
+                "no export of {id} as it stands: run `documents export {id} --out .arp/cache/export/<file>` and open the images it renders, then apply"
+            );
         };
-        let relative = crate::data::plain(&candidate)
-            .strip_prefix(&self.root)
-            .context("candidate must be inside project .arp/cache/export")?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let candidate = under(&self.root, &relative)?;
+        let name = report_path.file_name().unwrap().to_string_lossy();
+        let candidate = report_path.with_file_name(name.strip_suffix(".report.json").unwrap());
+        let bytes = fs::read(&candidate)
+            .with_context(|| format!("the export of {id} is gone; export it again"))?;
         ensure!(
-            candidate.starts_with(self.arp.join("cache/export")),
-            "candidate must be inside .arp/cache/export"
+            report["output_sha256"] == hash(&bytes).as_str(),
+            "{} changed after export; export {id} again",
+            candidate.display()
         );
-        let report_path = candidate.with_extension(format!(
-            "{}.report.json",
-            candidate
-                .extension()
-                .context("missing candidate extension")?
-                .to_string_lossy()
-        ));
-        let report_bytes = fs::read(&report_path)?;
-        let report: Value = serde_json::from_slice(&report_bytes)?;
+        let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         ensure!(
-            report["written"] == true
-                && report["complete"] == true
-                && report["document_id"] == id
-                && report["content"] == inspected.fingerprint
-                && report["source_sha256"] == inspected.meta["source"]["sha256"],
-            "export report is stale or incomplete"
-        );
-        ensure!(
-            hash(&fs::read(&candidate)?) == output_sha256
-                && report["output_sha256"] == output_sha256,
-            "export candidate hash differs from the reviewed output"
+            candidate.extension() == source.extension(),
+            "candidate format differs from source"
         );
         let plan = self.export(id, None, false)?;
         for field in [
@@ -75,7 +58,7 @@ impl Store {
         ] {
             ensure!(
                 report[field] == plan[field],
-                "export report differs from current writeback plan: {field}"
+                "export report differs from current writeback plan: {field}; export {id} again"
             );
         }
         ensure!(
@@ -105,61 +88,60 @@ impl Store {
             if !labels {
                 ensure!(
                     report["non_edit_preservation_verified"] == true,
-                    "export lacks non-edit preservation verification; regenerate it"
+                    "export lacks non-edit preservation verification; export {id} again"
                 );
             }
         }
-        let confirmation = json!({"schema_version":"1","document_id":id,"content":inspected.fingerprint,"source_sha256":inspected.meta["source"]["sha256"],"candidate":relative,"output_sha256":output_sha256,"report_sha256":hash(&report_bytes),"reviewer":reviewer,"reason":reason,"layout_status":"human_confirmed"});
+        let relative = candidate
+            .strip_prefix(&self.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let confirmation = json!({"schema_version":"1","document_id":id,"content":inspected.fingerprint,"source_sha256":inspected.meta["source"]["sha256"],"candidate":relative,"output_sha256":report["output_sha256"],"report_sha256":hash(&report_bytes),"reviewer":reviewer,"reason":reason,"layout_status":"confirmed"});
         validate("export-confirmation", &confirmation)?;
         write(&self.confirmation_path(id)?, &confirmation)?;
-        Ok(confirmation)
+        Ok((bytes, report))
     }
 
-    pub(super) fn confirmed_export(
+    /// The report, its bytes and its path, of the latest complete export of
+    /// the document `id` that `inspected` finds as it stands, among those in
+    /// .arp/cache/export.
+    fn latest_export(
         &self,
         id: &str,
         inspected: &Inspection,
-    ) -> Result<(Vec<u8>, Value)> {
-        let path = self.confirmation_path(id)?;
-        // No confirmation is the usual case, told without the path of a
-        // file that is not there.
-        ensure!(
-            path.is_file(),
-            "export layout is unconfirmed; export and confirm-export the exact candidate before apply"
-        );
-        let confirmation = read(&path, Some("export-confirmation")).context(
-            "the export confirmation cannot be read; export and confirm-export the candidate again",
-        )?;
-        ensure!(
-            confirmation["document_id"] == id
-                && confirmation["content"] == inspected.fingerprint
-                && confirmation["source_sha256"] == inspected.meta["source"]["sha256"],
-            "export confirmation is stale"
-        );
-        let candidate = under(&self.root, string(&confirmation["candidate"])?)?;
-        ensure!(
-            candidate.starts_with(self.arp.join("cache/export")),
-            "confirmed candidate must be inside .arp/cache/export"
-        );
-        let report_path = candidate.with_extension(format!(
-            "{}.report.json",
-            candidate
-                .extension()
-                .context("missing candidate extension")?
-                .to_string_lossy()
-        ));
-        let bytes = fs::read(&candidate)?;
-        let report_bytes = fs::read(report_path)?;
-        ensure!(
-            hash(&bytes) == confirmation["output_sha256"]
-                && hash(&report_bytes) == confirmation["report_sha256"],
-            "confirmed export candidate or report changed"
-        );
-        let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
-        ensure!(
-            candidate.extension() == source.extension(),
-            "candidate format differs from source"
-        );
-        Ok((bytes, serde_json::from_slice(&report_bytes)?))
+    ) -> Result<Option<(PathBuf, Vec<u8>, Value)>> {
+        let mut reports = vec![];
+        let mut folders = vec![self.arp.join("cache/export")];
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    folders.push(path);
+                } else if path.to_string_lossy().ends_with(".report.json") {
+                    reports.push((entry.metadata()?.modified()?, path));
+                }
+            }
+        }
+        // The latest first, and of those written at once, by path.
+        reports.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, path) in reports {
+            let bytes = fs::read(&path)?;
+            let Ok(report) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if report["written"] == true
+                && report["complete"] == true
+                && report["document_id"] == id
+                && report["content"] == inspected.fingerprint
+                && report["source_sha256"] == inspected.meta["source"]["sha256"]
+            {
+                return Ok(Some((path, bytes, report)));
+            }
+        }
+        Ok(None)
     }
 }

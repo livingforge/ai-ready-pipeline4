@@ -15,6 +15,7 @@ Commands:
   spec       Build and validate evidence-backed specification models
   doctor     The version, the response limits and the capabilities: those that are on or off and those that list formats or commands. The capabilities told in a sentence are named under described; give words of their names to read them, or --full for all
   skills
+  upgrade    Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed, and a file edited in the project is copied to .arp/backup/ before it is replaced or removed. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
   documents
   help       Print this message or the help of the given subcommand(s)
 
@@ -23,7 +24,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -61,7 +62,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -98,7 +99,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -127,7 +128,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -174,7 +175,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
 
@@ -206,7 +207,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -238,7 +239,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -276,7 +277,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -314,7 +315,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -363,7 +364,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -407,7 +408,7 @@ Options:
           Save the batch editing request schema instead of the interpretation schema
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -452,7 +453,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -482,7 +483,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -542,7 +543,7 @@ Options:
           Omit detailed diagnostics and accounting from the orchestration view
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -563,7 +564,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -587,7 +588,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -611,7 +612,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -675,7 +676,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>
 
@@ -702,7 +703,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -726,7 +727,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --submission <SUBMISSION>
           One-based submission number within the task, as shown by history/receipt
@@ -760,7 +761,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -782,7 +783,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -806,7 +807,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>
 
@@ -853,7 +854,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>...
 
@@ -887,13 +888,16 @@ Options:
           Absolute or relative path to the provider executable; no shell evaluation
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --arg <ARGUMENTS>
           Arguments for the command provider, repeated as --arg=value
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --pass-env <PASS_ENV>
+          Environment variables the provider is given besides those a program needs to start (PATH, the system and temporary folders, the user's folders, the locale), repeated as --pass-env NAME. The rest of this process's environment, such as keys and tokens, is not passed. Claude Code is also given its own settings (ANTHROPIC_*, CLAUDE_*) and the proxy and certificate settings it reaches its service with
 
       --model <MODEL>
 
@@ -953,7 +957,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -975,7 +979,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           Short inline reason; use --reason-file for quotes or multiline text
@@ -1000,7 +1004,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1019,7 +1023,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1052,7 +1056,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1082,7 +1086,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1113,7 +1117,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1141,7 +1145,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>...
 
@@ -1178,7 +1182,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1227,7 +1231,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1269,7 +1273,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1319,7 +1323,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1346,7 +1350,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1382,7 +1386,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1421,7 +1425,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1445,7 +1449,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1469,7 +1473,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1493,7 +1497,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1532,7 +1536,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1559,7 +1563,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1586,7 +1590,7 @@ Options:
           Reviewed documents whose canonical structure corrections should be captured
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1616,7 +1620,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1638,7 +1642,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1666,7 +1670,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -1700,7 +1704,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1715,7 +1719,7 @@ Options:
 Usage: arp4 skills [OPTIONS] <COMMAND>
 
 Commands:
-  install  Install ARP skills, references and custom agents for the selected host
+  install  Install ARP skills, references and custom agents for the selected host, and bring those of the hosts the project has already in step with this build, as upgrade does
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1723,7 +1727,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1735,7 +1739,7 @@ Options:
 ## `arp4 skills install`
 
 ```text
-Install ARP skills, references and custom agents for the selected host
+Install ARP skills, references and custom agents for the selected host, and bring those of the hosts the project has already in step with this build, as upgrade does
 
 Usage: arp4 skills install [OPTIONS]
 
@@ -1751,7 +1755,34 @@ Options:
           [possible values: all, claude, github, codex, none]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help
+```
+
+## `arp4 upgrade`
+
+```text
+Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed, and a file edited in the project is copied to .arp/backup/ before it is replaced or removed. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
+
+Usage: arp4 upgrade [OPTIONS]
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+          [default: .]
+
+      --apply
+          Make the changes told
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1781,10 +1812,10 @@ Commands:
   link-check           Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target
   search-refresh       Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
   structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction
-  elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML
+  elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements (each with the name of its page as sheet, which edits name) is returned instead, with the pages' names and fonts; --limit and --offset turn the pages, and --page reads fewer
   view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
   transform            Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
-  extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value
+  extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells (each with its sheet) is returned instead, with the rest of the extraction; --limit and --offset turn the pages
   structure-save       Save structure corrections; remove a managed work/structure view on success
   rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows. The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check
   columns              Insert or delete Excel worksheet columns, like rows
@@ -1802,15 +1833,16 @@ Commands:
   conditional-formats  Add conditional formats to Excel cells or take them out of theirs, as add_conditional_format and clear_conditional_formats operations, placed and written like validations
   record               Record who formed a proposal, with which model and prompt. A folder ID or --all records every proposal below it that needs a record
   adopt                Adopt a recorded proposal as the document without marking it reviewed. A folder ID or --all adopts every proposal below it that is ready
+  approve              Approve, as a person, writing the reviewed edits of a document to its original. Needed by apply where apply_approval of .arp/config.yml is person. Run by the user at a terminal: it shows the document and asks for its ID to be typed, and is refused where there is no terminal, so an agent asks the user to run it and waits. An edit made after it leaves the document unapproved; the apply it allows uses it up
   review               Review the edits of an adopted document. A folder ID or --all reviews every document below it that needs a review
-  diff                 Show what changed: a proposal against its adopted document, or with --document an adopted document against the version Git's HEAD holds
-  apply                Write the exact export candidate whose layout was confirmed to the original, then re-extract it as a proposal formed by apply, ready to adopt
-  confirm-export       Record a human layout review of an exported candidate and its exact hash
+  diff                 Show what changed: an adopted document against the version Git's HEAD holds, or with --proposal its proposal against it
+  apply                Write the latest export of a reviewed document to its original once its layout is confirmed, then extract the original again and adopt that, recorded as formed by apply. Open the images export rendered (or the exported file) first
   edit                 Run several edit commands on one document as the steps of a YAML or JSON file ({steps: [{command: rows insert, sheet: .., after: .., reason: ..}, ..]}): each step is a documents edit command (rows, columns, cells, sheets, format, drawings, images, tables, links, notes, validations, conditional-formats, slides, shapes) with its options as members, an underscore for a hyphen, a flag as true, and values takes edits and a reason in place of a request file (its base and hash are taken as the document stands). A value may name the result of an earlier step, such as $1.table.range. The steps are written together: when one is refused (step_failed, with the step and its refusal), none is recorded
   values               Edit values, formulas, table labels, shape texts and fonts of Office and PDF content, and give values to empty Excel cells, as the value-edits contract describes (documents schema value-edits). Targets are cells of the extraction or element IDs of elements-read, so the values of rows and slides operations insert are edited too. Every edit is checked, and written by the original's writer to a scratch file, before any is saved; the request is recorded with the content
-  export               Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it
-  render               Render a page of an exported candidate to a PNG image, to look at it before confirm-export: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
+  export               Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it, and render the places it changed to PNG images beside it (Windows and desktop Office; PDF pages by Windows), to look at before apply
+  render               Render a page of an exported candidate to a PNG image, to look at a place export did not render before apply: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
   operations           List or take back pending row, column, slide, shape and image operations
+  log                  List the commands that changed the project, newest first, as the operation log (.arp/log) records them: when each ended, the command line, the document it named, who it was run for (--reviewer, --actor, --approved-by, or the ARP4_ACTOR environment variable), the session it belongs to and how it ended (done, refused or failed). Every record has a session: the one the caller gave in ARP4_SESSION, or one the CLI issued and continues while commands follow each other within 30 minutes; --session keeps one session's records. The values of options that carry text (--text, --formula and the like) are recorded as a length and a digest. Reading commands and --dry-run are not recorded. The spec commands that change a structure interpretation, a workflow run (with the run they resumed) or the registry are recorded too. --outcome keeps the records that ended so, --since those from a time on, and --summary counts what is kept instead of listing it: `documents log --since 2026-12-10 --summary` is what a check for trouble reads. Changes nothing
   check                Check documents and proposals as edits leave them: their state, and the blockers or error keeping each from the next step. --include-hashes adds the content hash and the original's SHA-256 that value edits are based on
   status               The state of documents and proposals, like check
   help                 Print this message or the help of the given subcommand(s)
@@ -1826,7 +1858,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1860,7 +1892,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1892,7 +1924,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1926,13 +1958,13 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits. Only where protected_originals of .arp/config.yml is unprotect
 
       --adopt
-          Adopt each new proposal as extracted, without record and review: the document is `imported` until edited. A proposal whose adopted document has edits or a review is kept for record and adopt (`not_adopted`)
+          Adopt each new proposal as extracted, without record and review: the document is `adopted_as_extracted` until edited. A proposal whose adopted document has edits or a review is kept for record and adopt (`not_adopted`)
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1963,7 +1995,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1997,7 +2029,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits
@@ -2037,7 +2069,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2080,7 +2112,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2119,7 +2151,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           Why it moves, recorded in the registry revision
@@ -2158,7 +2190,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2189,7 +2221,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2226,7 +2258,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2289,7 +2321,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2322,7 +2354,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2352,7 +2384,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2386,10 +2418,13 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
-          Read the proposal instead of the adopted document
+          Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2401,9 +2436,9 @@ Options:
 ## `arp4 documents elements-read`
 
 ```text
-Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML
+Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements (each with the name of its page as sheet, which edits name) is returned instead, with the pages' names and fonts; --limit and --offset turn the pages, and --page reads fewer
 
-Usage: arp4 documents elements-read [OPTIONS] --out <OUT> <DOCUMENT>
+Usage: arp4 documents elements-read [OPTIONS] <DOCUMENT>
 
 Arguments:
   <DOCUMENT>
@@ -2414,7 +2449,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --out <OUT>
-
+          The new file to write the elements to
 
       --root <ROOT>
 
@@ -2423,13 +2458,19 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
-      --proposal
-          Read the proposal instead of the adopted document
+      --sheet <PAGES>
+          Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, its number (1 for the first page) or its ID (sheet-1); repeat for several. Without it every page is read
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --proposal
+          Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
   -h, --help
           Print help
@@ -2460,7 +2501,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
           Show the proposals alone, also of documents already adopted
@@ -2505,7 +2546,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
           The new file. Refused when it exists
@@ -2514,7 +2555,10 @@ Options:
           Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --proposal
-          Read the proposal instead of the adopted document
+          Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
   -h, --help
           Print help
@@ -2523,9 +2567,9 @@ Options:
 ## `arp4 documents extraction-read`
 
 ```text
-Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value
+Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells (each with its sheet) is returned instead, with the rest of the extraction; --limit and --offset turn the pages
 
-Usage: arp4 documents extraction-read [OPTIONS] --out <OUT> <DOCUMENT>
+Usage: arp4 documents extraction-read [OPTIONS] <DOCUMENT>
 
 Arguments:
   <DOCUMENT>
@@ -2536,7 +2580,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --out <OUT>
-
+          The new file to write the extraction to
 
       --root <ROOT>
 
@@ -2545,13 +2589,22 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
-      --proposal
-          Read the proposal instead of the adopted document
+      --sheet <PAGES>
+          Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, or its number (1 for the first page); repeat for several. Without it every page is read
+
+      --cell <CELLS>
+          Only the cell at this address (E2), on the pages read; repeat, or separate with commas, for several. Read into the reply, not written with --out
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --proposal
+          Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
   -h, --help
           Print help
@@ -2582,10 +2635,13 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
-          Save into the proposal, before it is recorded and adopted
+          Save into the proposal, before it is recorded and adopted. Without --proposal or --adopted, into the one of the two the document has
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2618,7 +2674,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2632,36 +2688,39 @@ Options:
 ```text
 Insert rows and write their values under the keys <operation ID>-<n>
 
-Usage: arp4 documents rows insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents rows insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -2702,36 +2761,39 @@ Options:
 ```text
 Delete rows of the original sheet together with their content values
 
-Usage: arp4 documents rows delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> [DOCUMENT]
+Usage: arp4 documents rows delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -2762,36 +2824,39 @@ Options:
 ```text
 Excel only: move rows of the original sheet to the place --after or --before names, as Excel inserts cut rows: recorded as rows inserted there with the formats, heights and merges of the rows moved (<id>-insert), their values and formulas copied there (<id>-copy), their links, notes, validations and drawings set there, and the rows deleted (<id>-delete); the formulas reading the rows, there or elsewhere, are given the text Excel gives them, and the formats recorded on the rows recorded where they go. A move Excel would make otherwise is refused: one with names whose ends move, rules over only the rows or only the place they go to, or drawings over the rows and others
 
-Usage: arp4 documents rows move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents rows move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -2847,7 +2912,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2861,36 +2926,39 @@ Options:
 ```text
 Move a contiguous column block. Apply insertion/deletion operations first
 
-Usage: arp4 documents columns move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents columns move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -2925,36 +2993,39 @@ Options:
 ```text
 Insert columns and write their values under the keys <operation ID>-<n>
 
-Usage: arp4 documents columns insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents columns insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -2989,36 +3060,39 @@ Options:
 ```text
 Delete columns of the original sheet together with their content values
 
-Usage: arp4 documents columns delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> [DOCUMENT]
+Usage: arp4 documents columns delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the rows or columns change; recorded with the operation
@@ -3068,7 +3142,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3082,33 +3156,36 @@ Options:
 ```text
 Insert empty cells over the range, shifting the cells there and below it down (--shift down) or right of it right (--shift right) within the range's columns or rows. The new cells take the format of the cell above or left of them, as in Excel, and take values with documents values set or in the content
 
-Usage: arp4 documents cells insert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> [DOCUMENT]
+Usage: arp4 documents cells insert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B5:D5, as the row and column operations recorded before leave them, as export writes them
@@ -3140,33 +3217,36 @@ Options:
 ```text
 Delete the cells of the range with their values, shifting the cells below it up (--shift up) or right of it left (--shift left) within the range's columns or rows
 
-Usage: arp4 documents cells delete [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> [DOCUMENT]
+Usage: arp4 documents cells delete [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B5:D5, as the row and column operations recorded before leave them, as export writes them
@@ -3198,33 +3278,36 @@ Options:
 ```text
 Copy the cells of the range to the place at --to of the same sheet, as Excel pastes them: the values and formulas, their relative references moved by the distance, as value edits, and the formats and merges as a copy_cells operation, written together. The cells pasted over holding a value a formula would replace, or a formula, are refused
 
-Usage: arp4 documents cells copy [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --to <TO> [DOCUMENT]
+Usage: arp4 documents cells copy [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --to <TO> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B5:D5, as the row and column operations recorded before leave them, as export writes them
@@ -3282,7 +3365,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3296,36 +3379,39 @@ Options:
 ```text
 Add an empty worksheet, as Excel's Insert Sheet does, with the default row height of the first sheet
 
-Usage: arp4 documents sheets add [OPTIONS] --name <NAME> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents sheets add [OPTIONS] --name <NAME> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --reason <REASON>
           Why the sheet is added; recorded with the operation
@@ -3351,36 +3437,39 @@ Options:
 ```text
 Copy a worksheet of the original, as Excel's Move or Copy with Create a copy does: cells, formats, rows and columns, merges, rules, links, notes, drawings, charts, tables and print settings. Formulas, rules, chart series and names naming the sheet copied name the copy, names of the workbook referring to the sheet are given to the copy, and tables take new names as Excel gives them. The copy's content page takes the sheet's current values, and the formats, placements, pictures and what cells carry recorded on the sheet are recorded on the copy too (copied_operations). Refused for sheets with pivot tables, threaded comments, controls or embedded objects, and for sheets with row, column or cell operations recorded: copy the sheet first
 
-Usage: arp4 documents sheets copy [OPTIONS] --name <NAME> --reason <REASON> --sheet <SHEET> [DOCUMENT]
+Usage: arp4 documents sheets copy [OPTIONS] --name <NAME> --reason <REASON> --sheet <SHEET> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
-
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --reason <REASON>
           Why the sheet is added; recorded with the operation
@@ -3409,36 +3498,39 @@ Options:
 ```text
 Delete a worksheet of the original, as Excel deletes a sheet: formulas, rules, chart series and names naming it read #REF!, its own names go, links are left as they are. Its content page goes with the operations and value edits recorded on it (dropped_operations). Export deletes it after every other edit. Refused for the last visible sheet and a sheet a pivot table reads from
 
-Usage: arp4 documents sheets delete [OPTIONS] --sheet <SHEET> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents sheets delete [OPTIONS] --sheet <SHEET> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original, by its name in the original
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the sheet is deleted or renamed; recorded with the operation
@@ -3458,36 +3550,39 @@ Options:
 ```text
 Rename a worksheet of the original, as Excel renames a sheet: formulas, rules, chart series and names naming it name it so, links are left as they are. Export renames it after every other edit, so the other commands keep naming it by its name in the original
 
-Usage: arp4 documents sheets rename [OPTIONS] --sheet <SHEET> --reason <REASON> --name <NAME> [DOCUMENT]
+Usage: arp4 documents sheets rename [OPTIONS] --sheet <SHEET> --reason <REASON> --name <NAME> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original, by its name in the original
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the sheet is deleted or renamed; recorded with the operation
@@ -3532,7 +3627,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3546,30 +3641,33 @@ Options:
 ```text
 Insert a copy of a slide and its notes page, as PowerPoint's Duplicate Slide does, with their text in new content pages named by the operation ID (content/<ID>.yml, content/notes-<ID>.yml). Comments are not copied
 
-Usage: arp4 documents slides insert [OPTIONS] --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents slides insert [OPTIONS] --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3601,30 +3699,33 @@ Options:
 ```text
 Add a new slide made from a slide layout, as PowerPoint's New Slide does: one empty placeholder for each of the layout's placeholders (but date, footer and slide number), whose text is written in the new content page named by the operation ID (content/<ID>.yml)
 
-Usage: arp4 documents slides add [OPTIONS] --reason <REASON> --layout <LAYOUT> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents slides add [OPTIONS] --reason <REASON> --layout <LAYOUT> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3656,30 +3757,33 @@ Options:
 ```text
 Delete a slide of the original with its notes page and their content pages. Refused while another slide links to it
 
-Usage: arp4 documents slides delete [OPTIONS] --reason <REASON> --slide <SLIDE> [DOCUMENT]
+Usage: arp4 documents slides delete [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3705,30 +3809,33 @@ Options:
 ```text
 Move a slide, with its notes page, next to another slide in the show order. In a presentation with sections it joins the other slide's section. Custom shows keep their own order
 
-Usage: arp4 documents slides move [OPTIONS] --reason <REASON> --slide <SLIDE> <--after <AFTER>|--before <BEFORE>> [DOCUMENT]
+Usage: arp4 documents slides move [OPTIONS] --reason <REASON> --slide <SLIDE> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3760,30 +3867,33 @@ Options:
 ```text
 Hide a slide from the slide show; it stays in the presentation
 
-Usage: arp4 documents slides hide [OPTIONS] --reason <REASON> --slide <SLIDE> [DOCUMENT]
+Usage: arp4 documents slides hide [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3809,30 +3919,33 @@ Options:
 ```text
 Show a hidden slide in the slide show again
 
-Usage: arp4 documents slides show [OPTIONS] --reason <REASON> --slide <SLIDE> [DOCUMENT]
+Usage: arp4 documents slides show [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --id <ID>
+          Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3880,7 +3993,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3894,36 +4007,39 @@ Options:
 ```text
 Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table frame. Unset properties stay as they are
 
-Usage: arp4 documents shapes update [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> [DOCUMENT]
+Usage: arp4 documents shapes update [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -3973,36 +4089,39 @@ Options:
 ```text
 Add a rectangle, rounded rectangle, ellipse, text box or line, with PowerPoint's default shape style unless --fill and --line are given
 
-Usage: arp4 documents shapes add [OPTIONS] --slide <SLIDE> --reason <REASON> --type <SHAPE_TYPE> --name <NAME> [DOCUMENT]
+Usage: arp4 documents shapes add [OPTIONS] --slide <SLIDE> --reason <REASON> --type <SHAPE_TYPE> --name <NAME> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -4055,36 +4174,39 @@ Options:
 ```text
 Delete a shape, picture, connector or group without text. A shape showing the slide's text or joined by a connector is refused
 
-Usage: arp4 documents shapes delete [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> [DOCUMENT]
+Usage: arp4 documents shapes delete [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -4107,36 +4229,39 @@ Options:
 ```text
 Add a PNG picture from the document's assets folder
 
-Usage: arp4 documents shapes add-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --asset <ASSET> --name <NAME> [DOCUMENT]
+Usage: arp4 documents shapes add-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --asset <ASSET> --name <NAME> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -4180,36 +4305,39 @@ Options:
 ```text
 Show another PNG picture in a picture, keeping its place and size
 
-Usage: arp4 documents shapes replace-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> --asset <ASSET> [DOCUMENT]
+Usage: arp4 documents shapes replace-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> --asset <ASSET> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -4235,36 +4363,39 @@ Options:
 ```text
 Add a connector joining two shapes at connection sites: a rectangle's are 0 top, 1 left, 2 bottom and 3 right; an ellipse's 0 top to 7, counterclockwise every 45 degrees
 
-Usage: arp4 documents shapes add-connector [OPTIONS] --slide <SLIDE> --reason <REASON> --type <CONNECTOR_TYPE> --name <NAME> --from <FROM> --from-site <FROM_SITE> --to <TO> --to-site <TO_SITE> [DOCUMENT]
+Usage: arp4 documents shapes add-connector [OPTIONS] --slide <SLIDE> --reason <REASON> --type <CONNECTOR_TYPE> --name <NAME> --from <FROM> --from-site <FROM_SITE> --to <TO> --to-site <TO_SITE> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of a PowerPoint presentation
+  <DOCUMENT>
+          Document ID of a PowerPoint presentation
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Name an added shape by it in later shape edits
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reason <REASON>
           Why the shape changes; recorded with the operation
@@ -4329,7 +4460,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4343,36 +4474,39 @@ Options:
 ```text
 Add a PNG picture from the document's assets folder, its corners at the top left of two cells. Like a picture Excel inserts, it moves with its top left cell and keeps its size
 
-Usage: arp4 documents images add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --asset <ASSET> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents images add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --asset <ASSET> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --from <FROM>
           Cell at the picture's top left corner, such as B2
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --to <TO>
           Cell at the picture's bottom right corner, right of and below --from
@@ -4404,36 +4538,39 @@ Options:
 ```text
 Show another PNG picture in a picture of the original, keeping its place, size, crop and rotation. The report tells the image replaced and, with stretched, that the new image has other proportions than it: resize the picture with documents drawings place. What was read of the old image leaves the content
 
-Usage: arp4 documents images replace [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --asset <ASSET> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents images replace [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --asset <ASSET> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --drawing <DRAWING>
           The picture's ID in the extraction's drawings, such as xl/drawings/drawing1.xml#4
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --asset <ASSET>
           The new picture: assets/<file>.png in the document folder
@@ -4459,33 +4596,36 @@ Options:
 ```text
 Change the format of a range of Excel cells: copy a cell's whole format (--from), alignment (--wrap, --shrink, --horizontal, --vertical), bold, italic, strike and underline, fill, borders, number format, row heights, column widths, or merge and take apart merges. The range names cells as the row and column operations recorded before leave them, as export writes them and layout_warnings names them; operations recorded after move it with the cells. Values stay. The format_cells operation in mappings.yml is written after a trial write and the same validation as check
 
-Usage: arp4 documents format [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents format [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3
@@ -4594,7 +4734,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4608,36 +4748,39 @@ Options:
 ```text
 Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners (--from, --to) or by a size in points from its top left corner (--width, --height), or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors
 
-Usage: arp4 documents drawings place [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents drawings place [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --drawing <DRAWING>
           The object's ID in the extraction's drawings, such as xl/drawings/drawing1.xml#4
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --from <FROM>
           Cell at the object's new top left corner, with --to or with --width and --height
@@ -4677,36 +4820,39 @@ Options:
 ```text
 Add a text box or a shape with text to an Excel sheet, its corners at the top left of two cells named as the operations recorded before leave them. Like a picture added, it moves with its top left cell and keeps its size. A text box has no fill and no outline unless given; a shape has a black outline. The text is black unless --font-color is given. The drawings of the original it lies over are named in overlaps. Once the export is applied its text is edited like that of any shape; until then take the operation back and add it again
 
-Usage: arp4 documents drawings add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents drawings add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --from <FROM>
           Cell at the top left corner, such as B2
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --to <TO>
           Cell at the bottom right corner, right of and below --from
@@ -4781,36 +4927,39 @@ Options:
 ```text
 Take a picture, shape, connector or group of the original away from an Excel sheet. It leaves the content with its text (deleted_text in the report) and what was read of it; documents operations remove brings it back. A group goes with what it holds. Connectors joined to it are deleted first (joined_connectors in the refusal); charts and form controls are deleted in Excel
 
-Usage: arp4 documents drawings delete [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents drawings delete [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --drawing <DRAWING>
           The object's ID in the extraction's drawings, such as xl/drawings/drawing1.xml#4
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
@@ -4852,7 +5001,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4866,36 +5015,39 @@ Options:
 ```text
 Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are; below the sheet's last value, rows are added for it. A place holding values, merges or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all
 
-Usage: arp4 documents tables add [OPTIONS] --sheet <SHEET> --at <AT> --values <VALUES> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents tables add [OPTIONS] --sheet <SHEET> --at <AT> --values <VALUES> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --at <AT>
           Top left cell of the table, as the operations recorded before leave it, such as B12
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --values <VALUES>
           YAML or JSON file with columns (the headings) and rows (a list of lists, a value for each heading; null for an empty cell); - reads standard input
@@ -4927,36 +5079,39 @@ Options:
 ```text
 Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). A heading the table has not is refused with those it has (unknown_heading)
 
-Usage: arp4 documents tables append [OPTIONS] --sheet <SHEET> --header <HEADER> --values <VALUES> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents tables append [OPTIONS] --sheet <SHEET> --header <HEADER> --values <VALUES> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --sheet <SHEET>
           Worksheet of the original
 
       --header <HEADER>
           The row of the table's headings, such as B7:E7
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --values <VALUES>
           YAML or JSON file with the records: a list of mappings of headings to values ([{品名: ぶどう, 数量: 1}, ..]), or {records: [..]}; - reads standard input
@@ -4982,33 +5137,36 @@ Options:
 ```text
 Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after
 
-Usage: arp4 documents tables convert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents tables convert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5060,7 +5218,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5074,33 +5232,36 @@ Options:
 ```text
 Link the cells of the range to a place in the workbook (--location, Sheet!A1 or a defined name) or to a URL (--url), replacing the links there. The cells' values stay: give them a text with documents values
 
-Usage: arp4 documents links set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents links set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5137,33 +5298,36 @@ Options:
 ```text
 Take the links off the cells of the range
 
-Usage: arp4 documents links clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents links clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5209,7 +5373,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5223,33 +5387,36 @@ Options:
 ```text
 Give the top left cell of the range a note with this text, or change the text of its note. Threaded comments are edited in Excel
 
-Usage: arp4 documents notes set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --text <TEXT> [DOCUMENT]
+Usage: arp4 documents notes set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --text <TEXT> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5283,33 +5450,36 @@ Options:
 ```text
 Delete the notes of the cells of the range
 
-Usage: arp4 documents notes clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents notes clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5355,7 +5525,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5369,33 +5539,36 @@ Options:
 ```text
 Give the cells of the range a data validation, taking the range out of the validations there: a list (--list a,b,c or --source of the cells listing the items), or values of a --type compared by --operator with --value1 (and --value2), or a --formula
 
-Usage: arp4 documents validations set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents validations set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5469,33 +5642,36 @@ Options:
 ```text
 Take the cells of the range out of their data validations
 
-Usage: arp4 documents validations clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents validations clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5541,7 +5717,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5555,33 +5731,36 @@ Options:
 ```text
 Add a conditional format to the cells of the range, ahead of the others: a --formula true for the cells formatted (relative to the top left cell, such as =$C5>100), or values compared by --cell-is with --value1 (and --value2); the format given by --fill, --font-color, --bold, --italic, --strike and --number-format
 
-Usage: arp4 documents conditional-formats add [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents conditional-formats add [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5642,33 +5821,36 @@ Options:
 ```text
 Take the cells of the range out of their conditional formats
 
-Usage: arp4 documents conditional-formats clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> [DOCUMENT]
+Usage: arp4 documents conditional-formats clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID of an Excel workbook
+  <DOCUMENT>
+          Document ID of an Excel workbook
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --sheet <SHEET>
-          Worksheet of the original
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --sheet <SHEET>
+          Worksheet of the original
 
       --range <RANGE>
           The cells, such as B3:F10 or B3, as the row and column operations recorded before leave them, as export writes them
@@ -5719,7 +5901,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5771,7 +5953,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5781,6 +5963,40 @@ Options:
 
       --expect <EXPECT>
           A plan saved by --dry-run --out: take only the documents it lists, and only while their content is the one it lists
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents approve`
+
+```text
+Approve, as a person, writing the reviewed edits of a document to its original. Needed by apply where apply_approval of .arp/config.yml is person. Run by the user at a terminal: it shows the document and asks for its ID to be typed, and is refused where there is no terminal, so an agent asks the user to run it and waits. An edit made after it leaves the document unapproved; the apply it allows uses it up
+
+Usage: arp4 documents approve [OPTIONS] --approved-by <APPROVED_BY> <DOCUMENT>
+
+Arguments:
+  <DOCUMENT>
+
+
+Options:
+      --approved-by <APPROVED_BY>
+          The name of the person approving
+
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
           Print help
@@ -5814,7 +6030,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5835,35 +6051,38 @@ Options:
 ## `arp4 documents diff`
 
 ```text
-Show what changed: a proposal against its adopted document, or with --document an adopted document against the version Git's HEAD holds
+Show what changed: an adopted document against the version Git's HEAD holds, or with --proposal its proposal against it
 
-Usage: arp4 documents diff [OPTIONS] [PROPOSAL]
+Usage: arp4 documents diff [OPTIONS] <DOCUMENT>
 
 Arguments:
-  [PROPOSAL]
-          Document ID whose proposal is compared
+  <DOCUMENT>
+          Document ID
 
 Options:
-      --document <DOCUMENT>
-          Compare this adopted document with Git's HEAD instead
-
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --proposal
+          Compare the proposal of the document with the adopted document. Without --proposal or --adopted, the proposal of a document not adopted yet is compared, and an adopted document with Git's HEAD
+
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --format <FORMAT>
           Format of the --out file; standard output is JSON
 
           [default: json]
           [possible values: json, markdown]
-
-      --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
-
-      --limit <LIMIT>
-          Maximum items per page (default: 20)
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5878,9 +6097,9 @@ Options:
 ## `arp4 documents apply`
 
 ```text
-Write the exact export candidate whose layout was confirmed to the original, then re-extract it as a proposal formed by apply, ready to adopt
+Write the latest export of a reviewed document to its original once its layout is confirmed, then extract the original again and adopt that, recorded as formed by apply. Open the images export rendered (or the exported file) first
 
-Usage: arp4 documents apply [OPTIONS] <DOCUMENT>
+Usage: arp4 documents apply [OPTIONS] --reviewer <REVIEWER> --reason <REASON> <DOCUMENT>
 
 Arguments:
   <DOCUMENT>
@@ -5889,64 +6108,27 @@ Arguments:
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
-
-      --root <ROOT>
-
-
-      --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
-
-      --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
-
-  -h, --help
-          Print help
-```
-
-## `arp4 documents confirm-export`
-
-```text
-Record a human layout review of an exported candidate and its exact hash
-
-Usage: arp4 documents confirm-export [OPTIONS] --candidate <CANDIDATE> --output-sha256 <OUTPUT_SHA256> --reviewer <REVIEWER> --reason <REASON> <DOCUMENT>
-
-Arguments:
-  <DOCUMENT>
-
-
-Options:
-      --candidate <CANDIDATE>
-          The exported file that was opened and checked
-
-      --full
-          Return all details (not supported by spec workflow; use read pagination there)
-
-      --root <ROOT>
-
-
-      --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
-
-      --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --output-sha256 <OUTPUT_SHA256>
-          output_sha256 of the candidate's export report
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --reviewer <REVIEWER>
-          Who looked at the candidate
+          Who looked at the export
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           What was looked at, and what was found
 
       --layout-reviewed
-          Open the candidate and check changed cells and surrounding layout first
+          The changed places and the layout around them were checked on the images export rendered, or on the exported file
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
           Print help
@@ -5957,36 +6139,39 @@ Options:
 ```text
 Run several edit commands on one document as the steps of a YAML or JSON file ({steps: [{command: rows insert, sheet: .., after: .., reason: ..}, ..]}): each step is a documents edit command (rows, columns, cells, sheets, format, drawings, images, tables, links, notes, validations, conditional-formats, slides, shapes) with its options as members, an underscore for a hyphen, a flag as true, and values takes edits and a reason in place of a request file (its base and hash are taken as the document stands). A value may name the result of an earlier step, such as $1.table.range. The steps are written together: when one is refused (step_failed, with the step and its refusal), none is recorded
 
-Usage: arp4 documents edit [OPTIONS] --steps <STEPS> [DOCUMENT]
+Usage: arp4 documents edit [OPTIONS] --steps <STEPS> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --steps <STEPS>
           The steps, a YAML or JSON file, or - for stdin
 
       --dry-run
           Run the steps and report them without writing
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
           Print help
@@ -5997,36 +6182,39 @@ Options:
 ```text
 Edit values, formulas, table labels, shape texts and fonts of Office and PDF content, and give values to empty Excel cells, as the value-edits contract describes (documents schema value-edits). Targets are cells of the extraction or element IDs of elements-read, so the values of rows and slides operations insert are edited too. Every edit is checked, and written by the original's writer to a scratch file, before any is saved; the request is recorded with the content
 
-Usage: arp4 documents values [OPTIONS] --input <INPUT> [DOCUMENT]
+Usage: arp4 documents values [OPTIONS] --input <INPUT> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
+      --adopted
+          The adopted document, when the document has a proposal too
+
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --input <INPUT>
           The value-edits request, a JSON or YAML file, or - for stdin. Its base and source_sha256 come from check --include-hashes
 
-      --limit <LIMIT>
-          Maximum items per page (default: 20)
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
 
       --dry-run
           Validate and report the edits without writing
-
-      --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
           Print help
@@ -6035,7 +6223,7 @@ Options:
 ## `arp4 documents export`
 
 ```text
-Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it
+Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it, and render the places it changed to PNG images beside it (Windows and desktop Office; PDF pages by Windows), to look at before apply
 
 Usage: arp4 documents export [OPTIONS] <DOCUMENT>
 
@@ -6047,23 +6235,29 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --out <OUT>
-          New file inside .arp/cache/export, with the original's extension
+      --reviewer <REVIEWER>
+          Record the review of the document by this reviewer first, as review does
 
       --root <ROOT>
 
-
-      --calculate
-          Excel: calculate the formulas with desktop Excel (Windows) and write their results into the file, which otherwise leaves them out for Excel to calculate on opening. Needs --out
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --out <OUT>
+          New file inside .arp/cache/export, with the original's extension
+
+      --no-render
+          Write the file without rendering it
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --calculate
+          Excel: calculate the formulas with desktop Excel (Windows) and write their results into the file, which otherwise leaves them out for Excel to calculate on opening. Needs --out
 
   -h, --help
           Print help
@@ -6072,7 +6266,7 @@ Options:
 ## `arp4 documents render`
 
 ```text
-Render a page of an exported candidate to a PNG image, to look at it before confirm-export: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
+Render a page of an exported candidate to a PNG image, to look at a place export did not render before apply: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
 
 Usage: arp4 documents render [OPTIONS] --candidate <CANDIDATE> --out <OUT> <DOCUMENT>
 
@@ -6094,7 +6288,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
           New PNG file to write
@@ -6145,7 +6339,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6159,27 +6353,30 @@ Options:
 ```text
 List the pending row, column, slide, shape and image operations of an adopted document or proposal, in the order apply writes them
 
-Usage: arp4 documents operations list [OPTIONS] [DOCUMENT]
+Usage: arp4 documents operations list [OPTIONS] <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          List the operations of the proposal of this document ID instead
+      --proposal
+          List the operations of the proposal of the document. Without --proposal or --adopted, those of the one of the two it has
 
       --root <ROOT>
 
+
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6193,39 +6390,87 @@ Options:
 ```text
 Take back a pending operation with what it did to the content: the values of rows, columns and slides it inserted leave the content, and those it deleted come back as the original holds them. Refused while another operation depends on it (a later row, column or image operation of the same sheet, or one naming what it added); take those back first
 
-Usage: arp4 documents operations remove [OPTIONS] --id <ID> [DOCUMENT]
+Usage: arp4 documents operations remove [OPTIONS] --id <ID> <DOCUMENT>
 
 Arguments:
-  [DOCUMENT]
-          Adopted document ID
+  <DOCUMENT>
+          Document ID
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-          Edit the proposal of this document ID instead, before record
+      --proposal
+          Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
 
       --root <ROOT>
 
 
-      --id <ID>
-          ID of the operation, as operations list gives it
+      --adopted
+          The adopted document, when the document has a proposal too
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
-      --base <BASE>
-          The content hash from check --include-hashes; the removal is refused when the document changed since
+      --id <ID>
+          ID of the operation, as operations list gives it
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
 
+      --base <BASE>
+          The content hash from check --include-hashes; the removal is refused when the document changed since
+
       --dry-run
           Validate and report the removal without writing
+
+  -h, --help
+          Print help
+```
+
+## `arp4 documents log`
+
+```text
+List the commands that changed the project, newest first, as the operation log (.arp/log) records them: when each ended, the command line, the document it named, who it was run for (--reviewer, --actor, --approved-by, or the ARP4_ACTOR environment variable), the session it belongs to and how it ended (done, refused or failed). Every record has a session: the one the caller gave in ARP4_SESSION, or one the CLI issued and continues while commands follow each other within 30 minutes; --session keeps one session's records. The values of options that carry text (--text, --formula and the like) are recorded as a length and a digest. Reading commands and --dry-run are not recorded. The spec commands that change a structure interpretation, a workflow run (with the run they resumed) or the registry are recorded too. --outcome keeps the records that ended so, --since those from a time on, and --summary counts what is kept instead of listing it: `documents log --since 2026-12-10 --summary` is what a check for trouble reads. Changes nothing
+
+Usage: arp4 documents log [OPTIONS] [DOCUMENT]
+
+Arguments:
+  [DOCUMENT]
+          Document or folder ID; every record when left out
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --outcome <OUTCOME>
+          Only the records that ended so; may be repeated
+
+          [possible values: done, refused, failed]
+
+      --root <ROOT>
+
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --session <SESSION>
+          Only the records of this session, as a record's `session` gives it
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --since <SINCE>
+          Only the records that ended at this time or later: a UTC date (2026-12-10) or date and time (2026-12-10T06:19:44Z)
+
+      --summary
+          Count the records kept, by outcome, by the code of each refusal, by actor and by session, instead of listing them
 
   -h, --help
           Print help
@@ -6240,29 +6485,32 @@ Usage: arp4 documents check [OPTIONS] [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-
+          Document or folder ID; every document and proposal when left out
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-
+      --proposal
+          Check the proposal of the document instead
 
       --root <ROOT>
 
+
+      --adopted
+          Only the adopted document, when it has a proposal too; both are listed without --proposal or --adopted
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
-
-      --require-reviewed
-          Fail unless the documents are reviewed
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --require-reviewed
+          Fail unless the documents are reviewed
 
   -h, --help
           Print help
@@ -6277,23 +6525,26 @@ Usage: arp4 documents status [OPTIONS] [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-
+          Document or folder ID; every document and proposal when left out
 
 Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
-      --proposal <PROPOSAL>
-
+      --proposal
+          The state of the proposal of the document instead
 
       --root <ROOT>
 
+
+      --adopted
+          Only the adopted document, when it has a proposal too; both are listed without --proposal or --adopted
 
       --include-hashes
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20)
+          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page

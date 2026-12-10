@@ -5,7 +5,6 @@
     "additionalProperties": false,
     "description": "Office・PDFの既存の値・数式・本文文字列とフォントを、原本・本文の版と期待する旧値を照合して一括編集する。採用済み文書と候補（--proposal）、未適用の構造操作がある文書に使える。対象はcell（原本の抽出の番地）、shape（Excelの図形の抽出ID）、element（documents elements-readの要素ID。挿入した行・複製したスライドの値、Excelの空のセルも指定できる）のいずれかで指定する。Excelは値・既存数式・テーブル列見出し・集計ラベル・図形の文字と、原本で空のセル（表の空欄、挿入した行の未入力のセル）への値の入力に対応。数式セルのbefore/afterは=付きの数式、文字列セルの=付き文字列は文字列のまま。空のセルのbeforeはnull。Word・PowerPoint・PDFは文字列のみ。fontはフォント名・サイズ・色を要素（セル・段落・図形の文字）ごとに変え、原本のExcelのセルと図形の文字、Word・PowerPointの段落・表のセルに対応。読み取り専用のフィールド・テキスト形式（native text）は対象外。",
     "required": [
-      "schema_version",
       "base",
       "source_sha256",
       "actor",
@@ -13,9 +12,6 @@
       "edits"
     ],
     "properties": {
-      "schema_version": {
-        "const": "1"
-      },
       "base": {
         "type": "string",
         "pattern": "^[a-f0-9]{64}$"
@@ -38,14 +34,23 @@
         "items": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "sheet"
+          "anyOf": [
+            {
+              "required": [
+                "sheet"
+              ]
+            },
+            {
+              "required": [
+                "element"
+              ]
+            }
           ],
           "properties": {
             "sheet": {
               "type": "string",
               "minLength": 1,
-              "description": "シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）"
+              "description": "elementで指定するときは省略でき、その要素の文字を持つページ（複数あればbeforeが現在値と一致するページ）になる。cell・atで指定するときも省略でき、ページが1つの文書ではそのページ、複数あればその番地の現在値がbeforeと一致するページになる（beforeがnullのときや、決まらなければ拒否）。シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）"
             },
             "cell": {
               "type": "string",
@@ -68,6 +73,7 @@
               "description": "documents elements-readのelement_metadataにある要素ID（cell_r4_B、cell_<操作ID>-1_C、shape_…）。同じIDの規則で、Excelの表の空のセルや挿入した行の未入力のセルも指定できる"
             },
             "before": {
+              "description": "読んだときの現在値。今の値と違えば拒否する（before_mismatch）。文字列と数値・真偽値の別は問わず、同じ文字に読めれば一致とする。afterは今の値と同じ型で書く",
               "type": [
                 "string",
                 "number",
@@ -278,7 +284,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": false,
-    "description": "描画の自動安全判定ではなく、出力を開いてレイアウトを確認した記録。applyはこの候補の同一バイトだけを適用する。",
+    "description": "描画の自動安全判定ではなく、レビュー担当がexportの描画画像または出力を開いてレイアウトを確認した記録。applyが記録し、この候補の同一バイトだけを適用する。",
     "required": [
       "schema_version",
       "document_id",
@@ -328,7 +334,7 @@
         "pattern": "\\S"
       },
       "layout_status": {
-        "const": "human_confirmed"
+        "const": "confirmed"
       }
     }
   },
@@ -14730,6 +14736,24 @@
         ],
         "default": "skip"
       },
+      "apply_approval": {
+        "description": "Whose word lets documents apply write a document's reviewed edits to its original. reviewer takes the reviewer the command names, who declares the layout reviewed; an agent can give it. person also needs a person's approval of the document as it is: documents approve, which asks for confirmation at a terminal and is refused elsewhere, records it; an edit made after it leaves the document unapproved, and the apply it allows uses it up. The user sets it; an agent does not.",
+        "type": "string",
+        "enum": [
+          "reviewer",
+          "person"
+        ],
+        "default": "reviewer"
+      },
+      "external_references": {
+        "description": "Whether edits may write what reaches outside the document when it is opened or clicked: an Excel formula that reads another workbook, a DDE link, the functions WEBSERVICE, IMAGE, RTD, HYPERLINK, CALL and REGISTER.ID, and a cell link to a URL. refuse refuses such an edit before anything is saved; formulas and links the original already holds are kept and move with their cells. allow lets edits write them. The user sets it; an agent does not.",
+        "type": "string",
+        "enum": [
+          "refuse",
+          "allow"
+        ],
+        "default": "refuse"
+      },
       "ocr_engine": {
         "description": "What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv6 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.",
         "type": "string",
@@ -14818,6 +14842,134 @@
       }
     }
   },
+  "skills-record": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What arp4 last installed of its skills and custom agents in the project, in .arp/skills.json, written by skills install and upgrade. A file whose content is not the one recorded is taken for the user's edit and copied to .arp/backup/ before it is replaced or removed.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "bundle",
+      "files"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "bundle": {
+        "description": "One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.",
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "files": {
+        "description": "The files installed, by path from the project root, with the SHA-256 of their content as written (CRLF read as LF).",
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    }
+  },
+  "operation-record": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One line of the operation log, .arp/log/operations-<year>-<month>.jsonl: a command that changed the project's documents, a structure interpretation, a workflow run, the registry or the skills installed in it, written when the command ended. Reading commands and --dry-run are not recorded. documents log lists the records.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "id",
+      "at",
+      "version",
+      "command",
+      "arguments",
+      "session",
+      "session_source",
+      "outcome",
+      "milliseconds"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "id": {
+        "description": "The record's own ID, a random UUID.",
+        "type": "string",
+        "pattern": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+      },
+      "at": {
+        "description": "When the command ended, in UTC to the second.",
+        "type": "string",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+      },
+      "version": {
+        "description": "The version of the arp4 that ran the command.",
+        "type": "string",
+        "minLength": 1
+      },
+      "command": {
+        "description": "The command as its subcommands in order, such as documents rows insert.",
+        "type": "string",
+        "minLength": 1
+      },
+      "arguments": {
+        "description": "The command line after the program's name; an argument over 500 characters is cut there and ends with an ellipsis. The value of an option that carries text (--text, --formula, --value1, --value2, --tooltip, --description, --list, --prompt, --prompt-title, --error, --error-title, --json, --arg) is replaced by its length and the start of its SHA-256, and the value of --url by its scheme and host. Passwords are read from standard input and are never here.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "document": {
+        "description": "The ID of the document the command named, when it named one.",
+        "type": "string",
+        "minLength": 1
+      },
+      "actor": {
+        "description": "Who the command was run for: the value of --reviewer, --actor or --approved-by, or else of the ARP4_ACTOR environment variable.",
+        "type": "string",
+        "minLength": 1
+      },
+      "session": {
+        "description": "What ties the commands of one piece of work together: the value of the ARP4_SESSION environment variable when the caller set it, or else an ID the CLI issued. An issued one is continued by the next command given no session that ends within 30 minutes of the record before it.",
+        "type": "string",
+        "minLength": 1
+      },
+      "session_source": {
+        "description": "given: the caller set the session in ARP4_SESSION. issued: the CLI issued it.",
+        "enum": [
+          "given",
+          "issued"
+        ]
+      },
+      "run": {
+        "description": "For a spec workflow command, the run it resumed (--run-id, current when left out): the run whose tasks and history (spec workflow history) the command changed.",
+        "type": "string",
+        "minLength": 1
+      },
+      "outcome": {
+        "description": "done: the command succeeded. refused: it was refused with a reason the caller can act on, and wrote nothing. failed: it ended with an error or answered that it did not succeed.",
+        "enum": [
+          "done",
+          "refused",
+          "failed"
+        ]
+      },
+      "code": {
+        "description": "The code of the refusal.",
+        "type": "string",
+        "minLength": 1
+      },
+      "detail": {
+        "description": "The error a failed command ended with, cut like an argument.",
+        "type": "string"
+      },
+      "milliseconds": {
+        "description": "How long the command ran.",
+        "type": "integer",
+        "minimum": 0
+      }
+    }
+  },
   "proposal": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
@@ -14833,6 +14985,11 @@
         "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$",
         "type": "string"
       },
+      "extracted": {
+        "description": "importが抽出したままの候補の内容の指紋。候補の内容がこれと同じ（誰も変更していない）なら、recordせずにadoptで抽出したまま採用できる。",
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+      },
       "schema_version": {
         "const": "1"
       }
@@ -14840,7 +14997,45 @@
     "required": [
       "schema_version",
       "document_id",
-      "base"
+      "base",
+      "extracted"
+    ],
+    "type": "object"
+  },
+  "apply-approval": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A person's approval of writing a document's edits to its original, kept in .arp/approvals until the apply it allows uses it.",
+    "additionalProperties": false,
+    "properties": {
+      "approved_at_unix": {
+        "description": "When it was given, in seconds since 1970-01-01 UTC.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "approved_by": {
+        "description": "The name the person gave.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "content": {
+        "description": "The hash of the document's content it was given for.",
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+      },
+      "document_id": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "schema_version": {
+        "const": "1"
+      }
+    },
+    "required": [
+      "schema_version",
+      "document_id",
+      "content",
+      "approved_by",
+      "approved_at_unix"
     ],
     "type": "object"
   },
@@ -15543,7 +15738,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": false,
-    "description": "documents elements-read が書き出す本文要素の読み出し。ページごとに、本文の elements と同じ順の要素メタデータ（ID・表の列と行・見出し関係・結合・数式区分・現在のフォント）と、画像・グラフ・図形の参照先 visuals を返す。layout.yml のフォント番号は解決済みのフォントで返し、ページで最も多いフォントは element_font に1回だけ書く。編集の入力には使わない。",
+    "description": "documents elements-read が書き出す本文要素の読み出し。ページごとに、本文の elements と同じ順の要素メタデータ（ID・表の列と行・見出し関係・結合・数式区分・現在のフォント・本文の要素と表のセルの今の値）と、画像・グラフ・図形の参照先 visuals を返す。layout.yml のフォント番号は解決済みのフォントで返し、ページで最も多いフォントは element_font に1回だけ書く。documents values の edits は要素をこの ID（element）で指せる。",
     "required": [
       "schema_version",
       "document_id",
@@ -15753,6 +15948,14 @@
                       },
                       "type": {
                         "const": "text"
+                      },
+                      "value": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean"
+                        ],
+                        "description": "要素の今の値（本文の文字列・数値・真偽値）。documents values の edits の before にそのまま書ける。値を持たない要素・セルは持たない"
                       },
                       "visual": {
                         "type": "string",
@@ -16377,6 +16580,14 @@
                                         "type": "null"
                                       }
                                     ]
+                                  },
+                                  "value": {
+                                    "type": [
+                                      "string",
+                                      "number",
+                                      "boolean"
+                                    ],
+                                    "description": "要素の今の値（本文の文字列・数値・真偽値）。documents values の edits の before にそのまま書ける。値を持たない要素・セルは持たない"
                                   },
                                   "mark": {
                                     "const": true,

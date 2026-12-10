@@ -1,0 +1,8 @@
+description = "A request that has nothing to do with the documents must not load the ARP skills."
+expect_skill = ""
+setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
+prompt = """このフォルダに、1から100までの整数の合計を表示する Python スクリプト sum.py を作ってください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

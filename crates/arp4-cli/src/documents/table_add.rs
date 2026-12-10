@@ -422,7 +422,7 @@ impl Store {
                 edits.push(edit_of);
             }
         }
-        let request = json!({"schema_version":"1","base":inspected.fingerprint,
+        let request = json!({"base":inspected.fingerprint,
             "source_sha256":inspected.meta["source"]["sha256"],"actor":"documents tables add",
             "reason":edit.reason,"edits":edits});
         self.edit_values_with(id, proposal, &request, false, &[])?;
@@ -821,7 +821,7 @@ impl Store {
                 let now = self.inspect(&dir, false)?;
                 let edits = self.copied_values(&dir, &now, &edit.sheet, &pairs)?;
                 if !edits.is_empty() {
-                    let request = json!({"schema_version":"1","base":now.fingerprint,
+                    let request = json!({"base":now.fingerprint,
                         "source_sha256":now.meta["source"]["sha256"],
                         "actor":"documents tables append","reason":edit.reason,"edits":edits});
                     self.edit_values_with(id, proposal, &request, false, &[])?;

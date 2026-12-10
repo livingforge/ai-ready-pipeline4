@@ -6,6 +6,17 @@
 
 各行は JSON Pointer とその位置の制約です。子スキーマは後続行へ展開しています。構造以外の検証・判断基準は利用ガイドを参照してください。
 
+## apply-approval
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"A person's approval of writing a document's edits to its original, kept in .arp/approvals until the apply it allows uses it.","required":["schema_version","document_id","content","approved_by","approved_at_unix"],"type":"object"}</code> |
+| <code>/properties/approved_at_unix</code> | <code>{"description":"When it was given, in seconds since 1970-01-01 UTC.","minimum":0,"type":"integer"}</code> |
+| <code>/properties/approved_by</code> | <code>{"description":"The name the person gave.","minLength":1,"type":"string"}</code> |
+| <code>/properties/content</code> | <code>{"description":"The hash of the document's content it was given for.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+| <code>/properties/document_id</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+
 ## batch-plan
 
 | JSON Pointer | 制約 |
@@ -173,7 +184,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"documents elements-read が書き出す本文要素の読み出し。ページごとに、本文の elements と同じ順の要素メタデータ（ID・表の列と行・見出し関係・結合・数式区分・現在のフォント）と、画像・グラフ・図形の参照先 visuals を返す。layout.yml のフォント番号は解決済みのフォントで返し、ページで最も多いフォントは element_font に1回だけ書く。編集の入力には使わない。","required":["schema_version","document_id","proposal","pages"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"documents elements-read が書き出す本文要素の読み出し。ページごとに、本文の elements と同じ順の要素メタデータ（ID・表の列と行・見出し関係・結合・数式区分・現在のフォント・本文の要素と表のセルの今の値）と、画像・グラフ・図形の参照先 visuals を返す。layout.yml のフォント番号は解決済みのフォントで返し、ページで最も多いフォントは element_font に1回だけ書く。documents values の edits は要素をこの ID（element）で指せる。","required":["schema_version","document_id","proposal","pages"],"type":"object"}</code> |
 | <code>/properties/document_id</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/pages</code> | <code>{"description":"ページID（content の page_id）ごとの要素","type":"object"}</code> |
 | <code>/properties/pages/additionalProperties</code> | <code>{"additionalProperties":false,"required":["name","element_metadata","visuals"],"type":"object"}</code> |
@@ -248,6 +259,7 @@
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/font/anyOf/1</code> | <code>{"type":"null"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-z]+_([A-Za-z0-9./#_-]&#124;%[0-9A-F]{2})*$","type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/type</code> | <code>{"const":"text"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/value</code> | <code>{"description":"要素の今の値（本文の文字列・数値・真偽値）。documents values の edits の before にそのまま書ける。値を持たない要素・セルは持たない","type":["string","number","boolean"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/0/properties/visual</code> | <code>{"pattern":"^[a-z]+_([A-Za-z0-9./#_-]&#124;%[0-9A-F]{2})*$","type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["id","type"],"type":"object"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/1/properties/font</code> | <code>{"description":"ページの element_font と異なるときだけ持つ。element_font のあるページでフォントを持たない要素・セルは null"}</code> |
@@ -351,6 +363,7 @@
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/mark</code> | <code>{"const":true,"description":"本文の木で、記録の marks に置くセル"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/role</code> | <code>{"type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/row_span</code> | <code>{"minimum":2,"type":"integer"}</code> |
+| <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/cells/items/properties/value</code> | <code>{"description":"要素の今の値（本文の文字列・数値・真偽値）。documents values の edits の before にそのまま書ける。値を持たない要素・セルは持たない","type":["string","number","boolean"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/description</code> | <code>{"description":"表の記録の後に置く、表題（title）か注記（note）のセル1つの記録。本文の表の title・notes になる","enum":["title","note"]}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/id</code> | <code>{"pattern":"^[a-z]+_([A-Za-z0-9./#_-]&#124;%[0-9A-F]{2})*$","type":"string"}</code> |
 | <code>/properties/pages/additionalProperties/properties/element_metadata/items/oneOf/3/properties/rows/items/properties/parent</code> | <code>{"description":"本文の木でこの記録の親となる記録のID、または区分のキー","pattern":"^[a-z]+_([A-Za-z0-9./#_-]&#124;%[0-9A-F]{2})*$","type":"string"}</code> |
@@ -1408,11 +1421,11 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"描画の自動安全判定ではなく、出力を開いてレイアウトを確認した記録。applyはこの候補の同一バイトだけを適用する。","required":["schema_version","document_id","content","source_sha256","candidate","output_sha256","report_sha256","reviewer","reason","layout_status"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"描画の自動安全判定ではなく、レビュー担当がexportの描画画像または出力を開いてレイアウトを確認した記録。applyが記録し、この候補の同一バイトだけを適用する。","required":["schema_version","document_id","content","source_sha256","candidate","output_sha256","report_sha256","reviewer","reason","layout_status"],"type":"object"}</code> |
 | <code>/properties/candidate</code> | <code>{"pattern":"^\\.arp/cache/export/","type":"string"}</code> |
 | <code>/properties/content</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/document_id</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/layout_status</code> | <code>{"const":"human_confirmed"}</code> |
+| <code>/properties/layout_status</code> | <code>{"const":"confirmed"}</code> |
 | <code>/properties/output_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/reason</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 | <code>/properties/report_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
@@ -2980,18 +2993,42 @@
 | <code>/properties/words</code> | <code>{"maxItems":50000,"type":"array","uniqueItems":true}</code> |
 | <code>/properties/words/items</code> | <code>{"description":"A word written in kanji alone or in katakana alone, 2 to 12 letters: the text of a picture is told word from word where its script changes, so a term of both (圧力センサー) is listed as its parts.","pattern":"^([一-鿿々]{2,12}&#124;[ァ-ヺー]{2,12})$","type":"string"}</code> |
 
+## operation-record
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"One line of the operation log, .arp/log/operations-&lt;year&gt;-&lt;month&gt;.jsonl: a command that changed the project's documents, a structure interpretation, a workflow run, the registry or the skills installed in it, written when the command ended. Reading commands and --dry-run are not recorded. documents log lists the records.","required":["schema_version","id","at","version","command","arguments","session","session_source","outcome","milliseconds"],"type":"object"}</code> |
+| <code>/properties/actor</code> | <code>{"description":"Who the command was run for: the value of --reviewer, --actor or --approved-by, or else of the ARP4_ACTOR environment variable.","minLength":1,"type":"string"}</code> |
+| <code>/properties/arguments</code> | <code>{"description":"The command line after the program's name; an argument over 500 characters is cut there and ends with an ellipsis. The value of an option that carries text (--text, --formula, --value1, --value2, --tooltip, --description, --list, --prompt, --prompt-title, --error, --error-title, --json, --arg) is replaced by its length and the start of its SHA-256, and the value of --url by its scheme and host. Passwords are read from standard input and are never here.","type":"array"}</code> |
+| <code>/properties/arguments/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/at</code> | <code>{"description":"When the command ended, in UTC to the second.","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$","type":"string"}</code> |
+| <code>/properties/code</code> | <code>{"description":"The code of the refusal.","minLength":1,"type":"string"}</code> |
+| <code>/properties/command</code> | <code>{"description":"The command as its subcommands in order, such as documents rows insert.","minLength":1,"type":"string"}</code> |
+| <code>/properties/detail</code> | <code>{"description":"The error a failed command ended with, cut like an argument.","type":"string"}</code> |
+| <code>/properties/document</code> | <code>{"description":"The ID of the document the command named, when it named one.","minLength":1,"type":"string"}</code> |
+| <code>/properties/id</code> | <code>{"description":"The record's own ID, a random UUID.","pattern":"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$","type":"string"}</code> |
+| <code>/properties/milliseconds</code> | <code>{"description":"How long the command ran.","minimum":0,"type":"integer"}</code> |
+| <code>/properties/outcome</code> | <code>{"description":"done: the command succeeded. refused: it was refused with a reason the caller can act on, and wrote nothing. failed: it ended with an error or answered that it did not succeed.","enum":["done","refused","failed"]}</code> |
+| <code>/properties/run</code> | <code>{"description":"For a spec workflow command, the run it resumed (--run-id, current when left out): the run whose tasks and history (spec workflow history) the command changed.","minLength":1,"type":"string"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+| <code>/properties/session</code> | <code>{"description":"What ties the commands of one piece of work together: the value of the ARP4_SESSION environment variable when the caller set it, or else an ID the CLI issued. An issued one is continued by the next command given no session that ends within 30 minutes of the record before it.","minLength":1,"type":"string"}</code> |
+| <code>/properties/session_source</code> | <code>{"description":"given: the caller set the session in ARP4_SESSION. issued: the CLI issued it.","enum":["given","issued"]}</code> |
+| <code>/properties/version</code> | <code>{"description":"The version of the arp4 that ran the command.","minLength":1,"type":"string"}</code> |
+
 ## project-config
 
 | JSON Pointer | 制約 |
 | --- | --- |
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","sources"],"type":"object"}</code> |
 | <code>/properties/agent_read_format</code> | <code>{"default":"toon","description":"Presentation of agent reading material; storage and reply protocols remain JSON.","enum":["toon","json"],"type":"string"}</code> |
+| <code>/properties/apply_approval</code> | <code>{"default":"reviewer","description":"Whose word lets documents apply write a document's reviewed edits to its original. reviewer takes the reviewer the command names, who declares the layout reviewed; an agent can give it. person also needs a person's approval of the document as it is: documents approve, which asks for confirmation at a terminal and is refused elsewhere, records it; an edit made after it leaves the document unapproved, and the apply it allows uses it up. The user sets it; an agent does not.","enum":["reviewer","person"],"type":"string"}</code> |
 | <code>/properties/assets</code> | <code>{"additionalProperties":false,"description":"Which of the pictures an original shows import leaves out of its assets.","type":"object"}</code> |
 | <code>/properties/assets/properties/max_aspect_ratio</code> | <code>{"default":20,"description":"The most times longer than it is short an image or figure of a PDF page may be, as the page shows it. Longer ones are rules, bands and other decoration: they are not saved as assets, and the extraction's findings name their pages. null leaves none out for its shape. Originals already imported keep their assets until imported again with --force.","minimum":1,"type":["number","null"]}</code> |
 | <code>/properties/assets/properties/max_picture_mib</code> | <code>{"default":256,"description":"The largest picture of an HTML page (a file it names or a data URL) or of a Word document kept as an asset, in MiB. A larger one is not saved and not read for its words, and the extraction's findings name it; the document is imported without it. Originals already imported keep their assets until imported again with --force.","maximum":512,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/binary_originals</code> | <code>{"default":"skip","description":"What import does with a binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps), which ARP does not read. skip leaves it as it is and lists it under skipped; documents convert converts it once the user approves. convert lets import convert it as documents convert does: desktop Office on Windows saves it as Open XML under the same name (the macro-enabled format when it holds macros), the binary file is deleted and the Open XML file is imported.","enum":["skip","convert"],"type":"string"}</code> |
 | <code>/properties/exclude</code> | <code>{"default":[],"description":"Regular expressions (Rust regex syntax) of the files and folders below sources that are not documents. Each is searched for anywhere in a path relative to sources, with / between names; a folder's path ends with /, and a folder that matches excludes everything below it. Folder import leaves excluded originals out without listing them, and importing or moving a document to an excluded path is refused.","type":"array","uniqueItems":true}</code> |
 | <code>/properties/exclude/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/external_references</code> | <code>{"default":"refuse","description":"Whether edits may write what reaches outside the document when it is opened or clicked: an Excel formula that reads another workbook, a DDE link, the functions WEBSERVICE, IMAGE, RTD, HYPERLINK, CALL and REGISTER.ID, and a cell link to a URL. refuse refuses such an edit before anything is saved; formulas and links the original already holds are kept and move with their cells. allow lets edits write them. The user sets it; an agent does not.","enum":["refuse","allow"],"type":"string"}</code> |
 | <code>/properties/max_text_original_mib</code> | <code>{"default":128,"description":"The largest text original (.txt, .md, .csv, .tsv, .html, .htm) import reads, in MiB. A larger one is not imported: a folder lists it under failed. documents convert likewise refuses a text original that takes more in UTF-8. Raising it lets import read larger pages at the cost of the memory and time they take; documents already imported are read whatever it says.","maximum":512,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/ocr_engine</code> | <code>{"default":"auto","description":"What reads the words of the pictures an original shows. windows is the engine of Windows (Windows.Media.Ocr) alone. ppocr is the PP-OCRv6 models alone: they are two files kept in the folder ocr beside the arp4 executable, which runs them itself, and read small text, text on a colour and struck-through text the engine of Windows does not; where they are missing the engine of Windows reads alone. auto uses both: a line both read alike is kept as Windows gives it, a line only one reads is taken from it, and a line they read otherwise is read again by itself three ways by the engine of Windows, the models' reading taken unless more readings agree on another. Both read on Windows only.","enum":["auto","windows","ppocr"],"type":"string"}</code> |
 | <code>/properties/picture_folders</code> | <code>{"default":[],"description":"Folders besides sources whose picture files HTML pages may read as assets when they name them by a relative path, relative to the project root and inside it. Folders outside the project go in .arp/local.yml.","type":"array","uniqueItems":true}</code> |
@@ -3012,9 +3049,10 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","document_id","base"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","document_id","base","extracted"],"type":"object"}</code> |
 | <code>/properties/base</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":["string","null"]}</code> |
 | <code>/properties/document_id</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
+| <code>/properties/extracted</code> | <code>{"description":"importが抽出したままの候補の内容の指紋。候補の内容がこれと同じ（誰も変更していない）なら、recordせずにadoptで抽出したまま採用できる。","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 
 ## review
@@ -3169,18 +3207,28 @@
 | <code>/properties/groups/items/items</code> | <code>{"maxLength":128,"minLength":1,"pattern":"^\\S+$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 
+## skills-record
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"What arp4 last installed of its skills and custom agents in the project, in .arp/skills.json, written by skills install and upgrade. A file whose content is not the one recorded is taken for the user's edit and copied to .arp/backup/ before it is replaced or removed.","required":["schema_version","bundle","files"],"type":"object"}</code> |
+| <code>/properties/bundle</code> | <code>{"description":"One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+| <code>/properties/files</code> | <code>{"description":"The files installed, by path from the project root, with the SHA-256 of their content as written (CRLF read as LF).","type":"object"}</code> |
+| <code>/properties/files/additionalProperties</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+
 ## value-edits
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Office・PDFの既存の値・数式・本文文字列とフォントを、原本・本文の版と期待する旧値を照合して一括編集する。採用済み文書と候補（--proposal）、未適用の構造操作がある文書に使える。対象はcell（原本の抽出の番地）、shape（Excelの図形の抽出ID）、element（documents elements-readの要素ID。挿入した行・複製したスライドの値、Excelの空のセルも指定できる）のいずれかで指定する。Excelは値・既存数式・テーブル列見出し・集計ラベル・図形の文字と、原本で空のセル（表の空欄、挿入した行の未入力のセル）への値の入力に対応。数式セルのbefore/afterは=付きの数式、文字列セルの=付き文字列は文字列のまま。空のセルのbeforeはnull。Word・PowerPoint・PDFは文字列のみ。fontはフォント名・サイズ・色を要素（セル・段落・図形の文字）ごとに変え、原本のExcelのセルと図形の文字、Word・PowerPointの段落・表のセルに対応。読み取り専用のフィールド・テキスト形式（native text）は対象外。","required":["schema_version","base","source_sha256","actor","reason","edits"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Office・PDFの既存の値・数式・本文文字列とフォントを、原本・本文の版と期待する旧値を照合して一括編集する。採用済み文書と候補（--proposal）、未適用の構造操作がある文書に使える。対象はcell（原本の抽出の番地）、shape（Excelの図形の抽出ID）、element（documents elements-readの要素ID。挿入した行・複製したスライドの値、Excelの空のセルも指定できる）のいずれかで指定する。Excelは値・既存数式・テーブル列見出し・集計ラベル・図形の文字と、原本で空のセル（表の空欄、挿入した行の未入力のセル）への値の入力に対応。数式セルのbefore/afterは=付きの数式、文字列セルの=付き文字列は文字列のまま。空のセルのbeforeはnull。Word・PowerPoint・PDFは文字列のみ。fontはフォント名・サイズ・色を要素（セル・段落・図形の文字）ごとに変え、原本のExcelのセルと図形の文字、Word・PowerPointの段落・表のセルに対応。読み取り専用のフィールド・テキスト形式（native text）は対象外。","required":["base","source_sha256","actor","reason","edits"],"type":"object"}</code> |
 | <code>/properties/actor</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 | <code>/properties/base</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/edits</code> | <code>{"minItems":1,"type":"array"}</code> |
-| <code>/properties/edits/items</code> | <code>{"additionalProperties":false,"dependentRequired":{"after":["before"],"before":["after"]},"required":["sheet"],"type":"object"}</code> |
+| <code>/properties/edits/items</code> | <code>{"additionalProperties":false,"dependentRequired":{"after":["before"],"before":["after"]},"type":"object"}</code> |
 | <code>/properties/edits/items/properties/after</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/properties/edits/items/properties/at</code> | <code>{"description":"Excelのセルの、いま表示されている番地（未適用の行・列・セルの操作の後の番地。documents format や tables add の番地、描画した画像の番地と同じ）。CLIが原本の番地か挿入した行・列の要素に読み替えて記録する。行・列の操作を記録した後は cell より at を使う","pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/edits/items/properties/before</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/properties/edits/items/properties/before</code> | <code>{"description":"読んだときの現在値。今の値と違えば拒否する（before_mismatch）。文字列と数値・真偽値の別は問わず、同じ文字に読めれば一致とする。afterは今の値と同じ型で書く","type":["string","number","boolean","null"]}</code> |
 | <code>/properties/edits/items/properties/cell</code> | <code>{"description":"原本の抽出のセル番地（extraction-readのaddress）。Excelでは値のない原本のセルも指定できる","pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/edits/items/properties/element</code> | <code>{"description":"documents elements-readのelement_metadataにある要素ID（cell_r4_B、cell_&lt;操作ID&gt;-1_C、shape_…）。同じIDの規則で、Excelの表の空のセルや挿入した行の未入力のセルも指定できる","minLength":1,"type":"string"}</code> |
 | <code>/properties/edits/items/properties/font</code> | <code>{"additionalProperties":false,"description":"フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する","required":[],"type":"object"}</code> |
@@ -3210,8 +3258,10 @@
 | <code>/properties/edits/items/properties/font/properties/range/properties/text</code> | <code>{"description":"範囲の文字列そのもの。本文の文字列と照合する","minLength":1,"type":"string"}</code> |
 | <code>/properties/edits/items/properties/formula</code> | <code>{"description":"trueは、Excelの原本で空のセル・挿入した行列のセル・新しく入れた数式のセルに、afterの数式（=から始まる原文）を数式として入れる。値のあるセル・数式の既存セルには使えない（既存の数式はformulaなしで編集する）","type":"boolean"}</code> |
 | <code>/properties/edits/items/properties/shape</code> | <code>{"description":"Excel図形の抽出ID（&lt;図形部品&gt;#&lt;cNvPr id&gt;）。図形の文字とフォントを編集する","minLength":1,"type":"string"}</code> |
-| <code>/properties/edits/items/properties/sheet</code> | <code>{"description":"シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）","minLength":1,"type":"string"}</code> |
+| <code>/properties/edits/items/properties/sheet</code> | <code>{"description":"elementで指定するときは省略でき、その要素の文字を持つページ（複数あればbeforeが現在値と一致するページ）になる。cell・atで指定するときも省略でき、ページが1つの文書ではそのページ、複数あればその番地の現在値がbeforeと一致するページになる（beforeがnullのときや、決まらなければ拒否）。シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）","minLength":1,"type":"string"}</code> |
 | <code>/properties/edits/items/properties/written_after</code> | <code>{"description":"数式の参照を、原本の位置ではなく、この行・列・セルの操作（とそれより前の操作）の後のセルの位置で書く（formula: true の新しい数式と、既存の数式の編集）。exportではこれより後の操作だけが参照を動かす（documents cells copy・rows move が記録する）","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/edits/items/anyOf/0</code> | <code>{"required":["sheet"]}</code> |
+| <code>/properties/edits/items/anyOf/1</code> | <code>{"required":["element"]}</code> |
 | <code>/properties/edits/items/allOf/0</code> | <code>{}</code> |
 | <code>/properties/edits/items/allOf/0/oneOf/0</code> | <code>{"required":["cell"]}</code> |
 | <code>/properties/edits/items/allOf/0/oneOf/1</code> | <code>{"required":["shape"]}</code> |
@@ -3221,5 +3271,4 @@
 | <code>/properties/edits/items/allOf/1/anyOf/0</code> | <code>{"required":["before","after"]}</code> |
 | <code>/properties/edits/items/allOf/1/anyOf/1</code> | <code>{"required":["font"]}</code> |
 | <code>/properties/reason</code> | <code>{"pattern":"\\S","type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 | <code>/properties/source_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |

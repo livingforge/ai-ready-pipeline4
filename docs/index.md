@@ -1,0 +1,87 @@
+# ドキュメント一覧
+
+初めて使う場合は [導入ガイド](guides/rust-preview.md) から始めてください。現行の操作・仕様、開発手順、検証記録、設計案を以下に分けています。
+
+```text
+docs/
+  index.md       文書一覧（このページ）
+  guides/        利用手順・運用・Agent作業指示
+  reference/     CLI応答・モデル契約・出力項目の仕様
+  development/   実装構成・開発・試験方針・配布・リリース計画
+  records/       実施時点の検証結果・検体の保守記録
+  design/        設計案（実装済みの範囲は各文書の冒頭に記載）
+```
+
+文書を追加するときは目的に合うフォルダへ置き、この一覧へリンクを追加します。機械向け契約は `contracts/`、配布スキル・プロンプトの原稿は `surface/`、実装ルールはルートの `AGENTS.md` に置きます。
+
+## 利用手順
+
+| 文書 | 内容 |
+|---|---|
+| [導入と基本操作](guides/rust-preview.md) | Windows／Linux のソースビルド、スキル導入、Excelの往復操作 |
+| [文書操作と対応範囲](guides/documents.md) | 形式別の制限、テキスト原本、再取込の影響確認 |
+| [設計書を検索する](guides/document-search-manual.md) | 利用者が端末から検索する手順、結果の読み方、困ったとき |
+| [採用済み文書の検索](guides/document-search.md) | 検索範囲、順位、ページ送り、一括検索 |
+| [Office・PDFの構造解釈](guides/document-structure.md) | 表・図形・画像の読取、レビュー、captureへの接続 |
+| [リポジトリ内の管理方針](guides/repository-layout.md) | 導入先の原本・共有データ・作業データの配置 |
+| [進行管理ワークフロー](guides/semantic-workflow.md) | 設計書生成の開始、続行、修正、復旧 |
+| [AI実行先との接続](guides/semantic-runners.md) | Claude Codeと外部プログラムの接続 |
+| [正本管理](guides/registry.md) | 登録、変更、承認、廃止 |
+| [カスタムAgentによる委任](guides/custom-agents.md) | ホスト別の配置と担当範囲 |
+| [Agent作業指示](guides/AGENT_BRIEF.md) | workflowへ保存する自己完結した作業手順 |
+
+## 仕様と個別コマンド
+
+| 文書 | 内容 |
+|---|---|
+| [CLI応答仕様](reference/cli.md) | JSON応答、ページ送り、状態、エラー |
+| [CLIコマンド・引数一覧](reference/commands.md) | clap 定義から自動生成 |
+| [スキルの案内とコマンドの対応](reference/skill-coverage.md) | スキル本文が挙げるコマンドと clap 定義の突き合わせから自動生成 |
+| [モデル契約](reference/model-contract.md) | モデルスキーマから自動生成 |
+| [意味抽出・レビュー返信契約](reference/semantic-contract.md) | 実行時の返信契約から自動生成 |
+| [文書保存形式](reference/document-contracts.md) | 文書スキーマから自動生成 |
+| [文書構造の契約](reference/document-structure-contract.md) | 構造解釈スキーマから自動生成 |
+| [Excel表示形式](reference/excel-number-formats.md) | 組み込み表示形式の定義から自動生成 |
+| [実装の対応機能](reference/capabilities.md) | capabilities() から自動生成 |
+| [Agent参照の契約](reference/agent-references.md) | 参照スキーマから自動生成 |
+| [workflowの使用量と指摘の契約](reference/workflow-reports.md) | レポートスキーマから自動生成 |
+| [意味判断に絞った生成](reference/semantic-generation.md) | workflow内部の各段階を個別コマンドで実行 |
+| [仕様モデル](reference/specifications.md) | 展開後のモデル、検証、採番 |
+| [出力項目の方針](reference/semantic-output-policy.md) | 分類理由、関連付け、数量、原表保持 |
+
+機械向けの正本は [文書スキーマ](../contracts/document-schemas.json)、[仕様スキーマ](../contracts/specification-schema.json)、[Excel表示形式](../contracts/excel-number-formats.json) です。
+
+## 開発と配布
+
+- [要件・仕様・設計の整理](development/requirements-and-design.md): コードから整理した要件・仕様・設計と、確認された食い違い。
+- [ソース配布の構成](development/source-distribution.md): 同梱範囲と除外範囲、梱包と検証。
+- [Rust実装の構成](development/rust-architecture.md): モジュールの役割とデータの流れ。
+- [開発・配布手順](development/development.md): ビルド、契約と原稿の更新、配布。
+- [検証方針](development/test-strategy.md): 試験の層、自動試験と実機試験の役割。
+- [スキルとカスタムAgentの評価](development/evaluation.md): モデルに同梱スキルを使わせる評価のケースと限界。
+- [役割と権限](design/agent-roles.md): CLI・スキル・カスタムAgentの分担、CLIが強制すること、人が判断する箇所。
+- [変更履歴](../CHANGELOG.md): 版ごとの変更、段階、互換性の扱い。
+- [セキュリティ](../SECURITY.md): 想定する脅威と防御、対象外、報告先。
+- [監査・再検証](development/audit-testing.md): 配布ソース、ハッシュ、再ビルド。
+- [リリース計画](development/rust-release-plan.md): 正式公開の受入条件と今後の対象。
+- [Agent往復削減の測定](development/agent-cost-improvement-20260923.md): 実装時点の測定と評価範囲。
+
+実装ルールは [AGENTS.md](../AGENTS.md) を参照してください。
+
+## 検証記録
+
+以下の結果は実施時点の記録です。現在のテスト件数・受入完了を示すものではありません。
+
+- [検証記録](records/verification.md): 日付別の実行結果と検証範囲。
+- [実資料による検証](records/specification-experiments.md): 再現手順と記録。
+- [コンテキスト配送の検証](guides/context-delivery-validation.md): Agentへの資料配送量と比較手順。
+- [計測と改善の要約](records/measurement-summary.md): 速度・メモリ・保存形式・検索・構造推定の計測と、採用した変更の要約。個別の記録は開発用リポジトリにあり、配布物には含めません。
+- [スキルの評価結果](records/skill-evaluation-20261210.md): 弱いモデルに同梱スキルを使わせた10ケースの結果。
+
+## 設計案
+
+設計案のサンプルはCLIの入力契約ではありません。実装済みの範囲は各文書の冒頭と利用ガイドを確認してください。
+
+- [表・図・画像の文書表現案](design/visual-document-model.md): 実装済みの構造解釈と、残る拡張案。
+- [文書記録の保存形式の縮小](design/record-format-size.md): extraction.json と layout.yml の内訳と、段階的に小さくする案。
+- [表の区分を本文の木のノードにする](design/table-categories.md): 縦に結合した区分を、範囲の記録を子に持つノードとして本文に置く案。

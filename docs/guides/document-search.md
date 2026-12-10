@@ -18,7 +18,7 @@ arp4 documents search "/v1/orders" --document 設計 --root C:/project
 - 索引がない、読めない、または別の版のARPが作った
 - 索引を作ったときと比べて、採用済み文書の記録（`.arp/documents/` のファイル）・その原本・登録済み領域画像・`.arp/config.yml` のファイルが増えた・減った、またはサイズか更新日時が変わった
 
-この判定はフォルダの一覧から名前・サイズ・更新日時を読むだけで、ファイルの中身は読みません。毎回全バイトを照合すると、検索のたびに全文書を読むことになるためです（[2026-09-27の計測](../records/document-search-explicit-20260927.md)で1,000件の検索が平均546ms）。合成した1,000件のプロジェクト（Markdown、文書あたり1フォルダ）で、変更がない場合の判定は約45ms、検索全体（CLIの起動を含む）は平均77msでした。原本1件の変更後は、自動更新を含めて440msでした（[計測記録](../records/search-auto-refresh-20261115.md)）。サイズと更新日時を保ったまま内容だけが変わった場合は検出しないため、`documents search-refresh` で全バイトを照合します。破損した索引は自動更新では直らないので、`documents search-refresh --rebuild` で作り直します。
+この判定はフォルダの一覧から名前・サイズ・更新日時を読むだけで、ファイルの中身は読みません。毎回全バイトを照合すると、検索のたびに全文書を読むことになるためです（[2026-09-27の計測](../records/measurement-summary.md)で1,000件の検索が平均546ms）。合成した1,000件のプロジェクト（Markdown、文書あたり1フォルダ）で、変更がない場合の判定は約45ms、検索全体（CLIの起動を含む）は平均77msでした。原本1件の変更後は、自動更新を含めて440msでした（[計測記録](../records/measurement-summary.md)）。サイズと更新日時を保ったまま内容だけが変わった場合は検出しないため、`documents search-refresh` で全バイトを照合します。破損した索引は自動更新では直らないので、`documents search-refresh --rebuild` で作り直します。
 
 複数の検索が同時に古い索引を見つけた場合、後の更新は前の更新の終了を待ち（最大10分）、変わった文書だけを処理します。
 
@@ -115,7 +115,7 @@ arp4 documents search "注文登録" --full --root C:/project
 
 意味埋め込み、曖昧な同義語の自動推定、registryとの自動関連付けは行いません。
 
-検索品質と処理時間の計測結果は[計測記録](../records/document-search-measurement-20260927.md)と[索引更新を分けた後の再計測](../records/document-search-explicit-20260927.md)を参照してください。
+検索品質と処理時間の計測結果は[計測記録](../records/measurement-summary.md)と[索引更新を分けた後の再計測](../records/measurement-summary.md)を参照してください。
 
 ## 一括検索
 

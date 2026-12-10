@@ -3,7 +3,7 @@
 親が行うworkflowの開始、自動runner、エラー時の再開、共有語彙、参照資料、usage記録。割当と完了判断は [進行管理](orchestration.md)。
 
 - 初回生成は `spec workflow --root <リポジトリルート> init --input <入力JSON>` で開始する。親はstatusとhandoffで担当へ割り当て、担当がreadから検証・提出まで行う。以後は [進行管理](orchestration.md) に従う。正式生成後の更新はregistryを使う。
-- 利用者が自動runnerを選んだ場合は `run --provider claude-code --executable <CLI> --model <モデル>` または共通JSON方式の `--provider command` を使う。同じタスクをカスタムAgentにも割り当てない。失敗した有料呼び出しは既定では自動再試行しない。明示的な `--max-retries` は `--max-calls` 内の限定再試行。実行中はrecover、失敗後は理由付きretryで扱う。詳しくは docs/guides/semantic-workflow.md と docs/guides/semantic-runners.md。
+- 利用者が自動runnerを選んだ場合は `run --provider claude-code --executable <CLI> --model <モデル>` または共通JSON方式の `--provider command` を使う。同じタスクをカスタムAgentにも割り当てない。失敗した有料呼び出しは既定では自動再試行しない。明示的な `--max-retries` は `--max-calls` 内の限定再試行。実行中はrecover、失敗後は理由付きretryで扱う。引数は `arp4 spec workflow run --help` で確かめる。
 - エラー時は `status.next_actions` に従い、同じrootと `run_id` を使う。未受理返信は `previous_reply` に保持され、`draft.revision` と `draft.schema` に従って同じsubmitへ `{"draft":"<revision>","set":{"/items/1/name":"修正値"}}` を渡せる。既存フィールド・配列要素の削除は `remove`。CLIが結合して全体を再検証するため正しい部分を再出力しない。再拒否時は最新の版を読み直す。下書きは正式な受理ではない。受理済み抽出の差し替えは `update --reply`。initの繰り返しやstate.jsonの直接編集で回避しない。
 - 操作にはnext/inspect/statusの短い `task_ref` を使える（8桁以上の一意なID接頭辞。曖昧なら拒否）。内部ID・保存ハッシュは維持する。Agent向けのpacket/base/bases/draft revisionは実行ごとの短い参照で、readの値をそのまま使う。ハッシュ計算や別実行からの転用はしない。Git Bashでは `--pointer instructions` や `--pointer packet/sources/rows` のように先頭の `/` を省くとパス変換を避けられる。返されたpointerも先頭の `/` だけ省略してよい。
 - 並列抽出で共通分類が分かる場合は `init --modules <語彙.json>` で先に共有する。抽出の `modules` は新規定義だけを記入できる（なければ `{}`）。itemsが参照する登録済みmoduleの正式名はCLIが補う。明示した名前の競合と未登録IDは拒否する。新しい語彙は他Agentの提出で増える。`module_vocabulary_mismatch` は診断のpath/expected/actualと最新語彙を担当が確認し、意味を判断して返信JSONを編集する。別の意味を持つmoduleへ機械置換しない。

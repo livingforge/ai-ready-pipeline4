@@ -1,6 +1,6 @@
 # カスタムAgentによる委任
 
-`arp4 skills install --root <project> --agent codex` で、親が使うarp4スキル、用途別の参照資料、arp4-structureスキル、委任先のカスタムAgent（構造解釈の作成・レビュー担当を含む）を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。設定を再読込したホストで「arp4スキルを使って既存workflowを続行」と依頼します。モデル・権限・ホストの同時実行設定は変更しません。
+`arp4 skills install --root <project> --agent codex` で、親が使うarp4スキル、用途別の参照資料、arp4-structureスキル、委任先のカスタムAgent（構造解釈の作成・レビュー担当を含む）を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。設定を再読込したホストで「arp4スキルを使って既存workflowを続行」と依頼します。arp4を新しい版に置き換えたら `arp4 upgrade --root <project> --apply` で、導入済みのホストのスキル・Agentを新しい版にそろえます（[導入手順](install.md)）。モデル・権限・ホストの同時実行設定は変更しません。
 
 | ホスト | 親の入口 | 委任先 |
 | --- | --- | --- |
@@ -26,6 +26,20 @@
 担当は親のスキル全文を引き継がず、handoffを受けてreadから原文と返信契約を取得します。共通手順は生成時に各ホストのAgent定義へ組み込むため、担当が別のスキルを発見・読み込みできることには依存しません。契約の一覧はCLIから供給し、Agent原稿では判断基準を維持します。
 
 この分け方は、[OpenAIのスキル設計](https://learn.chatgpt.com/docs/build-skills)にある必要時の詳細読み込みと、[カスタムAgentの設計](https://learn.chatgpt.com/docs/agent-configuration/subagents)にある限定した役割・責務に沿ったものです。小さな手順ごとにスキルや担当を増やす必要はありません。
+
+## 担当が使える道具
+
+委任先の担当は、タスクの資料を読み、返信ファイルを書き、CLI を実行できれば仕事を終えられます。それ以外の道具は渡しません。
+
+| ホスト | 宣言 | 使えるもの | 使えないもの |
+| --- | --- | --- | --- |
+| Claude Code | `tools: Read, Write, Edit, Glob, Grep, Bash, PowerShell` | ファイルの読み書きと検索、シェル | 別の Agent への再委任、Web の取得と検索、MCP の道具 |
+| GitHub Copilot | `tools: ["read", "edit", "search", "execute"]` | 同上 | 再委任、Web |
+| Codex | なし | セッションのサンドボックスと承認の設定に従う | Agent 定義では制限できない |
+
+宣言は `crates/arp4-cli/build.rs` が4担当すべてに同じ内容で付け、統合テスト（`delegated_agents_are_granted_files_and_a_shell_and_nothing_else`）が確かめます。
+
+シェルを使える以上、担当は原理的にはプロジェクト内のどのファイルも書き換えられます。道具の宣言は、再委任と外部への通信を塞ぐためのものです。管理データを壊す操作を防ぐのは CLI 側の検証で、全体は [役割と権限](../design/agent-roles.md) にまとめています。Codex では、担当の権限は親のセッションの設定で決まります。
 
 ## タスクと担当数
 

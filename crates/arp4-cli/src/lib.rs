@@ -9,6 +9,7 @@ pub mod documents;
 pub mod excel;
 pub mod extraction;
 pub mod fonts;
+mod migrate;
 pub mod native_text;
 pub mod ocr;
 mod office_com;
@@ -91,6 +92,7 @@ pub fn capabilities() -> serde_json::Value {
         "release_ready": false,
         "capabilities": {
             "skills_install": true,
+            "upgrade": true,
             "documents_schema": true,
             "document_structure": true,
             "document_structure_batch_edits": true,
@@ -128,9 +130,11 @@ pub fn capabilities() -> serde_json::Value {
             "excel_value_writeback_preservation_check": true,
             "document_ids": "source path below the sources folder",
             "documents_folder_import": true,
-            "documents_import_adopt": "import --adopt adopts new proposals as extracted, without record or review; documents stay imported until edited",
+            "documents_import_adopt": "import --adopt adopts new proposals as extracted, without record or review; documents stay adopted_as_extracted until edited",
             "documents_convert": "binary Office originals (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) are not read and are skipped by import; documents convert, run once the user approves, or import where binary_originals of .arp/config.yml is convert, has desktop Office on Windows save each as Open XML under the same name and deletes the binary file: .xlsm/.docm/.pptm when it holds macros (a VBA project or an Excel 4.0 macro sheet), else .xlsx/.docx/.pptx; templates stay templates; the document ID follows the new extension. Text originals (.txt, .md, .csv, .tsv) not in UTF-8 are skipped by import too; documents convert, run once the user approves, writes each over in UTF-8 under the same name and ID (CSV and TSV with a byte order mark), read in --encoding, else the encoding of its byte order mark (UTF-16), else the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text in; bytes are never replaced: an original holding bytes the encoding lacks is refused (encoding_unknown), one read in more than one encoding is refused with the first lines each reads (encoding_ambiguous), and each conversion returns its encoding and first lines (sample)",
             "documents_unprotect": "originals that open only with their protection removed are skipped by import and listed by documents protected; documents unprotect, run once the user approves, or import where protected_originals of .arp/config.yml is unprotect, saves encrypted Office originals over unencrypted: password encryption (Agile, Standard AES) with passwords from --password-stdin; IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights",
+            "apply_approval": "where apply_approval of .arp/config.yml is person, documents apply is refused (approval_required) until the user approves the document as it is with documents approve, which asks for confirmation at a terminal and is refused elsewhere; an edit after the approval leaves the document unapproved, and the apply uses the approval up",
+            "external_references": "edits that would write what reaches outside the document (an Excel formula of another workbook, a DDE link, WEBSERVICE, IMAGE, RTD, HYPERLINK, CALL, REGISTER.ID, a cell link to a URL) are refused before anything is saved unless external_references of .arp/config.yml is allow; what the original already holds is kept",
             "documents_batch_steps": ["record", "adopt", "review"],
             "documents_remove": true,
             "documents_search": true,

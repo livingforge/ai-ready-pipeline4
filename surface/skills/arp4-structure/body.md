@@ -2,7 +2,7 @@
 
 原本の表・本文・図・画像をまとめて確認し、意味抽出に渡す構造解釈を整える。文書の値や書式を直す依頼、要件・仕様の抽出は別の作業とする。
 
-このスキルを使う親Agentは準備・割当・保存を行い、原本との照合は担当へ委任する。操作の詳細と契約は利用環境の `arp4 spec structure --help`、`arp4 documents structure-read --help` から取得する。ARPのソースリポジトリで作業する場合は `docs/guides/document-structure.md` も参照できる。
+このスキルを使う親Agentは準備・割当・保存を行い、原本との照合は担当へ委任する。操作の詳細と契約は利用環境の `arp4 spec structure --help`、`arp4 documents structure-read --help` から取得する。
 
 `arp4` は、文書プロジェクトのルート（`.arp/` を置くフォルダ）に `arp4.exe`（Linuxは `arp4`）があればそれをパスで起動し、なければPATHのものを使う。PATHに別の版があってもルートの版を優先し、作業の途中で切り替えない。
 

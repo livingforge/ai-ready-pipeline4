@@ -1,0 +1,8 @@
+description = "Change a table cell of a Word original and write it back to the original file."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/order.docx の表で、「Original product」の Price を 1500 に変更し、原本のファイルに反映してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.docx"
+target = "docs/order.docx"

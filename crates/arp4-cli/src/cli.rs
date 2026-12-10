@@ -34,6 +34,20 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SkillCommand,
     },
+    /// Bring the project in step with this arp4 after it replaced an earlier
+    /// one: its skills and custom agents become this build's, those no longer
+    /// bundled are removed, and a file edited in the project is copied to
+    /// .arp/backup/ before it is replaced or removed. Without --apply, tells
+    /// what would change and changes nothing. Run it, not a copy of the
+    /// folders of a checkout: a copy leaves the files an earlier build had
+    /// and this one does not.
+    Upgrade {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Make the changes told.
+        #[arg(long)]
+        apply: bool,
+    },
     Documents {
         #[arg(long, global = true)]
         root: Option<PathBuf>,
@@ -300,7 +314,9 @@ pub(crate) enum Format {
 }
 #[derive(Subcommand)]
 pub(crate) enum SkillCommand {
-    /// Install ARP skills, references and custom agents for the selected host.
+    /// Install ARP skills, references and custom agents for the selected
+    /// host, and bring those of the hosts the project has already in step
+    /// with this build, as upgrade does.
     Install {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -311,12 +327,15 @@ pub(crate) enum SkillCommand {
 /// The document, sheet and record of a row or column edit.
 #[derive(clap::Args)]
 pub(crate) struct EditTarget {
-    /// Adopted document ID.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Worksheet name; for Word the part (document, header-N, ...), for PowerPoint
     /// the page (slide-N, notes-N, or the operation ID of an inserted slide).
     #[arg(long)]
@@ -460,12 +479,15 @@ pub(crate) enum ColumnCommand {
 /// The document and record of a slide edit.
 #[derive(clap::Args)]
 pub(crate) struct SlideTarget {
-    /// Adopted document ID of a PowerPoint presentation.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of a PowerPoint presentation.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An
     /// inserted slide is named by it. Give one so that repeating the command,
     /// e.g. after a timeout, is reported unchanged.
@@ -497,12 +519,15 @@ pub(crate) struct SlidePlace {
 /// The document, slide and record of a shape edit.
 #[derive(clap::Args)]
 pub(crate) struct ShapeTarget {
-    /// Adopted document ID of a PowerPoint presentation.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of a PowerPoint presentation.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Slide: slide-N of the original, or the operation ID of a slide a slide
     /// operation inserted.
     #[arg(long)]
@@ -552,12 +577,15 @@ pub(crate) struct ShapeLook {
 }
 #[derive(clap::Args)]
 pub(crate) struct FormatArgs {
-    /// Adopted document ID of an Excel workbook.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of an Excel workbook.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Worksheet of the original.
     #[arg(long)]
     pub(crate) sheet: String,
@@ -634,12 +662,15 @@ pub(crate) struct FormatArgs {
 /// The document, cells and record of a cell insertion or deletion.
 #[derive(clap::Args)]
 pub(crate) struct CellArgs {
-    /// Adopted document ID of an Excel workbook.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of an Excel workbook.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Worksheet of the original.
     #[arg(long)]
     pub(crate) sheet: String,
@@ -712,12 +743,15 @@ pub(crate) enum CellCommand {
 /// The document, cells and record of a change of what Excel cells carry.
 #[derive(clap::Args)]
 pub(crate) struct ObjectArgs {
-    /// Adopted document ID of an Excel workbook.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of an Excel workbook.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Worksheet of the original.
     #[arg(long)]
     pub(crate) sheet: String,
@@ -890,12 +924,15 @@ pub(crate) enum TableCommand {
     /// there. The rows, values and formats are recorded as the operations
     /// and value edits of the other commands, together or not at all.
     Add {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -942,12 +979,15 @@ pub(crate) enum TableCommand {
     /// (formulas_carried). A heading the table has not is refused with those
     /// it has (unknown_heading).
     Append {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1005,12 +1045,15 @@ pub(crate) enum DrawingCommand {
     /// with the group; connectors joined to what moves keep their places and
     /// are named in joined_connectors.
     Place {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1059,12 +1102,15 @@ pub(crate) enum DrawingCommand {
     /// overlaps. Once the export is applied its text is edited like that of
     /// any shape; until then take the operation back and add it again.
     Add {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1133,12 +1179,15 @@ pub(crate) enum DrawingCommand {
     /// it are deleted first (joined_connectors in the refusal); charts and
     /// form controls are deleted in Excel.
     Delete {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1167,12 +1216,15 @@ pub(crate) enum ImageCommand {
     /// top left of two cells. Like a picture Excel inserts, it moves with its
     /// top left cell and keeps its size.
     Add {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1208,12 +1260,15 @@ pub(crate) enum ImageCommand {
     /// resize the picture with documents drawings place. What was read of the
     /// old image leaves the content.
     Replace {
-        /// Adopted document ID of an Excel workbook.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID of an Excel workbook.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Worksheet of the original.
         #[arg(long)]
         sheet: String,
@@ -1387,12 +1442,15 @@ pub(crate) enum SheetCommand {
 /// The workbook, sheet and record of a sheet deleted or renamed.
 #[derive(clap::Args)]
 pub(crate) struct SheetChangeTarget {
-    /// Adopted document ID of an Excel workbook.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of an Excel workbook.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Worksheet of the original, by its name in the original.
     #[arg(long)]
     pub(crate) sheet: String,
@@ -1413,12 +1471,15 @@ pub(crate) struct SheetChangeTarget {
 /// The workbook, name and record of a sheet added.
 #[derive(clap::Args)]
 pub(crate) struct SheetTarget {
-    /// Adopted document ID of an Excel workbook.
-    #[arg(required_unless_present = "proposal")]
-    pub(crate) document: Option<String>,
-    /// Edit the proposal of this document ID instead, before record.
-    #[arg(long, conflicts_with = "document")]
-    pub(crate) proposal: Option<String>,
+    /// Document ID of an Excel workbook.
+    pub(crate) document: String,
+    /// Edit the proposal of the document, before record. Without --proposal or
+    /// --adopted, the one of the two the document has is edited.
+    #[arg(long)]
+    pub(crate) proposal: bool,
+    /// The adopted document, when the document has a proposal too.
+    #[arg(long, conflicts_with = "proposal")]
+    pub(crate) adopted: bool,
     /// Name of the new sheet: at most 31 characters, none of : \ / ? * [ ],
     /// unlike the workbook's other sheets.
     #[arg(long)]
@@ -1563,12 +1624,15 @@ pub(crate) enum OperationCommand {
     /// List the pending row, column, slide, shape and image operations of an
     /// adopted document or proposal, in the order apply writes them.
     List {
-        /// Adopted document ID.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// List the operations of the proposal of this document ID instead.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID.
+        document: String,
+        /// List the operations of the proposal of the document. Without
+        /// --proposal or --adopted, those of the one of the two it has.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Take back a pending operation with what it did to the content: the
     /// values of rows, columns and slides it inserted leave the content, and
@@ -1576,12 +1640,15 @@ pub(crate) enum OperationCommand {
     /// another operation depends on it (a later row, column or image operation
     /// of the same sheet, or one naming what it added); take those back first.
     Remove {
-        /// Adopted document ID.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// ID of the operation, as operations list gives it.
         #[arg(long)]
         id: String,
@@ -1641,7 +1708,7 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         password_stdin: bool,
         /// Adopt each new proposal as extracted, without record and review: the
-        /// document is `imported` until edited. A proposal whose adopted document
+        /// document is `adopted_as_extracted` until edited. A proposal whose adopted document
         /// has edits or a review is kept for record and adopt (`not_adopted`).
         #[arg(long)]
         adopt: bool,
@@ -1864,22 +1931,41 @@ pub(crate) enum DocumentCommand {
         document: String,
         #[arg(long)]
         out: PathBuf,
-        /// Read the proposal instead of the adopted document.
+        /// Read the proposal of the document. Without --proposal or --adopted,
+        /// the one of the two the document has is read.
         #[arg(long)]
         proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Write the element metadata of every page, with current fonts resolved, and
     /// the visuals its references point to (the document-elements contract): the
     /// IDs, table rows and columns, headers, spans and formula kinds of the body.
     /// A .json file holds each element outside a table and each cell of a
-    /// table on one line; another extension is written as YAML.
+    /// table on one line; another extension is written as YAML. Without
+    /// --out, a page of the elements (each with the name of its page as
+    /// sheet, which edits name) is returned
+    /// instead, with the pages' names and fonts; --limit and --offset turn
+    /// the pages, and --page reads fewer.
     ElementsRead {
         document: String,
+        /// The new file to write the elements to.
         #[arg(long)]
-        out: PathBuf,
-        /// Read the proposal instead of the adopted document.
+        out: Option<PathBuf>,
+        /// Only this sheet or page, by its name (a sheet name, slide-1,
+        /// page-2, document), which edits give as sheet, its number (1 for
+        /// the first page) or its ID (sheet-1); repeat for several. Without
+        /// it every page is read.
+        #[arg(long = "sheet")]
+        pages: Vec<String>,
+        /// Read the proposal of the document. Without --proposal or --adopted,
+        /// the one of the two the document has is read.
         #[arg(long)]
         proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Write a page that shows the content laid out as the original lays it
     /// out, for a person to read: values where the original shows them, with
@@ -1934,31 +2020,57 @@ pub(crate) enum DocumentCommand {
         /// The new file. Refused when it exists.
         #[arg(long)]
         out: PathBuf,
-        /// Read the proposal instead of the adopted document.
+        /// Read the proposal of the document. Without --proposal or --adopted,
+        /// the one of the two the document has is read.
         #[arg(long)]
         proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Write the extraction for reading (the extraction-view contract): as
     /// extraction.json stores it, one cell per line, with each font and style
     /// written out where extraction.json has its index; a sheet gives the font
     /// and style most of its cells have once (cell_font, cell_style), and a
     /// cell only one of its own. A formula's cached result is its value.
+    /// Without --out, a page of the cells (each with its sheet) is returned
+    /// instead, with the rest of the extraction; --limit and --offset turn the
+    /// pages.
     ExtractionRead {
         document: String,
+        /// The new file to write the extraction to.
         #[arg(long)]
-        out: PathBuf,
-        /// Read the proposal instead of the adopted document.
+        out: Option<PathBuf>,
+        /// Only this sheet or page, by its name (a sheet name, slide-1,
+        /// page-2, document), which edits give as sheet, or its number (1 for
+        /// the first page); repeat for several. Without it every page is read.
+        #[arg(long = "sheet")]
+        pages: Vec<String>,
+        /// Only the cell at this address (E2), on the pages read; repeat, or
+        /// separate with commas, for several. Read into the reply, not
+        /// written with --out.
+        #[arg(long = "cell", conflicts_with = "out", value_delimiter = ',')]
+        cells: Vec<String>,
+        /// Read the proposal of the document. Without --proposal or --adopted,
+        /// the one of the two the document has is read.
         #[arg(long)]
         proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Save structure corrections; remove a managed work/structure view on success.
     StructureSave {
         document: String,
         #[arg(long)]
         input: PathBuf,
-        /// Save into the proposal, before it is recorded and adopted.
+        /// Save into the proposal, before it is recorded and adopted. Without
+        /// --proposal or --adopted, into the one of the two the document has.
         #[arg(long)]
         proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
     },
     /// Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and
     /// table rows. The operation in mappings.yml and the content values it adds or
@@ -2084,6 +2196,18 @@ pub(crate) enum DocumentCommand {
         #[command(flatten)]
         targets: Targets,
     },
+    /// Approve, as a person, writing the reviewed edits of a document to its
+    /// original. Needed by apply where apply_approval of .arp/config.yml is
+    /// person. Run by the user at a terminal: it shows the document and asks
+    /// for its ID to be typed, and is refused where there is no terminal, so
+    /// an agent asks the user to run it and waits. An edit made after it
+    /// leaves the document unapproved; the apply it allows uses it up.
+    Approve {
+        document: String,
+        /// The name of the person approving.
+        #[arg(long)]
+        approved_by: String,
+    },
     /// Review the edits of an adopted document. A folder ID or --all reviews every
     /// document below it that needs a review.
     Review {
@@ -2092,15 +2216,19 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         reviewer: String,
     },
-    /// Show what changed: a proposal against its adopted document, or with
-    /// --document an adopted document against the version Git's HEAD holds.
+    /// Show what changed: an adopted document against the version Git's HEAD
+    /// holds, or with --proposal its proposal against it.
     Diff {
-        /// Document ID whose proposal is compared.
-        #[arg(conflicts_with = "document")]
-        proposal: Option<String>,
-        /// Compare this adopted document with Git's HEAD instead.
+        /// Document ID.
+        document: String,
+        /// Compare the proposal of the document with the adopted document.
+        /// Without --proposal or --adopted, the proposal of a document not
+        /// adopted yet is compared, and an adopted document with Git's HEAD.
         #[arg(long)]
-        document: Option<String>,
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// Format of the --out file; standard output is JSON.
         #[arg(long, value_enum, default_value = "json")]
         format: Format,
@@ -2108,25 +2236,20 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Write the exact export candidate whose layout was confirmed to the
-    /// original, then re-extract it as a proposal formed by apply, ready to adopt.
-    Apply { document: String },
-    /// Record a human layout review of an exported candidate and its exact hash.
-    ConfirmExport {
+    /// Write the latest export of a reviewed document to its original once its
+    /// layout is confirmed, then extract the original again and adopt that,
+    /// recorded as formed by apply. Open the images export rendered (or the
+    /// exported file) first.
+    Apply {
         document: String,
-        /// The exported file that was opened and checked.
-        #[arg(long)]
-        candidate: PathBuf,
-        /// output_sha256 of the candidate's export report.
-        #[arg(long)]
-        output_sha256: String,
-        /// Who looked at the candidate.
+        /// Who looked at the export.
         #[arg(long)]
         reviewer: String,
         /// What was looked at, and what was found.
         #[arg(long)]
         reason: String,
-        /// Open the candidate and check changed cells and surrounding layout first.
+        /// The changed places and the layout around them were checked on the
+        /// images export rendered, or on the exported file.
         #[arg(long)]
         layout_reviewed: bool,
     },
@@ -2142,12 +2265,15 @@ pub(crate) enum DocumentCommand {
     /// written together: when one is refused (step_failed, with the step
     /// and its refusal), none is recorded.
     Edit {
-        /// Adopted document ID.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// The steps, a YAML or JSON file, or - for stdin.
         #[arg(long)]
         steps: PathBuf,
@@ -2163,12 +2289,15 @@ pub(crate) enum DocumentCommand {
     /// written by the original's writer to a scratch file, before any is saved;
     /// the request is recorded with the content.
     Values {
-        /// Adopted document ID.
-        #[arg(required_unless_present = "proposal")]
-        document: Option<String>,
-        /// Edit the proposal of this document ID instead, before record.
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Document ID.
+        document: String,
+        /// Edit the proposal of the document, before record. Without --proposal or
+        /// --adopted, the one of the two the document has is edited.
+        #[arg(long)]
+        proposal: bool,
+        /// The adopted document, when the document has a proposal too.
+        #[arg(long, conflicts_with = "proposal")]
+        adopted: bool,
         /// The value-edits request, a JSON or YAML file, or - for stdin. Its
         /// base and source_sha256 come from check --include-hashes.
         #[arg(long)]
@@ -2179,21 +2308,30 @@ pub(crate) enum DocumentCommand {
     },
     /// Without --out, plan the export of a reviewed document: what it writes
     /// to its original and what it leaves out. With --out, write the original
-    /// with the edits to a new file and its report beside it.
+    /// with the edits to a new file and its report beside it, and render the
+    /// places it changed to PNG images beside it (Windows and desktop Office;
+    /// PDF pages by Windows), to look at before apply.
     Export {
         document: String,
+        /// Record the review of the document by this reviewer first, as review
+        /// does.
+        #[arg(long)]
+        reviewer: Option<String>,
         /// New file inside .arp/cache/export, with the original's extension.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Write the file without rendering it.
+        #[arg(long, requires = "out")]
+        no_render: bool,
         /// Excel: calculate the formulas with desktop Excel (Windows) and write
         /// their results into the file, which otherwise leaves them out for
         /// Excel to calculate on opening. Needs --out.
         #[arg(long, requires = "out")]
         calculate: bool,
     },
-    /// Render a page of an exported candidate to a PNG image, to look at it
-    /// before confirm-export: an Excel sheet or range, a Word or PDF page, or
-    /// a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or
+    /// Render a page of an exported candidate to a PNG image, to look at a
+    /// place export did not render before apply: an Excel sheet or range, a
+    /// Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or
     /// PowerPoint for their documents); PDF pages are rendered by Windows.
     Render {
         document: String,
@@ -2222,21 +2360,89 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: OperationCommand,
     },
+    /// List the commands that changed the project, newest first, as the
+    /// operation log (.arp/log) records them: when each ended, the command
+    /// line, the document it named, who it was run for (--reviewer, --actor,
+    /// --approved-by, or the ARP4_ACTOR environment variable), the session
+    /// it belongs to and how it ended (done, refused or failed). Every
+    /// record has a session: the one the caller gave in ARP4_SESSION, or one
+    /// the CLI issued and continues while commands follow each other within
+    /// 30 minutes; --session keeps one session's records. The values of
+    /// options that carry text (--text, --formula and the like) are recorded
+    /// as a length and a digest. Reading commands and --dry-run are not
+    /// recorded. The spec commands that change a structure interpretation, a
+    /// workflow run (with the run they resumed) or the registry are recorded
+    /// too. --outcome keeps the records that ended so, --since those from a
+    /// time on, and --summary counts what is kept instead of listing it:
+    /// `documents log --since 2026-12-10 --summary` is what a check for
+    /// trouble reads. Changes nothing.
+    Log {
+        /// Document or folder ID; every record when left out.
+        document: Option<String>,
+        /// Only the records that ended so; may be repeated.
+        #[arg(long, value_parser = ["done", "refused", "failed"])]
+        outcome: Vec<String>,
+        /// Only the records of this session, as a record's `session` gives it.
+        #[arg(long)]
+        session: Option<String>,
+        /// Only the records that ended at this time or later: a UTC date
+        /// (2026-12-10) or date and time (2026-12-10T06:19:44Z).
+        #[arg(long, value_parser = log_since)]
+        since: Option<String>,
+        /// Count the records kept, by outcome, by the code of each refusal,
+        /// by actor and by session, instead of listing them.
+        #[arg(long)]
+        summary: bool,
+    },
     /// Check documents and proposals as edits leave them: their state, and the
     /// blockers or error keeping each from the next step. --include-hashes adds
     /// the content hash and the original's SHA-256 that value edits are based on.
     Check {
+        /// Document or folder ID; every document and proposal when left out.
         document: Option<String>,
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// Check the proposal of the document instead.
+        #[arg(long, requires = "document")]
+        proposal: bool,
+        /// Only the adopted document, when it has a proposal too; both are
+        /// listed without --proposal or --adopted.
+        #[arg(long, requires = "document", conflicts_with = "proposal")]
+        adopted: bool,
         /// Fail unless the documents are reviewed.
         #[arg(long)]
         require_reviewed: bool,
     },
     /// The state of documents and proposals, like check.
     Status {
+        /// Document or folder ID; every document and proposal when left out.
         document: Option<String>,
-        #[arg(long, conflicts_with = "document")]
-        proposal: Option<String>,
+        /// The state of the proposal of the document instead.
+        #[arg(long, requires = "document")]
+        proposal: bool,
+        /// Only the adopted document, when it has a proposal too; both are
+        /// listed without --proposal or --adopted.
+        #[arg(long, requires = "document", conflicts_with = "proposal")]
+        adopted: bool,
     },
+}
+
+/// A time `--since` takes: a UTC date, or a date and time as `at` gives it.
+pub(crate) fn log_since(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let shaped = |pattern: &str| {
+        bytes.len() == pattern.len()
+            && bytes
+                .iter()
+                .zip(pattern.bytes())
+                .all(|(byte, shape)| match shape {
+                    b'0' => byte.is_ascii_digit(),
+                    other => *byte == other,
+                })
+    };
+    if shaped("0000-00-00") || shaped("0000-00-00T00:00:00Z") {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "{text} is not a UTC date (2026-12-10) or date and time (2026-12-10T06:19:44Z)"
+        ))
+    }
 }

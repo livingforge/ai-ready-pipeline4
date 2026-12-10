@@ -1,0 +1,24 @@
+# テキストは常に LF で保存・checkout する（core.autocrlf の設定に左右されない）。
+# 以下の個別指定のほうが後に書かれているため優先される。
+* text=auto eol=lf
+
+# 配る見本（`examples/*/資料/`）は**バイト列そのものに意味がある。**
+#
+# git は既定で「中身を見て」テキストか binary かを決める ―― 先頭に NUL バイトが
+# あれば binary である。zip（`.xlsx` `.pptx` `.docx`）は当たるが、**PDF はほとんど
+# ASCII なのでテキストと判定される** ―― Windows で clone すると LF が CRLF に
+# 変換され、`xref` のオフセットが全部ずれて**開けない PDF になる**
+# （実測 4,336 → 4,487 バイト。増えたぶんが変換された改行の数である）。
+#
+# 判定に頼らず書く。**中身によって結果が変わるものを暗黙にしない。**
+*.pdf   binary
+*.xlsx  binary
+*.xlsm  binary
+*.pptx  binary
+*.pptm  binary
+*.docx  binary
+*.docm  binary
+*.png   binary
+
+# CSV の引用符内の改行を含め、見本のバイト列を checkout 時に保持する。
+examples/from-documents/資料/** -text

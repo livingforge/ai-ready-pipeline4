@@ -122,6 +122,20 @@ pub(crate) fn terminate(id: u32) {
 /// application that attaches to a running instance is refused, so the user's
 /// open documents are never touched.
 pub(crate) fn isolated_application(prog_id: &str, executable: &str) -> Result<(IDispatch, Handle)> {
+    // While the application starts, the worker is not ended: the process
+    // would start after it, owned by no job (see office_worker::run).
+    let launching = std::env::var_os(crate::office_worker::LAUNCHING).map(std::path::PathBuf::from);
+    if let Some(marker) = &launching {
+        std::fs::write(marker, prog_id)?;
+    }
+    let owned = start_isolated(prog_id, executable);
+    if let Some(marker) = &launching {
+        let _ = std::fs::remove_file(marker);
+    }
+    owned
+}
+
+fn start_isolated(prog_id: &str, executable: &str) -> Result<(IDispatch, Handle)> {
     let existing = processes(executable)?;
     let wide: Vec<u16> = prog_id.encode_utf16().chain(Some(0)).collect();
     let clsid = unsafe { CLSIDFromProgID(PCWSTR(wide.as_ptr())) }

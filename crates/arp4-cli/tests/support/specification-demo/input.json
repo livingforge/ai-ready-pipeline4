@@ -1,0 +1,30 @@
+{
+  "revisions": {
+    "demo": "4a74a148cf0c330806081222260e7a3c0f4ea88aff154e3dce643becc3df5415"
+  },
+  "schema_version": 1,
+  "sources": [
+    {
+      "document": "demo",
+      "id": "e2205286abc24a83119a7c9e025e94821d74a40c31a8cf33520d92ef861f1283",
+      "location": "/claims/0",
+      "text": "7世代"
+    },
+    {
+      "document": "demo",
+      "id": "2a1256e5bf9db3747ae059f87261e4e2904b39edc92f46be3501293ac73ca246",
+      "location": "/claims/1",
+      "text": "90日ごと"
+    },
+    {
+      "document": "demo",
+      "id": "66537f7462b9ead27d66339efbc2f0c5747c82b42b075f365938bfe822d7f4d8",
+      "location": "/claims/2",
+      "text": "平均4明細"
+    }
+  ],
+  "structure_requirements": {
+    "demo": []
+  },
+  "warnings": []
+}

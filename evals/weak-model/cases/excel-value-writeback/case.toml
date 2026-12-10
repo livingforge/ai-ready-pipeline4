@@ -1,0 +1,8 @@
+description = "Change one cell value of an Excel original and write it back to the original file."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/order.xlsx の「受注」シートで、「原本の商品」の単価を 1500 に変更し、原本のファイルに反映してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

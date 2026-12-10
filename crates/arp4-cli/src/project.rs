@@ -108,6 +108,56 @@ impl ProtectedOriginals {
     }
 }
 
+/// Whose word lets `documents apply` write a document's edits to its
+/// original, by `apply_approval` of the project configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyApproval {
+    /// The reviewer the command names, who declares the layout reviewed.
+    #[default]
+    Reviewer,
+    /// A person, who approves the document at a terminal with
+    /// `documents approve` before apply writes it.
+    Person,
+}
+
+impl ApplyApproval {
+    /// The setting of the project configuration `config`.
+    pub fn of(config: &Value) -> Result<Self> {
+        config
+            .get("apply_approval")
+            .map_or(Ok(Self::default()), |value| {
+                serde_json::from_value(value.clone())
+                    .context("apply_approval of .arp/config.yml must be reviewer or person")
+            })
+    }
+}
+
+/// Whether edits may write what reaches outside the document (a formula of
+/// another workbook, a DDE link, a fetching function, a link to a URL), by
+/// `external_references` of the project configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalReferences {
+    /// Edits writing them are refused.
+    #[default]
+    Refuse,
+    /// Edits may write them.
+    Allow,
+}
+
+impl ExternalReferences {
+    /// The setting of the project configuration `config`.
+    pub fn of(config: &Value) -> Result<Self> {
+        config
+            .get("external_references")
+            .map_or(Ok(Self::default()), |value| {
+                serde_json::from_value(value.clone())
+                    .context("external_references of .arp/config.yml must be refuse or allow")
+            })
+    }
+}
+
 /// What import does with a binary Office original (.xls, .doc, .ppt and
 /// their kin), which ARP does not parse, by `binary_originals` of the project
 /// configuration.
@@ -364,8 +414,15 @@ pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
     }
     ensure_lines(
         &under(&root, ".arp/.gitignore")?,
-        &["/work/", "/cache/", "/view/", "/local.yml"],
+        &["/work/", "/cache/", "/view/", "/approvals/", "/local.yml"],
     )?;
+    // Agents asked about the documents searched these files themselves,
+    // without the skill: the folder tells them what reads it. A README the
+    // user has changed is kept.
+    let readme = under(&root, ".arp/README.md")?;
+    if !readme.exists() {
+        crate::data::replace(&readme, ARP_README.as_bytes())?;
+    }
     // Originals and records are verified byte for byte, so Git must not convert
     // their line endings. These deeper files override the repository's own settings.
     for folder in [".arp", sources] {
@@ -376,6 +433,17 @@ pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
     }
     Ok(root)
 }
+
+/// What `.arp/README.md` tells whoever finds the folder: how its documents
+/// are read, searched and changed.
+const ARP_README: &str = concat!(
+    "# .arp\n\n",
+    "ARP（arp4）が管理するデータのフォルダです。原本は `.arp/config.yml` の `sources` のフォルダ（既定は `docs/`）にあり、ここには取り込んだ内容と、採用・レビューの記録を置きます。\n\n",
+    "- 資料の内容を探す・資料について質問に答えるときは、ここのファイルを直接検索せず `arp4 documents search \"<語>\"` を使います。原本の位置と、採用・レビューの状態も返します。AIエージェントは arp4 スキルの手順に従います。\n",
+    "- 読むときは `arp4 documents view <文書ID> --format md`（読む順の本文）や `arp4 documents extraction-read <文書ID>`（セルと番地）、一覧と状態は `arp4 documents status` を使います。\n",
+    "- ここのファイルを直接書き換えないでください。変更は arp4 のコマンドで行います。\n",
+    "- `log/` は操作ログです。文書を変更したコマンドを、終了時刻・コマンドライン・対象文書・実行者・結果とともに1行ずつ追記します。`arp4 documents log` で新しい順に読めます。Git で管理します。\n",
+);
 
 /// The configuration `documents init` writes for the sources folder
 /// `sources`: every setting of the `project-config` contract with the value
@@ -467,6 +535,8 @@ mod tests {
                 "exclude": [],
                 "protected_originals": "skip",
                 "binary_originals": "skip",
+                "external_references": "refuse",
+                "apply_approval": "reviewer",
                 "ocr_engine": "auto",
                 "assets": {"max_aspect_ratio": 20, "max_picture_mib": 256},
                 "max_text_original_mib": 128,
@@ -486,6 +556,14 @@ mod tests {
         assert_eq!(
             BinaryOriginals::of(&config).unwrap(),
             BinaryOriginals::of(&none).unwrap()
+        );
+        assert_eq!(
+            ExternalReferences::of(&config).unwrap(),
+            ExternalReferences::of(&none).unwrap()
+        );
+        assert_eq!(
+            ApplyApproval::of(&config).unwrap(),
+            ApplyApproval::of(&none).unwrap()
         );
         assert_eq!(
             TextOriginalLimit::of(&config).unwrap(),

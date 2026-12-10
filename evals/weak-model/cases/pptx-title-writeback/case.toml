@@ -1,0 +1,8 @@
+description = "Change the title of a PowerPoint slide and write it back to the original file."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/order.pptx の1枚目のスライドのタイトル「Synthetic order」を「受注の概要」に変更し、原本のファイルに反映してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.pptx"
+target = "docs/order.pptx"

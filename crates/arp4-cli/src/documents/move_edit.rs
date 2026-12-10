@@ -709,7 +709,7 @@ impl Store {
             return Ok(0);
         }
         let count = edits.len();
-        let request = json!({"schema_version":"1","base":inspected.fingerprint,
+        let request = json!({"base":inspected.fingerprint,
             "source_sha256":inspected.meta["source"]["sha256"],"actor":"documents rows move",
             "reason":edit.reason,"edits":edits});
         self.edit_values_with(id, proposal, &request, false, &[])?;

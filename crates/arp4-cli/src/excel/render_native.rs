@@ -272,6 +272,11 @@ fn describe(error: &anyhow::Error, request: &Request) -> serde_json::Value {
     if let Some(com) = error.downcast_ref::<windows::core::Error>() {
         failure["hresult"] = json!(format!("0x{:08X}", com.code().0 as u32));
     }
+    // Excel fails to copy a picture of a range as it does while the clipboard
+    // is held when the desktop is not shown: the screen tells the two apart.
+    if excel_call_failed(error) && !desktop_shown() {
+        failure["desktop_shown"] = json!(false);
+    }
     if let Some(attempts) = error.downcast_ref::<Attempts>() {
         failure["attempts"] = json!(attempts.0);
     }
@@ -328,6 +333,52 @@ fn clear_clipboard() {
         }
         std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
     }
+}
+
+/// Whether the desktop the screen shows is the one this process draws on: not
+/// while the session is locked, the sign-in or Ctrl+Alt+Del screen is shown or
+/// the session is disconnected, when Excel cannot copy a picture of a range.
+fn desktop_shown() -> bool {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            StationsAndDesktops::{
+                CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetThreadDesktop,
+                GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
+            },
+            Threading::GetCurrentThreadId,
+        },
+    };
+    fn name(desktop: HDESK) -> Option<String> {
+        let mut name = [0u16; 256];
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                std::mem::size_of_val(&name) as u32,
+                None,
+            )
+        }
+        .ok()?;
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        Some(String::from_utf16_lossy(&name[..end]))
+    }
+    // The secure desktop of a locked session is not opened by its user.
+    let Ok(input) =
+        (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) })
+    else {
+        return false;
+    };
+    let shown = name(input);
+    unsafe {
+        let _ = CloseDesktop(input);
+    }
+    // The desktop of a thread is not closed by who asks for it.
+    let own = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+        .ok()
+        .and_then(name);
+    shown.is_some() && shown == own
 }
 
 fn excel_call_failed(error: &anyhow::Error) -> bool {

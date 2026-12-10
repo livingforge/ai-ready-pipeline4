@@ -114,7 +114,8 @@ requirements と decisions の参照には同じ一時キーを使う。正式ID
 対応表の各キーについて new（新規）、retain（既存IDの継承）、replace（分割・統合）を明示する。
 分割は複数の新項目が同じ predecessors を参照し、統合は一つの新項目が複数を参照する。
 廃止は retire に旧IDと理由を記す。判断者と理由には実際の確認内容を記録する。
-詳しい対応表形式は docs/reference/specifications.md の「永続IDの採番」を参照。
+対応表は候補モデルの全項目を過不足なく指定し、前回の有効IDは継承・置換・廃止のいずれかにする。形は次のとおり。
+`{"reviewer":"実際の確認者","items":{"tmp-a":{"action":"retain","id":"REQ-000001","reason":"同じ要件の名称を修正"},"tmp-b":{"action":"replace","predecessors":["REQ-000002","REQ-000003"],"reason":"重複していた要件を統合"},"tmp-c":{"action":"new","reason":"今回追加された要件"}},"retire":{"REQ-000004":"対象機能の廃止を確認"}}`
 採番後のモデルで check/render を実行する。監査理由などの自由文は自動置換されないため、
 一時キーの参照は採番台帳 history.aliases と合わせて読む。
 

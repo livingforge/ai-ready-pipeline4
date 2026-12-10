@@ -1,0 +1,10 @@
+# The longest tests start first, so that none of them runs on alone at the end.
+[[profile.default.overrides]]
+filter = '''
+test(/^excel_hard_cases::/) | test(/^workflow_scenarios::/)
+| test(/^document_lifecycle_scenarios::/) | test(/^value_edits::public_cli_/)
+| test(/^sheet_edits::compound_/) | test(/^document_roundtrip::/)
+| test(=workflow::paging::tests::table_chunks_preserve_rows_and_reduce_transport_overhead)
+| test(=data::tests::yaml_written_by_arp_reads_back_beyond_parser_default_budgets)
+'''
+priority = 100

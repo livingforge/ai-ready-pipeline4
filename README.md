@@ -17,9 +17,11 @@ arp4 documents init --root <project>
 
 `<project>` は、文書を管理するプロジェクトのパスに置き換えます。`skills install` は、標準では Codex・Claude Code・GitHub Copilot 向けのスキルをまとめて導入します。いずれか一つだけ導入する場合は、`--agent codex`、`--agent claude`、`--agent github` のいずれかを付けます。
 
+新しい版に更新したときは、実行ファイルを置き換えてから `arp4 upgrade --root <project>` で変わる内容を確認し、`arp4 upgrade --root <project> --apply` で反映します。スキルとカスタム Agent は実行ファイルに含まれているので、`.claude/` や `.github/` などのフォルダーをコピーして更新しないでください。コピーでは、新しい版でなくなったファイルが残ります。
+
 AI エージェントに導入を任せる場合は、[セットアップ手順](docs/guides/install.md) を渡してください。必要なツールや PATH の設定、更新方法もそこに記載しています。導入後の使い方は [基本操作ガイド](docs/guides/rust-preview.md) を参照してください。
 
-ソース ZIP には、ビルドと利用に必要なファイルだけが入っています。同梱ファイルの一覧は `build/source-files.txt`、梱包時のコミットと未コミットの変更の有無は `SOURCE.txt`、各ファイルの SHA-256 値は `SHA256SUMS` で確認できます。開発・検証用の資料を読む場合は、`SOURCE.txt` に記されたコミットのリポジトリを参照してください。
+ソース ZIP には、ビルドと利用に必要なファイルに加えて、テスト、検体、評価、設計と開発の文書が入っています。同梱ファイルの一覧は `build/source-files.txt`、梱包時のコミットと未コミットの変更の有無は `SOURCE.txt`、各ファイルの SHA-256 値は `SHA256SUMS` で確認できます。
 
 ## やりたいことから探す
 
@@ -34,3 +36,16 @@ AI エージェントに導入を任せる場合は、[セットアップ手順]
 | 要件・仕様を更新し続ける | [正本管理](docs/guides/registry.md) |
 | CLI のコマンドと応答を確認する | [コマンド一覧](docs/reference/commands.md)・[CLI 応答仕様](docs/reference/cli.md) |
 | 対応機能を確認する | [機能一覧](docs/reference/capabilities.md) |
+| 誰がいつ文書を変更したかを確かめる | [操作ログ](docs/guides/repository-layout.md#操作ログ) |
+
+## 仕組みと確かさを確認する
+
+| 目的 | 文書 |
+|---|---|
+| 版ごとの変更と、互換性の扱いを知る | [変更履歴](CHANGELOG.md) |
+| 想定している脅威と防御、できないことを知る | [セキュリティ](SECURITY.md) |
+| 要件・仕様・設計の全体と、既知の課題を読む | [要件・仕様・設計の整理](docs/development/requirements-and-design.md) |
+| CLI・スキル・カスタム Agent の役割分担と、人が判断する箇所を知る | [役割と権限](docs/design/agent-roles.md) |
+| 何をどう試験しているかを知る | [検証方針](docs/development/test-strategy.md)・[スキルと Agent の評価](docs/development/evaluation.md) |
+| 配布物を検証し、テストを再実行する | [配布ソースの確認と再検証](docs/development/audit-testing.md) |
+| すべての文書の一覧 | [ドキュメント一覧](docs/index.md) |

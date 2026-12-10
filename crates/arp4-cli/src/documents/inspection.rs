@@ -2,6 +2,9 @@ use super::*;
 use foldhash::{HashMap, HashSet};
 
 /// The refusal of a command that takes a reviewed document.
+/// Why an edit reaching outside the document is refused, and what to do.
+const OUTSIDE_REFUSED: &str = "edits do not write what reaches outside the document unless external_references of .arp/config.yml is allow, which the user sets; tell the user what was asked for and leave the setting as it is";
+
 fn not_reviewed() -> anyhow::Error {
     Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again"})).into()
 }
@@ -36,7 +39,7 @@ impl Store {
     ) -> Result<(Inspection, Kept)> {
         let files = self
             .file_hashes_with(dir, planned)?
-            .context("document not found")?;
+            .ok_or_else(|| self.not_found(dir))?;
         let known = self.known_inspection(&fingerprint_of(&files));
         self.inspect_files(dir, &files, require_reviewed, planned, keep, known, true)
     }
@@ -53,7 +56,7 @@ impl Store {
         require_reviewed: bool,
         layout: bool,
     ) -> Result<(Inspection, Option<Layout>)> {
-        let files = self.file_hashes(dir)?.context("document not found")?;
+        let files = self.file_hashes(dir)?.ok_or_else(|| self.not_found(dir))?;
         let known = self.known_inspection(&fingerprint_of(&files));
         let keep = Keep {
             layout,
@@ -325,6 +328,20 @@ impl Store {
         let mut content = Self::validate_content(&entries, &operated, content_pages, keep.pages)?;
         let kept_pages = std::mem::take(&mut content.kept);
         if validate {
+            let outside = self.external_references()? == crate::project::ExternalReferences::Allow;
+            if !outside {
+                for operation in array(&mappings["operations"])? {
+                    if operation["kind"] == "set_link"
+                        && let Some(url) = operation["url"].as_str()
+                    {
+                        bail!(
+                            "the link of operation {} goes to {url}: {}",
+                            operation["id"].as_str().unwrap_or("?"),
+                            OUTSIDE_REFUSED
+                        );
+                    }
+                }
+            }
             validate_coverage(
                 &operated,
                 &mappings,
@@ -333,6 +350,7 @@ impl Store {
                 &operations,
                 native_text,
                 text_format,
+                outside,
             )?;
         }
         let fields = content.fields;
@@ -744,6 +762,20 @@ impl Store {
                 // An adopted document alone: its proposal is read with --proposal.
                 dirs.push((id.clone(), self.document(&id)?));
             } else if adopted.is_empty() && proposed.is_empty() {
+                // An original not imported yet is told as such, with the
+                // path that imports it: agents asked status before import.
+                if let Ok((path, original)) = self.resolve(Path::new(&typed))
+                    && path.is_file()
+                {
+                    let shown = path
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    return Ok(
+                        json!([{"document_id":original,"state":"not_imported","original":shown}]),
+                    );
+                }
                 return Ok(json!([{"document_id":id,"state":"invalid",
                     "error":self.unknown_id(&id)?}]));
             } else {
@@ -773,28 +805,27 @@ impl Store {
         known.extend(self.ids("changes", None)?);
         if known.is_empty() {
             return Ok(
-                "no document is imported; run documents import <original or folder>".to_owned(),
+                "no document is imported; run documents import <original or folder> --adopt"
+                    .to_owned(),
             );
-        }
-        if let Ok((path, original)) = self.resolve(Path::new(id))
-            && path.is_file()
-        {
-            return Ok(format!(
-                "the original is not imported; run documents import {original}"
-            ));
         }
         // The documents of that file name, in whatever folder.
         let file = id.rsplit('/').next().unwrap_or(id).to_lowercase();
         known.sort();
         known.dedup();
+        // A name without its extension names the documents it is the stem of:
+        // agents gave order for order.xlsx.
         let near: Vec<&str> = known
             .iter()
-            .filter(|known| known.rsplit('/').next().unwrap_or(known).to_lowercase() == file)
+            .filter(|known| {
+                let name = known.rsplit('/').next().unwrap_or(known).to_lowercase();
+                name == file || name.rsplit_once('.').is_some_and(|(stem, _)| stem == file)
+            })
             .map(String::as_str)
             .take(5)
             .collect();
         Ok(if near.is_empty() {
-            "no document or folder of that ID; documents status lists the document IDs".to_owned()
+            no_such_id(id)
         } else {
             format!(
                 "no document or folder of that ID; the documents of that name are {}",
@@ -828,12 +859,9 @@ impl Store {
                 .as_ref()
                 .map(|summary| r.structure_sha256.as_deref() != summary["digest"].as_str());
             let formation = self.management(dir)?.join("formation.json");
-            let (recorded, by_import) = if formation.exists() {
+            let (recorded, extracted) = if formation.exists() {
                 let (f, _) = self.formation(dir)?;
-                (
-                    f["content"] == r.fingerprint,
-                    adoption::formed_by_import(&f),
-                )
+                (f["content"] == r.fingerprint, adoption::formed_by_arp(&f))
             } else {
                 ensure!(is_proposal, "formation missing from adopted document");
                 (false, false)
@@ -868,9 +896,10 @@ impl Store {
                 }
             } else if r.reviewed {
                 "reviewed"
-            } else if by_import && recorded {
-                // Adopted as import extracted it, with no edits to review.
-                "imported"
+            } else if extracted && recorded {
+                // Adopted as import extracted it, or as apply extracted the
+                // original it wrote, with no edits to review.
+                "adopted_as_extracted"
             } else {
                 "needs_review"
             };
@@ -928,6 +957,7 @@ struct ValidatedContent {
     kept: BTreeMap<String, elements::GridPage>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_coverage(
     extraction: &Extraction,
     mappings: &Value,
@@ -936,6 +966,7 @@ fn validate_coverage(
     operations: &[excel::StructuralOperation],
     native_text: bool,
     text_format: bool,
+    outside: bool,
 ) -> Result<()> {
     let fields = &content.fields;
     let expected = |page: &str, block: &str| {
@@ -1060,6 +1091,9 @@ fn validate_coverage(
                         .and_then(|v| v.strip_prefix('='))
                         .context("a new formula must be text starting with =")?;
                     excel::check_formula(formula).context("new formula")?;
+                    if !outside && let Some(reached) = excel::external_reference(formula) {
+                        bail!("the new formula ={formula} reaches {reached}: {OUTSIDE_REFUSED}");
+                    }
                     if let Some(MappingTarget::Cell { sheet, cell }) = &mapped_target {
                         ensure!(
                             cells
@@ -1217,6 +1251,9 @@ fn validate_coverage(
                         })?;
                     excel::check_formula(formula)
                         .with_context(|| format!("formula of {sheet}!{cell}"))?;
+                    if !outside && let Some(reached) = excel::external_reference(formula) {
+                        bail!("the formula of {sheet}!{cell} reaches {reached}: {OUTSIDE_REFUSED}");
+                    }
                     computed
                         .get(sheet)
                         .context("missing Excel target sheet")?

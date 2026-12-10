@@ -21,6 +21,9 @@ struct Slot {
     entry: Option<usize>,
 }
 
+/// The most edits a reply lists of those it wrote.
+const WRITTEN_LISTED: usize = 10;
+
 /// What the edits of a request leave: the files to write, the document as
 /// they leave it, and what the original's writer reported writing them.
 struct PlannedValues {
@@ -32,6 +35,11 @@ struct PlannedValues {
     layout_warnings: Vec<Value>,
     unchanged: bool,
     new_cells: usize,
+    /// The edits writing text that starts with = into a workbook's cell
+    /// holding no formula, which keeps it text.
+    formula_texts: Vec<usize>,
+    /// The edits that change a value or a font, in the order given.
+    changed: Vec<usize>,
 }
 
 /// A refusal of the edit at `index` of the request, naming its target.
@@ -46,6 +54,35 @@ fn refusal(code: &str, index: usize, edit: &Value, message: impl Into<String>) -
 fn same_value(current: &Value, expected: &Value) -> bool {
     current == expected
         || (current.is_number() && expected.is_number() && current.as_f64() == expected.as_f64())
+}
+
+/// The text a scalar value reads as: a text itself, a number or a boolean as
+/// JSON writes it.
+fn read_as(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// `request` with the numbers and booleans its edits give as before and after
+/// written as the text they read, for a document whose values are all text
+/// (Word, PowerPoint, PDF, HTML); none when it gives none.
+fn as_text(request: &Value) -> Option<Value> {
+    let mut written = request.clone();
+    let mut changed = false;
+    for edit in written["edits"].as_array_mut()? {
+        for key in ["before", "after"] {
+            if let Some(value) = edit.get_mut(key)
+                && (value.is_number() || value.is_boolean())
+            {
+                *value = json!(value.to_string());
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(written)
 }
 
 /// Whether `bytes` are those of the file `name` of `dir`, line endings aside.
@@ -83,9 +120,110 @@ impl Store {
         dry_run: bool,
         operations: &[Value],
     ) -> Result<Value> {
+        // An edit is placed by its sheet, or by an element alone, which one
+        // page holds; told before the contract's error, which names neither.
+        // A cell named alone, by its address in the original (cell) or as it
+        // is shown now (at), is on the page of a document of one page, or on
+        // the one page whose cell there holds the value before names.
+        let mut paged = None;
+        if request["edits"].as_array().is_some_and(|edits| {
+            edits
+                .iter()
+                .any(|edit| edit.get("sheet").is_none() && edit.get("element").is_none())
+        }) {
+            let dir = self.structure_dir(id, proposal)?;
+            let inspected = self.inspect(&dir, false)?;
+            let names: Vec<String> = inspected
+                .original_extraction()
+                .sheets
+                .iter()
+                .filter_map(|sheet| sheet["name"].as_str().map(str::to_owned))
+                .collect();
+            let mut request = request.clone();
+            for (index, edit) in request["edits"]
+                .as_array_mut()
+                .context("edits")?
+                .iter_mut()
+                .enumerate()
+            {
+                if edit.get("sheet").is_some() || edit.get("element").is_some() {
+                    continue;
+                }
+                let pages: Vec<&str> = if let [name] = names.as_slice() {
+                    vec![name.as_str()]
+                } else if let Some(before) = edit.get("before").filter(|before| !before.is_null()) {
+                    // The original's cell the edit names on each page: its
+                    // cell on any, or where its address is shown now on
+                    // each page that has it.
+                    let mut cells: Vec<(Option<&str>, Value)> = vec![];
+                    if let Some(cell) = edit.get("cell") {
+                        cells.push((None, cell.clone()));
+                    } else if edit.get("at").is_some() {
+                        for name in &names {
+                            let mut one = edit.clone();
+                            one["sheet"] = json!(name);
+                            if let Ok(Some(shown)) =
+                                self.shown_targets(&dir, &json!({"edits":[one]}))
+                                && let Some(cell) = shown["edits"][0].get("cell")
+                            {
+                                cells.push((Some(name.as_str()), cell.clone()));
+                            }
+                        }
+                    }
+                    let mut pages = vec![];
+                    for (entry, mapping) in inspected.entries().enumerate() {
+                        if let Some(MappingTarget::Cell { sheet, cell }) = mapping.target()?
+                            && cells.iter().any(|(page, named)| {
+                                named == cell && page.is_none_or(|page| page == sheet)
+                            })
+                            && inspected
+                                .content
+                                .get(entry)
+                                .is_some_and(|field| read_as(&field.value) == read_as(before))
+                            && !pages.contains(&sheet)
+                        {
+                            pages.push(sheet);
+                        }
+                    }
+                    pages
+                } else {
+                    vec![]
+                };
+                let [page] = pages.as_slice() else {
+                    return Err(Rejection(json!({"code":"invalid_request","edit":index,"message":format!(
+                        "edit {index} names no sheet: add sheet, the sheet or page its target is on (the name of its page, as elements-read gives it: {}), or name the target by element, which is found by its ID alone",
+                        names.join(", "))})).into());
+                };
+                edit["sheet"] = json!(page);
+            }
+            paged = Some(request);
+        }
+        let request = paged.as_ref().unwrap_or(request);
+        // Agents gave the value_edit of a reading under its own name.
+        if request.get("value_edit").is_some_and(Value::is_object) {
+            return Err(rejection(
+                "invalid_request",
+                "the request holds value_edit: write what value_edit holds (actor, base, source_sha256, reason and edits) as the request itself, without value_edit around it",
+            ));
+        }
+        // Agents wrote the request themselves and left out the versions a
+        // reading gives filled in.
+        if let Some(key) = ["base", "source_sha256"]
+            .into_iter()
+            .find(|key| request.get(key).is_none_or(|value| value == ""))
+        {
+            return Err(rejection(
+                "invalid_request",
+                format!(
+                    "the request gives no {key}: copy value_edit from the reply of documents extraction-read {id} (or elements-read), which has base and source_sha256 filled in, and write its edits"
+                ),
+            ));
+        }
         validate("value-edits", request)
             .map_err(|error| rejection("invalid_request", format!("{error:#}")))?;
         let dir = self.structure_dir(id, proposal)?;
+        let placed = self.placed_elements(&dir, request)?;
+        let request = placed.as_ref().unwrap_or(request);
         // A cell named where it is shown now is named as the content names
         // it, which the request recorded keeps.
         let shown = self.shown_targets(&dir, request)?;
@@ -122,6 +260,12 @@ impl Store {
                 "the original changed or is missing; re-import it before editing values",
             ));
         }
+        // The values of a document other than a workbook are text, which a
+        // number given for them is read as.
+        let text = (!identity::is_excel(&inspected.extraction))
+            .then(|| as_text(request))
+            .flatten();
+        let request = text.as_ref().unwrap_or(request);
         if request["base"] != inspected.fingerprint.as_str()
             || request["source_sha256"] != inspected.meta["source"]["sha256"]
         {
@@ -220,6 +364,39 @@ impl Store {
         let mut result = json!({"state":state,"content":content,"edits":edits.len(),"verification":plan.verification,"layout_status":"unconfirmed"});
         if plan.new_cells > 0 {
             result["new_cells"] = json!(plan.new_cells);
+        }
+        // What the edits wrote, as agents read the document again to see it.
+        if !plan.changed.is_empty() {
+            let listed: Vec<Value> = plan
+                .changed
+                .iter()
+                .take(WRITTEN_LISTED)
+                .map(|&index| {
+                    let edit = &edits[index];
+                    let mut item = json!({"target":refusal_target(edit)});
+                    for key in ["before", "after"] {
+                        if let Some(value) = edit.get(key) {
+                            item[key] = value.clone();
+                        }
+                    }
+                    if let Some(font) = edit["font"].get("after") {
+                        item["font"] = font.clone();
+                    }
+                    item
+                })
+                .collect();
+            result["written"] = json!({"edits": listed});
+            if plan.changed.len() > WRITTEN_LISTED {
+                result["written"]["more"] = json!(plan.changed.len() - WRITTEN_LISTED);
+            }
+        }
+        if !plan.formula_texts.is_empty() {
+            let named: Vec<Value> = plan
+                .formula_texts
+                .iter()
+                .map(|&index| json!({"edit":index,"target":refusal_target(&edits[index])}))
+                .collect();
+            result["formula_texts"] = json!({"edits":named,"message":"these edits wrote text starting with = into a cell holding no formula: the cell holds that text, not a formula. To make it a formula, edit it again with formula: true, the text as before and the formula as after"});
         }
         if !plan.layout_warnings.is_empty() {
             result["layout_warnings"] = json!(plan.layout_warnings);
@@ -337,6 +514,7 @@ impl Store {
         let mut pages: BTreeMap<String, EditedPage> = BTreeMap::new();
         let mut written = BTreeSet::new();
         let mut new_cells: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut formula_texts: Vec<usize> = vec![];
         // The formulas given to cells holding none, by page, row and column
         // identity, and those of them cleared, by page and key.
         let mut new_formulas: Vec<(String, String, String)> = vec![];
@@ -512,6 +690,8 @@ impl Store {
                     ));
                 }
             }
+            // The value a formula given to the cell takes the place of.
+            let mut replaced: Option<Value> = None;
             if edit["formula"] == true {
                 if !workbook {
                     return Err(refuse(
@@ -566,6 +746,7 @@ impl Store {
                     }
                     let content = pages.get_mut(&slot.file).unwrap();
                     // A value given to the cell before goes; the formula takes its place.
+                    replaced = content.value("table-1", &slot.row, &slot.column).cloned();
                     content.remove("table-1", &slot.row, &slot.column);
                     content.title("formulas", "数式原文");
                     slot.block = "formulas".into();
@@ -632,12 +813,20 @@ impl Store {
             });
             let mut value_changed = false;
             if edit.get("before").is_some() {
-                let present = content
-                    .value(&slot.block, &slot.row, &slot.column)
-                    .cloned()
+                let held = content.value(&slot.block, &slot.row, &slot.column).cloned();
+                // A cell given a formula is read as it stood: the value given
+                // to it before, which the formula takes the place of.
+                let stood = held
+                    .clone()
+                    .or_else(|| replaced.clone())
                     .unwrap_or_default();
-                if !same_value(&present, &edit["before"]) {
-                    let mut error = json!({"code":"before_mismatch","message":"before is not the current value; read the content again","edit":index,"target":refusal_target(edit),"current":present});
+                let present = held.unwrap_or_default();
+                // before checks that the value is what was read: written as
+                // another JSON type, it reads the same, and after is held to
+                // the type of the value.
+                let read = read_as(&stood).is_some() && read_as(&stood) == read_as(&edit["before"]);
+                if !same_value(&stood, &edit["before"]) && !read {
+                    let mut error = json!({"code":"before_mismatch","message":"before is not the current value; read the content again","edit":index,"target":refusal_target(edit),"current":stood});
                     if let Some(cell) = edit["cell"].as_str()
                         && let Some(moved) = moved_cell(sheet, cell, &current.operations)?
                     {
@@ -677,6 +866,14 @@ impl Store {
                 };
                 if let Some(expected) = expected {
                     return Err(Rejection(json!({"code":"value_type_mismatch","message":format!("after must be {expected}"),"edit":index,"target":refusal_target(edit),"after":after})).into());
+                }
+                // Agents wrote a formula into an empty cell without formula,
+                // and read it back as the formula they meant.
+                if workbook
+                    && slot.block != "formulas"
+                    && after.as_str().is_some_and(|text| text.starts_with('='))
+                {
+                    formula_texts.push(index);
                 }
                 // A cell holding no value in the original, or one an operation
                 // inserts, is left empty again when its value is cleared.
@@ -939,6 +1136,8 @@ impl Store {
                 layout_warnings: vec![],
                 unchanged,
                 new_cells: 0,
+                formula_texts,
+                changed: vec![],
             });
         }
         // Edits giving a value or font its current one are not recorded.
@@ -1054,6 +1253,8 @@ impl Store {
             layout_warnings,
             unchanged,
             new_cells: new_cells.values().map(Vec::len).sum(),
+            formula_texts,
+            changed: changing,
         })
     }
 }
@@ -1237,6 +1438,90 @@ impl Store {
     /// the content does: by its address in the original (`cell`), or by its
     /// element where an operation inserted its row or column. None for a
     /// request naming no cell so.
+    /// `request` with the sheet of each edit naming an element and no sheet:
+    /// the page holding text at that element, or of those, the one whose
+    /// value before names; none when every edit names its sheet. Agents
+    /// named the element alone, then guessed a page name.
+    fn placed_elements(&self, dir: &Path, request: &Value) -> Result<Option<Value>> {
+        let edits = array(&request["edits"])?;
+        if edits.iter().all(|edit| edit.get("sheet").is_some()) {
+            return Ok(None);
+        }
+        let inspected = self.inspect(dir, false).map_err(|error| {
+            rejection(
+                "invalid_document",
+                format!("the document fails check before the edit; fix that first: {error:#}"),
+            )
+        })?;
+        let layout = identity::load(dir, &inspected.extraction, &Planned::new())?;
+        let mut held: HashMap<(&str, &str, &str, &str), usize> = HashMap::default();
+        for (index, entry) in inspected.entries().enumerate() {
+            if let Some(position) = entry.position()? {
+                held.insert(
+                    (entry.page()?, entry.block()?, position.row, position.column),
+                    index,
+                );
+            }
+        }
+        let mut resolved = request.clone();
+        for (index, edit) in resolved["edits"]
+            .as_array_mut()
+            .context("edits")?
+            .iter_mut()
+            .enumerate()
+        {
+            if edit.get("sheet").is_some() {
+                continue;
+            }
+            let element = string(&edit["element"])?.to_owned();
+            // The pages holding text at the element, with whether it is the
+            // value before names.
+            let mut found: Vec<(String, bool)> = vec![];
+            for page in layout.sheets.keys() {
+                let sheet = layout.sheet(page)?;
+                let lookup = identity::SheetLookup::new(sheet, page);
+                let Ok((block, row, column)) = lookup.binding(&element)? else {
+                    continue;
+                };
+                let Some((row, column)) = lookup.place(&block, &row, &column)? else {
+                    continue;
+                };
+                let Some(&entry) =
+                    held.get(&(page.as_str(), block.as_str(), row.as_str(), column.as_str()))
+                else {
+                    continue;
+                };
+                let value = inspected.content.get(entry).map(|field| &field.value);
+                let named = edit.get("before").is_some_and(|before| {
+                    value.is_some_and(|value| read_as(value) == read_as(before))
+                });
+                found.push((string(&sheet["name"])?.to_owned(), named));
+            }
+            let named: Vec<&String> = found.iter().filter(|(_, n)| *n).map(|(p, _)| p).collect();
+            let pages: Vec<&String> = if named.len() == 1 {
+                named
+            } else {
+                found.iter().map(|(page, _)| page).collect()
+            };
+            match pages.as_slice() {
+                [page] => edit["sheet"] = json!(page),
+                [] => {
+                    return Err(Rejection(json!({"code":"target_not_found","message":format!(
+                        "no page holds text at element {element}: elements-read lists the elements of each page by their IDs"),
+                        "edit":index,"target":{"element":element}})).into());
+                }
+                _ => {
+                    return Err(Rejection(json!({"code":"invalid_request","message":format!(
+                        "element {element} is on pages {}: add sheet, the page of the one meant",
+                        pages.iter().map(|page| page.as_str()).collect::<Vec<_>>().join(", ")),
+                        "edit":index,"sheets":pages}))
+                    .into());
+                }
+            }
+        }
+        Ok(Some(resolved))
+    }
+
     fn shown_targets(&self, dir: &Path, request: &Value) -> Result<Option<Value>> {
         let edits = array(&request["edits"])?;
         if edits.iter().all(|edit| edit.get("at").is_none()) {

@@ -94,7 +94,7 @@ pub fn render(
 fn failed(failure: Option<Value>, log: &str, sheet: &str, range: Option<&str>) -> Value {
     let Some(mut failure) = failure else {
         return json!({"code":"office_render_failed","message":format!("Excel render failed: {log}"),"sheet":sheet,
-            "requested_range":range,"stage":Value::Null,"recovery":recovery(None, None)});
+            "requested_range":range,"stage":Value::Null,"recovery":recovery(None, None, true)});
     };
     let stage = failure["stage"].as_str().map(str::to_owned);
     let budget = stage.as_deref() == Some("budget");
@@ -103,13 +103,22 @@ fn failed(failure: Option<Value>, log: &str, sheet: &str, range: Option<&str>) -
     } else {
         "office_render_failed"
     });
-    failure["recovery"] = json!(recovery(stage.as_deref(), failure["hresult"].as_str()));
+    let shown = failure["desktop_shown"] != false;
+    failure["recovery"] = json!(recovery(
+        stage.as_deref(),
+        failure["hresult"].as_str(),
+        shown
+    ));
     failure
 }
 
-/// How to recover from a failed step of a render.
-fn recovery(stage: Option<&str>, hresult: Option<&str>) -> &'static str {
+/// How to recover from a failed step of a render, in which the desktop the
+/// screen shows was the render's own when `shown`.
+fn recovery(stage: Option<&str>, hresult: Option<&str>, shown: bool) -> &'static str {
     match (stage, hresult) {
+        (Some("copy_picture" | "paste"), Some("0x800A03EC")) if !shown => {
+            "The Windows session is locked, or its screen is not shown (the sign-in screen, a disconnected remote session), and Excel copies a picture of a range only while it is: unlock the session or reconnect, then export or render again. Without images, do not apply: tell the user why there are none."
+        }
         (Some("budget"), _) => {
             "Render each range of `tiles` with its own --range, --id and --image; together they show the whole range at full size. When `tiles` is empty, `tiles_needed` is how many images the range would take (0: one row or column alone is too large): give a narrower range, such as the cells the drawing covers."
         }
@@ -203,6 +212,12 @@ mod tests {
                 .unwrap()
                 .contains("clipboard")
         );
+
+        // The same failure while the desktop is not shown is the locked session.
+        let locked = json!({"stage":"copy_picture","hresult":"0x800A03EC","attempts":5,"desktop_shown":false,"message":"m","sheet":"S"});
+        let recovery = failed(Some(locked), "", "S", None)["recovery"].clone();
+        let recovery = recovery.as_str().unwrap();
+        assert!(recovery.contains("locked") && !recovery.contains("clipboard"));
 
         let over = json!({"stage":"budget","tiles":["A1:M40","N1:Z40"],"range":"A1:Z40"});
         let rejection = failed(Some(over), "", "S", None);

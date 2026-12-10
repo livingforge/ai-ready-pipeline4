@@ -11,6 +11,7 @@ repository/
     .gitattributes                  改行を変換させない（* -text）
   .arp/
     config.yml                      共有設定
+    README.md                       このフォルダの読み方・検索・変更のコマンドを示す案内（init が作り、利用者の変更は保つ）
     .gitignore
     .gitattributes                  改行を変換させない（* -text）
     documents/<文書ID>/             文書IDは原本のsourcesからの相対パス（例: xxx/yyy/仕様.xlsx/）
@@ -27,6 +28,9 @@ repository/
       records/*.json                要件・仕様・関連・受入条件
       evidence/*.json               現在項目・判断が参照する抽出入力
       archive/judgments.json        初回抽出時の除外・監査・判断
+    log/
+      operations-<年>-<月>.jsonl    操作ログ。文書を変更したコマンドを1行ずつ追記（documents log で読む）
+      .gitattributes                ブランチ間で両方の行を残して併合する（merge=union）
     cache/                          出力・閲覧用文書（Git対象外）
     work/                           実行状態・一時処理（Git対象外）
 ```
@@ -65,6 +69,69 @@ Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）
 原本・コード・`.arp/` の共有データをGit管理します。過去版の全体コピー、原本スナップショット、独自の変更履歴配列は保存しません。現在の項目または判断が参照する抽出入力は根拠として必要なため保持します。過去状態の根拠はそのGitコミットで確認します。
 ARPは自動コミットしません。`work/` の実行ログ・再開情報はローカル作業状態で、共有すべき判断の唯一の保存先にしないでください。
 
+## 操作ログ
+
+文書を変更したコマンドは、終了時に `.arp/log/operations-<年>-<月>.jsonl` へ1行ずつ記録されます。誰がいつ何を実行し、どう終わったかを、あとから確かめるための記録です。
+
+```text
+arp4 documents log                 # 新しい順に一覧
+arp4 documents log 設計/仕様.xlsx    # その文書（フォルダーIDならその下の文書）を名指ししたコマンドだけ
+arp4 documents log --outcome refused --outcome failed   # 拒否・失敗で終わったものだけ
+arp4 documents log --session <セッション>   # 1つのセッションのコマンドだけ
+arp4 documents log --since 2026-12-10      # その時刻（UTC の日付、または日時）以降だけ
+arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数を返す
+```
+
+| 項目 | 内容 |
+|---|---|
+| `at` | コマンドが終了した時刻（UTC、秒まで） |
+| `command`・`arguments` | 実行したコマンドと、そのコマンドライン。500文字を超える引数はそこで切ります。文書の本文などを運ぶ引数の値は記録しません（下記） |
+| `document` | コマンドが名指しした文書ID |
+| `actor` | 実行者。`--reviewer`・`--actor`・`--approved-by` の値、なければ環境変数 `ARP4_ACTOR` |
+| `session`・`session_source` | 一連の作業のコマンドをまとめて追うための ID。すべての記録に入ります。呼び出し側が環境変数 `ARP4_SESSION` を設定していればその値（`session_source` は `given`）、設定していなければ CLI が発行した ID（`issued`）です |
+| `run` | `spec workflow` のコマンドが再開した実行（`--run-id`、省略時は `current`）。その実行の履歴（`spec workflow history`）と突き合わせる鍵です |
+| `outcome` | `done`（成功）、`refused`（理由を示して拒否し、何も書いていない）、`failed`（エラーで終了） |
+| `version` | 実行した arp4 の版 |
+
+- 記録するのは、取り込み、編集、採用、レビュー、承認、書き戻し、移動、削除、保護の解除、スキルの導入と更新です。`spec` のコマンドのうち、構造解釈を変えるもの（`spec structure` の init・render・region・review・edit）、workflow の実行を進めるもの（`spec workflow` の init・advance・submit・update・run・export）、台帳を変えるもの（`spec registry` の init・apply）も記録します。拒否や失敗で終わった試みも残します。
+- 検索や読み取りだけのコマンドと `--dry-run` は記録しません。
+- パスワードは標準入力から読むので、コマンドラインにもログにも残りません。
+- 文書の本文、数式、返信、外部プログラムへの引数を運ぶオプション（`--text`・`--formula`・`--value1`・`--value2`・`--tooltip`・`--description`・`--list`・`--prompt`・`--prompt-title`・`--error`・`--error-title`・`--json`・`--arg`）の値は、文字数と SHA-256 の先頭（`<22 characters, sha256 …>`）に置き換えて記録します。同じ値なら同じ表記になるので、値を知っていれば照合できます。`--url` の値は、スキームとホストだけを残します。対象や実行者を名指しするオプションと `--reason` の値は、そのまま記録します。
+- CLI が発行するセッションは、前のコマンドの終了から30分以内に次のコマンドが終われば引き継ぎ、それを過ぎると新しい ID にします。前の記録が呼び出し側の指定したセッション（`given`）だった場合は引き継ぎません。自動の実行など、作業の区切りを確実に分けたいときは `ARP4_SESSION` を設定してください。
+- 変更された内容そのものはログに持ちません。内容の差分は Git の履歴で確かめます。ログは、その差分をコマンドと実行者に結び付けます。
+- ログは Git で管理します。行を追記するだけなので、別々のブランチで増えた行は併合時に両方残ります。
+- 形式は `operation-record` 契約です（`arp4 documents schema operation-record`）。
+
+意味抽出 workflow は、これとは別に実行ごとの履歴を持ちます（`spec workflow history`）。モデルの呼び出しと、外部からの提出を記録します。操作ログの `run` が同じ実行を指すので、どのコマンドがその履歴を進めたかを突き合わせられます。
+
+### 記録を書けなかったとき
+
+記録の追記は3回まで試みます。それでも書けなかった場合、コマンドは次のように知らせます。
+
+- 標準エラーに JSON を1行出します。`code` は `operation_log_not_written`、`message` は書けなかった理由、`record` は書けなかった記録そのものです。標準エラーを収集していれば、記録は失われません。
+- コマンド自体が成功していた場合は、終了コード 3 で終わります。標準出力の応答は成功のままです。**変更は済んでいるので、同じコマンドをやり直さないでください。** ログの置き場所（`.arp/log`）に書き込めるようにしてから、作業を続けます。
+- コマンド自体が拒否・失敗で終わった場合の終了コードは、その 2 のままです。
+
+### 監視につなぐ
+
+異常を見つける仕組みは ARP の外に置きます。接続点は次の4つです。
+
+| 接続点 | 得られるもの | 使い方 |
+|---|---|---|
+| ファイル `.arp/log/operations-<年>-<月>.jsonl` | 1行が1つの JSON。追記だけされ、行の形式は `operation-record` 契約で固定 | ログ収集の仕組みでそのまま追う |
+| `arp4 documents log --since <時刻> --summary` | その時刻以降の記録の件数。結果別（`outcomes`）、拒否の理由別（`refusals`）、実行者別（`actors`）、実行者のない件数（`without_actor`）、セッション数（`sessions`） | 定期的に実行し、前回の実行時刻を `--since` に渡して、しきい値と比べる |
+| `arp4 documents log --outcome refused --outcome failed` | 拒否と失敗の記録そのもの | 件数が増えたときに、どのコマンドがなぜ止まったかを読む |
+| 終了コード 3 と標準エラーの `operation_log_not_written` | 記録を書けなかったこと、書けなかった記録 | コマンドを呼ぶ側で終了コードを見る。標準エラーを収集する |
+
+見る値の例です。
+
+- `refusals` の `approval_required`：承認のない書き戻しの試み。
+- `refusals` の同じ理由が続けて増える：Agent が同じ拒否を繰り返している。
+- `without_actor`：実行者を名乗らない変更。
+- `outcomes` の `failed`：エラーで終わったコマンド。
+
+何を異常とみなすかの判定（しきい値）は ARP では行いません。
+
 ## 設定とパス
 
 ```yaml
@@ -83,14 +150,30 @@ agent_read_format: toon
 assets:
   max_aspect_ratio: 20
   max_picture_mib: 256
+apply_approval: reviewer
 binary_originals: skip
 exclude: []
+external_references: refuse
 max_text_original_mib: 128
 ocr_engine: auto
 picture_folders: []
 protected_originals: skip
 schema_version: "1"
 sources: docs
+```
+
+原本へ書き戻す前に人の承認を求めるかどうかは `apply_approval` で決めます。既定の `reviewer` では、`documents apply` に確認者・理由・レイアウト確認済みを指定すれば書き戻せます。Agentがレビューから書き戻しまで続けて行えます。`person` にすると、書き戻しの前に利用者の承認が必要になります。利用者が自分の端末で `arp4 documents approve <文書ID> --approved-by <名前>` を実行し、表示に従って文書IDを入力します。このコマンドは端末のないプロセスからは拒否されるので、Agentは利用者に実行を依頼して待ちます。承認はその時点の内容に対するもので、承認後に編集すると無効になり、書き戻しに使うと消えます。承認の記録は `.arp/approvals/` に置き、Gitでは管理しません（承認コマンドの実行は操作ログに残ります）。利用者が判断して設定し、Agentには書き換えさせません。
+
+```yaml
+# .arp/config.yml
+apply_approval: person   # 既定は reviewer
+```
+
+文書の外へ届く編集の扱いは `external_references` で決めます。既定の `refuse` では、別のブックを読む数式、DDEのリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルからURLへのリンクを書く編集を、保存前に拒否します。開いた人のマシンから情報が送られる経路になるためです。原本に元からある数式とリンクはそのまま残ります。`allow` にすると、これらを書けます。利用者が判断して設定し、Agentには書き換えさせません。
+
+```yaml
+# .arp/config.yml
+external_references: allow   # 既定は refuse
 ```
 
 HTMLのページが相対パスで指す画像ファイルは、取り込み元フォルダ（sources）の中にあるものだけを読みます。画像を別のフォルダに置くときは、そのフォルダを `picture_folders` に書きます。プロジェクト内のフォルダは `.arp/config.yml` に、プロジェクトの外のフォルダ（共有ドライブなど）はGit管理外の `.arp/local.yml` に書きます。`local.yml` はそのマシンだけの設定で、絶対パスや `../` も書けます。存在しないフォルダは無視するので、ほかのマシンではその画像がassetsに入りません。
@@ -174,8 +257,8 @@ workflowの作業先は `.arp/work/workflow/<run-id>/`、既定IDはcurrentで�
 
 1. importで原本を抽出し、`.arp/changes/<文書ID>/` の候補のYAMLと対応表を確認・編集します。
 2. record・adopt後は `.arp/documents/<文書ID>/` を使用します。採用した候補は削除します。採用時点では未レビューで、確認後にreviewを記録します。
-3. 現在データをGitへコミットし、以後の文書差分は `documents diff --document <ID>` でHEADと比較します。候補のdiffは現在データとの比較です。
-4. YAMLの変更をreviewし、`documents export <ID>` で反映計画を確認します。`--out` で出力し、出力を開いてレイアウトを確認したら `documents confirm-export <ID>` で記録します。
+3. 現在データをGitへコミットし、以後の文書差分は `documents diff <ID>` でHEADと比較します。候補のdiffは現在データとの比較です。
+4. `documents export <ID>` で反映計画を確認します。`--reviewer <担当> --out <出力>` でレビューを記録して出力し、描画された画像（または出力）を開いてレイアウトを確認したら、`documents apply <ID> --reviewer <担当> --reason <確認した範囲・結果> --layout-reviewed` で原本へ反映します。
 5. `documents apply <ID>` で確認した候補を元ファイルへ反映し（未確認なら拒否）、再抽出候補を作ります。候補を確認してrecord・adoptします。出力が原本と同じなら原本を書き換えず候補も作らず、`unchanged` を返します。applyだけでは再抽出内容をレビュー済みにしません。
 
 原本ハッシュが変わっていたら古い対応で書き戻しません。未対応・曖昧な対応は未反映として扱います。原本を変えずに出力する場合は `export --out <repo>/.arp/cache/export/<新規名>` を使います。

@@ -375,7 +375,7 @@ impl Store {
             report["values"] = json!(0);
             return Ok(report);
         }
-        let request = json!({"schema_version":"1","base":inspected.fingerprint,
+        let request = json!({"base":inspected.fingerprint,
             "source_sha256":inspected.meta["source"]["sha256"],"actor":"documents cells copy",
             "reason":edit.reason,"edits":edits});
         let mut report = self.edit_values_with(id, proposal, &request, edit.dry_run, &added)?;

@@ -28,7 +28,7 @@ pub use sheet_add::{
 };
 mod drawings;
 use drawings::*;
-pub use formula_edit::check_formula;
+pub use formula_edit::{check_formula, external_reference};
 mod formula_edit;
 use formula_edit::*;
 mod font_ranges;

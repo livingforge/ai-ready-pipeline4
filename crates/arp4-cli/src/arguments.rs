@@ -9,7 +9,7 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 use serde_json::{Map, Value, json};
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 /// The options a command may be given without effect: the name, whether it
 /// takes a value, and the only value that has none (any value when `None`).
@@ -74,6 +74,32 @@ pub fn parse(args: &[OsString]) -> Result<(Cli, Vec<Value>), clap::Error> {
     Err(error)
 }
 
+/// Where the command line `args` gives a documents command its argument
+/// `document`, the ID it gives there, and the project root given by --root.
+pub fn document_argument(args: &[OsString]) -> Option<(usize, String, Option<PathBuf>)> {
+    let matches = Cli::command().try_get_matches_from(args).ok()?;
+    let ("documents", mut matches) = matches.subcommand()? else {
+        return None;
+    };
+    let root = matches
+        .try_get_one::<PathBuf>("root")
+        .ok()
+        .flatten()
+        .cloned();
+    // clap counts the place of a value from its subcommand's name, which is
+    // found on the line after the names before it.
+    let place =
+        |name: &str, after: usize| (after + 1..args.len()).find(|&index| args[index] == name);
+    let mut at = place("documents", 0)?;
+    while let Some((name, deeper)) = matches.subcommand() {
+        at = place(name, at)?;
+        matches = deeper;
+    }
+    let id = matches.try_get_one::<String>("document").ok()??.clone();
+    let index = at + matches.index_of("document")?;
+    (args.get(index)? == id.as_str()).then_some((index, id, root))
+}
+
 /// Take out of `args` the unknown option of `error`, with its value, when it
 /// has no effect on the command; the note says why.
 fn drop_ignorable(error: &clap::Error, args: &mut Vec<OsString>) -> Option<Value> {
@@ -116,6 +142,16 @@ fn unexpected(error: &clap::Error) -> Option<String> {
     }
 }
 
+fn invalid_subcommand(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::InvalidSubcommand {
+        return None;
+    }
+    match error.get(ContextKind::InvalidSubcommand)? {
+        ContextValue::String(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
 /// The note on a page size given to a response that has no pages.
 fn paging(cli: &mut Cli) -> Result<Option<Value>, clap::Error> {
     if (cli.output.limit.is_none() && cli.output.offset.is_none()) || paged(&cli.command) {
@@ -125,7 +161,7 @@ fn paging(cli: &mut Cli) -> Result<Option<Value>, clap::Error> {
     if cli.output.offset.is_some() {
         return Err(clap::Error::raw(
             ErrorKind::ArgumentConflict,
-            "--offset requires workflow read/status/history, spec check, schema without --pointer, check, status, search, search-formats, operations list, diff without --out, or export without --out",
+            "--offset requires workflow read/status/history, spec check, schema without --pointer, check, status, search, search-formats, operations list, log, diff, export, extraction-read or elements-read without --out",
         ));
     }
     cli.output.limit = None;
@@ -158,11 +194,19 @@ fn paged(command: &Command) -> bool {
                 | DocumentCommand::Operations {
                     command: OperationCommand::List { .. }
                 }
+                | DocumentCommand::Log { .. }
                 | DocumentCommand::Diff { out: None, .. }
-                | DocumentCommand::Export { out: None, .. },
+                | DocumentCommand::Export { out: None, .. }
+                | DocumentCommand::ExtractionRead { out: None, .. }
+                | DocumentCommand::ElementsRead { out: None, .. },
             ..
         }
     )
+}
+
+/// The command `args` names, as its subcommands in order: `documents rows insert`.
+pub fn command_path(args: &[OsString]) -> String {
+    Chain::of(args).path()
 }
 
 /// The subcommands an argument list names, from the program itself down.
@@ -241,6 +285,12 @@ impl Chain {
         if !subcommands.is_empty() {
             details.insert("subcommands".into(), json!(subcommands));
         }
+        if let Some(hint) = invalid_subcommand(error)
+            .filter(|name| name.len() <= 256)
+            .and_then(|name| self.subcommand_hint(command, &name))
+        {
+            details.insert("hint".into(), json!(hint));
+        }
         if let Some(argument) = unexpected(error).filter(|argument| argument.len() <= 256) {
             let name = argument
                 .split_once('=')
@@ -251,6 +301,52 @@ impl Chain {
             details.insert("argument".into(), json!(argument));
         }
         Value::Object(details)
+    }
+
+    /// The command meant by a subcommand name `command` does not have. Agents
+    /// first tried `documents list` in most evaluation runs, typed a
+    /// documents subcommand without `documents`, and gave a document ID to a
+    /// command whose subcommand comes first (`documents sheets order.xlsx`).
+    fn subcommand_hint(&self, command: &clap::Command, name: &str) -> Option<String> {
+        let path = self.path();
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path} ")
+        };
+        if path == "documents" && matches!(name, "list" | "ls" | "show" | "info") {
+            return Some(
+                "`documents status` lists the documents with their states; `documents status <ID>` tells one"
+                    .into(),
+            );
+        }
+        if path == "documents" && matches!(name, "read" | "cat" | "get" | "dump" | "content") {
+            return Some(
+                "a document is read from the files these write: `documents extraction-read <ID> --out <file>.json` (the cells with their addresses), `documents elements-read <ID> --out <file>.json [--page <page>]` (the element IDs edits name) or `documents view <ID> --format md` (the content in reading order)"
+                    .into(),
+            );
+        }
+        if let Some(owner) = command
+            .get_subcommands()
+            .find(|sub| sub.find_subcommand(name).is_some())
+        {
+            return Some(format!(
+                "{name} is a subcommand of `{prefix}{}`: run `{prefix}{} {name}`",
+                owner.get_name(),
+                owner.get_name()
+            ));
+        }
+        let subcommands: Vec<&str> = command
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(clap::Command::get_name)
+            .collect();
+        (!path.is_empty() && (name.contains('.') || name.contains('/'))).then(|| {
+            format!(
+                "`{path}` takes one of its subcommands ({}) first; {name} goes after the subcommand",
+                subcommands.join(", ")
+            )
+        })
     }
 
     /// Where an option of an enclosing command goes, when it was typed after
@@ -282,7 +378,105 @@ pub fn invalid(error: &clap::Error, args: &[OsString]) -> (String, Value) {
         .split_once("\n\nFor more information, try")
         .map_or(message.as_str(), |(head, _)| head)
         .to_owned();
-    (message, Chain::of(args).details(error))
+    let mut details = Chain::of(args).details(error);
+    // Agents named the adopted document with --adopted, or the proposal with
+    // --proposal, to a command that takes the document by its ID alone, as
+    // export, apply, review, adopt and record do.
+    let unknown = details["argument"].as_str().map(str::to_owned);
+    if error.kind() == ErrorKind::UnknownArgument
+        && let Some(flag @ ("--adopted" | "--proposal")) = unknown.as_deref()
+    {
+        let command = details["command"].as_str().unwrap_or("this command");
+        details["hint"] = json!(format!(
+            "`{command}` names the document by its ID alone and takes no {flag}: leave it out"
+        ));
+    }
+    // Agents named a sheet or slide of a reading by its kind.
+    if error.kind() == ErrorKind::UnknownArgument
+        && let Some(flag @ ("--slide" | "--page")) = unknown.as_deref()
+        && matches!(
+            details["command"].as_str(),
+            Some("documents extraction-read" | "documents elements-read")
+        )
+    {
+        let command = details["command"].as_str().unwrap_or_default();
+        details["hint"] = json!(format!(
+            "`{command}` names a sheet or page with --sheet, by its name (受注, slide-1) or number (1 for the first), as edits name it: give --sheet in place of {flag}"
+        ));
+    }
+    // Agents narrowed a view to a page, as they narrow a reading.
+    if error.kind() == ErrorKind::UnknownArgument
+        && let Some(flag @ ("--sheet" | "--slide" | "--page")) = unknown.as_deref()
+        && details["command"] == "documents view"
+    {
+        details["hint"] = json!(format!(
+            "`documents view` writes the whole document to one file, with a heading for each page, and takes no {flag}: leave it out and read that page's part of the file, or read a page alone with documents extraction-read <id> --sheet <page>"
+        ));
+    }
+    // Agents gave documents status the --summary of spec workflow status.
+    if error.kind() == ErrorKind::UnknownArgument
+        && unknown.as_deref() == Some("--summary")
+        && matches!(
+            details["command"].as_str(),
+            Some("documents status" | "documents check")
+        )
+    {
+        let command = details["command"].as_str().unwrap_or_default();
+        details["hint"] = json!(format!(
+            "`{command}` always gives summary, the count of each state: leave out --summary, which spec workflow status takes"
+        ));
+    }
+    // Agents gave review the reason that apply takes.
+    if error.kind() == ErrorKind::UnknownArgument
+        && unknown.as_deref() == Some("--reason")
+        && details["command"] == "documents review"
+    {
+        details["hint"] = json!(
+            "`documents review` records who reviewed the document and takes --reviewer alone: leave out --reason, which `documents apply <id> --reviewer <name> --reason <text>` takes when it writes an export back"
+        );
+    }
+    // Agents gave export the reason that apply takes, once it is checked.
+    if error.kind() == ErrorKind::UnknownArgument
+        && unknown.as_deref() == Some("--reason")
+        && details["command"] == "documents export"
+    {
+        details["hint"] = json!(
+            "`documents export` takes no --reason: leave it out, and give it to `documents apply <id> --reviewer <name> --reason <what the images show> --layout-reviewed` once you have looked at the images the export renders"
+        );
+    }
+    // Agents gave search its words with --query, and a document's ID beside
+    // them.
+    if error.kind() == ErrorKind::UnknownArgument
+        && matches!(unknown.as_deref(), Some("--query" | "--q" | "--text"))
+        && details["command"] == "documents search"
+    {
+        details["hint"] = json!(
+            "`documents search` takes the words it looks for as its arguments, with no flag before them: `documents search 保持する商品`, and --document <ID> to look in one document alone"
+        );
+    }
+    // Agents gave --proposal a value beside the ID, or the ID twice.
+    if details.get("hint").is_none()
+        && args.iter().any(|arg| arg == "--proposal")
+        && matches!(
+            error.kind(),
+            ErrorKind::ArgumentConflict | ErrorKind::UnknownArgument | ErrorKind::InvalidValue
+        )
+    {
+        details["hint"] = json!(
+            "--proposal takes no value: give the document ID once, as the positional argument, and --proposal beside it to name its proposal"
+        );
+    }
+    // diff took the adopted document with --document before it took the ID
+    // alone, as every documents command does.
+    if error.kind() == ErrorKind::UnknownArgument
+        && args.iter().any(|arg| arg == "diff")
+        && args.iter().any(|arg| arg == "--document")
+    {
+        details["hint"] = json!(
+            "diff names the document by its ID alone: `documents diff <ID>` compares the adopted document with Git's HEAD, and `documents diff <ID> --proposal` its proposal with the adopted document"
+        );
+    }
+    (message, details)
 }
 
 /// Count, in the project's `.arp/cache/argument-errors.json`, the options

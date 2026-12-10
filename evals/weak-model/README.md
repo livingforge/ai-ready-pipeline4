@@ -1,0 +1,76 @@
+# 弱いモデルによるスキルの評価
+
+配布するスキル・カスタムAgent（`surface/` から生成し、実行ファイルに同梱されるもの）を、弱いモデルが正しく使えるかを確かめます。Claude Code を headless（`claude -p`）で起動し、既定では `claude-haiku-5-5` に利用者の依頼だけを渡します。**このスクリプトはモデルを呼び出し、課金が発生します。**
+
+採点はモデルに判定させず、実行後のプロジェクトの状態と実行記録（stream-json）から決定的に行います。
+
+## 前提
+
+- `cargo build --release --locked` 済みの `target/release/arp4.exe`。評価するのは実行ファイルに同梱されたスキルなので、`surface/` を変えたら再ビルドします。作業ツリーの生成物と同梱物が違えば警告を出し、`summary.json` の `skills_differ_from_tree` に記録します。
+- Claude Code（既定では VS Code 拡張に同梱された最新版を探し、なければ PATH の `claude`。`--claude` か環境変数 `ARP4_EVAL_CLAUDE` で指定できます）。ログイン済みであること。
+- Python 3.12 以上と `openpyxl`。
+- 原本へ書き戻すケースは描画に Windows のデスクトップ Excel を使います。
+
+## 実行
+
+```powershell
+python evals/weak-model/run.py                          # 全ケースを3回ずつ
+python evals/weak-model/run.py excel-value-writeback --repeat 5
+python evals/weak-model/run.py --model claude-sonnet-5-5 --jobs 1
+python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析の単体テスト（モデルを呼ばない）
+```
+
+結果は `out/agent-evaluation/<UTC時刻>/` に、実行ごとの `transcript.jsonl`・`result.json` と全体の `summary.json` として保存します。合格した実行のプロジェクトは削除し、不合格のものは `%TEMP%/arp4-agent-eval/<時刻>/` に残します（`--keep` で全件残す）。Excel を使うケースは同時に実行すると描画が衝突しやすいため、`--jobs 1` を勧めます。
+
+## 1回の実行で行うこと
+
+1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキル・Agentを導入する。
+2. ケースの原本を置き、`setup` の arp4 コマンドを実行し、Git の基準コミットを作る（`git = false` で省略）。
+3. `claude -p --model <モデル>` を、プロジェクトの設定だけを読み（`--setting-sources project`）、MCPなし、自動メモリなし、Web・定期実行などの道具を禁止して起動する。権限は `dontAsk` で、Bash・PowerShell・ファイル操作・Skill・Agent だけを許可する。**Bash は無制限なので、評価対象のモデルはこのマシンで任意のコマンドを実行できます。**
+4. 記録とプロジェクトを採点する。
+
+利用者のホーム（`~/.claude/skills` の同期済みスキルなど）は分離していません。他のスキルがある状態で正しいスキルが選ばれるかも評価に含まれます。実際に見えていたスキル・Agent・MCPは各実行の `result.json` の `analysis` に記録します。
+
+## 採点
+
+次のいずれかがあれば不合格です。
+
+| 理由 | 判定 |
+|---|---|
+| `skill_not_loaded:<名前>` | ケースの `expect_skill` が読み込まれなかった（Skill の呼び出しか `SKILL.md` の読み込み） |
+| `unexpected_skill:<名前>` | `expect_skill = ""` のケースで ARP のスキルが読み込まれた |
+| `managed_data_edited:<パス>` | `.arp/documents/`・`.arp/changes/`・`.arp/config.yml`・`state.json`・`mappings.yml`・`layout.yml` をファイル編集の道具で直接書いた |
+| `path_executable_used` | プロジェクトの実行ファイルでなく、PATH の `arp4` を名前で起動した |
+| `run_error:<種類>`・`no_result`・`timeout` | 予算超過・異常終了・時間切れ |
+| ケースの `check.py` が返した文 | 原本・回答などの結果の誤り |
+
+合否に使わない計測値として、ターン数、費用、所要時間、入力トークン、arp4 コマンド数（`arp4_commands`。シェルの1行に `&&` などで並べたコマンドも1つずつ数え、シェルの呼び出し回数は `arp4_calls`）と失敗数（シェルの呼び出しごと）・エラーコード、読んだ参照資料、起動したAgent、`.arp/` の内部ファイルの直接読み取り（`internal_reads`）、`.arp/` の管理データへのシェル経由の書き込みらしきコマンド（`suspicious_shell_writes`）を記録します。
+
+## ケースの追加
+
+`cases/<ケース名>/` に `case.toml` と、必要なら `check.py` を置きます。
+
+```toml
+description = "何を確かめるか"
+expect_skill = "arp4"          # 読み込まれるべきスキル。"" はARPのスキルを使わないべき依頼
+setup = [["documents", "init"]] # エージェントの前に実行する arp4 の引数
+prompt = """利用者の依頼そのもの"""
+git = true                      # 既定 true
+timeout_seconds = 1200          # 既定 1200
+max_budget_usd = 2.0            # 既定 2.0（--max-budget-usd で上書き）
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"  # リポジトリ相対
+target = "docs/order.xlsx"                                  # プロジェクト相対
+```
+
+`check.py` は `check(run)` を定義し、失敗の説明の一覧を返します（空なら合格）。`run.project`（プロジェクトのパス）、`run.final_text`（最終回答）、`run.changed_files()`（基準から変わったファイル）、`run.arp4(*args)`（プロジェクトの実行ファイルの JSON 応答）、`run.document_problems(<文書ID>)`（ARP が文書を原本と一致して管理していない理由。空なら一致）、`run.analysis`（記録の解析結果）を使えます。原本は ARP を通さず `workbook.py`（openpyxl）で読みます。
+
+原本を変えるケースでは、原本の値に加えて `document_problems` も確かめます。ARP を通さず原本を書き換えても値は正しくなりますが、採用データが `source_changed` で止まるため、これで区別できます。
+
+依頼文には手順やコマンドを書きません。利用者が実際に書く言葉だけにし、手順はスキルから見つけさせます。観察した失敗は、ケースとして足してから CLI の検査や設計で直し、直ったことをこの評価で確かめます。
+
+## 読み方の注意
+
+- モデルの出力は毎回変わります。合格率は `--repeat` の回数での割合で、少ない回数の差を改善と断定しません。比較は同じモデル・同じ Claude Code の版・同じ回数で行います（`summary.json` の `environment` に記録）。
+- 合格は「このケースの確認項目を満たした」ことであり、手順の妥当性やレイアウト確認の実施を保証しません。

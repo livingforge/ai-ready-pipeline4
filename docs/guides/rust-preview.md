@@ -10,7 +10,7 @@ arp4 skills install --root <project> --agent github
 arp4 documents init --root <project>
 ```
 
-`<project>` を対象プロジェクトのパスに置き換えます。通常操作のために Python や PowerShell 7 は不要です。履歴管理と `documents diff --document` には Git を使います。Excel の画面描画は Windows とデスクトップ Excel が必要です。
+`<project>` を対象プロジェクトのパスに置き換えます。通常操作のために Python や PowerShell 7 は不要です。履歴管理と `documents diff <文書ID>` には Git を使います。Excel の画面描画は Windows とデスクトップ Excel が必要です。
 
 カスタム Agent はソース内の `surface/skills/arp4/body.md` を直接読み込めます。モデルの自動実行には [AI実行先との接続](semantic-runners.md) を別途設定します。
 
@@ -23,7 +23,7 @@ arp4 documents init --root <project>
 
 取り込みをAIに委任する場合、利用者は原本またはフォルダと作業範囲を伝えます。AIはimport、候補の成形と検査、record、adoptを進め、実際に内容を確認した文書だけreviewを記録します。結果は取り込み件数、採用件数、未レビュー件数、確認が必要な文書の箇所と理由をまとめて報告します。原本でしか確認できない情報、曖昧な対応、失敗やblockersがあれば、該当文書について利用者の判断を求めます。採用はレビュー完了を意味しません。
 
-成形もレビューも行わず、原本を取り込んで採用データ（`.arp/documents/<文書ID>/`）を作るだけなら、`arp4 documents import docs --adopt --root C:/my-project` で取り込みと採用を1回で行えます。record・adoptは不要で、文書は `imported` 状態（抽出したまま、レビュー対象外）になります。採用済み文書に編集やレビュー記録がある場合は置き換えず、候補を残して `not_adopted` に理由を返すので、通常の手順で確認・record・adoptします。ただし、レビューした内容と読み取りが同じ候補（版の違う ARP で取り込み直しただけのものなど）は採用し、レビューを引き継いで `reviewed` のままにします。
+成形もレビューも行わず、原本を取り込んで採用データ（`.arp/documents/<文書ID>/`）を作るだけなら、`arp4 documents import docs --adopt --root C:/my-project` で取り込みと採用を1回で行えます。record・adoptは不要で、文書は `adopted_as_extracted` 状態（抽出したまま採用済み、レビュー対象外）になります。採用済み文書に編集やレビュー記録がある場合は置き換えず、候補を残して `not_adopted` に理由を返すので、通常の手順で確認・record・adoptします。ただし、レビューした内容と読み取りが同じ候補（版の違う ARP で取り込み直しただけのものなど）は採用し、レビューを引き継いで `reviewed` のままにします。
 
 以下では、原本を `C:/my-project/docs/基本設計.xlsx` に置き、任意の作業フォルダーで実行します。この節の JSON 取り出し例は PowerShell 用です。文書IDは `docs/` からの相対パス `基本設計.xlsx` です。Linux の Agent は JSON 応答の document_id を読み、同じ CLI 引数で操作します。
 
@@ -31,19 +31,19 @@ arp4 documents init --root <project>
 arp4 documents init --root C:/my-project
 arp4 skills install --root C:/my-project --agent github
 $candidate = arp4 documents import docs/基本設計.xlsx --root C:/my-project | ConvertFrom-Json
-arp4 documents check --proposal $candidate.document_id --root C:/my-project
+arp4 documents check $candidate.document_id --proposal --root C:/my-project
 arp4 documents diff $candidate.document_id --root C:/my-project
 ```
 
 `$candidate.proposal` の `content/<シート名>.yml` をAgentまたは人が原本と照合して成形します。
-本文の値は `elements` にあり、原本との対応は別の `layout.yml` に保存します。値は `documents values --proposal $candidate.document_id --input <要求ファイル>` で変え、本文YAML・`layout.yml`・`mappings.yml` は直接編集しません（要求の形は [CLI応答仕様](../reference/cli.md) の「値の編集」）。
+本文の値は `elements` にあり、原本との対応は別の `layout.yml` に保存します。値は `documents values $candidate.document_id --proposal --input <要求ファイル>` で変え、本文YAML・`layout.yml`・`mappings.yml` は直接編集しません（要求の形は [CLI応答仕様](../reference/cli.md) の「値の編集」）。
 行・列を追加または削除する場合は、`documents rows` / `documents columns` を使います。`mappings.yml` の構造操作、本文と `layout.yml` の位置対応を、1回の実行でまとめて書き込みます（仕様は [CLI応答仕様](../reference/cli.md) の「行・列の構造変更」）。
 
 ```powershell
 # 課題一覧の最終行の後に1行追加する（先に --dry-run で位置と値の変換を確認する）
 Set-Content -Encoding utf8 row.yml '- {B: "8", C: 2025/11/21, E: 仕様, F: 課題内容, J: 未着手}'
-arp4 documents rows insert --proposal $candidate.document_id --sheet 課題一覧 --after last --id add-issue8 --reason 課題No.8を追加 --values row.yml --dry-run --root C:/my-project
-arp4 documents rows insert --proposal $candidate.document_id --sheet 課題一覧 --after last --id add-issue8 --reason 課題No.8を追加 --values row.yml --root C:/my-project
+arp4 documents rows insert $candidate.document_id --proposal --sheet 課題一覧 --after last --id add-issue8 --reason 課題No.8を追加 --values row.yml --dry-run --root C:/my-project
+arp4 documents rows insert $candidate.document_id --proposal --sheet 課題一覧 --after last --id add-issue8 --reason 課題No.8を追加 --values row.yml --root C:/my-project
 ```
 PowerPointのスライドは `documents slides insert --from slide-1 --after slide-2 --id <操作ID>` で複製し、`documents slides delete --slide slide-3` で削除します。複製したスライドの本文は `content/<操作ID>.yml` に作られ、その文字も `documents values` で変えます（仕様は [CLI応答仕様](../reference/cli.md) の「スライドの追加・削除」）。記録した操作は `documents operations list` で確認し、`documents operations remove --id <操作ID>` で取り消せます。
 
@@ -71,18 +71,18 @@ arp4 documents adopt --all --expect adopt-plan.json --root C:/my-project
 
 同じ `--prompt` を全件に記録するため、全件で実際に同じ成形・確認を行った場合だけまとめて記録してください。
 
-採用後の本文・管理情報は `.arp/documents/基本設計.xlsx/` に集約します。原本は `docs/基本設計.xlsx` を相対パスで参照し、コピーを保存しません。原本と `.arp/` の共有データをGitへコミットしてから `diff --document` でHEADと比較します。
+採用後の本文・管理情報は `.arp/documents/基本設計.xlsx/` に集約します。原本は `docs/基本設計.xlsx` を相対パスで参照し、コピーを保存しません。原本と `.arp/` の共有データをGitへコミットしてから `documents diff <文書ID>` でHEADと比較します。
 本文の値を `documents values 基本設計.xlsx --input <要求ファイル>` で編集した後は、以下の順に確認します。
 
 ```powershell
 arp4 documents check 基本設計.xlsx --root C:/my-project
-arp4 documents diff --document 基本設計.xlsx --root C:/my-project
+arp4 documents diff 基本設計.xlsx --root C:/my-project
 arp4 documents review 基本設計.xlsx --reviewer <レビュー担当> --root C:/my-project
 arp4 documents export 基本設計.xlsx --root C:/my-project
 arp4 documents export 基本設計.xlsx --out C:/my-project/.arp/cache/export/基本設計-更新.xlsx --root C:/my-project
 ```
 
-exportの `--out` 省略時は反映計画だけを出力します。出力時は新しいExcelと `.report.json` を作成します。原本へ反映する場合は、出力を開くか `documents render 基本設計.xlsx --candidate <出力> --sheet <シート> --out <新規PNG>` で描画した画像を開いてレイアウトを確認し、`documents confirm-export 基本設計.xlsx --candidate <出力> --output-sha256 <reportの出力ハッシュ> --reviewer <担当> --reason <確認した範囲・結果> --layout-reviewed --root C:/my-project` で記録してから `documents apply 基本設計.xlsx --root C:/my-project` を使います。未確認の候補はapplyが拒否します。反映後の再抽出された候補はapplyによる成形として記録されるので、確認してadoptしてください。出力が原本と同じなら原本を書き換えず候補も作らず、`unchanged` を返します。
+exportの `--out` 省略時は反映計画だけを出力します。出力時は新しいExcelと `.report.json` を作成します。`--reviewer <担当>` を付けるとレビューを記録してから出力します。出力時は変更したシートの変更箇所（Word・PowerPoint・PDFはページ）をPNGに描画し、応答の `render.images` に画像のパスを返します（WindowsとデスクトップOfficeが必要。描画できなかった箇所は `render.failures`）。原本へ反映する場合は、その画像か出力を開いてレイアウトを確認し、`documents apply 基本設計.xlsx --reviewer <担当> --reason <確認した範囲・結果> --layout-reviewed --root C:/my-project` を使います。applyは確認を記録し、最新の出力を原本へ反映し、再抽出した候補をapplyによる成形として採用します。未確認ならapplyは拒否します。出力が原本と同じなら原本を書き換えず候補も作らず、`unchanged` を返します。
 未レビュー・原本更新・未確定の対応・型違い・数式セルへの値上書き・書き戻し対象外の値（結合セルの左上以外の値、数式の計算結果）の編集・署名付きブック・既存出力の上書きを拒否します。
 通常セル更新では元のZIP部品を保持し、数式がある場合はキャッシュを無効化して次回Excel起動時の再計算を指定します。
 ARPは数式を計算しません。`=...` で始まる通常セルの文字列は文字列のまま出力します。
@@ -99,11 +99,17 @@ CLIは既定でAgent向けJSONを返します。成否・ページ送り・詳�
 ## スキルの更新とロック
 
 スキル・参照ファイル・カスタムAgentをホスト別の場所へ導入します。Codexも選択できます。配置と委任の手順は [カスタムAgentによる委任](custom-agents.md) を参照してください。
-`.arp/installed-skills.json` に導入したファイルのハッシュを保存します。
-利用者が編集したファイルがある場合は、全配布ファイルの更新前に停止します。CRLFとLFの差だけなら編集とみなしません。
-以前の導入で書き込み、現在の配布物に含まれなくなったファイルは、編集されていなければ削除し（空になったフォルダも削除）、応答の `removed` に示します。編集されていれば残して `kept_edited` に示します。どちらも `.arp/installed-skills.json` の記録から外します。対象は各ホストのスキル・Agentフォルダにある `arp4` で始まるものだけです。
+`skills install` は指定したホストを加え、プロジェクトにすでにあるホストのファイルも含めて実行ファイルの版にそろえます。`arp4 upgrade` は、プロジェクトにあるホストだけを同じようにそろえます。`--apply` を付けるまでは変わる内容を返すだけで、何も書き換えません。どちらも対象は各ホストのスキル・Agentフォルダにある `arp4` で始まるものだけで、ホストの設定ファイルなどには触れません。
+
+- 書き込んだファイルのハッシュを `.arp/skills.json` に記録します。
+- 新しい版にないファイルは削除し（空になったフォルダも削除）、応答の `removed` に示します。
+- 記録とも、フォルダーのコピーで更新していた時期に配布したどの版とも一致しないファイルは、利用者の編集とみなします。`.arp/backup/skills-<日時>/` に退避してから置き換えるか削除し、応答の `backed_up` と `backup` に示します。CRLFとLFの差だけなら編集とみなしません。
+- 以前の導入記録 `.arp/installed-skills.json` は削除します。
+
+文書プロジェクトでの各コマンドは、プロジェクトのスキルが実行ファイルの版と違えば応答に `skills_outdated` を付けます。
+
 同時に複数のスキル導入処理を実行できないようロックします。強制終了後にロックが残った場合は、
-他の導入処理がないこととファイルの状態を確認してから `.arp/rust-skills-install.lock` を取り除きます。
+他の導入処理がないこととファイルの状態を確認してから `.arp/skills.lock` を取り除きます。
 更新中の外部編集は避けてください。
 通常の書き込み失敗では変更済みファイルを復元しますが、電源断に対する複数ファイルの一括更新は保証しません。
 文書の更新処理には `.arp/rust-documents.lock` を使います。同様に、残留ロックは処理が停止済みか確認して扱ってください。

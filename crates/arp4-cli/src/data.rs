@@ -861,13 +861,62 @@ fn validator_at(name: &str, pointer: &str) -> Result<std::sync::Arc<jsonschema::
 /// rather than the document whole.
 pub fn validate_part(name: &str, pointer: &str, at: &str, value: &Value) -> Result<()> {
     if let Err(error) = validator_at(name, pointer)?.validate(value) {
-        bail!("{name}: {error} at {at}{}", error.instance_path())
+        bail!(
+            "{name}: {error} at {at}{}{}",
+            error.instance_path(),
+            fixed_value(name, pointer, &error)
+        )
     };
     Ok(())
 }
+/// The value to write when the schema fixes it, for a fixed value given wrong
+/// or left out: agents wrote `"schema_version": 1` or `"7"`, or omitted it,
+/// and the bare messages (`"1" was expected`) do not tell the string from the
+/// number. `pointer` is where the validated part sits in schema `name`.
+fn fixed_value(name: &str, pointer: &str, error: &jsonschema::ValidationError<'_>) -> String {
+    use jsonschema::error::ValidationErrorKind;
+    match error.kind() {
+        ValidationErrorKind::Constant { expected_value } => format!(
+            ": write exactly {expected_value} (a JSON {}), not {}",
+            json_type(expected_value),
+            error.instance()
+        ),
+        ValidationErrorKind::Required { property } => {
+            let path = error.schema_path().to_string();
+            let object = path.strip_suffix("/required").unwrap_or(&path);
+            let schema = crate::schema(name).unwrap_or(Value::Null);
+            let fixed = property.as_str().and_then(|key| {
+                schema.pointer(&format!("{pointer}{object}/properties/{key}/const"))
+            });
+            fixed.map_or_else(String::new, |value| format!(": add {property}: {value}"))
+        }
+        // A request written as an older contract took it, or as a stored
+        // file is.
+        ValidationErrorKind::AdditionalProperties { unexpected } => format!(
+            ": remove {}; the contract does not take {}",
+            unexpected.join(", "),
+            if unexpected.len() == 1 { "it" } else { "them" }
+        ),
+        _ => String::new(),
+    }
+}
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 pub fn validate(name: &str, value: &Value) -> Result<()> {
     if let Err(error) = validator(name)?.validate(value) {
-        bail!("{name}: {error} at {}", error.instance_path())
+        bail!(
+            "{name}: {error} at {}{}",
+            error.instance_path(),
+            fixed_value(name, "", &error)
+        )
     };
     // A journal recording nothing is left out.
     if name == "mappings"
@@ -1577,6 +1626,25 @@ pub fn keep_newest(directory: &Path, kept: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused member is told as what to write instead: the value the
+    /// contract fixes, the member it requires, or the members it does not take.
+    #[test]
+    fn a_refused_member_is_told_as_what_to_write() {
+        let plan = |value: Value| validate("batch-plan", &value).unwrap_err().to_string();
+        let found = plan(json!({"schema_version":1,"action":"record","documents":[]}));
+        assert!(
+            found.contains(r#"write exactly "1" (a JSON string), not 1"#),
+            "{found}"
+        );
+        let found = plan(json!({"action":"record","documents":[]}));
+        assert!(found.contains(r#"add "schema_version": "1""#), "{found}");
+        let found = plan(json!({"schema_version":"1","action":"record","documents":[],"extra":1}));
+        assert!(
+            found.contains("remove extra; the contract does not take it"),
+            "{found}"
+        );
+    }
 
     /// A file is hashed a part at a time as it is whole: a text with each
     /// CRLF as LF, whichever part a CR, an LF or a character falls in, and

@@ -293,7 +293,7 @@ impl Store {
         if named.is_empty() {
             ensure!(
                 !known.is_empty(),
-                "no document is imported; run documents import <original or folder>"
+                "no document is imported; run documents import <original or folder> --adopt"
             );
             ensure!(
                 !proposal || !proposed.is_empty(),
@@ -326,10 +326,11 @@ impl Store {
             }
             if found.is_empty() {
                 let reason = if known.is_empty() {
-                    "no document is imported; run documents import <original or folder>".to_owned()
+                    "no document is imported; run documents import <original or folder> --adopt"
+                        .to_owned()
                 } else if let Some((path, _)) = original.filter(|(path, _)| path.is_file()) {
                     format!(
-                        "the original is not imported; run documents import {}, then view",
+                        "the original is not imported; run documents import {} --adopt, then view",
                         path.strip_prefix(&self.root)
                             .unwrap_or(&path)
                             .to_string_lossy()
@@ -345,8 +346,7 @@ impl Store {
                         .take(5)
                         .collect();
                     if near.is_empty() {
-                        "no document or folder of that ID; documents status lists the document IDs"
-                            .to_owned()
+                        super::no_such_id(typed)
                     } else {
                         format!(
                             "no document or folder of that ID; the documents of that name are {}",

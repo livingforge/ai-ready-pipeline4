@@ -369,10 +369,12 @@ impl Store {
 
     /// Plans the export of the document `id`, or with `output` writes it
     /// there; with `calculate` desktop Excel calculates the formulas of a
-    /// workbook and their results are written in.
+    /// workbook and their results are written in. Only an output asks for a
+    /// review: a plan writes nothing, and tells what an export would write
+    /// before the review of what it changes.
     pub fn export(&self, id: &str, output: Option<&Path>, calculate: bool) -> Result<Value> {
         let dir = self.document(id)?;
-        let result = self.inspect(&dir, true)?;
+        let result = self.inspect(&dir, output.is_some())?;
         ensure!(
             result.source_current,
             "source changed/missing; re-import before export"
@@ -414,6 +416,15 @@ impl Store {
             return Ok(report);
         };
         ensure!(complete, "unresolved writeback mappings");
+        // The file export takes in place of one it refuses: the same name, in
+        // its folder and with the original's extension.
+        let extension = source.extension().unwrap_or_default().to_string_lossy();
+        let instead = format!(
+            "--out .arp/cache/export/{}.{extension}",
+            output
+                .file_stem()
+                .map_or("export".into(), |stem| stem.to_string_lossy())
+        );
         let output = if output.is_absolute() {
             output.to_owned()
         } else {
@@ -421,21 +432,44 @@ impl Store {
         };
         let relative = crate::data::plain(&output)
             .strip_prefix(&self.root)
-            .context("output must be inside project .arp/cache/export")?
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "--out names a new file in .arp/cache/export/ of the project, and {} is outside the project: give {instead}",
+                    output.display()
+                )
+            })?
             .to_string_lossy()
             .replace('\\', "/");
         let output = under(&self.root, &relative)?;
         ensure!(
             output.starts_with(self.arp.join("cache/export"))
                 && output.extension() == source.extension(),
-            "output must be a new file matching the source format inside .arp/cache/export"
+            "--out names a new file in .arp/cache/export/ of the project with the original's extension, and {relative} is not one: give {instead}"
         );
         let report_path = output.with_extension(format!(
             "{}.report.json",
             output.extension().unwrap().to_string_lossy()
         ));
         if output.exists() || report_path.exists() {
-            return Err(Rejection(json!({"code":"output_exists","message":format!("{} or its report {} exists already, and an export writes new files only: give --out another file name, or, when the earlier output is no longer wanted, delete both files and run the export again", output.display(), report_path.display())})).into());
+            // The first name beside it, numbered, that no output or report takes.
+            let stem = output
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let free = (2..)
+                .map(|number| format!("{stem}-{number}.{extension}"))
+                .find(|name| {
+                    let file = output.with_file_name(name);
+                    !file.exists() && !file.with_file_name(format!("{name}.report.json")).exists()
+                })
+                .unwrap();
+            let folder = output
+                .parent()
+                .and_then(|parent| parent.strip_prefix(&self.root).ok())
+                .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            return Err(Rejection(json!({"code":"output_exists","message":format!("{} or its report {} exists already, and an export writes new files only: give --out {folder}/{free}, or, when the earlier output is no longer wanted, delete both files and run the export again", output.display(), report_path.display())})).into());
         }
         let stage = Stage::new_in(output.parent().unwrap(), &self.arp)?;
         let staged = stage.path().join(format!(

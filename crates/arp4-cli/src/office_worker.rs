@@ -8,9 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The variable naming the file a worker holds while its Office application
+/// starts, before the application's process is in the job that ends it.
+pub(crate) const LAUNCHING: &str = "ARP4_OFFICE_LAUNCHING";
+
+/// How long a worker past its time is waited for while its Office application
+/// starts: ended then, the application would start after it and stay.
+const LAUNCH_GRACE: Duration = Duration::from_secs(30);
+
 /// Runs this executable with `flag` and `request`, writing its standard error to
 /// `log`. Returns `None` when it does not finish within `timeout` seconds; the
-/// worker is then killed.
+/// worker is then killed, once its Office application, if starting, is in the
+/// job that ends it with the worker.
 pub(crate) fn run(
     flag: &str,
     request: &Path,
@@ -35,8 +44,10 @@ pub(crate) fn run(
         "Rust Office worker executable was not found: {}",
         executable.display()
     );
+    let launching = request.with_extension("launching");
     let mut command = Command::new(&executable);
     command
+        .env(LAUNCHING, &launching)
         .arg(flag)
         .arg(request)
         .stdin(Stdio::null())
@@ -51,11 +62,20 @@ pub(crate) fn run(
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            let _ = fs::remove_file(&launching);
             return Ok(Some(status));
         }
         if started.elapsed() >= Duration::from_secs(timeout) {
+            let late = Instant::now();
+            while launching.exists() && late.elapsed() < LAUNCH_GRACE {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = fs::remove_file(&launching);
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(50));

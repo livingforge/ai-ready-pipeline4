@@ -121,7 +121,16 @@ impl Store {
             let dir = under(&under(&self.arp, batch.area())?, &id)?;
             let row = self.state(&id, &dir, false);
             let mut skip = json!({"document_id":id,"state":row["state"]});
-            if row["state"] != batch.awaits() {
+            // A proposal import made that nobody changed awaits adoption too.
+            let as_extracted = matches!(batch, Batch::Adopt)
+                && row["state"] == "needs_record"
+                && row["content"].as_str().is_some_and(|content| {
+                    read(&dir.join("proposal.json"), Some("proposal")).is_ok_and(|plan| {
+                        self.holds_as_extracted(&id, &dir, &plan, content)
+                            .unwrap_or(false)
+                    })
+                });
+            if row["state"] != batch.awaits() && !as_extracted {
                 if row["blockers"].as_array().is_some_and(|b| !b.is_empty()) {
                     skip["blockers"] = row["blockers"].clone();
                 }
@@ -179,10 +188,18 @@ impl Store {
     }
 
     pub(super) fn formation(&self, dir: &Path) -> Result<(Value, String)> {
-        let f = read(
-            &self.management(dir)?.join("formation.json"),
-            Some("formation"),
-        )?;
+        let path = self.management(dir)?.join("formation.json");
+        if !path.is_file()
+            && let Ok(id) = dir.strip_prefix(self.arp.join("changes"))
+        {
+            // Agents adopted proposals they had not recorded and met a bare
+            // "file not found" for this file.
+            let id = id.to_string_lossy().replace('\\', "/");
+            bail!(
+                "the proposal of {id} is not recorded and holds more than import extracted: `documents record {id} --model <model> --actor <actor> --prompt <file>` records how it was formed, then adopt it (a proposal nobody changed since import is adopted as extracted by `documents adopt {id}` alone)"
+            );
+        }
+        let f = read(&path, Some("formation"))?;
         let key = hash(&encoded(&f));
         if formed_by_arp(&f) {
             ensure!(
@@ -256,15 +273,21 @@ impl Store {
         let mut adopted =
             self.adopt_inspected(&dir, &plan, &document_id, &fingerprint, source_current)?;
         if adopted.get("state").is_none() {
-            adopted["state"] = json!("imported");
+            adopted["state"] = json!("adopted_as_extracted");
         }
         Ok(adopted)
     }
     pub fn record(&self, id: &str, model: &str, actor: &str, prompt: &Path) -> Result<Value> {
         nonempty(model)?;
         nonempty(actor)?;
-        let dir = self.proposal(id)?;
+        let dir = self.proposal_to(id, "record")?;
         let (result, _) = self.inspect_records(&dir, false, false)?;
+        // Agents gave the prompt itself for the file that holds it.
+        ensure!(
+            prompt.is_file(),
+            "--prompt names the file that holds the prompt the proposal was formed with, and {} is no file: write the prompt to a file and give its path",
+            prompt.display()
+        );
         let raw = fs::read(prompt)?;
         let prompt_hash = hash(&raw);
         let f = json!({"schema_version":"1","content":result.fingerprint,"actor":actor,"model":model,"prompt_sha256":prompt_hash});
@@ -288,9 +311,12 @@ impl Store {
         Ok(r)
     }
     pub fn adopt(&self, id: &str) -> Result<Value> {
-        let proposal = self.proposal(id)?;
+        let proposal = self.proposal_to(id, "adopt")?;
         let plan = read(&proposal.join("proposal.json"), Some("proposal"))?;
         let (result, _) = self.inspect_records(&proposal, false, false)?;
+        if self.holds_as_extracted(id, &proposal, &plan, &result.fingerprint)? {
+            return self.adopt_import(id);
+        }
         self.adopt_inspected(
             &proposal,
             &plan,
@@ -298,6 +324,32 @@ impl Store {
             &result.fingerprint,
             result.source_current,
         )
+    }
+    /// Whether the proposal of `id` holds what import extracted, not
+    /// recorded, so that `documents adopt` takes it as extracted.
+    pub fn proposal_as_extracted(&self, id: &str) -> Result<bool> {
+        let dir = self.proposal(id)?;
+        let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
+        let Some(content) = self.fingerprint(&dir)? else {
+            return Ok(false);
+        };
+        self.holds_as_extracted(id, &dir, &plan, &content)
+    }
+    /// Whether the proposal of `id` at `dir`, whose `plan` is its
+    /// proposal.json and whose content has the fingerprint `content`, is not
+    /// recorded and holds what import extracted, so adopt takes it as
+    /// extracted, as import --adopt does, with no record. Not when the adopted
+    /// document keeps edits or a review that adopting it would lose.
+    pub(super) fn holds_as_extracted(
+        &self,
+        id: &str,
+        dir: &Path,
+        plan: &Value,
+        content: &str,
+    ) -> Result<bool> {
+        Ok(!dir.join("formation.json").exists()
+            && plan["extracted"] == content
+            && self.kept_from_import(id)?.is_none())
     }
     /// Adopts `proposal`, whose `plan` is its proposal.json, on what its
     /// inspection found: the `document_id` it records, the `fingerprint` of its
@@ -389,27 +441,31 @@ impl Store {
         Ok(adopted)
     }
 }
-/// Whether formation `f` records content adopted as import extracted it.
-pub(super) fn formed_by_import(f: &Value) -> bool {
-    f["by"] == "import"
-}
-
 /// Whether formation `f` records content ARP extracted, by import or by
 /// apply, rather than formed by an actor with a model and prompt.
-fn formed_by_arp(f: &Value) -> bool {
+pub(super) fn formed_by_arp(f: &Value) -> bool {
     f["by"].is_string()
 }
 
 impl Store {
-    /// Apply reviewed edits to the referenced original, then create a fresh
-    /// extraction proposal, recorded as formed by apply.
-    /// When the original written is the one there, the document is `unchanged`.
-    pub fn apply(&self, id: &str) -> Result<Value> {
+    /// Writes the latest export of the reviewed document `id` to its
+    /// original, once the `reviewer` confirms its layout with `reason`, then
+    /// extracts the original again as a proposal recorded as formed by apply,
+    /// ready to adopt. When the original written is the one there, the
+    /// document is `unchanged`.
+    pub fn apply(
+        &self,
+        id: &str,
+        reviewer: &str,
+        reason: &str,
+        layout_reviewed: bool,
+    ) -> Result<Value> {
         let inspected = self.inspect(&self.document(id)?, true)?;
         ensure!(
             inspected.source_current,
             "source changed; re-import before apply"
         );
+        self.ensure_approved(id, &inspected.fingerprint)?;
         let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         // The interpretation of the original as it is now, carried onto the one
         // written below. Its replay checks the original, so it is taken first.
@@ -429,7 +485,8 @@ impl Store {
             _ => None,
         };
         let before = fs::read(&source)?;
-        let (updated, report) = self.confirmed_export(id, &inspected)?;
+        let (updated, report) =
+            self.confirm_export(id, &inspected, reviewer, reason, layout_reviewed)?;
         ensure!(fs::read(&source)? == before, "source changed during apply");
         // An original written back as it was is the version adopted, so
         // nothing is written or extracted again, as an import of it would not.
@@ -439,6 +496,7 @@ impl Store {
             );
         }
         replace(&source, &updated)?;
+        self.spend_approval(id)?;
         let proposal = match self.import_original(&source, id, carry.as_ref()) {
             Ok(proposal) => proposal,
             Err(error) => {

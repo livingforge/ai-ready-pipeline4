@@ -476,6 +476,25 @@ impl Store {
         ))
     }
 
+    /// The import that starts a project with no document and no proposal
+    /// whose sources folder holds originals: all of them, adopted as
+    /// extracted.
+    pub fn first_import(&self) -> Result<Option<String>> {
+        let sources = self.sources()?;
+        if !sources.is_dir()
+            || !self.ids("documents", None)?.is_empty()
+            || !self.ids("changes", None)?.is_empty()
+            || self.originals_below(&sources)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let folder = sources
+            .strip_prefix(&self.root)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| sources.to_string_lossy().into_owned());
+        Ok(Some(format!("arp4 documents import {folder} --adopt")))
+    }
+
     /// The original `source` names, or the originals below the folder it
     /// names (the sources folder without one) that the project does not
     /// exclude, with their document IDs.
@@ -713,7 +732,7 @@ impl Store {
 
     /// Discard one pending proposal without changing its adopted document or original.
     pub fn discard(&self, id: &str) -> Result<Value> {
-        let proposal = self.proposal(id)?;
+        let proposal = self.proposal_to(id, "discard")?;
         remove_folder(&proposal, "discard the proposal")?;
         remove_empty_directories(proposal.parent().unwrap(), &self.arp);
         self.remove_views(id, false)?;
@@ -1032,10 +1051,6 @@ impl Store {
             &ready.join("document.yml"),
             &json!({"schema_version":"1","document_id":id,"source":info,"extraction":extraction_hash}),
         )?;
-        write(
-            &ready.join("proposal.json"),
-            &json!({"schema_version":"1","document_id":id,"base":base}),
-        )?;
         for (i, sheet) in extraction.sheets.iter().enumerate() {
             let page = format!("sheet-{}", i + 1);
             let note = json!(note);
@@ -1069,6 +1084,15 @@ impl Store {
                 &mappings_path,
                 &json!({"schema_version":"1","interpretation":interpretation}),
             )?,
+        )?;
+        // The content as extracted, which an adopt of the proposal nobody
+        // changed takes as it is, with no record.
+        let extracted = self
+            .fingerprint(&ready)?
+            .context("an imported proposal has a document.yml")?;
+        write(
+            &ready.join("proposal.json"),
+            &json!({"schema_version":"1","document_id":id,"base":base,"extracted":extracted}),
         )?;
         let names: Vec<_> = files(&ready)?
             .into_keys()

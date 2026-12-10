@@ -1,0 +1,61 @@
+{
+ "size": [
+  700,
+  480
+ ],
+ "words": [],
+ "expected": {
+  "kind": "diagram",
+  "shapes": [
+   {
+    "geometry": "roundRect",
+    "text": "開始"
+   },
+   {
+    "geometry": "diamond",
+    "text": "入力確認"
+   },
+   {
+    "geometry": "rect",
+    "text": "エラー表示"
+   },
+   {
+    "geometry": "rect",
+    "text": "登録処理"
+   },
+   {
+    "geometry": "roundRect",
+    "text": "終了"
+   }
+  ],
+  "connectors": [
+   {
+    "from": "開始",
+    "to": "入力確認",
+    "arrow": "to"
+   },
+   {
+    "from": "入力確認",
+    "to": "エラー表示",
+    "arrow": "to",
+    "text": "いいえ"
+   },
+   {
+    "from": "入力確認",
+    "to": "登録処理",
+    "arrow": "to",
+    "text": "はい"
+   },
+   {
+    "from": "エラー表示",
+    "to": "開始",
+    "arrow": "to"
+   },
+   {
+    "from": "登録処理",
+    "to": "終了",
+    "arrow": "to"
+   }
+  ]
+ }
+}

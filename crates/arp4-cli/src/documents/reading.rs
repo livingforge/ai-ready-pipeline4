@@ -66,7 +66,7 @@ impl Store {
         let interpretation = elements::interpret(&layout, structure.elements)?;
         let extraction =
             crate::extraction::reading_hash(inspected.original_extraction(), &EXTRACTION_STORAGE)?;
-        let mut pages = vec![("pages", elements_pages(&layout, &interpretation)?)];
+        let mut pages = vec![("pages", elements_pages(&layout, &interpretation, None)?)];
         // The titles and notes of the tables of each page, which the body
         // writes beside them.
         pages.push((

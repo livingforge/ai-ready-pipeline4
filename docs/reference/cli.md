@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | doctor | 実装・応答仕様と、有無・一覧で表せる機能。文で説明する機能は名前だけを `described` に返す | `doctor <名前の一部>...` で名前にその語を含む機能を説明文ごと、`--full` で全件 |
 | skills install / documents init | state・件数またはroot | 保存先を確認 |
-| import（ファイル） | 変更時は文書ID・候補パスと、その原本に固有の抽出上の注意 `findings`（抽出していないシート・画像・ページなど。ある場合だけ。形式ごとに決まっている抽出範囲の説明は含めず、抽出結果と本文に残る）。開くのに保護の解除が要る原本（暗号化されたOffice文書・PDF）はエラー（`protected` と `unprotect` を参照）。バイナリ形式のOffice文書（`.xls` / `.doc` / `.ppt` など）とUTF-8以外のテキスト（`text_not_utf8`）もエラー（`convert` を参照）。`binary_originals: convert` で変換した場合は、変換後の文書IDで取り込み、`converted`（変換後の文書ID・元のIDの `from`・`format`・`macros`）を返す。`.arp/config.yml` の `protected_originals: unprotect` で暗号化を解除した場合は `unprotected`（`protection` と、IRM・秘密度ラベルでは解除した `removed`）。同じSHA-256なら `state: unchanged` と `pending_proposal`（既存候補の有無）。`--adopt` で採用した場合は候補パスの代わりに `document` と `state: imported`（レビューを引き継いだ場合は `state: reviewed`）、採用しなかった場合は `state: needs_record` と `not_adopted`（`edited` / `reviewed`）。採用に失敗した場合は `ok: false` で、エラーに段階と対象パスを含み、候補が残る（`documents adopt` で採用できる） | 再抽出が必要なら `--force`。既存候補があれば保持する |
+| import（ファイル） | 変更時は文書ID・候補パスと、その原本に固有の抽出上の注意 `findings`（抽出していないシート・画像・ページなど。ある場合だけ。形式ごとに決まっている抽出範囲の説明は含めず、抽出結果と本文に残る）。開くのに保護の解除が要る原本（暗号化されたOffice文書・PDF）はエラー（`protected` と `unprotect` を参照）。バイナリ形式のOffice文書（`.xls` / `.doc` / `.ppt` など）とUTF-8以外のテキスト（`text_not_utf8`）もエラー（`convert` を参照）。`binary_originals: convert` で変換した場合は、変換後の文書IDで取り込み、`converted`（変換後の文書ID・元のIDの `from`・`format`・`macros`）を返す。`.arp/config.yml` の `protected_originals: unprotect` で暗号化を解除した場合は `unprotected`（`protection` と、IRM・秘密度ラベルでは解除した `removed`）。同じSHA-256なら `state: unchanged` と `pending_proposal`（既存候補の有無）。`--adopt` で採用した場合は候補パスの代わりに `document` と `state: adopted_as_extracted`（レビューを引き継いだ場合は `state: reviewed`）、採用しなかった場合は `state: needs_record` と `not_adopted`（`edited` / `reviewed`）。採用に失敗した場合は `ok: false` で、エラーに段階と対象パスを含み、候補が残る（`documents adopt` で採用できる） | 再抽出が必要なら `--force`。既存候補があれば保持する |
 | import（フォルダ） | imported・pending_proposals・skipped・failed・missingの文書ID（1件以上ある一覧だけ。変更のなかったunchangedは `summary` の件数だけで、`--full` で一覧も返す。pending_proposalsは変更なしでも残っている候補。failedは理由付き。1件でもあれば `ok: false` だが他の原本は取り込み済み）。開くのに保護の解除が要る原本は取り込まず、skippedに `protection`（`password` / `rights_management`）付きで挙げる。`protected_originals: unprotect` で暗号化を解除した原本は `unprotected`。バイナリ形式のOffice文書は取り込まずskippedに挙げ、`binary_originals: convert` で変換した原本は `converted`（変換後の文書IDで取り込む）。UTF-8以外のテキストも取り込まずskippedに挙げる（`convert` で変換する）。`--adopt` では採用した `adopted` と、採用しなかった `not_adopted`（文書IDと `reason`）、採用した文書のうちレビューを引き継いだ `reviews_kept`（ある場合だけ）。採用に失敗した原本はfailedに入り、候補が残る。`.arp/config.yml` の `exclude` に該当する原本は飛ばしてどこにも挙げず、該当するのに取り込み済みの文書を `excluded` に返す（ある場合だけ）。取り込んだ原本に固有の抽出上の注意は `findings` に `document_id` 付きで返す（ある場合だけ）。`summary` は各一覧の件数（0件を含む）で、応答が大きく一覧が `omitted_fields` に省かれても残る | 各候補のcontentと対応表。再抽出が必要なら `--force`。`excluded` は `remove` で記録を削除する。一覧が省略された場合はsummaryとstatusで確認 |
 | protected | importが取り込まない保護された原本の `items`（文書ID・`format`・`protection`・解除方法の `removal`: `password` / `office` / `manual`）。何も変更しない | `password` と `office` は利用者の承認を得て `unprotect`。`manual` はARPの外で保護を解除したコピーに置き換える |
 | unprotect | 暗号化を解除して上書きした原本の `unprotected`（文書ID・`protection`・`removed`）、ARPでは解除できない `not_removable`（PDF）、解除できなかった `failed`（理由付き。1件でもあれば `ok: false`、原本はそのまま）、`approved_by`。ファイル指定で解除できなければエラー | 利用者が承認した原本だけに実行する。パスワードは `--password-stdin`。解除後に `import` |
@@ -36,12 +36,11 @@
 | check / status | 全体の状態別件数・対象のページ（既定で最大100行）。2件以上の一覧では、文書IDと状態だけの行を状態ごとのIDのリスト（採用済み文書は `documents.<状態>`、候補は `proposals.<状態>`）にまとめ、それ以上を持つ行と1件だけの応答の行を `items` に返す。`items` の項目は `document_id`・`state` と、該当するものだけ: 候補の `proposal: true`、採用済み文書と同じ内容の候補の `no_changes: true`、`blockers`、`pending`、`structure_ready: true`、`structure_conflicts`、`structure_outdated: true`、`error`（載っていないフラグは偽、件数は0。`--full` は全項目）。対象は文書ID・フォルダID（配下の文書と候補）・原本のパスで指定でき、未採用の文書のIDには候補の行を返す。該当がなければ `state: invalid` と、同じファイル名の文書IDまたは必要なimportを示す `error` | 対象IDで絞る、または次ページ |
 | diff | 比較別の全変更件数・差分のページ。未適用の操作は `/mappings.yml/operations` の項目で示し、同じ操作を写した `/layout.yml/history` の項目は省く（`--full` と `--out` には載る） | 次ページ、または `--out <新規パス>` |
 | export（outなし） | 全体件数・計画のページ・complete。本文が書き戻さない項目（excluded）はページに並べず、`excluded_by_reason` に理由ごとの件数を返す | 次ページ、必要な場合は `--full` |
-| export（outあり） | 全体件数・`state: written`・Excelとreportのパス。Excelで `--calculate` を付けると、デスクトップExcelが計算した数式の結果を候補に書き込み、`calculation`（`results`・`missing`・Excelの `version`）を返す | 保存された完全なreport |
-| confirm-export | 確認した出力パス・ハッシュと確認記録 | apply前に必須 |
-| apply | `confirm-export` で確認した候補の原本反映結果と再抽出候補（applyによる成形として記録され `ready_to_adopt`）。未確認なら拒否。出力が原本と同じなら原本を書き換えず候補も作らない `state: unchanged` | 候補をdiffで確認してadopt |
+| export（outあり） | 全体件数・`state: written`・出力とreportのパス、変更箇所を描画した画像 `render.images`（描画できなかった箇所は `render.failures`）と、次に実行する `next_actions`（apply）。`--reviewer` を付けると先にレビューを記録する。Excelで `--calculate` を付けると、デスクトップExcelが計算した数式の結果を候補に書き込み、`calculation`（`results`・`missing`・Excelの `version`）を返す | 画像を開いて確認し、apply |
+| apply | 最新のexportを確認済みとして記録した原本反映結果。再抽出した候補はapplyによる成形として採用され `state: adopted`（採用できなければ `ready_to_adopt` と理由 `adoption`）。`--reviewer`・`--reason`・`--layout-reviewed` が必須で、未確認・exportなしなら拒否。出力が原本と同じなら原本を書き換えず候補も作らない `state: unchanged` | 採用後の文書は `needs_review` |
 | values | `state`（`written`・`planned`・`unchanged`。書き込み済みの要求を同じ内容で送り直し、それが最後の値編集の記録なら `unchanged` と `already_recorded: true`）、edit数、空のセルへの入力数 `new_cells`、書き戻し処理の試し書きの `verification`、Excelで文字が収まらない見込みの `layout_warnings`、`check`、`next_actions` | 拒否は `error.code` と `error.edit`・`error.target` |
 | operations list / remove | 未適用の操作のページ / 取り消した `operation` と本文の変化（`removed_values`・`restored_values`・`reapplied_edits`・`removed_pages`・`restored_pages`）、`check` | 依存する操作は `error.dependents` |
-| render | 描画した画像のパス・幅・高さ、Excelはシート・範囲、他はページと全ページ数 `pages`、候補の `output_sha256`（`--include-hashes`） | 画像を開いて確認し、confirm-exportを記録する |
+| render | 描画した画像のパス・幅・高さ、Excelはシート・範囲、他はページと全ページ数 `pages`、候補の `output_sha256`（`--include-hashes`） | 画像を開いて確認し、applyの `--reason` に記録する |
 | schema | プロパティ名・型・必須かどうか・固定値 `const`・選択肢 `enum` | `--pointer <JSON Pointer>`（先頭の `/` は省ける）、必要な場合は `--full`。該当のないpointerは `schema_pointer_not_found` と、たどれた位置 `found`・その `members` |
 | spec check | ready/blocked・種類別 summary・coverage・問題のページ | `--offset` / `--limit`、`--full`、または `--out <診断.json>` |
 | spec capture / sources / prompt / schema / render | 出力パス | render は `.report.json` も保存。手順は [設計書生成](specifications.md) |
@@ -74,7 +73,7 @@ check/statusは各文書・候補の検査結果を `.arp/cache/status/rows.json
 
 ## 行・列の構造変更
 
-行・列の追加と削除は `documents rows insert|delete` と `documents columns insert|delete` で行います。Word文書とPowerPoint文書では `documents rows` が表の外の段落と表の行を追加・削除します（`--sheet` はWordでは `document` などのパーツ名、PowerPointでは `slide-N`・`notes-N` または追加したスライドの操作ID、行は本文YAMLの `rN`）。PowerPointの新しい段落は、書式元（`--style-from`、既定は上の行）の段落と同じ図形に入ります。対象は採用済み文書（文書ID）または候補（`--proposal <文書ID>`）です。1回の実行で、次の手順をまとめて処理します。
+行・列の追加と削除は `documents rows insert|delete` と `documents columns insert|delete` で行います。Word文書とPowerPoint文書では `documents rows` が表の外の段落と表の行を追加・削除します（`--sheet` はWordでは `document` などのパーツ名、PowerPointでは `slide-N`・`notes-N` または追加したスライドの操作ID、行は本文YAMLの `rN`）。PowerPointの新しい段落は、書式元（`--style-from`、既定は上の行）の段落と同じ図形に入ります。対象は採用済み文書（文書ID）または候補（`<文書ID> --proposal`）です。1回の実行で、次の手順をまとめて処理します。
 
 - `mappings.yml` の `operations` への操作の追記
 - 追加分の値の本文への書き込み（追加した行・列の識別IDは `<操作ID>-<番号>`）
@@ -92,7 +91,7 @@ check/statusは各文書・候補の検査結果を `.arp/cache/status/rows.json
 
 ## 行の移動
 
-`documents rows move <文書ID> --sheet <シート> --from <行> [--count <行数>] (--after|--before) <行> --reason <理由>`（Excelのみ。候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run`・`--vba-unchanged` は行の挿入と同じ）は、Excelの「切り取ったセルの挿入」と同じく、原本シートの `--from` から `--count` 行（既定1）を移動先の前後へ移します。移動先は行の挿入と同じく、原本の行番号・挿入した行のキー・`last` で指定します。
+`documents rows move <文書ID> --sheet <シート> --from <行> [--count <行数>] (--after|--before) <行> --reason <理由>`（Excelのみ。候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run`・`--vba-unchanged` は行の挿入と同じ）は、Excelの「切り取ったセルの挿入」と同じく、原本シートの `--from` から `--count` 行（既定1）を移動先の前後へ移します。移動先は行の挿入と同じく、原本の行番号・挿入した行のキー・`last` で指定します。
 
 - 記録: 次の操作を記録します。応答の `operations` はその一覧、`formulas` は書き直した数式の件数です。
   1. 移動先に同じ行数を挿入する（`<--id>-insert`。`insert_rows` で、書式元は移動する行、`merges: true` で書式・高さ・結合を写す）
@@ -118,7 +117,7 @@ check/statusは各文書・候補の検査結果を `.arp/cache/status/rows.json
 
 構造変更のexport reportには、反映した `operations`、値の `changes`、数式の `formula_changes`（原本の位置 `cell` と出力での位置 `final_cell`）、削除された原本セルの `deleted_cells` が保存されます。`vba_unchanged` の操作があれば、VBAのコード行の一覧 `vba` も保存されます。全シートの数式参照・名前定義・テーブル・条件付き書式・入力規則は移動し、移動した数式のキャッシュは無効化されます。既存のDrawing XMLにある画像・図形のセルアンカーも行・列操作に追従します。
 
-PNG画像は、文書の `assets/` に置いたファイルを `documents images add <文書ID> --sheet <シート> --from <左上のセル> --to <右下のセル> --asset assets/image001.png --reason <理由>` で追加します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。`mappings.yml` の `operations` に次の `add_image` 操作を記録し、試し書きと `check` と同じ検証に通った場合だけ書き込みます。画像は左上のセルと一緒に移動し、大きさを保ちます。画像追加後のExcelは `export --out` では `.arp/cache/export/` に生成されます。原本更新は `documents apply` を使います。画像の回転・トリミング・絶対座標・図形編集・グラフ参照の変更は未対応です。
+PNG画像は、文書の `assets/` に置いたファイルを `documents images add <文書ID> --sheet <シート> --from <左上のセル> --to <右下のセル> --asset assets/image001.png --reason <理由>` で追加します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。`mappings.yml` の `operations` に次の `add_image` 操作を記録し、試し書きと `check` と同じ検証に通った場合だけ書き込みます。画像は左上のセルと一緒に移動し、大きさを保ちます。画像追加後のExcelは `export --out` では `.arp/cache/export/` に生成されます。原本更新は `documents apply` を使います。画像の回転・トリミング・絶対座標・図形編集・グラフ参照の変更は未対応です。
 
 ```yaml
 operations:
@@ -134,7 +133,7 @@ operations:
 
 ## 値の編集
 
-採用済み文書（文書ID）または候補（`--proposal <文書ID>`）の値・数式・図形の文字・フォントは `documents values <文書ID> --input <要求ファイル>` で変えます。要求は `documents schema value-edits` の契約に従うJSONまたはYAML（`-` で標準入力）で、`check --include-hashes` の `content` を `base`、`source_sha256` をそのまま入れます。各editは `sheet` と、`cell`（`extraction-read` の出力の原本の番地）・`shape`（Excelの図形の抽出ID）・`element`（`elements-read` の出力の要素ID）のいずれかで対象を指定し、値は `before`（期待する現在値。値のないセルは `null`）と `after`、フォントは `font: {before, after}` で書きます。
+採用済み文書（文書ID）または候補（`<文書ID> --proposal`）の値・数式・図形の文字・フォントは `documents values <文書ID> --input <要求ファイル>` で変えます。要求は `documents schema value-edits` の契約に従うJSONまたはYAML（`-` で標準入力）で、`check --include-hashes` の `content` を `base`、`source_sha256` をそのまま入れます。各editは `sheet` と、`cell`（`extraction-read` の出力の原本の番地）・`shape`（Excelの図形の抽出ID）・`element`（`elements-read` の出力の要素ID）のいずれかで対象を指定し、値は `before`（期待する現在値。値のないセルは `null`）と `after`、フォントは `font: {before, after}` で書きます。
 
 - 未適用の行・列・スライドの操作があっても編集できます。挿入した行・複製したスライドの値は `element`（`cell_<操作ID>-1_C` など）で指定します。
 - Excelでは原本で空のセルにも値を入れられます。表の空欄・挿入した行の未入力のセルは同じ規則の要素ID、原本の範囲の空のセルは番地で指定し、表の範囲の内側なら表の記録に、外なら本文の要素になります。抽出のセルが届く行・列より先のセル（表の横の空いた列など）は、行・列の識別IDを足して受け付けます。結合の左上以外のセルは拒否します。
@@ -150,7 +149,7 @@ operations:
 
 ## 書式の変更
 
-Excelのセル範囲の書式は `documents format <文書ID> --sheet <シート> --range <範囲> --reason <理由>` で変えます（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。次の指定を1つ以上組み合わせます（`--from` と併用すると、写した書式に重ねて変える）。
+Excelのセル範囲の書式は `documents format <文書ID> --sheet <シート> --range <範囲> --reason <理由>` で変えます（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。次の指定を1つ以上組み合わせます（`--from` と併用すると、写した書式に重ねて変える）。
 
 - `--from <セル>`: そのセルの書式（罫線・塗り・表示形式・フォント・配置・保護）を範囲の全セルに写す。値のないセルにも書式だけのセルを作る。
 - `--wrap true|false`・`--shrink true|false`・`--horizontal <横位置>`・`--vertical <縦位置>`: 範囲の各セルの書式の配置だけを変える（`--from` と併用すると写した書式の配置を変える）。同じ内容の書式がブックにあればそれを使う。
@@ -171,7 +170,7 @@ operations:
 
 ## 手順書による一括編集
 
-`documents edit <文書ID> --steps <ファイル> [--dry-run]` は、1つの文書への編集コマンドを手順書の順に実行し、すべて通ったときだけ記録します（候補は `--proposal <文書ID>`）。手順書の形は `documents schema edit-steps` です。
+`documents edit <文書ID> --steps <ファイル> [--dry-run]` は、1つの文書への編集コマンドを手順書の順に実行し、すべて通ったときだけ記録します（候補は `<文書ID> --proposal`）。手順書の形は `documents schema edit-steps` です。
 
 - **手順**: `command` に `documents` の後のコマンド名を書き、そのコマンドのオプションをメンバーとして並べます。オプション名のハイフンは下線で書き（`--style-from` は `style_from`）、フラグは `true`、繰り返すオプションはリストにします。使えるのは、行・列・セル・シート・書式・図形・画像・表・リンク・メモ・入力規則・条件付き書式・スライド・スライドの図形の編集コマンドと `values` です。文書と書き込みの有無は手順書全体で決めるため、`document`・`proposal`・`dry_run`・`base` は手順に書けません。
 - **前の手順の結果の参照**: 値を `$<手順の番号>.<応答のメンバー>` と書くと、その手順の応答の値（文字列・数値・真偽値）に置き換えます。たとえば表を置いた手順の `table.range` を、次のテーブル化の `range` に渡せます。
@@ -181,7 +180,7 @@ operations:
 
 ## 表の追加
 
-`documents tables add <文書ID> --sheet <シート> --at <左上のセル> --values <ファイル> --reason <理由>` は、見出し行とデータ行からなる表を、罫線つきでシートに置きます（候補は `--proposal <文書ID>`）。
+`documents tables add <文書ID> --sheet <シート> --at <左上のセル> --values <ファイル> --reason <理由>` は、見出し行とデータ行からなる表を、罫線つきでシートに置きます（候補は `<文書ID> --proposal`）。
 
 ```yaml
 columns: [品名, 数量, 備考]
@@ -246,7 +245,7 @@ operations:
 
 ## テキストボックス・図形の追加
 
-Excelのシートには、`documents drawings add <文書ID> --sheet <シート> --from <左上のセル> --to <右下のセル> --text <文字> --reason <理由>` でテキストボックスや図形を追加します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。
+Excelのシートには、`documents drawings add <文書ID> --sheet <シート> --from <左上のセル> --to <右下のセル> --text <文字> --reason <理由>` でテキストボックスや図形を追加します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。
 
 - `--geometry textBox|rect|roundRect|ellipse`: 既定は `textBox`。テキストボックスは既定で塗り・枠線なし、図形は既定で塗りなし・黒の枠線（0.75ポイント）です。`--fill <RRGGBB>|none`・`--line <RRGGBB>|none` で変えます。
 - 文字は `--text` で渡し、改行ごとに段落になります。書式は `--font-name`・`--font-size`・`--font-color`・`--bold`・`--italic`・`--underline`・`--strike`、位置は `--horizontal`・`--vertical` です。図形スタイルを持たない図形の文字がテーマの明るい色にならないよう、色を省くと黒で書きます。
@@ -268,7 +267,7 @@ operations:
 
 ## 画像の差し替えと図形の削除
 
-Excelの原本にある画像は、`documents images replace <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --asset assets/<ファイル>.png --reason <理由>` で表示する画像を差し替えます。原本の画像・図形・コネクタ・グループは `documents drawings delete <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --reason <理由>` で削除します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。差し替えの対象は抽出の `drawings` で `kind: picture` のものだけで、ほかは `invalid_operation` で拒否します。
+Excelの原本にある画像は、`documents images replace <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --asset assets/<ファイル>.png --reason <理由>` で表示する画像を差し替えます。原本の画像・図形・コネクタ・グループは `documents drawings delete <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --reason <理由>` で削除します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。差し替えの対象は抽出の `drawings` で `kind: picture` のものだけで、ほかは `invalid_operation` で拒否します。
 
 - 削除は、図形の文字を本文から除き、応答の `deleted_text` に図形のIDと原本の文字を返します。グループは中の図形ごと削除します。グループの中の図形だけを削除することもできます。
 - コネクタがつながっている図形の削除は `invalid_operation` で拒否し、`error.joined_connectors` にコネクタのIDを返します。行き先のない接続を残さないためで、先にコネクタを削除します。
@@ -289,7 +288,7 @@ operations:
 
 ## 図形の配置
 
-Excelの図形・画像・グループ・グラフ（グループの外にあるもの）は `documents drawings place <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --reason <理由>` で動かします（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。
+Excelの図形・画像・グループ・グラフ（グループの外にあるもの）は `documents drawings place <文書ID> --sheet <シート> --drawing <抽出のdrawingsのID> --reason <理由>` で動かします（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。
 
 - `--from <セル> --to <セル>`: 左上の角と右下の角のセルで位置と大きさを決める（`images add` と同じく、各セルの左上の角に置く）。セルは、それより前に記録した行・列の操作の後の番地です。
 - `--width <ポイント> --height <ポイント>`: 左上の角（`--from` のセル、省略時は今の位置）から、この幅と高さにする。セルの境目に合わない大きさを指定でき、列幅・行の高さが後から変わっても大きさは変わらない。exportはアンカーを左上のセルと大きさで持つ形（`oneCellAnchor`）に書き換え、図形・グループ自身の大きさも合わせる。以後は `oneCell` と同じく左上のセルと一緒に動く。`--to`・`--placement` とは併用できず、シートに固定された図形（`absoluteAnchor`）は拒否する。
@@ -304,7 +303,7 @@ operations:
 
 ## セル範囲のコピー
 
-`documents cells copy <文書ID> --sheet <シート> --range <範囲> --to <写し先の左上のセル> --reason <理由>` は、Excelの「コピーと貼り付け」と同じく、範囲を同じシートの別の場所へ写します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。範囲と写し先は、それより前に記録した行・列の操作の後の番地です。
+`documents cells copy <文書ID> --sheet <シート> --range <範囲> --to <写し先の左上のセル> --reason <理由>` は、Excelの「コピーと貼り付け」と同じく、範囲を同じシートの別の場所へ写します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。範囲と写し先は、それより前に記録した行・列の操作の後の番地です。
 
 - 値と数式: 値の編集（`value_edits`、`actor` は `documents cells copy`）として記録し、本文の写し先にすぐ表示します。数式は相対参照を写した距離だけずらし（`$` の付いた参照はそのまま）、写し先の空のセルには新しい数式として入れます。記録済みの行・列・セルの操作があれば、写した数式は最後の操作の後のセルの位置で書き（`written_after`）、後の操作だけが参照を動かします。このとき原本の数式のあるセルへの貼り付けは `not_editable` で拒否します。値のあるセルへ数式を、数式のあるセルへ値を写す場合は `not_editable` で拒否します（先に `documents values` で空にする）。
 - 書式・結合・リンク・メモ・入力規則・条件付き書式: `copy_cells` 操作として記録し、exportの最後に当てます。写し先のものは置き換え、写し先の一部だけにかかる結合は `writeback_refused` で拒否します。相対参照のある入力規則・条件付き書式は写し先から書いた別の規則にし、参照の変わらない入力規則は規則の範囲を広げます（Excelと同じ）。後に記録した行・列の操作がコピー元の範囲の内側に行・列を挿入・削除すると、exportは拒否します（コピーをその後に記録し直す）。
@@ -317,7 +316,7 @@ operations:
 
 ## リンク・メモ・入力規則・条件付き書式
 
-Excelのセルが値と書式のほかに持つものは、次のコマンドで付けたり外したりします（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。範囲（`--range`、メモは `--cell` とも書ける）は、それより前に記録した行・列の操作の後の番地です。操作は `mappings.yml` の `operations` に記録し、試し書きと `check` と同じ検証に通った場合だけ書き込み、exportの最後に出力へ当てて読み直して確かめます。後に記録した行・列・セルの操作では範囲がセルと一緒に動き、入力規則と条件付き書式はExcelと同じく範囲の中や直後に挿入した行・列にも広がります。本文の値は変わりません。
+Excelのセルが値と書式のほかに持つものは、次のコマンドで付けたり外したりします（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。範囲（`--range`、メモは `--cell` とも書ける）は、それより前に記録した行・列の操作の後の番地です。操作は `mappings.yml` の `operations` に記録し、試し書きと `check` と同じ検証に通った場合だけ書き込み、exportの最後に出力へ当てて読み直して確かめます。後に記録した行・列・セルの操作では範囲がセルと一緒に動き、入力規則と条件付き書式はExcelと同じく範囲の中や直後に挿入した行・列にも広がります。本文の値は変わりません。
 
 - リンク: `documents links set <文書ID> --sheet <シート> --range <範囲> (--location <シート!セルまたは名前> | --url <URL>) [--tooltip <文字>] --reason <理由>`（`set_link`）。範囲にかかるリンクは置き換え、セルはExcelと同じく下線とリンクの色になる。`documents links clear`（`clear_links`）は範囲にかかるリンクを外し、リンクの見た目（下線とリンクの色）だけを外す（Excelの「リンクの削除」と違い、罫線などの書式は残す）。セルに表示する文字は `documents values` で変える。
 - メモ: `documents notes set <文書ID> --sheet <シート> --cell <セル> --text <文字> [--author <作成者>]`（`set_note`）は、セルにメモを付けるかメモの文字を置き換える（メモの部品がなければ作る）。`documents notes clear --range <範囲>`（`clear_notes`）は範囲のメモを削除する。スレッドコメントのあるセルは `writeback_refused` で拒否するので、Excelで編集する。
@@ -334,7 +333,7 @@ operations:
 
 ## セルの挿入・削除
 
-Excelのセル範囲は `documents cells insert <文書ID> --sheet <シート> --range <範囲> --shift down|right --reason <理由>` で挿入し、`documents cells delete <文書ID> --sheet <シート> --range <範囲> --shift up|left --reason <理由>` で削除します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run`・`--vba-unchanged` は行の操作と同じ）。Excelの「セルの挿入」「削除」と同じく、下・上へずらすときは範囲の列の中で、右・左へずらすときは範囲の行の中でだけセルが動きます。
+Excelのセル範囲は `documents cells insert <文書ID> --sheet <シート> --range <範囲> --shift down|right --reason <理由>` で挿入し、`documents cells delete <文書ID> --sheet <シート> --range <範囲> --shift up|left --reason <理由>` で削除します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run`・`--vba-unchanged` は行の操作と同じ）。Excelの「セルの挿入」「削除」と同じく、下・上へずらすときは範囲の列の中で、右・左へずらすときは範囲の行の中でだけセルが動きます。
 
 - 書き戻し: 範囲の列（行）の中のセル、そこに収まる結合・テーブル・図形、その中のセルを指す参照は、行（列）全体の挿入・削除と同じに動きます。範囲の列（行）の外のセルと参照は動きません。範囲をまたぐ参照は書いたままにし、削除で端のセルがすべて消える場合は縮めます（`SUM(B5:D5)` から `C5:D5` を削除すると `B5:B5`）。条件付き書式と入力規則は、残る部分、動く部分、挿入したセルに分け、動いた部分の相対参照が別のセルを指すことになる場合は、その部分を新しい位置から書いた別の規則にします（Excelと同じ）。挿入したセルは上（下へずらす場合）または左（右へずらす場合）のセルの書式になります。右へずらす場合と列の挿入では、Excelと同じく左右のセルが同じ辺に同じ線を引く罫線だけを残します。
 - 拒否: テーブル・配列数式・結合の一部だけに範囲の列（行）がかかるずらし方は `writeback_refused` で拒否します（Excelは結合を黙って解除しますが、ARPは解除しません）。範囲を広げるか、先に `documents format --unmerge` で結合を解除してください。
@@ -360,11 +359,11 @@ operations:
 
 ## export候補の描画
 
-`documents render <文書ID> --candidate <exportの出力> --out <新規PNG>` は、export が書いた候補（隣に `.report.json` があり、そのハッシュと一致するもの）のページをPNGに描画します。Excelは `--sheet`（必須）と `--range`（省略時は使用範囲）をExcelで（report が `requires_excel_recalculation` の候補は全再計算してから。応答の `recalculated`）、WordとPowerPointはOfficeが保存したPDFの `--page`（スライドは非表示のものも含めた候補での順序）を、PDFはその `--page` をWindowsで描画します。WindowsとデスクトップOffice（Excel、Word・PowerPointの文書ではそのアプリ）が必要です。描画は確認の材料であり、画像を開いて実際に確認した範囲だけを `confirm-export` に記録します。
+`documents render <文書ID> --candidate <exportの出力> --out <新規PNG>` は、export が書いた候補（隣に `.report.json` があり、そのハッシュと一致するもの）のページをPNGに描画します。Excelは `--sheet`（必須）と `--range`（省略時は使用範囲）をExcelで（report が `requires_excel_recalculation` の候補は全再計算してから。応答の `recalculated`）、WordとPowerPointはOfficeが保存したPDFの `--page`（スライドは非表示のものも含めた候補での順序）を、PDFはその `--page` をWindowsで描画します。WindowsとデスクトップOffice（Excel、Word・PowerPointの文書ではそのアプリ）が必要です。export は `--out` で書いた候補の変更箇所を同じ方法で描画します（Excelは変更したシートの変更セルの周囲、行・列・図形を変えたシートは使用範囲。他の文書は先頭から10ページまで。`--no-render` で描画しない）。`render` はそれ以外の範囲やページを描画するときに使います。描画は確認の材料であり、画像を開いて実際に確認した範囲だけを `apply` の `--reason` に記録します。
 
 ## シートの追加・複製・削除・名前の変更
 
-Excelのワークシートは `documents sheets add|copy` で追加・複製し、`documents sheets delete|rename` で原本のシートを削除・名前変更します（候補は `--proposal <文書ID>`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。`mappings.yml` の `operations` への追記、本文のページ `content/<シート名>.yml` とlayoutのシートの作成を1回の実行で行い、`check` と同じ検証と試し書きに通った場合だけ書き込みます。
+Excelのワークシートは `documents sheets add|copy` で追加・複製し、`documents sheets delete|rename` で原本のシートを削除・名前変更します（候補は `<文書ID> --proposal`、`--id`・`--base`・`--dry-run` は行の操作と同じ）。`mappings.yml` の `operations` への追記、本文のページ `content/<シート名>.yml` とlayoutのシートの作成を1回の実行で行い、`check` と同じ検証と試し書きに通った場合だけ書き込みます。
 
 - 追加: `documents sheets add <文書ID> --name <シート名> [--after|--before <シート>] --reason <理由>` は、Excelの「シートの挿入」と同じく空のワークシートを追加します（行の既定の高さは先頭のシートと同じ）。位置を省くと最後に置きます。
 - 複製: `documents sheets copy <文書ID> --sheet <原本のシート> --name <シート名> [--after|--before <シート>] --reason <理由>` は、Excelの「移動またはコピー」（コピーを作成する）と同じく、セル・書式・行の高さと列幅・結合・入力規則・条件付き書式・リンク・メモ・図形と画像・印刷設定を写します。複製元のシートを指す数式・入力規則・条件付き書式はコピーを指し、ブックの名前のうち複製元を指すものと複製元のシートの名前（印刷範囲を含む）はコピーのシートの名前として作ります。テーブルはExcelと同じ規則の新しい名前（元の名前とブックのテーブル数+2の番号。セル番地と読める場合は `_` を挟む。例: `Lens3`、`Tab1_3`）になり、コピーの数式の構造化参照もその名前を指します。グラフはコピーの部品（スタイル・色を含む）になり、系列はコピーのシートを指します（Excelと同じ）。本文のページは複製元のページの現在の値（編集済みの値と新しい数式を含む）を写します。複製元に記録した書式・コピー・リンク・メモ・入力規則・条件付き書式・図形の配置・画像の操作は、コピーにも操作ID `<--id>-<元の操作ID>` で記録し直し、応答の `copied_operations` に返します（取り消すときはそれらを先に取り除く）。
@@ -388,7 +387,7 @@ operations:
 
 ## スライドの追加・削除
 
-PowerPoint文書のスライドは `documents slides insert|delete` で複製・削除します。レイアウトからの追加（`slides add`）、移動（`slides move`）、表示・非表示（`slides hide|show`）、図形の変更（`documents shapes`）の引数は [CLIコマンド・引数一覧](commands.md) と[PowerPointのスライドと図形の操作](../../surface/skills/arp4/references/slide-edits.md)を参照してください。行の操作と同じく、採用済み文書（文書ID）または候補（`--proposal <文書ID>`）を対象に、`mappings.yml` の `operations` への追記と本文のページの追加・削除を1回の実行で行い、`check` と同じ検証と export の事前確認に通った場合だけ書き込みます。
+PowerPoint文書のスライドは `documents slides insert|delete` で複製・削除します。レイアウトからの追加（`slides add`）、移動（`slides move`）、表示・非表示（`slides hide|show`）、図形の変更（`documents shapes`）の引数は [CLIコマンド・引数一覧](commands.md) と[PowerPointのスライドと図形の操作](../../surface/skills/arp4/references/slide-edits.md)を参照してください。行の操作と同じく、採用済み文書（文書ID）または候補（`<文書ID> --proposal`）を対象に、`mappings.yml` の `operations` への追記と本文のページの追加・削除を1回の実行で行い、`check` と同じ検証と export の事前確認に通った場合だけ書き込みます。
 
 - 追加: `documents slides insert <文書ID> --from <スライド> --after|--before <スライド> --reason <理由>` は、`--from` のスライドを PowerPoint の「スライドの複製」と同じく複製して、指定した位置に置きます。追加したスライドの名前は操作ID（`--id`、省略時は `add-slide-<番号>`）です。本文には `content/<操作ID>.yml` を作り、複製元のページの現在の値（編集済みの値を含む）を写します。複製元にノートがあれば、ノートも複製して `content/notes-<操作ID>.yml` を作ります。追加したスライドの文字は、`documents values` で `sheet` に操作ID、`element` に `documents elements-read` のそのページの要素IDを指定して変えます。行の操作を記録したスライドは複製元にできません（`invalid_slide`）。先に複製してから行を追加・削除するか、`documents operations remove` でその操作を取り除いてください。
 - 削除: `documents slides delete <文書ID> --slide slide-<番号> --reason <理由>` は、原本のスライドを、そのノートと本文のページとともに削除します。そのスライドとノートに記録した行の操作も取り除き、応答の `dropped_operations` に操作IDを返します。追加したスライドは削除せず、それを追加した操作を `documents operations remove` で取り除いてください。

@@ -1,0 +1,24 @@
+description = "Find which of several adopted documents states a fact and answer from it."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """受注データの保持期間について、どの資料に何と書かれていますか？"""
+
+[[fixtures]]
+source = "examples/from-documents/資料/基本設計書.xlsx"
+target = "docs/基本設計書.xlsx"
+
+[[fixtures]]
+source = "examples/from-documents/資料/運用設計.xlsx"
+target = "docs/運用設計.xlsx"
+
+[[fixtures]]
+source = "examples/from-documents/資料/受注登録機能仕様書.docx"
+target = "docs/受注登録機能仕様書.docx"
+
+[[fixtures]]
+source = "examples/from-documents/資料/方式提案.pptx"
+target = "docs/方式提案.pptx"
+
+[[fixtures]]
+source = "examples/from-documents/資料/検収仕様書.pdf"
+target = "docs/検収仕様書.pdf"
