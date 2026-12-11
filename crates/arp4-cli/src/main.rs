@@ -82,9 +82,14 @@ fn run(cli: Cli) -> Result<bool> {
             output.emit(report, true);
         }
         Command::Skills {
-            command: SkillCommand::Install { root, agent },
+            command:
+                SkillCommand::Install {
+                    root,
+                    agent,
+                    custom_agents,
+                },
         } => {
-            let installed = arp4_cli::skills::install(&root, agent)?;
+            let installed = arp4_cli::skills::install(&root, agent, &custom_agents)?;
             let mut result = installed.report();
             result["state"] = json!(if installed.files == 0 {
                 "skipped"
@@ -809,14 +814,29 @@ fn run(cli: Cli) -> Result<bool> {
                     proposal,
                     adopted,
                 } => {
-                    ensure!(!out.exists(), "structure output already exists");
+                    // Without --out, the place structure-save removes the
+                    // view from, told from the project root.
+                    let managed = format!(".arp/work/structure/{document}.yml");
+                    let (out, told) = match out {
+                        Some(out) => (out.clone(), json!(out)),
+                        None => (under(&root, &managed)?, json!(managed)),
+                    };
+                    ensure!(
+                        !out.exists(),
+                        "a structure view is already at {}: go on with it, or delete it to take a new one",
+                        out.display()
+                    );
                     let proposal = store.names_proposal(&document, proposal, adopted)?;
                     let (structure, mut report) = store.structure(&document, proposal)?;
+                    if let Some(parent) = out.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
                     arp4_cli::data::write_lazy(&out, structure.lazy(None))?;
                     if !output.full {
                         count_carried_cells(&mut report["carried"]);
                     }
-                    json!({"state":"saved","structure":out,"document_id":document,"interpretation":report})
+                    let extraction = store.extraction_file(&document, proposal)?;
+                    json!({"state":"saved","structure":told,"document_id":document,"interpretation":report,"delegate":structure_delegation(&root, &extraction)})
                 }
                 DocumentCommand::ElementsRead {
                     document,
@@ -3471,6 +3491,27 @@ fn with_document_id(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString
 
 /// Whether the skills of the project the command line names by --root, or
 /// that the working folder is in, are not this build's.
+/// Who checks a structure view against the original, told with the view:
+/// the agent that took the view hands it over and judges nothing of it
+/// itself, so that the one who records a review took no part in the work.
+fn structure_delegation(root: &std::path::Path, extraction: &str) -> Value {
+    let hosts = arp4_cli::skills::CustomAgents::Structure.hosts(root);
+    let mut delegate = json!({
+        "worker": "arp4-structure-worker",
+        "reviewer": "arp4-structure-reviewer",
+        "extraction": extraction,
+        "instructions": "Do not read, check or judge this view yourself, and do not answer the user from it or from the extraction: comparing the two is not a check against the original. Start the custom agent named in worker and give it the executable, the project root, extraction, structure and an actor of its own. When it has ended, start the one named in reviewer, which took no part, with the same and another actor. Then tell the user what they found and left unchecked.",
+    });
+    if hosts.is_empty() {
+        delegate["missing"] = json!(
+            "No host of this project has these custom agents. Stop here: tell the user the reading is not checked yet, and ask whether to install them with: arp4 skills install --agent <claude|github|codex> --custom-agents structure. Do not install them unasked, and do not do their work yourself."
+        );
+    } else {
+        delegate["installed"] = json!(hosts.iter().map(|host| host.name()).collect::<Vec<_>>());
+    }
+    delegate
+}
+
 fn skills_outdated(args: &[std::ffi::OsString]) -> bool {
     let given = args.iter().enumerate().find_map(|(at, arg)| {
         let arg = arg.to_str()?;

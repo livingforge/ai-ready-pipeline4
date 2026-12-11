@@ -36,7 +36,7 @@ arp4 skills install --root <project> --agent <agent>
 arp4 documents init --root <project>
 ```
 
-`<project>` は文書プロジェクトの絶対パス。空白を含むパスはシェルに合わせて引用する。`<agent>` の選択肢は `arp4 skills install --help` で確認する。スキル・参照資料・カスタムAgentをまとめて導入する。導入後はホストに設定を再読込させ、親がarp4スキルから担当Agentを呼び出す。対応形式と委任の仕組みは `docs/guides/custom-agents.md` を参照する。未対応ホストでは原稿を独立した担当セッションに読み込ませ、未対応のAgent名をCLIに渡さない。
+`<project>` は文書プロジェクトの絶対パス。空白を含むパスはシェルに合わせて引用する。`<agent>` の選択肢は `arp4 skills install --help` で確認する。スキルと参照資料を導入する。カスタムAgentは既定では導入しない。構造解釈の整理を担当へ委任するなら `--custom-agents structure`、要件・仕様のworkflowを使うなら `--custom-agents spec` を付ける（両方は `structure,spec`）。導入後はホストに設定を再読込させ、親がarp4スキルから担当Agentを呼び出す。対応形式と委任の仕組みは `docs/guides/custom-agents.md` を参照する。未対応ホストでは原稿を独立した担当セッションに読み込ませ、未対応のAgent名をCLIに渡さない。
 
 導入後、Cargo のインストール先 `bin` がユーザーの PATH に登録されているか確認する。Windows は `[Environment]::GetEnvironmentVariable('Path','User')`、Linux はログインシェルの設定で確認する。未登録なら、Windows はユーザー環境変数の Path に追加し（管理者権限は不要）、Linux は `~/.cargo/env` を読み込む設定をシェルの起動ファイルに追加する。既存の PATH を上書きせず追記する。変更できない場合だけ実行ファイルを絶対パスで使う。既定は Windows の `%USERPROFILE%/.cargo/bin/arp4.exe`、Linux の `$HOME/.cargo/bin/arp4`。`CARGO_HOME` やインストール先を変更している場合は実際の場所を確認し、別バージョンを誤って実行しない。
 
@@ -55,4 +55,4 @@ arp4 upgrade --root <project>
 arp4 upgrade --root <project> --apply
 ```
 
-`--apply` なしの応答（`skills` の `written`・`removed`・`backed_up`）を利用者に示し、了承を得てから `--apply` を実行する。プロジェクトにあるホストのスキル・カスタムAgentを新しい版にそろえ、新しい版にないものを削除する。編集されたファイルは `.arp/backup/` に退避してから置き換える。退避先は応答の `skills.backup`。スキルは実行ファイルに含まれるため、`.claude/`・`.github/`・`.agents/`・`.codex/` をソースやほかのプロジェクトからコピーして更新しない。コピーでは古い版のファイルが残る。更新後はホストにスキルを読み込み直させる。利用操作はソース内の `surface/skills/arp4/body.md`、詳細は `docs/guides/rust-preview.md` を参照する。
+`--apply` なしの応答（`skills` の `written`・`removed`）を利用者に示し、了承を得てから `--apply` を実行する。プロジェクトにあるホストのスキルと、導入済みのカスタムAgentを新しい版にそろえ（導入していない組の担当は加えない）、新しい版にないものを削除する。プロジェクトで編集されたファイルも区別なく置き換え・削除する。退避はしないので、残したい編集は `--apply` の前にコミットしておき、元の内容はGitから戻す。スキルは実行ファイルに含まれるため、`.claude/`・`.github/`・`.agents/`・`.codex/` をソースやほかのプロジェクトからコピーして更新しない。コピーでは古い版のファイルが残る。更新後はホストにスキルを読み込み直させる。利用操作はソース内の `surface/skills/arp4/body.md`、詳細は `docs/guides/rust-preview.md` を参照する。

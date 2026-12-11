@@ -113,6 +113,14 @@ impl Workflow {
             "--run-id",
             self.run_id()
         ]);
+        // The whole first command, as its arguments: agents put the workflow
+        // arguments after the subcommand or left them out.
+        let mut first = vec![json!(binary)];
+        first.extend(assignment["workflow_arguments"].as_array().unwrap().iter().cloned());
+        first.extend(["read", "--task"].map(|s| json!(s)));
+        first.push(assignment["task_ref"].clone());
+        first.extend(["--max-bytes", "12000"].map(|s| json!(s)));
+        assignment["first_command"] = json!(first);
         assignment["claimed"] = json!(false);
         assignment["agent"] = json!(if task.stage.is_review() {
             "arp4-reviewer"
@@ -120,7 +128,7 @@ impl Workflow {
             "arp4-worker"
         });
         assignment["instructions"] = json!(
-            "Follow the named custom agent definition. Use the supplied executable, working_directory and workflow_arguments; start with read --task <task_ref> --max-bytes 12000. On success, no report (only '完了' if required); on interruption, briefly flag it and report only blockers absent from CLI records."
+            "For the agent named in agent; the parent only passes this on, with an actor of that agent instance alone, and runs no read or submit. Each command: executable, workflow_arguments, subcommand, in working_directory; start with first_command. Report only '完了', or blockers absent from CLI records."
         );
         Ok(assignment)
     }

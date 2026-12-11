@@ -8,8 +8,8 @@ ARP では、AI エージェントが文書を読み、編集し、原本へ書�
 |---|---|---|
 | CLI（`arp4`） | Rust の実行ファイル | 管理データと原本の読み書き、契約の検証、版の照合、記録。モデルは呼ばない（workflow の自動実行を除く） |
 | 親のエージェント | 利用者と会話しているエージェント。`arp4` スキルを読む | 利用者の依頼を CLI の操作に置き換える。workflow では担当への割当と完了の確認 |
-| 作成・修正担当（`arp4-worker`、`arp4-structure-worker`） | カスタム Agent | 抽出・関連付け・修正、構造解釈の整理 |
-| 独立レビュー担当（`arp4-reviewer`、`arp4-structure-reviewer`） | カスタム Agent | 原文との照合と指摘。修正はしない |
+| 作成・修正担当（`arp4-worker`、`arp4-structure-worker`） | カスタム Agent。`skills install --custom-agents` で加えたプロジェクトだけにある | 抽出・関連付け・修正、構造解釈の整理 |
+| 独立レビュー担当（`arp4-reviewer`、`arp4-structure-reviewer`） | カスタム Agent。同上 | 原文との照合と指摘。修正はしない |
 | 利用者 | 人 | 依頼、レビュー、書き戻しの確認、保護解除の承認、判断待ち事項の決定 |
 
 親をさらに別のエージェントの下に置く階層は作りません。担当は別の Agent へ再委任できません（[担当が使える道具](../guides/custom-agents.md#担当が使える道具)）。

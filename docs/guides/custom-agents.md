@@ -1,8 +1,19 @@
 # カスタムAgentによる委任
 
-`arp4 skills install --root <project> --agent codex` で、親が使うarp4スキル、用途別の参照資料、arp4-structureスキル、委任先のカスタムAgent（構造解釈の作成・レビュー担当を含む）を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。設定を再読込したホストで「arp4スキルを使って既存workflowを続行」と依頼します。arp4を新しい版に置き換えたら `arp4 upgrade --root <project> --apply` で、導入済みのホストのスキル・Agentを新しい版にそろえます（[導入手順](install.md)）。モデル・権限・ホストの同時実行設定は変更しません。
+`arp4 skills install --root <project> --agent codex` で、親が使うarp4スキルと用途別の参照資料を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。スキルは `arp4` の1つだけで、構造解釈の進め方も参照資料に含みます。
 
-| ホスト | 親の入口 | 委任先 |
+委任先のカスタムAgentは既定では配置しません。資料を読む・探す・直す・原本へ反映する、という使い方では担当へ委任しないため、ホストのAgentの一覧にARPの担当を並べないためです。使う作業に合わせて `--custom-agents` で加えます。
+
+| 指定 | 加わる担当 | 使う作業 |
+| --- | --- | --- |
+| `--custom-agents structure` | `arp4-structure-worker`、`arp4-structure-reviewer` | 構造解釈（表と本文の区分、図形の関係、画像OCR）の整理と独立レビュー |
+| `--custom-agents spec` | `arp4-worker`、`arp4-reviewer` | 要件・仕様のworkflow（抽出・関連付け・修正と独立レビュー） |
+
+両方は `--custom-agents structure,spec` です。一度加えた担当は、以後の `skills install` と `arp4 upgrade` が指定なしで新しい版にそろえます。担当のファイルを削除すれば、その組は外れたままになります。担当がないまま作業を始めた親は、スキルの案内に従い、利用者の了承を得て同じコマンドで加えます。
+
+設定を再読込したホストで「arp4スキルを使って既存workflowを続行」と依頼します。arp4を新しい版に置き換えたら `arp4 upgrade --root <project> --apply` で、導入済みのホストのスキル・Agentを新しい版にそろえます（[導入手順](install.md)）。モデル・権限・ホストの同時実行設定は変更しません。
+
+| ホスト | 親の入口 | 委任先（`--custom-agents` で加えたもの） |
 | --- | --- | --- |
 | Codex | `.agents/skills/arp4/SKILL.md` | `.codex/agents/arp4-worker.toml`、`arp4-reviewer.toml`、`arp4-structure-worker.toml`、`arp4-structure-reviewer.toml` |
 | Claude Code | `.claude/skills/arp4/SKILL.md` | `.claude/agents/arp4-worker.md`、`arp4-reviewer.md`、`arp4-structure-worker.md`、`arp4-structure-reviewer.md` |
@@ -19,7 +30,7 @@
 | `surface/skills/arp4/body.md` | 用途別の入口、親と担当の責務 |
 | `surface/skills/arp4/references/orchestration.md` | workflow実行時の割当・再利用・独立性・完了判断、必要時の計測 |
 | `surface/skills/arp4/references/` のその他 | 原本・設計書・台帳の操作手順とCLI応答の読み方。用途別に分け、親は依頼に該当する資料だけを読む |
-| `surface/skills/arp4-structure/body.md` | 構造解釈の進行。照合の基準は構造解釈の作成担当の定義に置き、担当を起動できない環境では親がその定義を読む |
+| `surface/skills/arp4/references/structure-interpretation.md` | 構造解釈の進行。照合の基準は構造解釈の作成担当の定義に置き、担当を起動できない環境では親がその定義を読む |
 | `surface/agents/*/body.md` | 各担当の判断基準と担当範囲 |
 | `surface/agents/common.md` | handoffからの読取・検証・提出・結果報告 |
 
@@ -51,7 +62,7 @@
 
 ## 配布と確認
 
-正本は `surface/skills/` と `surface/agents/`。build.rsがCLIに埋め込み、`cargo run --locked --example sync_docs` がホスト別のファイルを生成します。生成先を直接編集しません。導入先で編集されたスキル・Agent・参照ファイルは、既存の所有記録による保護の対象です。
+正本は `surface/skills/` と `surface/agents/`。build.rsがCLIに埋め込み、`cargo run --locked --example sync_docs` がホスト別のファイルを生成します。生成先を直接編集しません。導入先で編集されたスキル・Agent・参照ファイルも、`skills install` と `arp4 upgrade` が新しい版に置き換えます。編集されていたかどうかは調べず、退避もしません（プロジェクトをGitで管理している前提です）。
 
 ホスト側でカスタムAgentと委任ツールが利用可能であることを確認してください。新規配置の反映方法と再開操作はホストに依存します。委任できない場合は独立セッションへ引き継ぎ、レビューを実施済みと扱いません。
 

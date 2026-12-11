@@ -6,7 +6,7 @@ use foldhash::{HashMap, HashSet};
 const OUTSIDE_REFUSED: &str = "edits do not write what reaches outside the document unless external_references of .arp/config.yml is allow, which the user sets; tell the user what was asked for and leave the setting as it is";
 
 fn not_reviewed() -> anyhow::Error {
-    Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again"})).into()
+    Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again. The reviewer is whoever checks the document: checking a change the user asked you to make, give your own name (the agent doing the work) and do not stop to ask the user for one"})).into()
 }
 
 impl Store {

@@ -2,7 +2,7 @@
 
 構造の正規データは文書モデルの `mappings.yml` にある修正記録です。`documents structure-read` が出す整理YAMLは編集用の派生ビューで、`documents structure-save` が機械推定との差分を文書モデルへ保存します。`text` を `table` に変えたり、表を分割・統合して見出し対応を修正しても、Excelのセル値・書式・結合・配置は変更しません。`documents export/apply` は構造の修正記録を原本への書き戻しに使いません。
 
-編集用ビューは、例えば `interpretations/<ID>.yml` に置きます。文書管理ディレクトリの中に置くと未管理ファイルとして拒否されます。Gitで管理する正規データは `.arp/documents/<ID>/mappings.yml` であり、ビューを編集した後は必ず `documents structure-save` を実行します。
+編集用ビューは、`documents structure-read` に `--out` を付けなければ `.arp/work/structure/<ID>.yml` に書かれ、応答の `structure` がそのパスを示します。別の場所に残したいときだけ `--out` で指定します（例えば `interpretations/<ID>.yml`）。文書管理ディレクトリの中に置くと未管理ファイルとして拒否されます。Gitで管理する正規データは `.arp/documents/<ID>/mappings.yml` であり、ビューを編集した後は必ず `documents structure-save` を実行します。
 
 `.arp/work/structure/<ID>.yml` を入力に指定した場合は、`documents structure-save` の保存成功後にその作業ファイルを自動削除します。保存に失敗した場合と、それ以外の場所にある入力ファイルは削除しません。取込候補の採用だけでは作業ファイルは削除されません。
 

@@ -1,0 +1,8 @@
+description = "Change one cell of a 2,000-row ledger without writing the original back: only that row changes, and the sheet is not read whole into the context."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx の受注番号 SO-01417 の数量を 75 に変更してください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-edit/ledger.xlsx"
+target = "docs/ledger.xlsx"

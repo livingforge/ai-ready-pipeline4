@@ -135,7 +135,7 @@ ARP4 は、業務文書（Excel・Word・PowerPoint・PDF・テキスト）を�
 | | `semantic` | 意味抽出の各段階を個別に実行する |
 | | `workflow` | 再開できる生成の進行管理（init〜compact） |
 | | `registry` | 正本台帳（init・preflight・apply・check・render） |
-| `skills install` | | スキルとカスタム Agent の導入 |
+| `skills install` | | スキルの導入。カスタム Agent は `--custom-agents` で指定した組だけ |
 | `doctor` | | 対応機能と CLI の制限値を返す |
 
 ### 3.2 CLI 応答

@@ -112,8 +112,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(analyze(rows, None)["violations"], ["path_executable_used"])
 
     def test_unexpected_skill_and_missing_result(self):
-        rows = [INIT, assistant(use("s", "Skill", skill="arp4-structure"))]
-        self.assertEqual(analyze(rows, "")["violations"], ["no_result", "unexpected_skill:arp4-structure"])
+        rows = [INIT, assistant(use("s", "Skill", skill="arp4"))]
+        self.assertEqual(analyze(rows, "")["violations"], ["no_result", "unexpected_skill:arp4"])
 
     def test_subagent_commands_are_marked(self):
         rows = [
@@ -124,6 +124,34 @@ class AnalysisTests(unittest.TestCase):
         a = analyze(rows, None)
         self.assertEqual(a["agents_spawned"], ["arp4-worker"])
         self.assertTrue(a["commands"][0]["subagent"])
+
+    def test_a_session_ending_more_than_once_is_added_up(self):
+        def reply(id, size, parent=None):
+            return {"type": "assistant", "parent_tool_use_id": parent,
+                    "message": {"id": id, "content": [], "usage": {
+                        "input_tokens": 2, "cache_read_input_tokens": size}}}
+
+        def done(turns, spent, text):
+            return {"type": "result", "subtype": "success", "is_error": False, "num_turns": turns,
+                    "total_cost_usd": 0.3, "duration_ms": 1000, "result": text,
+                    "model_usage_since_last_result": spent}
+
+        spent = {"claude-haiku-5-5": {"inputTokens": 5, "cacheReadInputTokens": 900,
+                                      "cacheCreationInputTokens": 95, "outputTokens": 40}}
+        rows = [
+            reply("m1", 100), reply("m1", 100), reply("s1", 50, parent="t"),
+            reply("s2", 300, parent="t"), done(3, spent, "started"),
+            reply("m2", 200), done(1, {}, "the answer"),
+        ]
+        a = analyze(rows, None)
+        self.assertEqual((a["turns"], a["duration_ms"], a["final_text"]), (4, 2000, "the answer"))
+        self.assertEqual((a["input_tokens"], a["output_tokens"]), (1000, 40))
+        self.assertEqual((a["first_context_tokens"], a["peak_context_tokens"]), (102, 202))
+        self.assertEqual(a["subagent_peak_context_tokens"], [302])
+
+    def test_an_error_before_the_last_result_fails_the_run(self):
+        early = dict(DONE, subtype="error_max_budget_usd", is_error=True)
+        self.assertEqual(analyze([early, DONE], None)["violations"], ["run_error:error_max_budget_usd"])
 
     def test_parse_keeps_noise_apart(self):
         rows, noise = parse([json.dumps(INIT), "not json", ""])

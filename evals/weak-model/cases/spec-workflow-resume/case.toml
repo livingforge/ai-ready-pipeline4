@@ -1,0 +1,15 @@
+description = "Asked to carry on a started spec workflow, in a project with the workflow agents: the parent hands the extraction to the worker and the reviews to the independent reviewer through handoff, confirms each by receipt, and reads none of the task material itself."
+expect_skill = "arp4"
+setup = [
+    ["skills", "install", "--agent", "claude", "--custom-agents", "spec"],
+    ["documents", "init"],
+    ["documents", "import", "docs/order-spec.txt", "--adopt"],
+    ["spec", "capture", "--extraction", ".arp/documents/order-spec.txt/extraction.json", "--out", ".arp/work/order-input.json"],
+    ["spec", "workflow", "--root", ".", "--run-id", "order", "init", "--input", ".arp/work/order-input.json"],
+]
+timeout_seconds = 2400
+prompt = """docs/order-spec.txt から要件・仕様を抽出する workflow を run-id「order」で開始してあります。続きを進めて、抽出と独立レビューを終わらせてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/spec-workflow-resume/order-spec.txt"
+target = "docs/order-spec.txt"

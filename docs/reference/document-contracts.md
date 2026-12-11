@@ -3211,10 +3211,8 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"What arp4 last installed of its skills and custom agents in the project, in .arp/skills.json, written by skills install and upgrade. A file whose content is not the one recorded is taken for the user's edit and copied to .arp/backup/ before it is replaced or removed.","required":["schema_version","bundle","files"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The build whose skills and custom agents are installed in the project, in .arp/skills.json, written by skills install and upgrade.","required":["schema_version","bundle"],"type":"object"}</code> |
 | <code>/properties/bundle</code> | <code>{"description":"One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
-| <code>/properties/files</code> | <code>{"description":"The files installed, by path from the project root, with the SHA-256 of their content as written (CRLF read as LF).","type":"object"}</code> |
-| <code>/properties/files/additionalProperties</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 
 ## value-edits

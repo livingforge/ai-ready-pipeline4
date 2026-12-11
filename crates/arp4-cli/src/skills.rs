@@ -33,6 +33,46 @@ impl Agent {
     }
 }
 
+/// The custom agents `skills install --custom-agents` adds, by the work they
+/// are delegated: a project that does not do the work has none of them in
+/// the folder its host lists agents from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum CustomAgents {
+    /// The worker and the independent reviewer of structure interpretation.
+    Structure,
+    /// The worker and the independent reviewer of a spec workflow.
+    Spec,
+}
+
+impl CustomAgents {
+    /// The set the agent in a file of this name is of.
+    fn of(file: &str) -> Self {
+        if file.starts_with("arp4-structure") {
+            CustomAgents::Structure
+        } else {
+            CustomAgents::Spec
+        }
+    }
+}
+
+impl CustomAgents {
+    /// The hosts of the project at `root` that have the custom agents of
+    /// this set, each of them as a file.
+    pub fn hosts(self, root: &Path) -> Vec<Host> {
+        let assets = bundled();
+        Host::ALL
+            .into_iter()
+            .filter(|host| {
+                let mut files = assets
+                    .iter()
+                    .filter(|asset| host.custom_agents(asset.path) == Some(self))
+                    .peekable();
+                files.peek().is_some() && files.all(|asset| root.join(asset.path).is_file())
+            })
+            .collect()
+    }
+}
+
 /// A host that reads skills and custom agents from folders of the project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Host {
@@ -64,6 +104,12 @@ impl Host {
 
     fn holds(self, path: &str) -> bool {
         self.folders().iter().any(|folder| path.starts_with(folder))
+    }
+
+    /// The set of custom agents the file at `path` is of; None: a file of
+    /// the skill, or of another host.
+    fn custom_agents(self, path: &str) -> Option<CustomAgents> {
+        path.strip_prefix(self.folders()[1]).map(CustomAgents::of)
     }
 }
 
@@ -97,17 +143,8 @@ pub fn bundle_hash() -> String {
     hash_of(&bundled())
 }
 
-/// Whether some build bundled a file of this content before the files were
-/// installed by arp4 itself: users copied the folders of a checkout over
-/// their project, and nothing recorded what was copied. The list is fixed;
-/// files installed since are told by the project's record. Kept until 1.0.0.
-fn shipped(hash: &str) -> bool {
-    crate::migrate::shipped_skill(hash)
-}
-
 const RECORD: &str = ".arp/skills.json";
-/// The record of installations before `.arp/skills.json`, removed.
-const OLD_RECORD: &str = ".arp/installed-skills.json";
+use crate::migrate::OLD_SKILL_RECORD as OLD_RECORD;
 const LOCK: &str = ".arp/skills.lock";
 
 // Reject junctions as well as symbolic links, including links which point inside root.
@@ -168,15 +205,12 @@ pub struct Sync {
     pub hosts: Vec<Host>,
     /// The files this build bundles for those hosts.
     pub files: usize,
-    /// Files written: missing or of an earlier build.
+    /// Files written: missing, or of another content than this build's,
+    /// whether an earlier build's or an edit made in the project.
     pub written: Vec<String>,
-    /// Files no longer bundled, removed.
+    /// Files no longer bundled, removed. No copy of a file replaced or
+    /// removed is kept: the project's Git holds what it was.
     pub removed: Vec<String>,
-    /// Files edited in the project, copied to `backup` before they were
-    /// replaced or removed.
-    pub backed_up: Vec<String>,
-    /// The folder the edited files were copied to, from the project root.
-    pub backup: Option<String>,
 }
 
 impl Sync {
@@ -186,17 +220,10 @@ impl Sync {
             "hosts": self.hosts.iter().map(|host| host.name()).collect::<Vec<_>>(),
             "files": self.files,
         });
-        for (key, list) in [
-            ("written", &self.written),
-            ("removed", &self.removed),
-            ("backed_up", &self.backed_up),
-        ] {
+        for (key, list) in [("written", &self.written), ("removed", &self.removed)] {
             if !list.is_empty() {
                 report[key] = json!(list);
             }
-        }
-        if let Some(backup) = &self.backup {
-            report["backup"] = json!(backup);
         }
         report
     }
@@ -253,57 +280,28 @@ fn installed(root: &Path, host: Host, found: &mut BTreeMap<String, Vec<u8>>) -> 
     Ok(())
 }
 
-/// The record of the files installed: the file as it is, and by path the
-/// hashes of the files as written.
-struct Record {
-    bytes: Vec<u8>,
-    files: BTreeMap<String, String>,
-}
-
-fn recorded(root: &Path) -> Result<Option<Record>> {
+/// The record of the build whose skills are installed, as the file is.
+/// Nothing is decided by what it holds: a record of another content, an
+/// earlier build's or a broken one, is written again.
+fn recorded(root: &Path) -> Result<Option<Vec<u8>>> {
     let path = checked(root, RECORD)?;
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(&path)?;
-    let record: Value = serde_json::from_slice(&bytes).context("invalid skill record")?;
-    crate::data::validate("skills-record", &record).context("invalid skill record")?;
-    let files = serde_json::from_value(record["files"].clone())?;
-    Ok(Some(Record { bytes, files }))
-}
-
-/// A folder for the edited files of this run, below `.arp/backup/`, named by
-/// the time in UTC.
-fn backup_folder(root: &Path) -> Result<String> {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let (year, month, day) = crate::excel::number_format::civil(seconds.div_euclid(86_400));
-    let time = seconds.rem_euclid(86_400);
-    let stamp = format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        time / 3600,
-        time / 60 % 60,
-        time % 60
-    );
-    let mut name = format!(".arp/backup/skills-{stamp}");
-    let mut n = 1;
-    while checked(root, &name)?.exists() {
-        n += 1;
-        name = format!(".arp/backup/skills-{stamp}-{n}");
-    }
-    Ok(name)
+    Ok(Some(fs::read(&path)?))
 }
 
 /// What brings the skills of the project at `root` in step with `assets`:
-/// the hosts it has files of, and `added`, get every file bundled for them;
-/// arp4's files no longer bundled are removed. A file the record or
-/// `shipped` does not know is an edit and is copied to a backup first.
+/// the hosts it has files of, and `added`, get every file of the skill
+/// bundled for them; arp4's files no longer bundled are removed. Custom
+/// agents are written for a host only where it has agents of their set
+/// already, or where the host is added with the set among `agents`. A file
+/// edited in the project is replaced or removed like any other.
 fn plan(
     root: &Path,
     assets: &[Asset<'_>],
-    shipped: &dyn Fn(&str) -> bool,
     added: &[Host],
+    agents: &[CustomAgents],
 ) -> Result<Plan> {
     let record = recorded(root)?;
     let mut found = BTreeMap::new();
@@ -315,26 +313,36 @@ fn plan(
             hosts.insert(host);
         }
     }
-    let known = |path: &str, hash: &str| {
-        record
-            .as_ref()
-            .is_some_and(|record| record.files.get(path).is_some_and(|h| h == hash))
-            || shipped(&hash[..16])
-    };
+    let mut sets = BTreeSet::new();
+    for &host in &hosts {
+        sets.extend(
+            found
+                .keys()
+                .filter_map(|path| host.custom_agents(path))
+                .map(|set| (host, set)),
+        );
+        if added.contains(&host) {
+            sets.extend(agents.iter().map(|&set| (host, set)));
+        }
+    }
     let mut sync = Sync {
         hosts: hosts.iter().copied().collect(),
         ..Sync::default()
     };
     let mut changes = Vec::new();
-    let mut backups = Vec::new();
-    let mut files = BTreeMap::new();
     let selected: Vec<_> = assets
         .iter()
-        .filter(|asset| hosts.iter().any(|host| host.holds(asset.path)))
+        .filter(|asset| {
+            hosts.iter().any(|&host| {
+                host.holds(asset.path)
+                    && host
+                        .custom_agents(asset.path)
+                        .is_none_or(|set| sets.contains(&(host, set)))
+            })
+        })
         .collect();
     for asset in &selected {
         let hash = skill_hash(asset.body);
-        files.insert(asset.path.to_owned(), json!(hash));
         let target = checked(root, asset.path)?;
         let existing = found.remove(asset.path);
         if target.exists() && existing.is_none() {
@@ -342,12 +350,7 @@ fn plan(
         }
         match existing {
             Some(bytes) if skill_hash(&bytes) == hash => continue,
-            Some(bytes) => {
-                if !known(asset.path, &skill_hash(&bytes)) {
-                    backups.push((asset.path.to_owned(), bytes.clone()));
-                }
-                changes.push((target, Some(bytes), Some(asset.body.to_vec())));
-            }
+            Some(bytes) => changes.push((target, Some(bytes), Some(asset.body.to_vec()))),
             None => changes.push((target, None, Some(asset.body.to_vec()))),
         }
         sync.written.push(asset.path.to_owned());
@@ -358,29 +361,14 @@ fn plan(
         if !hosts.iter().any(|host| host.holds(&path)) {
             continue;
         }
-        if !known(&path, &skill_hash(&bytes)) {
-            backups.push((path.clone(), bytes.clone()));
-        }
         changes.push((checked(root, &path)?, Some(bytes), None));
         sync.removed.push(path);
     }
-    if !backups.is_empty() {
-        let folder = backup_folder(root)?;
-        for (path, bytes) in backups {
-            let target = checked(root, &format!("{folder}/{path}"))?;
-            // Copies come first: nothing is replaced or removed before its
-            // copy is made.
-            changes.insert(0, (target, None, Some(bytes)));
-            sync.backed_up.push(path);
-        }
-        sync.backup = Some(folder);
-    }
-    let old = record.map(|record| record.bytes);
+    let old = record;
     let new = (!hosts.is_empty()).then(|| {
         let mut bytes = serde_json::to_vec_pretty(&json!({
             "schema_version": "1",
             "bundle": hash_of(assets),
-            "files": files,
         }))
         .expect("JSON value");
         bytes.push(b'\n');
@@ -396,7 +384,6 @@ fn plan(
     sync.files = selected.len();
     sync.written.sort();
     sync.removed.sort();
-    sync.backed_up.sort();
     Ok(Plan { sync, changes })
 }
 
@@ -448,16 +435,17 @@ fn apply(root: &Path, changes: &[Change]) -> Result<()> {
 }
 
 /// Brings the skills of the project at `root` in step with `assets`, adding
-/// the hosts `added`; with `write` false only tells what it would change.
+/// the hosts `added` with the custom agents `agents`; with `write` false only
+/// tells what it would change.
 fn run(
     root: &Path,
     assets: &[Asset<'_>],
-    shipped: &dyn Fn(&str) -> bool,
     added: &[Host],
+    agents: &[CustomAgents],
     write: bool,
 ) -> Result<Sync> {
     let root = crate::data::canonicalize(root).context("cannot resolve project root")?;
-    let planned = plan(&root, assets, shipped, added)?;
+    let planned = plan(&root, assets, added, agents)?;
     if !write || planned.changes.is_empty() {
         return Ok(planned.sync);
     }
@@ -473,28 +461,29 @@ fn run(
         file: Some(file),
     };
     // Planned again under the lock: another run may have changed the files.
-    let outcome = plan(&root, assets, shipped, added)
+    let outcome = plan(&root, assets, added, agents)
         .and_then(|planned| apply(&root, &planned.changes).map(|()| planned.sync));
     drop(lock);
     crate::data::remove_empty_directories(&root.join(".arp"), &root);
     outcome
 }
 
-/// Installs the skills and agents of the hosts `agent` names into the
-/// project at `root`, and brings those of the hosts it has already in step.
-pub fn install(root: &Path, agent: Agent) -> Result<Sync> {
+/// Installs the skill of the hosts `agent` names into the project at `root`,
+/// with the custom agents `agents`, and brings the skill and custom agents of
+/// the hosts it has already in step.
+pub fn install(root: &Path, agent: Agent, agents: &[CustomAgents]) -> Result<Sync> {
     if agent.hosts().is_empty() && !root.exists() {
         return Ok(Sync::default());
     }
     fs::create_dir_all(root)
         .with_context(|| format!("cannot create project directory: {}", root.display()))?;
-    run(root, &bundled(), &shipped, agent.hosts(), true)
+    run(root, &bundled(), agent.hosts(), agents, true)
 }
 
 /// Brings the skills and agents of the project at `root` in step with this
 /// build; with `write` false only tells what that would change.
 pub fn upgrade(root: &Path, write: bool) -> Result<Sync> {
-    run(root, &bundled(), &shipped, &[], write)
+    run(root, &bundled(), &[], &[], write)
 }
 
 /// Whether the skills of the project at `root` are not those of this build.
@@ -516,7 +505,7 @@ pub fn outdated(root: &Path) -> bool {
         // Without a record, the files decide: one to write or remove. A
         // record missing alone is not told.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            plan(&root, &bundled(), &shipped, &[])
+            plan(&root, &bundled(), &[], &[])
                 .map(|planned| !planned.sync.written.is_empty() || !planned.sync.removed.is_empty())
                 .unwrap_or(false)
         }
@@ -548,21 +537,15 @@ mod tests {
         ]
     }
 
-    /// The contents of earlier builds: version 1 of each file.
-    fn shipped(hash: &str) -> bool {
-        [b"skill 1\n".as_slice(), b"agent 1\n", b"retired 1\n"]
-            .iter()
-            .any(|body| skill_hash(body)[..16] == *hash)
-    }
-
     fn put(root: &Path, path: &str, body: &[u8]) {
         let file = root.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, body).unwrap();
     }
 
+    /// Adds the hosts with the custom agents of a spec workflow.
     fn sync(root: &Path, added: &[Host]) -> Sync {
-        run(root, &assets(), &shipped, added, true).unwrap()
+        run(root, &assets(), added, &[CustomAgents::Spec], true).unwrap()
     }
 
     #[test]
@@ -579,12 +562,13 @@ mod tests {
         put(root, ".github/skills/other/SKILL.md", b"not arp4's\n");
         let synced = sync(root, &[]);
         assert_eq!(synced.hosts, [Host::Github]);
-        assert_eq!(synced.written, [AGENT, SKILL]);
+        // The project had no custom agent: none is added.
+        assert_eq!(synced.written, [SKILL]);
+        assert!(!root.join(AGENT).exists());
         assert_eq!(
             synced.removed,
             [".github/skills/arp4/references/retired.md"]
         );
-        assert!(synced.backed_up.is_empty() && synced.backup.is_none());
         assert_eq!(fs::read(root.join(SKILL)).unwrap(), b"skill 2\n");
         assert!(!root.join(".github/skills/arp4/references").exists());
         assert_eq!(
@@ -594,44 +578,33 @@ mod tests {
         // Only the host the project had: Claude's file is not added.
         assert!(!root.join(".claude").exists());
         let record: Value = serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
-        assert_eq!(record["files"].as_object().unwrap().len(), 2);
-        assert_eq!(record["bundle"], hash_of(&assets()));
-        // In step: nothing more to change, and the record is not rewritten.
-        let again = run(root, &assets(), &shipped, &[], false).unwrap();
-        assert!(again.written.is_empty() && again.removed.is_empty());
-        assert!(
-            plan(root, &assets(), &shipped, &[])
-                .unwrap()
-                .changes
-                .is_empty()
+        assert_eq!(
+            record,
+            json!({"schema_version": "1", "bundle": hash_of(&assets())})
         );
+        crate::data::validate("skills-record", &record).unwrap();
+        // In step: nothing more to change, and the record is not rewritten.
+        let again = run(root, &assets(), &[], &[], false).unwrap();
+        assert!(again.written.is_empty() && again.removed.is_empty());
+        assert!(plan(root, &assets(), &[], &[]).unwrap().changes.is_empty());
     }
 
     #[test]
-    fn edited_files_are_backed_up_before_they_are_replaced_or_removed() {
+    fn edited_files_are_replaced_or_removed_without_a_copy() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         put(root, SKILL, b"my skill\n");
         put(root, ".github/agents/arp4-mine.agent.md", b"my agent\n");
         let synced = sync(root, &[]);
         assert_eq!(synced.removed, [".github/agents/arp4-mine.agent.md"]);
-        assert_eq!(
-            synced.backed_up,
-            [".github/agents/arp4-mine.agent.md", SKILL]
-        );
-        let backup = root.join(synced.backup.unwrap());
-        assert!(backup.starts_with(root.join(".arp/backup")));
-        assert_eq!(fs::read(backup.join(SKILL)).unwrap(), b"my skill\n");
-        assert_eq!(
-            fs::read(backup.join(".github/agents/arp4-mine.agent.md")).unwrap(),
-            b"my agent\n"
-        );
+        assert_eq!(synced.written, [AGENT, SKILL]);
+        assert!(!root.join(".arp/backup").exists());
         assert_eq!(fs::read(root.join(SKILL)).unwrap(), b"skill 2\n");
         assert!(!root.join(".github/agents/arp4-mine.agent.md").exists());
     }
 
     #[test]
-    fn the_record_tells_files_this_build_wrote_from_edits() {
+    fn a_later_build_replaces_its_files_and_removes_those_it_retires() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         sync(root, &[Host::Github]);
@@ -640,14 +613,9 @@ mod tests {
             path: SKILL,
             body: b"skill 3\n",
         }];
-        let synced = run(root, &later, &|_| false, &[], true).unwrap();
+        let synced = run(root, &later, &[], &[], true).unwrap();
         assert_eq!(synced.written, [SKILL]);
         assert_eq!(synced.removed, [AGENT]);
-        assert!(synced.backed_up.is_empty());
-        // An edit of a recorded file is backed up.
-        put(root, SKILL, b"edited\n");
-        let synced = run(root, &assets(), &|_| false, &[], true).unwrap();
-        assert_eq!(synced.backed_up, [SKILL]);
     }
 
     #[test]
@@ -660,8 +628,7 @@ mod tests {
         let synced = sync(root, &[]);
         assert_eq!(synced.hosts, [Host::Github]);
         assert!(!root.join(".claude").exists());
-        let record: Value = serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
-        assert_eq!(record["files"].as_object().unwrap().len(), 2);
+        assert!(root.join(RECORD).is_file() && root.join(AGENT).is_file());
     }
 
     #[test]
@@ -677,16 +644,27 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_record_changes_nothing() {
+    fn a_record_of_an_earlier_build_or_a_broken_one_is_written_again() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        put(root, SKILL, b"skill 1\n");
-        put(root, RECORD, b"not JSON");
-        assert!(run(root, &assets(), &shipped, &[], true).is_err());
-        put(root, RECORD, br#"{"schema_version":"1","files":{}}"#);
-        assert!(run(root, &assets(), &shipped, &[], true).is_err());
-        assert_eq!(fs::read(root.join(SKILL)).unwrap(), b"skill 1\n");
-        assert!(!root.join(LOCK).exists());
+        for record in [
+            b"not JSON".as_slice(),
+            br#"{"schema_version":"1","bundle":"0","files":{}}"#,
+        ] {
+            put(
+                root,
+                SKILL,
+                b"skill 1
+",
+            );
+            put(root, RECORD, record);
+            let synced = run(root, &assets(), &[], &[], true).unwrap();
+            assert_eq!(synced.written, [SKILL]);
+            let record: Value =
+                serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
+            crate::data::validate("skills-record", &record).unwrap();
+            assert!(!root.join(LOCK).exists());
+        }
     }
 
     #[test]
@@ -694,25 +672,45 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         put(root, LOCK, b"another installer");
-        assert!(run(root, &assets(), &shipped, &[Host::Github], true).is_err());
+        assert!(run(root, &assets(), &[Host::Github], &[], true).is_err());
         assert_eq!(fs::read(root.join(LOCK)).unwrap(), b"another installer");
         assert!(!root.join(".github").exists());
         // Telling what would change takes no lock.
-        let planned = run(root, &assets(), &shipped, &[Host::Github], false).unwrap();
-        assert_eq!(planned.written.len(), 2);
+        let planned = run(root, &assets(), &[Host::Github], &[], false).unwrap();
+        assert_eq!(planned.written, [SKILL]);
     }
 
     #[test]
-    fn the_list_of_earlier_builds_is_sorted_hashes() {
-        let list = crate::migrate::SHIPPED_SKILLS;
-        let lines: Vec<&str> = list.lines().collect();
-        assert!(lines.len() > 600);
-        assert!(lines.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(lines.iter().all(|line| {
-            line.len() == 16
-                && line
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        }));
+    fn custom_agents_are_written_where_asked_for_and_kept_where_the_project_has_them() {
+        const STRUCTURE: &str = ".github/agents/arp4-structure-worker.agent.md";
+        let mut assets = assets();
+        assets.push(Asset {
+            path: STRUCTURE,
+            body: b"structure 2\n",
+        });
+        let run = |root: &Path, added: &[Host], agents: &[CustomAgents]| {
+            run(root, &assets, added, agents, true).unwrap()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // Without a set, a host gets the skill alone.
+        assert_eq!(run(root, &[Host::Github], &[]).written, [SKILL]);
+        assert!(!root.join(".github/agents").exists());
+        // One set asked for: the other is not written.
+        let synced = run(root, &[Host::Github], &[CustomAgents::Structure]);
+        assert_eq!(synced.written, [STRUCTURE]);
+        assert!(!root.join(AGENT).exists());
+        // In step afterwards without naming the set: an earlier build's agent
+        // is replaced, and the set the project does not have is not added.
+        put(root, STRUCTURE, b"structure 1\n");
+        let synced = run(root, &[], &[]);
+        assert_eq!(synced.written, [STRUCTURE]);
+        assert!(!root.join(AGENT).exists());
+        // A set the user removed stays removed, and a set is not written for
+        // a host that is not added with it.
+        fs::remove_file(root.join(STRUCTURE)).unwrap();
+        let synced = run(root, &[Host::Claude], &[CustomAgents::Spec]);
+        assert_eq!(synced.written, [".claude/skills/arp4/SKILL.md"]);
+        assert!(!root.join(STRUCTURE).exists() && !root.join(AGENT).exists());
     }
 }

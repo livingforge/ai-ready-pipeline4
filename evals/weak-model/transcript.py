@@ -81,6 +81,47 @@ def path_executable(command):
     return bool(BARE_ARP4.search(command))
 
 
+INPUT_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _tokens(results):
+    """Input and output tokens of the whole session, its subagents included."""
+    spent = [u for r in results for u in (r.get("model_usage_since_last_result") or {}).values()]
+    if spent:
+        return (
+            sum(
+                (u.get("inputTokens") or 0) + (u.get("cacheReadInputTokens") or 0)
+                + (u.get("cacheCreationInputTokens") or 0)
+                for u in spent
+            ),
+            sum(u.get("outputTokens") or 0 for u in spent),
+        )
+    usages = [r.get("usage") or {} for r in results]
+    return (
+        sum(u.get(k) or 0 for u in usages for k in INPUT_KEYS),
+        sum(u.get("output_tokens") or 0 for u in usages) if usages else None,
+    )
+
+
+def _context(rows):
+    """The input size of each request: the session's own, and per subagent."""
+    main, subagents, seen = [], {}, set()
+    for row in rows:
+        message = row.get("message") or {}
+        usage = message.get("usage")
+        if row.get("type") != "assistant" or not usage:
+            continue
+        # One response is streamed as several rows that repeat its usage.
+        if message.get("id") is not None:
+            if message["id"] in seen:
+                continue
+            seen.add(message["id"])
+        size = sum(usage.get(k) or 0 for k in INPUT_KEYS)
+        parent = row.get("parent_tool_use_id")
+        (subagents.setdefault(parent, []) if parent else main).append(size)
+    return main, subagents
+
+
 def analyze(rows, expect_skill=None):
     """Facts, metrics and violations of one run.
 
@@ -91,7 +132,10 @@ def analyze(rows, expect_skill=None):
         (r for r in rows if r.get("type") == "system" and r.get("subtype") == "init"),
         {},
     )
-    result = next((r for r in reversed(rows) if r.get("type") == "result"), None)
+    # A session whose subagents run in the background ends more than once: each
+    # result row covers the turns since the one before, and the last has the answer.
+    results = [r for r in rows if r.get("type") == "result"]
+    result = results[-1] if results else None
     uses, outputs = {}, {}
     order = []
     for row in rows:
@@ -161,8 +205,13 @@ def analyze(rows, expect_skill=None):
     violations = []
     if result is None:
         violations.append("no_result")
-    elif result.get("is_error") or result.get("subtype") not in (None, "success"):
-        violations.append(f"run_error:{result.get('subtype') or 'error'}")
+    else:
+        failed = next(
+            (r for r in results if r.get("is_error") or r.get("subtype") not in (None, "success")),
+            None,
+        )
+        if failed:
+            violations.append(f"run_error:{failed.get('subtype') or 'error'}")
     loaded = sorted(set(s for s in skills if s))
     if expect_skill:
         if expect_skill not in loaded:
@@ -181,7 +230,8 @@ def analyze(rows, expect_skill=None):
     for command in commands:
         for code in command["error_codes"]:
             error_codes[code] = error_codes.get(code, 0) + 1
-    usage = (result or {}).get("usage") or {}
+    input_tokens, output_tokens = _tokens(results)
+    main_context, subagent_context = _context(rows)
     return {
         "model": init.get("model"),
         "claude_code_version": init.get("claude_code_version"),
@@ -200,14 +250,16 @@ def analyze(rows, expect_skill=None):
         "internal_reads": internal_reads,
         "images_viewed": images_viewed,
         "suspicious_shell_writes": shell_writes,
-        "turns": (result or {}).get("num_turns"),
+        "turns": sum(r.get("num_turns") or 0 for r in results) if results else None,
         "cost_usd": (result or {}).get("total_cost_usd"),
-        "duration_ms": (result or {}).get("duration_ms"),
-        "input_tokens": sum(
-            usage.get(k) or 0
-            for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-        ),
-        "output_tokens": usage.get("output_tokens"),
+        "duration_ms": sum(r.get("duration_ms") or 0 for r in results) if results else None,
+        # Every request of the session and its subagents added up, cached input included.
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        # The largest input of one request: how much context the work needed at once.
+        "peak_context_tokens": max(main_context, default=None),
+        "first_context_tokens": main_context[0] if main_context else None,
+        "subagent_peak_context_tokens": [max(v) for v in subagent_context.values()],
         "final_text": (result or {}).get("result") or "",
         "commands": commands,
         "violations": violations,

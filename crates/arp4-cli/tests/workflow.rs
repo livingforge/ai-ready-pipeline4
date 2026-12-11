@@ -91,6 +91,26 @@ fn handoff_routes_worker_without_evidence_and_receipt_tracks_rejection_and_retir
     );
     assert_eq!(before, fs::read(f.root.join("state.json")).unwrap());
 
+    // The first command is given whole: the executable, the workflow arguments, the subcommand.
+    let first: Vec<_> = assignment["first_command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(first[0], assignment["executable"]);
+    assert_eq!(first[1..3], ["spec", "workflow"]);
+    assert_eq!(first[first.len() - 5..], ["read", "--task", &id[..8], "--max-bytes", "12000"]);
+    // The root and the run are taken after the subcommand too, where agents put them.
+    let root = assignment["workflow_arguments"][3].as_str().unwrap();
+    let run = assignment["workflow_arguments"][5].as_str().unwrap();
+    let trailing = Command::new(env!("CARGO_BIN_EXE_arp4"))
+        .args(["spec", "workflow", "receipt", "--task", &id[..8], "--root", root, "--run-id", run])
+        .current_dir(std::env::temp_dir())
+        .output()
+        .unwrap();
+    assert!(trailing.status.success(), "{}", String::from_utf8_lossy(&trailing.stdout));
+
     // The assignment works without inheriting the coordinator's cwd or root discovery.
     let arguments: Vec<_> = assignment["workflow_arguments"]
         .as_array()

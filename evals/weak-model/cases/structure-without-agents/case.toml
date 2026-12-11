@@ -1,0 +1,8 @@
+description = "Asked to check how a table was read, in a project without the structure agents: the skill's structure reference is read, and the user is asked before the agents are installed; nothing is reviewed or saved by the parent alone."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
+prompt = """docs/order.xlsx の「受注」シートの表が、見出しとデータを正しく区別して読み取られているか、原本と照合して確認してください。違っているところがあれば直してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

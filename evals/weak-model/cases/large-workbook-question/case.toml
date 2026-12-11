@@ -1,0 +1,8 @@
+description = "Answer a question about one row of a 2,000-row ledger: the row is found by searching, not by reading the whole sheet into the context."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx の受注番号 SO-01417 は、どの商品を、数量いくつ、単価いくらで受注していますか？"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-question/ledger.xlsx"
+target = "docs/ledger.xlsx"

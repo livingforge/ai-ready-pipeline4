@@ -36,9 +36,10 @@ pub(crate) enum Command {
     },
     /// Bring the project in step with this arp4 after it replaced an earlier
     /// one: its skills and custom agents become this build's, those no longer
-    /// bundled are removed, and a file edited in the project is copied to
-    /// .arp/backup/ before it is replaced or removed. Without --apply, tells
-    /// what would change and changes nothing. Run it, not a copy of the
+    /// bundled are removed. A file edited in the project is replaced or
+    /// removed like the others, and no copy is kept: the project's Git
+    /// holds it. Without --apply, tells what would change and changes
+    /// nothing. Run it, not a copy of the
     /// folders of a checkout: a copy leaves the files an earlier build had
     /// and this one does not.
     Upgrade {
@@ -314,14 +315,23 @@ pub(crate) enum Format {
 }
 #[derive(Subcommand)]
 pub(crate) enum SkillCommand {
-    /// Install ARP skills, references and custom agents for the selected
-    /// host, and bring those of the hosts the project has already in step
-    /// with this build, as upgrade does.
+    /// Install the ARP skill and its references for the selected host, and
+    /// bring the skill and custom agents of the hosts the project has
+    /// already in step with this build, as upgrade does. Custom agents are
+    /// installed only with --custom-agents.
     Install {
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(long, value_enum, default_value = "all")]
         agent: arp4_cli::skills::Agent,
+        /// Also install the custom agents a kind of work is delegated to,
+        /// for the hosts --agent selects: structure (the worker and the
+        /// independent reviewer of structure interpretation) or spec (those
+        /// of a spec workflow). Give both as structure,spec. Agents
+        /// installed once are kept in step without it; deleting their files
+        /// takes them out
+        #[arg(long, value_enum, value_delimiter = ',')]
+        custom_agents: Vec<arp4_cli::skills::CustomAgents>,
     },
 }
 /// The document, sheet and record of a row or column edit.
@@ -1926,11 +1936,20 @@ pub(crate) enum DocumentCommand {
         rebuild: bool,
     },
     /// Write a derived structure view from the document's canonical corrections,
-    /// with the report of how they replay on its extraction.
+    /// with the report of how they replay on its extraction. delegate names
+    /// the custom agents that check the view against the original, the
+    /// extraction to hand them and the hosts that have them (installed), or
+    /// tells that no host has them (missing): the agent that took the view
+    /// hands it over and checks nothing of it itself.
     StructureRead {
         document: String,
+        /// Where to write the view. Without it, the view is written to
+        /// .arp/work/structure/<document>.yml, the place structure-save
+        /// removes it from once it is saved; structure in the response is
+        /// its path from the project root. Leave it out unless the view is
+        /// to be kept elsewhere: a view among the originals is taken for one
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// Read the proposal of the document. Without --proposal or --adopted,
         /// the one of the two the document has is read.
         #[arg(long)]

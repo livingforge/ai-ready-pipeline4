@@ -633,7 +633,7 @@ impl Workflow {
                     "read --task <task_ref> --max-bytes 12000; validate-reply then submit --task <task_ref> --reply <corrected.json>, or retry --task <task_ref> --reason <reason> then run"
                 }
                 TaskState::Pending => {
-                    "read --task <task_ref> --max-bytes 12000; validate-reply then submit --task <task_ref> --reply <reply.json> (or run for a configured provider)"
+                    "handoff --task <task_ref>, then pass it to the custom agent it names; that agent, not the parent, does: read --task <task_ref> --max-bytes 12000; validate-reply then submit --task <task_ref> --reply <reply.json> (or run for a configured provider)"
                 }
                 TaskState::Complete if all_complete => {
                     "advance (apply the saved reply locally; no provider call)"

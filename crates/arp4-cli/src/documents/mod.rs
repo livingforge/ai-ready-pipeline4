@@ -437,6 +437,14 @@ impl Store {
         Ok(report)
     }
 
+    /// The extraction of the document, or of its proposal, from the project
+    /// root: the file `spec structure` reads beside a structure view.
+    pub fn extraction_file(&self, id: &str, proposal: bool) -> Result<String> {
+        let path = self.structure_dir(id, proposal)?.join("extraction.json");
+        let relative = path.strip_prefix(&self.root).unwrap_or(&path);
+        Ok(relative.to_string_lossy().replace('\\', "/"))
+    }
+
     fn structure_dir(&self, id: &str, proposal: bool) -> Result<PathBuf> {
         if proposal {
             self.proposal(id)

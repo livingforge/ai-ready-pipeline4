@@ -396,13 +396,19 @@ def summarize(records):
             "arp4_commands_total": sum(a["arp4_commands"] for a in analyses),
             "arp4_failures_total": sum(a["arp4_failures"] for a in analyses),
             "median_input_tokens": median(a["input_tokens"] for a in analyses),
+            "median_peak_context_tokens": median(a.get("peak_context_tokens") for a in analyses),
+            "max_subagent_peak_context_tokens": max(
+                (t for a in analyses for t in a.get("subagent_peak_context_tokens") or []),
+                default=None,
+            ),
             "runs_viewing_images": sum(1 for a in analyses if a.get("images_viewed")),
         }
     return summary
 
 
 def print_summary(summary):
-    print(f"{'case':36} {'pass':>7} {'turns':>6} {'cost$':>7} {'sec':>6} {'cmds':>5} {'fail':>5} {'img':>4}  failures")
+    print(f"{'case':36} {'pass':>7} {'turns':>6} {'cost$':>7} {'sec':>6} {'cmds':>5} {'fail':>5} {'img':>4} "
+          f"{'peak':>7} {'sub':>7} {'input':>8}  failures")
     for case, s in summary.items():
         cost = f"{s['median_cost_usd']:.3f}" if s["median_cost_usd"] is not None else "-"
         reasons = ", ".join(f"{k}×{v}" for k, v in sorted(s["failure_reasons"].items()))
@@ -410,7 +416,10 @@ def print_summary(summary):
         print(
             f"{case:36} {s['passed']:>3}/{s['runs']:<3} {fmt(s['median_turns']):>6} {cost:>7} "
             f"{fmt(round(s['median_duration_s'] or 0)):>6} {fmt(s['median_arp4_commands']):>5} "
-            f"{fmt(s['median_arp4_failures']):>5} {s.get('runs_viewing_images', 0):>4}  {reasons}"
+            f"{fmt(s['median_arp4_failures']):>5} {s.get('runs_viewing_images', 0):>4} "
+            f"{fmt(s.get('median_peak_context_tokens')):>7} "
+            f"{fmt(s.get('max_subagent_peak_context_tokens')):>7} "
+            f"{fmt(s['median_input_tokens']):>8}  {reasons}"
         )
     commands = sum(s["arp4_commands_total"] for s in summary.values())
     failures = sum(s["arp4_failures_total"] for s in summary.values())

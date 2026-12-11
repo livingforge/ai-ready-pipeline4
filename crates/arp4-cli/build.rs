@@ -43,7 +43,7 @@ fn main() {
         ("github", ".github/skills"),
         ("codex", ".agents/skills"),
     ] {
-        for skill in ["arp4", "arp4-structure"] {
+        for skill in ["arp4"] {
             let dir = root.join("surface/skills").join(skill);
             println!("cargo:rerun-if-changed={}", dir.display());
             let read = |name: &str| read(&dir.join(name));
@@ -55,16 +55,20 @@ fn main() {
             };
             let common = fragment(read("frontmatter.common.yaml"));
             let platform = fragment(read(&format!("frontmatter.{agent}.yaml")));
-            // `{{agent:<name>}}` in a skill is the link from its SKILL.md to
-            // that agent's definition on this host.
-            let mut body = read("body.md");
-            for name in AGENTS {
-                body = body.replace(
-                    &format!("{{{{agent:{name}}}}}"),
-                    &format!("../../../{}", agent_path(agent, name)),
-                );
-            }
-            assert!(!body.contains("{{agent:"), "unknown agent in {skill}");
+            // `{{agent:<name>}}` in a skill is the link to that agent's
+            // definition on this host, from a file `up` folders below the
+            // project root.
+            let linked = |mut text: String, up: usize| {
+                for name in AGENTS {
+                    text = text.replace(
+                        &format!("{{{{agent:{name}}}}}"),
+                        &format!("{}{}", "../".repeat(up), agent_path(agent, name)),
+                    );
+                }
+                assert!(!text.contains("{{agent:"), "unknown agent in {skill}");
+                text
+            };
+            let body = linked(read("body.md"), 3);
             let front = [common, platform]
                 .into_iter()
                 .filter(|v| !v.is_empty())
@@ -90,7 +94,7 @@ fn main() {
                         &out,
                         &mut assets,
                         &format!("{skill_root}/{skill}/references/{name}"),
-                        &format!("{}\n", read(&format!("references/{name}"))),
+                        &format!("{}\n", linked(read(&format!("references/{name}")), 4)),
                     );
                 }
             }

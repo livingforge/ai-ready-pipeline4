@@ -1,4 +1,4 @@
-use arp4_cli::skills::{self, Agent};
+use arp4_cli::skills::{self, Agent, CustomAgents};
 use std::{fs, process::Command};
 
 fn binary() -> Command {
@@ -23,7 +23,13 @@ fn installs_embedded_skills_with_empty_path() {
     let root = temp.path().join("日本語 project/nested");
     let result = binary()
         .env("PATH", "")
-        .args(["skills", "install", "--root"])
+        .args([
+            "skills",
+            "install",
+            "--custom-agents",
+            "structure,spec",
+            "--root",
+        ])
         .arg(&root)
         .output()
         .unwrap();
@@ -35,12 +41,10 @@ fn installs_embedded_skills_with_empty_path() {
     for asset in skills::bundled() {
         assert_eq!(fs::read(root.join(asset.path)).unwrap(), asset.body);
     }
-    let record = record(&root);
     assert_eq!(
-        record["files"].as_object().unwrap().len(),
-        skills::bundled().len()
+        record(&root),
+        serde_json::json!({"schema_version": "1", "bundle": skills::bundle_hash()})
     );
-    assert_eq!(record["bundle"], skills::bundle_hash());
     assert!(!root.join(".arp/runtime").exists());
 }
 
@@ -48,19 +52,27 @@ fn installs_embedded_skills_with_empty_path() {
 fn selection_and_repeat_install_preserve_other_agent() {
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(
-        skills::install(temp.path(), Agent::Github).unwrap().files,
-        21
+        skills::install(temp.path(), Agent::Github, &[])
+            .unwrap()
+            .files,
+        17
     );
     assert!(!temp.path().join(".claude").exists());
     let before = fs::read(temp.path().join(".arp/skills.json")).unwrap();
-    let again = skills::install(temp.path(), Agent::Github).unwrap();
+    let again = skills::install(temp.path(), Agent::Github, &[]).unwrap();
     assert!(again.written.is_empty() && again.removed.is_empty());
     assert_eq!(
         before,
         fs::read(temp.path().join(".arp/skills.json")).unwrap()
     );
-    skills::install(temp.path(), Agent::Claude).unwrap();
-    assert_eq!(record(temp.path())["files"].as_object().unwrap().len(), 42);
+    skills::install(temp.path(), Agent::Claude, &[]).unwrap();
+    // The host installed before stays beside the one added.
+    for path in [
+        ".github/skills/arp4/SKILL.md",
+        ".claude/skills/arp4/SKILL.md",
+    ] {
+        assert!(temp.path().join(path).is_file(), "{path}");
+    }
 }
 
 #[test]
@@ -69,8 +81,11 @@ fn codex_installs_agents_and_skill_references_without_overwriting_host_config() 
     fs::create_dir_all(temp.path().join(".codex")).unwrap();
     let config = temp.path().join(".codex/config.toml");
     fs::write(&config, "# personal settings\n").unwrap();
+    let both = [CustomAgents::Structure, CustomAgents::Spec];
     assert_eq!(
-        skills::install(temp.path(), Agent::Codex).unwrap().files,
+        skills::install(temp.path(), Agent::Codex, &both)
+            .unwrap()
+            .files,
         21
     );
     for path in [
@@ -78,7 +93,7 @@ fn codex_installs_agents_and_skill_references_without_overwriting_host_config() 
         ".agents/skills/arp4/references/import.md",
         ".agents/skills/arp4/references/layout-edits.md",
         ".agents/skills/arp4/references/orchestration.md",
-        ".agents/skills/arp4-structure/SKILL.md",
+        ".agents/skills/arp4/references/structure-interpretation.md",
         ".codex/agents/arp4-worker.toml",
         ".codex/agents/arp4-reviewer.toml",
         ".codex/agents/arp4-structure-worker.toml",
@@ -92,14 +107,13 @@ fn codex_installs_agents_and_skill_references_without_overwriting_host_config() 
         fs::read_to_string(&config).unwrap(),
         "# personal settings\n"
     );
-    // An edited agent is backed up, then replaced; the host's own
+    // An edited agent is replaced, with no copy kept; the host's own
     // configuration is not arp4's and stays.
     let path = ".codex/agents/arp4-reviewer.toml";
     fs::write(temp.path().join(path), "# personal reviewer\n").unwrap();
-    let synced = skills::install(temp.path(), Agent::Codex).unwrap();
-    assert_eq!(synced.backed_up, [path]);
-    let backup = temp.path().join(synced.backup.unwrap()).join(path);
-    assert_eq!(fs::read_to_string(backup).unwrap(), "# personal reviewer\n");
+    let synced = skills::install(temp.path(), Agent::Codex, &[]).unwrap();
+    assert_eq!(synced.written, [path]);
+    assert!(!temp.path().join(".arp/backup").exists());
     assert_eq!(
         fs::read(temp.path().join(path)).unwrap(),
         bundled_body(path)
@@ -108,9 +122,162 @@ fn codex_installs_agents_and_skill_references_without_overwriting_host_config() 
 }
 
 #[test]
+fn custom_agents_are_installed_only_when_asked_for_and_then_kept_in_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = |extra: &[&str]| {
+        let output = binary()
+            .args(["skills", "install", "--agent", "claude", "--root"])
+            .arg(root)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    // The skill alone: nothing in the folder the host lists agents from,
+    // and one folder among its skills.
+    install(&[]);
+    assert!(!root.join(".claude/agents").exists());
+    let skills: Vec<_> = fs::read_dir(root.join(".claude/skills"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(skills, ["arp4"]);
+    let agents = || {
+        let mut names: Vec<_> = fs::read_dir(root.join(".claude/agents"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let added = install(&["--custom-agents", "spec"]);
+    assert_eq!(agents(), ["arp4-reviewer.md", "arp4-worker.md"]);
+    assert_eq!(added["written"].as_array().unwrap().len(), 2);
+    // Kept in step by upgrade without naming the set, and the other set is
+    // not added.
+    fs::write(
+        root.join(".claude/agents/arp4-worker.md"),
+        "edited
+",
+    )
+    .unwrap();
+    let synced = skills::upgrade(root, true).unwrap();
+    assert_eq!(synced.written, [".claude/agents/arp4-worker.md"]);
+    assert_eq!(agents(), ["arp4-reviewer.md", "arp4-worker.md"]);
+    install(&["--custom-agents", "structure"]);
+    assert_eq!(agents().len(), 4);
+    // Deleted files take a set out.
+    for name in ["arp4-reviewer.md", "arp4-worker.md"] {
+        fs::remove_file(root.join(".claude/agents").join(name)).unwrap();
+    }
+    install(&[]);
+    assert_eq!(
+        agents(),
+        ["arp4-structure-reviewer.md", "arp4-structure-worker.md"]
+    );
+}
+
+#[test]
+fn a_structure_view_tells_whom_to_hand_it_and_whether_they_are_installed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/document-roundtrip/fixtures/order.xlsx"
+        ),
+        root.join("docs/order.xlsx"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = binary()
+            .args(args)
+            .arg("--root")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    run(&["documents", "init"]);
+    run(&["documents", "import", "docs/order.xlsx", "--adopt"]);
+    run(&["skills", "install", "--agent", "claude"]);
+    let view = |name: &str| {
+        let out = root.join(".arp/work").join(name);
+        run(&[
+            "documents",
+            "structure-read",
+            "order.xlsx",
+            "--out",
+            out.to_str().unwrap(),
+        ])["delegate"]
+            .clone()
+    };
+    // Without the agents: who they are, and that they are to be asked for.
+    let delegate = view("first.yml");
+    assert_eq!(delegate["worker"], "arp4-structure-worker");
+    assert_eq!(delegate["reviewer"], "arp4-structure-reviewer");
+    let extraction = delegate["extraction"].as_str().unwrap();
+    assert!(root.join(extraction).is_file(), "{extraction}");
+    assert!(
+        delegate["missing"]
+            .as_str()
+            .unwrap()
+            .contains("--custom-agents structure")
+    );
+    assert!(delegate.get("installed").is_none());
+    // The agents of the other work are not these.
+    run(&[
+        "skills",
+        "install",
+        "--agent",
+        "claude",
+        "--custom-agents",
+        "spec",
+    ]);
+    assert!(view("second.yml").get("missing").is_some());
+    run(&[
+        "skills",
+        "install",
+        "--agent",
+        "claude",
+        "--custom-agents",
+        "structure",
+    ]);
+    let delegate = view("third.yml");
+    assert_eq!(delegate["installed"], serde_json::json!(["claude"]));
+    assert!(delegate.get("missing").is_none());
+    // Without --out the view goes where structure-save removes it from, and
+    // a view left there is not written over.
+    let managed = ".arp/work/structure/order.xlsx.yml";
+    let read = run(&["documents", "structure-read", "order.xlsx"]);
+    assert_eq!(read["structure"], managed);
+    assert!(root.join(managed).is_file());
+    let again = binary()
+        .args(["documents", "structure-read", "order.xlsx", "--root"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already at"));
+}
+
+#[test]
 fn none_does_not_create_files() {
     let temp = tempfile::tempdir().unwrap();
-    assert_eq!(skills::install(temp.path(), Agent::None).unwrap().files, 0);
+    assert_eq!(
+        skills::install(temp.path(), Agent::None, &[])
+            .unwrap()
+            .files,
+        0
+    );
     let root = temp.path().join("missing/nested");
     let result = binary()
         .args(["skills", "install", "--agent", "none", "--root"])
@@ -142,22 +309,21 @@ fn file_cannot_be_used_as_project_directory() {
 fn a_copy_of_this_build_with_crlf_is_not_an_edit() {
     let temp = tempfile::tempdir().unwrap();
     let path = ".github/skills/arp4/SKILL.md";
-    skills::install(temp.path(), Agent::Github).unwrap();
+    skills::install(temp.path(), Agent::Github, &[]).unwrap();
     let crlf = String::from_utf8(bundled_body(path).to_vec())
         .unwrap()
         .replace('\n', "\r\n");
     fs::write(temp.path().join(path), &crlf).unwrap();
-    let synced = skills::install(temp.path(), Agent::Github).unwrap();
-    assert!(synced.written.is_empty() && synced.backed_up.is_empty());
+    let synced = skills::install(temp.path(), Agent::Github, &[]).unwrap();
+    assert!(synced.written.is_empty() && synced.removed.is_empty());
     assert_eq!(fs::read_to_string(temp.path().join(path)).unwrap(), crlf);
 }
 
 #[test]
-fn files_no_longer_bundled_are_removed_and_edited_ones_backed_up() {
+fn files_no_longer_bundled_are_removed_edited_or_not() {
     let temp = tempfile::tempdir().unwrap();
-    skills::install(temp.path(), Agent::Github).unwrap();
-    let marker = temp.path().join(".arp/skills.json");
-    let mut record = record(temp.path());
+    let both = [CustomAgents::Structure, CustomAgents::Spec];
+    skills::install(temp.path(), Agent::Github, &both).unwrap();
     // An earlier build wrote these; this one bundles none of them.
     let retired = ".github/skills/arp4-retired/SKILL.md";
     let edited = ".github/agents/arp4-retired.agent.md";
@@ -170,24 +336,21 @@ fn files_no_longer_bundled_are_removed_and_edited_ones_backed_up() {
         let file = temp.path().join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, body).unwrap();
-        record["files"][path] = skills::skill_hash(body.as_bytes()).into();
     }
     fs::write(temp.path().join(edited), "my agent").unwrap();
-    fs::write(&marker, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    let synced = skills::install(temp.path(), Agent::Claude).unwrap();
+    let synced = skills::install(temp.path(), Agent::Claude, &[]).unwrap();
     assert_eq!(synced.removed, [edited, retired]);
-    assert_eq!(synced.backed_up, [edited]);
     assert!(!temp.path().join(".github/skills/arp4-retired").exists());
     assert!(!temp.path().join(edited).exists());
-    let backup = temp.path().join(synced.backup.unwrap());
-    assert_eq!(fs::read(backup.join(edited)).unwrap(), b"my agent");
+    assert!(!temp.path().join(".arp/backup").exists());
     assert_eq!(fs::read(temp.path().join(outside)).unwrap(), b"notes");
-    let record = self::record(temp.path());
-    for path in [retired, edited, outside] {
-        assert!(record["files"].get(path).is_none(), "{path}");
-    }
-    // The other agent's files stay installed and recorded.
-    assert_eq!(record["files"].as_object().unwrap().len(), 42);
+    // The other host's files stay installed.
+    assert!(
+        temp.path()
+            .join(".github/agents/arp4-worker.agent.md")
+            .is_file()
+    );
+    assert!(temp.path().join(".github/skills/arp4/SKILL.md").is_file());
 }
 
 #[test]
@@ -232,15 +395,16 @@ fn upgrade_tells_first_and_brings_the_hosts_the_project_has_in_step() {
     assert!(!root.join(".arp/skills.json").exists());
     let applied = upgrade(true);
     assert_eq!(applied["state"], "upgraded");
-    let backup = root.join(applied["skills"]["backup"].as_str().unwrap());
+    // The edited skill is replaced; no copy of it is kept.
     assert_eq!(
-        fs::read_to_string(backup.join(retired)).unwrap(),
-        "my notes\n"
+        fs::read(root.join(".claude/skills/arp4/SKILL.md")).unwrap(),
+        bundled_body(".claude/skills/arp4/SKILL.md")
     );
+    assert!(!root.join(".arp/backup").exists());
     assert!(!root.join(retired).exists());
     assert!(!root.join(".arp/installed-skills.json").exists());
     assert!(!root.join(".github").exists());
-    assert_eq!(record(root)["files"].as_object().unwrap().len(), 21);
+    assert_eq!(record(root)["bundle"], skills::bundle_hash());
     assert_eq!(upgrade(false)["state"], "current");
 }
 
@@ -258,7 +422,7 @@ fn responses_in_a_project_tell_that_its_skills_are_not_this_builds() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
     run(&["documents", "init"]);
-    skills::install(root, Agent::Github).unwrap();
+    skills::install(root, Agent::Github, &[]).unwrap();
     assert!(
         run(&["documents", "status"])
             .get("skills_outdated")
@@ -295,16 +459,13 @@ fn responses_in_a_project_tell_that_its_skills_are_not_this_builds() {
 }
 
 #[test]
-fn an_invalid_record_changes_nothing() {
+fn a_broken_record_is_written_again() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join(".github/skills/arp4/SKILL.md");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"personal skill").unwrap();
     fs::create_dir_all(temp.path().join(".arp")).unwrap();
     fs::write(temp.path().join(".arp/skills.json"), b"not JSON").unwrap();
-    assert!(skills::install(temp.path(), Agent::Claude).is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"personal skill");
-    assert!(!temp.path().join(".claude").exists());
+    skills::install(temp.path(), Agent::Claude, &[]).unwrap();
+    assert_eq!(record(temp.path())["bundle"], skills::bundle_hash());
+    assert!(temp.path().join(".claude/skills/arp4/SKILL.md").is_file());
 }
 
 #[test]
@@ -313,7 +474,7 @@ fn active_lock_prevents_another_installation() {
     fs::create_dir(temp.path().join(".arp")).unwrap();
     let lock = temp.path().join(".arp/skills.lock");
     fs::write(&lock, b"another installer").unwrap();
-    assert!(skills::install(temp.path(), Agent::All).is_err());
+    assert!(skills::install(temp.path(), Agent::All, &[]).is_err());
     assert_eq!(fs::read(lock).unwrap(), b"another installer");
     assert!(!temp.path().join(".github").exists());
 }
@@ -582,10 +743,15 @@ fn rejected_options_name_what_the_command_takes() {
         "{accepted:?}"
     );
     assert!(error.get("hint").is_none());
-    let error = rejected(&["spec", "workflow", "status", "--root", "."]);
-    assert_eq!(error["command"], "spec workflow status");
-    let hint = error["hint"].as_str().unwrap();
-    assert!(hint.contains("after `workflow`, before `status`"), "{hint}");
+    // The root and the run of a workflow are taken after the subcommand too:
+    // the command is refused for having no run there, not for its arguments.
+    let output = binary()
+        .args(["spec", "workflow", "status", "--root", ".", "--run-id", "none"])
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .output()
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_ne!(response["error"]["code"], "invalid_arguments", "{response}");
     let error = rejected(&["documents", "rows"]);
     assert_eq!(
         error["subcommands"],
@@ -1151,15 +1317,17 @@ fn argument_mistakes_are_counted_in_the_project_cache() {
 fn record_write_failure_rolls_back_changed_skills() {
     use std::os::windows::fs::OpenOptionsExt;
     let temp = tempfile::tempdir().unwrap();
-    skills::install(temp.path(), Agent::Claude).unwrap();
+    skills::install(temp.path(), Agent::Claude, &[]).unwrap();
     let marker = temp.path().join(".arp/skills.json");
+    // A record of another build: the installation has it to write again.
+    fs::write(&marker, b"{}").unwrap();
     let before = fs::read(&marker).unwrap();
     let _guard = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
         .open(&marker)
         .unwrap();
-    assert!(skills::install(temp.path(), Agent::Github).is_err());
+    assert!(skills::install(temp.path(), Agent::Github, &[]).is_err());
     assert!(!temp.path().join(".github").exists());
     assert_eq!(fs::read(&marker).unwrap(), before);
     assert!(!temp.path().join(".arp/skills.lock").exists());
@@ -1182,7 +1350,7 @@ fn directory_junction_cannot_redirect_installation() {
         "{}",
         String::from_utf8_lossy(&status.stderr)
     );
-    let result = skills::install(temp.path(), Agent::Github);
+    let result = skills::install(temp.path(), Agent::Github, &[]);
     fs::remove_dir(&junction).unwrap();
     assert!(result.unwrap_err().to_string().contains("link"));
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

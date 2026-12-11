@@ -15,7 +15,7 @@ Commands:
   spec       Build and validate evidence-backed specification models
   doctor     The version, the response limits and the capabilities: those that are on or off and those that list formats or commands. The capabilities told in a sentence are named under described; give words of their names to read them, or --full for all
   skills
-  upgrade    Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed, and a file edited in the project is copied to .arp/backup/ before it is replaced or removed. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
+  upgrade    Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed. A file edited in the project is replaced or removed like the others, and no copy is kept: the project's Git holds it. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
   documents
   help       Print this message or the help of the given subcommand(s)
 
@@ -479,11 +479,19 @@ Options:
       --review-plan <REVIEW_PLAN>
           JSON review plan with source IDs omitted from review and explicit reasons
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --input <INPUT>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -539,11 +547,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --summary
           Omit detailed diagnostics and accounting from the orchestration view
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -563,8 +579,16 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -584,11 +608,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -608,11 +640,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -632,11 +672,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --pointer <POINTER>
           [default: ""]
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           [default: 0]
@@ -672,6 +720,9 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
@@ -680,6 +731,11 @@ Options:
 
       --reply <REPLY>
 
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --json <JSON>
           Inline JSON; use --reply - for large UTF-8 replies
@@ -702,8 +758,16 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -723,11 +787,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --submission <SUBMISSION>
           One-based submission number within the task, as shown by history/receipt
@@ -760,8 +832,16 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -779,11 +859,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -803,6 +891,9 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
@@ -811,6 +902,11 @@ Options:
 
       --reply <REPLY>
 
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --json <JSON>
 
@@ -853,11 +949,19 @@ Options:
       --input <INPUT>
 
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>...
 
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -884,11 +988,19 @@ Options:
       --provider <PROVIDER>
           [possible values: claude-code, command]
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --executable <EXECUTABLE>
           Absolute or relative path to the provider executable; no shell evaluation
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --arg <ARGUMENTS>
           Arguments for the command provider, repeated as --arg=value
@@ -953,11 +1065,19 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -975,6 +1095,9 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --task <TASK>
 
 
@@ -983,6 +1106,11 @@ Options:
 
       --reason <REASON>
           Short inline reason; use --reason-file for quotes or multiline text
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1003,8 +1131,16 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1022,8 +1158,16 @@ Options:
       --full
           Return all details (not supported by spec workflow; use read pagination there)
 
+      --root <ROOT>
+          Repository root; otherwise discover .arp/config.yml within the Git boundary
+
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --run-id <RUN_ID>
+          Local execution to resume (not a document version)
+
+          [default: current]
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1719,7 +1863,7 @@ Options:
 Usage: arp4 skills [OPTIONS] <COMMAND>
 
 Commands:
-  install  Install ARP skills, references and custom agents for the selected host, and bring those of the hosts the project has already in step with this build, as upgrade does
+  install  Install the ARP skill and its references for the selected host, and bring the skill and custom agents of the hosts the project has already in step with this build, as upgrade does. Custom agents are installed only with --custom-agents
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1739,7 +1883,7 @@ Options:
 ## `arp4 skills install`
 
 ```text
-Install ARP skills, references and custom agents for the selected host, and bring those of the hosts the project has already in step with this build, as upgrade does
+Install the ARP skill and its references for the selected host, and bring the skill and custom agents of the hosts the project has already in step with this build, as upgrade does. Custom agents are installed only with --custom-agents
 
 Usage: arp4 skills install [OPTIONS]
 
@@ -1757,17 +1901,24 @@ Options:
       --limit <LIMIT>
           Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
+      --custom-agents <CUSTOM_AGENTS>
+          Also install the custom agents a kind of work is delegated to, for the hosts --agent selects: structure (the worker and the independent reviewer of structure interpretation) or spec (those of a spec workflow). Give both as structure,spec. Agents installed once are kept in step without it; deleting their files takes them out
+
+          Possible values:
+          - structure: The worker and the independent reviewer of structure interpretation
+          - spec:      The worker and the independent reviewer of a spec workflow
+
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 upgrade`
 
 ```text
-Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed, and a file edited in the project is copied to .arp/backup/ before it is replaced or removed. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
+Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed. A file edited in the project is replaced or removed like the others, and no copy is kept: the project's Git holds it. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
 
 Usage: arp4 upgrade [OPTIONS]
 
@@ -1811,7 +1962,7 @@ Commands:
   search-formats       List the font colors, theme colors, fonts, sizes and emphasis of the indexed text, each with the hits a search filtering by it alone returns
   link-check           Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target
   search-refresh       Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
-  structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction
+  structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself
   elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements (each with the name of its page as sheet, which edits name) is returned instead, with the pages' names and fonts; --limit and --offset turn the pages, and --page reads fewer
   view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
   transform            Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
@@ -2396,9 +2547,9 @@ Options:
 ## `arp4 documents structure-read`
 
 ```text
-Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction
+Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself
 
-Usage: arp4 documents structure-read [OPTIONS] --out <OUT> <DOCUMENT>
+Usage: arp4 documents structure-read [OPTIONS] <DOCUMENT>
 
 Arguments:
   <DOCUMENT>
@@ -2409,7 +2560,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --out <OUT>
-
+          Where to write the view. Without it, the view is written to .arp/work/structure/<document>.yml, the place structure-save removes it from once it is saved; structure in the response is its path from the project root. Leave it out unless the view is to be kept elsewhere: a view among the originals is taken for one
 
       --root <ROOT>
 

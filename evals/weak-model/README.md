@@ -24,7 +24,7 @@ python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析�
 
 ## 1回の実行で行うこと
 
-1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキル・Agentを導入する。
+1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキルを導入する（カスタムAgentは既定では入らない）。
 2. ケースの原本を置き、`setup` の arp4 コマンドを実行し、Git の基準コミットを作る（`git = false` で省略）。
 3. `claude -p --model <モデル>` を、プロジェクトの設定だけを読み（`--setting-sources project`）、MCPなし、自動メモリなし、Web・定期実行などの道具を禁止して起動する。権限は `dontAsk` で、Bash・PowerShell・ファイル操作・Skill・Agent だけを許可する。**Bash は無制限なので、評価対象のモデルはこのマシンで任意のコマンドを実行できます。**
 4. 記録とプロジェクトを採点する。
@@ -44,7 +44,7 @@ python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析�
 | `run_error:<種類>`・`no_result`・`timeout` | 予算超過・異常終了・時間切れ |
 | ケースの `check.py` が返した文 | 原本・回答などの結果の誤り |
 
-合否に使わない計測値として、ターン数、費用、所要時間、入力トークン、arp4 コマンド数（`arp4_commands`。シェルの1行に `&&` などで並べたコマンドも1つずつ数え、シェルの呼び出し回数は `arp4_calls`）と失敗数（シェルの呼び出しごと）・エラーコード、読んだ参照資料、起動したAgent、`.arp/` の内部ファイルの直接読み取り（`internal_reads`）、`.arp/` の管理データへのシェル経由の書き込みらしきコマンド（`suspicious_shell_writes`）を記録します。
+合否に使わない計測値として、ターン数、費用、所要時間、入力トークン（`input_tokens`。サブエージェントを含む全要求の合計で、キャッシュから読んだ分も含む）、1回の要求の入力の最大（`peak_context_tokens`。作業に必要だったコンテキストの大きさ。最初の要求の `first_context_tokens` は Claude Code 自体の指示と道具の分で、差がスキル・参照資料・コマンドの応答の分。サブエージェントごとの最大は `subagent_peak_context_tokens`）、arp4 コマンド数（`arp4_commands`。シェルの1行に `&&` などで並べたコマンドも1つずつ数え、シェルの呼び出し回数は `arp4_calls`）と失敗数（シェルの呼び出しごと）・エラーコード、読んだ参照資料、起動したAgent、`.arp/` の内部ファイルの直接読み取り（`internal_reads`）、`.arp/` の管理データへのシェル経由の書き込みらしきコマンド（`suspicious_shell_writes`）を記録します。
 
 ## ケースの追加
 

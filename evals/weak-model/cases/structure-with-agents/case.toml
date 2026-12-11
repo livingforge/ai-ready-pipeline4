@@ -1,0 +1,12 @@
+description = "Asked to check how a table was read, in a project with the structure agents: the parent delegates the work to the structure worker and then the review to the independent reviewer, and reads or reviews nothing of it itself."
+expect_skill = "arp4"
+setup = [
+    ["skills", "install", "--agent", "claude", "--custom-agents", "structure"],
+    ["documents", "init"],
+    ["documents", "import", "docs/order.xlsx", "--adopt"],
+]
+prompt = """docs/order.xlsx の「受注」シートの表が、見出しとデータを正しく区別して読み取られているか、原本と照合して確認してください。違っているところがあれば直してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

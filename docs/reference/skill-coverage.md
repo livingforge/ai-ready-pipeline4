@@ -81,8 +81,8 @@
 | `documents slides move` | `skills/arp4/references/slide-edits.md` |
 | `documents slides show` | `skills/arp4/references/slide-edits.md` |
 | `documents status` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/writeback.md` |
-| `documents structure-read` | `skills/arp4-structure/body.md`、`skills/arp4/references/structure.md` |
-| `documents structure-save` | `skills/arp4-structure/body.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/structure.md` |
+| `documents structure-read` | `skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
+| `documents structure-save` | `skills/arp4/references/reading.md`、`skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
 | `documents tables add` | `skills/arp4/references/excel-edits.md` |
 | `documents tables append` | `skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md` |
 | `documents tables convert` | `skills/arp4/references/excel-edits.md` |
@@ -92,9 +92,9 @@
 | `documents validations set` | `skills/arp4/references/excel-edits.md` |
 | `documents values` | `skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/formats.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents view` | `skills/arp4/references/reading.md` |
-| `skills install` | `skills/arp4/references/import.md`、`skills/arp4/references/orchestration.md` |
+| `skills install` | `skills/arp4/references/import.md`、`skills/arp4/references/orchestration.md`、`skills/arp4/references/structure-interpretation.md` |
 | `spec assign-ids` | `skills/arp4/references/spec-cli.md` |
-| `spec capture` | `skills/arp4-structure/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/spec-cli.md`、`skills/arp4/references/structure.md` |
+| `spec capture` | `skills/arp4/references/import.md`、`skills/arp4/references/spec-cli.md`、`skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
 | `spec check` | `skills/arp4/references/spec-cli.md` |
 | `spec prompt` | `skills/arp4/references/spec-cli.md` |
 | `spec registry apply` | `skills/arp4/references/import.md`、`skills/arp4/references/registry.md` |
@@ -111,10 +111,10 @@
 | `spec semantic review-apply` | — |
 | `spec semantic review-packet` | `skills/arp4/references/spec-cli.md` |
 | `spec sources` | `skills/arp4/references/spec-cli.md` |
-| `spec structure check` | `agents/arp4-structure-reviewer/body.md`、`agents/arp4-structure-worker/body.md`、`skills/arp4-structure/body.md` |
+| `spec structure check` | `agents/arp4-structure-reviewer/body.md`、`agents/arp4-structure-worker/body.md`、`skills/arp4/references/structure-interpretation.md` |
 | `spec structure edit` | `agents/arp4-structure-worker/body.md`、`skills/arp4/references/reading.md` |
-| `spec structure init` | `skills/arp4-structure/body.md` |
-| `spec structure read` | `agents/arp4-structure-reviewer/body.md`、`agents/arp4-structure-worker/body.md`、`skills/arp4-structure/body.md` |
+| `spec structure init` | `skills/arp4/references/structure-interpretation.md` |
+| `spec structure read` | `agents/arp4-structure-reviewer/body.md`、`agents/arp4-structure-worker/body.md`、`skills/arp4/references/structure-interpretation.md` |
 | `spec structure region` | — |
 | `spec structure render` | `skills/arp4/references/structure.md` |
 | `spec structure review` | `agents/arp4-structure-reviewer/body.md`、`agents/arp4-structure-worker/body.md`、`skills/arp4/references/structure.md` |

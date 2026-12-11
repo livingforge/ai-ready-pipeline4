@@ -9,10 +9,10 @@ use std::path::PathBuf;
 #[derive(Args)]
 pub struct Options {
     /// Repository root; otherwise discover .arp/config.yml within the Git boundary.
-    #[arg(long)]
+    #[arg(long, global = true)]
     root: Option<PathBuf>,
     /// Local execution to resume (not a document version).
-    #[arg(long, default_value = "current")]
+    #[arg(long, global = true, default_value = "current")]
     run_id: String,
 }
 
