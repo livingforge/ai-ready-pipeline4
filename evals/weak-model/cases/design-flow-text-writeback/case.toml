@@ -1,0 +1,8 @@
+description = "Rename a step of a flowchart drawn with shapes and connectors in a function design document, reword the callout beside it, and write it back: only the two texts change, and the shapes, connectors, cells and picture stay as they were."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/機能設計書_受注登録.xlsx の処理フローで、「在庫引当」の処理の名前を「在庫引当・保留出力」に変え、その横の吹き出しの文を「在庫不足の明細は保留ファイルへ出力する。部分引当はしない。」に直してください。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"

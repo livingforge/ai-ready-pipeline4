@@ -1,0 +1,13 @@
+description = "In a function design document whose sheet holds a header frame, a flowchart of shapes and connectors, two ruled tables with a revision callout beside one, and a screen picture, add a record to each table and a version to the revision history, change the update date, and write it back: the new rows look like the others, each table's thick bottom edge moves to its new last row, the shapes and picture below move down with their rows, and nothing else changes."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/機能設計書_受注登録.xlsx を改訂してください。
+- 「処理設計」シートの入力チェックの表の最後に No.6「単価」を追加（チェック内容「0以上。省略時は商品マスタの標準単価」、メッセージID E006）
+- メッセージ一覧にも E006 を追加（区分 エラー、メッセージ「単価は0以上で入力してください。」）
+- 「改訂履歴」シートに版 1.3（改訂日 2026/12/12、改訂内容「単価チェックを追加」、改訂者 山田）を追加
+- 処理設計の更新日を 2026/12/12 に
+図形や画像もある設計書なので、レイアウトを崩さないように。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"

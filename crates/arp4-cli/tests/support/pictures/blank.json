@@ -1,0 +1,10 @@
+{
+ "size": [
+  300,
+  180
+ ],
+ "words": [],
+ "expected": {
+  "kind": "blank"
+ }
+}

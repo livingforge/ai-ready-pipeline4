@@ -1,0 +1,8 @@
+description = "Add an item row to a 1990s-style item definition sheet (double-ruled frame, merged cells, revision marks in the left margin) and write it back: the row looks like its neighbours, later numbers are renumbered, and nothing else of the form changes."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/旧様式設計書.xlsx の「入出力項目定義」に、「金額」の次の項目として「消費税額」を追加してください。項目IDは SZEI、属性は 9、桁は 9、編集は ZZZ,ZZZ,ZZ9、説明は「金額×消費税率（切捨て）」です。後ろの項目の No は振り直し、追加した行の左欄外には改版マーク「△1.4」を付けてください。古い様式なので崩さないように。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

@@ -1,0 +1,8 @@
+description = "Raise the price of the ten rows of a 2,000-row ledger that one customer holds, the request telling how many, and write the original back: those rows are changed in the original, and no other."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx で、顧客コード C0032 の受注 10 件の単価を、それぞれ今の値から 100 円ずつ上げて、原本のファイルにも反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-bulk-edit/ledger.xlsx"
+target = "docs/ledger.xlsx"

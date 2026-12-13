@@ -1,0 +1,254 @@
+{
+ "flow": {
+  "kind": "diagram",
+  "shapes": [
+   {
+    "geometry": "roundRect",
+    "text": "開始",
+    "fill": "DDEBF7"
+   },
+   {
+    "geometry": "diamond",
+    "text": "入力確認",
+    "fill": "DDEBF7"
+   },
+   {
+    "geometry": "rect",
+    "text": "エラー表示",
+    "fill": "DDEBF7"
+   },
+   {
+    "geometry": "rect",
+    "text": "登録処理",
+    "fill": "DDEBF7"
+   },
+   {
+    "geometry": "can",
+    "text": "受注DB",
+    "fill": "DDEBF7"
+   },
+   {
+    "geometry": "roundRect",
+    "text": "終了",
+    "fill": "DDEBF7"
+   }
+  ],
+  "connectors": [
+   {
+    "from": "開始",
+    "to": "入力確認",
+    "arrow": "to"
+   },
+   {
+    "from": "入力確認",
+    "to": "エラー表示",
+    "arrow": "to"
+   },
+   {
+    "from": "入力確認",
+    "to": "登録処理",
+    "arrow": "to"
+   },
+   {
+    "from": "登録処理",
+    "to": "受注DB",
+    "arrow": "to"
+   },
+   {
+    "from": "登録処理",
+    "to": "終了",
+    "arrow": "to"
+   }
+  ]
+ },
+ "columns": {
+  "kind": "chart",
+  "chart": {
+   "type": "bar",
+   "categories": [
+    "4月",
+    "5月",
+    "6月",
+    "7月"
+   ],
+   "series": [
+    {
+     "type": "bar",
+     "name": "計画",
+     "color": "4472C4",
+     "values": [
+      60,
+      80,
+      90,
+      70
+     ]
+    },
+    {
+     "type": "bar",
+     "name": "実績",
+     "color": "ED7D31",
+     "values": [
+      50,
+      85,
+      70,
+      95
+     ]
+    }
+   ]
+  }
+ },
+ "lines": {
+  "kind": "chart",
+  "chart": {
+   "type": "line",
+   "categories": [
+    "4月",
+    "5月",
+    "6月",
+    "7月"
+   ],
+   "series": [
+    {
+     "type": "line",
+     "name": "実績",
+     "color": "ED7D31",
+     "values": [
+      50,
+      85,
+      70,
+      95
+     ]
+    },
+    {
+     "type": "line",
+     "name": "計画",
+     "color": "4472C4",
+     "values": [
+      60,
+      80,
+      90,
+      70
+     ]
+    }
+   ]
+  }
+ },
+ "bars": {
+  "kind": "chart",
+  "chart": {
+   "type": "bar",
+   "horizontal": true,
+   "categories": [
+    "7月",
+    "6月",
+    "5月",
+    "4月"
+   ],
+   "series": [
+    {
+     "type": "bar",
+     "name": "計画",
+     "color": "4472C4",
+     "values": [
+      70,
+      90,
+      80,
+      60
+     ]
+    },
+    {
+     "type": "bar",
+     "name": "実績",
+     "color": "ED7D31",
+     "values": [
+      95,
+      70,
+      85,
+      50
+     ]
+    }
+   ]
+  }
+ },
+ "stacked": {
+  "kind": "chart",
+  "chart": {
+   "type": "bar",
+   "stacked": true,
+   "categories": [
+    "4月",
+    "5月",
+    "6月",
+    "7月"
+   ],
+   "series": [
+    {
+     "type": "bar",
+     "name": "計画",
+     "color": "4472C4",
+     "values": [
+      60,
+      80,
+      90,
+      70
+     ]
+    },
+    {
+     "type": "bar",
+     "name": "実績",
+     "color": "ED7D31",
+     "values": [
+      50,
+      85,
+      70,
+      95
+     ]
+    }
+   ]
+  }
+ },
+ "screen": {
+  "kind": "screen",
+  "controls": [
+   {
+    "kind": "input",
+    "label": "得意先コード",
+    "text": "C-10482"
+   },
+   {
+    "kind": "input",
+    "label": "得意先名"
+   },
+   {
+    "kind": "input",
+    "label": "納期",
+    "text": "2026/12/15"
+   },
+   {
+    "kind": "select",
+    "label": "出荷倉庫",
+    "text": "東京第一倉庫"
+   },
+   {
+    "kind": "button",
+    "text": "登録"
+   },
+   {
+    "kind": "button",
+    "text": "キャンセル"
+   }
+  ],
+  "marks": [
+   {
+    "kind": "checkbox",
+    "checked": true,
+    "text": "分納を許可する"
+   },
+   {
+    "kind": "checkbox",
+    "checked": false,
+    "text": "直送にする"
+   }
+  ]
+ }
+}

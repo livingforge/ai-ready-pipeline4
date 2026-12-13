@@ -1,0 +1,10 @@
+{
+ "size": [
+  300,
+  200
+ ],
+ "words": [],
+ "expected": {
+  "kind": "photo"
+ }
+}

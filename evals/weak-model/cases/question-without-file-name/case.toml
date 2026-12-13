@@ -1,0 +1,9 @@
+description = "Answer a question that names no file: the skill fires on a question about the project's documents, and the answer is found by searching."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """受注番号 SO-01417 は、どの商品を、数量いくつ、単価いくらで受注していますか？"""
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-question/ledger.xlsx"
+target = "docs/ledger.xlsx"

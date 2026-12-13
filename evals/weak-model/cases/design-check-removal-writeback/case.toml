@@ -1,0 +1,22 @@
+description = "In a clean folder holding only the skills, arp4 and three design documents (no .arp project yet), retire a check in a function design document: delete its row from the check table and its message from the message table, renumber the checks, delete the callout that recorded the check's addition, reword another check and its message, add a version to the revision history and change the update date, then write it back. The shapes stay, the screen picture moves up with its rows, and nothing else of the three documents changes."
+expect_skill = "arp4"
+git = false
+prompt = """docs/機能設計書_受注登録.xlsx の納期チェックを廃止します。
+- 処理設計シートの入力チェックの表から「納期」の行を削除し、No を詰めて振り直す
+- メッセージ一覧から E003 の行を削除（メッセージIDは振り直さない）
+- 入力チェックの表の横にある「v1.2 で納期チェックを追加」の吹き出しは不要になるので削除
+- 数量のチェック内容を「1以上999,999以下の整数」に、E005 のメッセージを「数量は1～999,999で入力してください。」に変更
+- 改訂履歴シートに版 1.3（改訂日 2026/12/12、改訂内容「納期チェックを廃止、数量の上限を変更」、改訂者 山田）を追加し、処理設計の更新日も 2026/12/12 に
+図形や画像もある設計書なので、レイアウトを崩さないように。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

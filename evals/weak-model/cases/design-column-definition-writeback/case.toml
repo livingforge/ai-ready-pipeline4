@@ -1,0 +1,8 @@
+description = "Add a column to the column definitions of a grid-paper table definition, above a full-width section row, renumber the rest, and write it back: the new row has the same merges and rules as the others, and nothing else of the sheet changes."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/テーブル定義書_受注.xlsx の T_JUCHU シートのカラム定義に、「備考」の次へカラム「配送希望日」を追加してください。物理名は HAISO_KIBO_DATE、データ型は DATE、NOT NULL ではなく、備考は「指定がない場合は空」です。No は通し番号なので、後ろのカラムも振り直してください。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"

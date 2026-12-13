@@ -1,0 +1,20 @@
+description = "Make the same conditional change, to 117 rows, in three 2,000-row ledgers, without writing the originals back."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """docs/ にある3つの台帳（ledger-east.xlsx、ledger-west.xlsx、ledger-north.xlsx）すべてで、備考が「分納」になっている受注の数量を、今の値の 2 倍にしてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+timeout_seconds = 1800
+
+expect_references = ["script-edits.md"]
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-edit/ledger.xlsx"
+target = "docs/ledger-east.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-edit/ledger.xlsx"
+target = "docs/ledger-west.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-edit/ledger.xlsx"
+target = "docs/ledger-north.xlsx"

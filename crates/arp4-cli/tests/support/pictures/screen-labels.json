@@ -1,0 +1,18 @@
+{
+  "title": "受注登録",
+  "fields": [
+    {"label": "得意先コード", "value": "C-10482"},
+    {"label": "得意先名", "value": ""},
+    {"label": "納期", "value": "2026/12/15"}
+  ],
+  "choice": {"label": "出荷倉庫", "value": "東京第一倉庫"},
+  "checks": [
+    {"text": "分納を許可する", "checked": true},
+    {"text": "直送にする", "checked": false}
+  ],
+  "radios": [
+    {"text": "通常", "checked": true},
+    {"text": "至急", "checked": false}
+  ],
+  "buttons": ["登録", "キャンセル"]
+}

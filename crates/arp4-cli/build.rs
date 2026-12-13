@@ -1,0 +1,144 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn read(path: &Path) -> String {
+    println!("cargo:rerun-if-changed={}", path.display());
+    fs::read_to_string(path)
+        .unwrap()
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned()
+}
+
+fn emit(out: &Path, assets: &mut String, path: &str, body: &str) {
+    let file = format!("asset-{}.txt", assets.lines().count());
+    fs::write(out.join(&file), body).unwrap();
+    assets.push_str(&format!("Asset {{ path: {path:?}, body: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\")) }},\n"));
+}
+
+const AGENTS: [&str; 4] = [
+    "arp4-worker",
+    "arp4-reviewer",
+    "arp4-structure-worker",
+    "arp4-structure-reviewer",
+];
+
+/// Where the host keeps the definition of a custom agent, from the project root.
+fn agent_path(agent: &str, name: &str) -> String {
+    match agent {
+        "codex" => format!(".codex/agents/{name}.toml"),
+        "github" => format!(".github/agents/{name}.agent.md"),
+        _ => format!(".{agent}/agents/{name}.md"),
+    }
+}
+
+fn main() {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut assets = String::new();
+    for (agent, skill_root) in [
+        ("claude", ".claude/skills"),
+        ("github", ".github/skills"),
+        ("codex", ".agents/skills"),
+    ] {
+        for skill in ["arp4"] {
+            let dir = root.join("surface/skills").join(skill);
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let read = |name: &str| read(&dir.join(name));
+            let fragment = |text: String| {
+                text.lines()
+                    .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let common = fragment(read("frontmatter.common.yaml"));
+            let platform = fragment(read(&format!("frontmatter.{agent}.yaml")));
+            // `{{agent:<name>}}` in a skill is the link to that agent's
+            // definition on this host, from a file `up` folders below the
+            // project root.
+            let linked = |mut text: String, up: usize| {
+                for name in AGENTS {
+                    text = text.replace(
+                        &format!("{{{{agent:{name}}}}}"),
+                        &format!("{}{}", "../".repeat(up), agent_path(agent, name)),
+                    );
+                }
+                assert!(!text.contains("{{agent:"), "unknown agent in {skill}");
+                text
+            };
+            let body = linked(read("body.md"), 3);
+            let front = [common, platform]
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            emit(
+                &out,
+                &mut assets,
+                &format!("{skill_root}/{skill}/SKILL.md"),
+                &format!("---\n{front}\n---\n\n{body}\n"),
+            );
+            let references = dir.join("references");
+            if references.is_dir() {
+                let mut paths: Vec<_> = fs::read_dir(references)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    assert!(path.is_file(), "skill references must be files");
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    emit(
+                        &out,
+                        &mut assets,
+                        &format!("{skill_root}/{skill}/references/{name}"),
+                        &format!("{}\n", linked(read(&format!("references/{name}")), 4)),
+                    );
+                }
+            }
+        }
+        let common = read(&root.join("surface/agents/common.md"));
+        for name in AGENTS {
+            let dir = root.join("surface/agents").join(name);
+            let description = read(&dir.join("description.txt"));
+            let body = if name.starts_with("arp4-structure-") {
+                format!("{}\n", read(&dir.join("body.md")))
+            } else {
+                format!("{}\n\n{common}\n", read(&dir.join("body.md")))
+            };
+            let (path, content) = if agent == "codex" {
+                assert!(
+                    !body.contains("'''"),
+                    "agent instructions contain TOML literal delimiter"
+                );
+                (
+                    agent_path(agent, name),
+                    format!(
+                        "name = {name:?}\ndescription = {description:?}\ndeveloper_instructions = '''\n{body}'''\n"
+                    ),
+                )
+            } else {
+                // What a delegated agent needs and no more: files to read
+                // the task's material and write its reply, and a shell for
+                // the CLI. It gets no tool to delegate further or to reach
+                // the network. Codex takes no such grant in an agent's file:
+                // its agents run under the session's sandbox and approvals.
+                let platform = if agent == "github" {
+                    "tools: [\"read\", \"edit\", \"search\", \"execute\"]\nuser-invocable: false\n"
+                } else {
+                    "tools: Read, Write, Edit, Glob, Grep, Bash, PowerShell\n"
+                };
+                (
+                    agent_path(agent, name),
+                    format!(
+                        "---\nname: {name}\ndescription: {description:?}\n{platform}---\n\n{body}"
+                    ),
+                )
+            };
+            emit(&out, &mut assets, &path, &content);
+        }
+    }
+    fs::write(out.join("bundled_assets.rs"), format!("vec![\n{assets}]\n")).unwrap();
+}

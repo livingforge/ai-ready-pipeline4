@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/arp4-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+
+# Full debug info makes each statically linked test binary carry a PDB of
+# hundreds of megabytes. Line tables keep file and line numbers in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+# Tests spend most of their time in dependency code (zip, SQLite, JSON Schema).
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# For measuring a change against a corpus (build/structure_evaluation) and
+# for the weak-model evaluation (evals/weak-model): as
+# fast as release where the time goes, in the dependencies, and rebuilt
+# in a minute or two after an edit, without the optimisation across crates.
+[profile.evaluation]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 256

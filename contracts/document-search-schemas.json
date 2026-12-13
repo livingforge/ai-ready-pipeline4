@@ -1,0 +1,201 @@
+{
+  "search-batch": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Multiple queries in input order against one saved search index snapshot. Shared index metadata and failures occur once at the outer level. The outer revision pins the ordered query list and index snapshot. Per-query revisions support individual searches. Normal presentation may omit trailing hits while retaining every query; omitted fields are explicit.",
+    "type": "object", "additionalProperties": false,
+    "required": ["ok", "scope", "revision", "summary", "failed", "queries"],
+    "properties": {
+      "ok": {"type": "boolean"},
+      "scope": {"const": "adopted_extraction"},
+      "revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "summary": {"type": "object"},
+      "failed": {"type": "array"},
+      "error": {"type": "object"},
+      "detail": {"type": "string"},
+      "documents": {
+        "type": "object",
+        "description": "Documents listed once for all queries under short references (d1, d2, ...): document_id, source_path, state and structure_reviewed (and extraction_path with --full). The state tells reviewed and what is not as usual; --full tells every member. A hit names its document by the reference under document, a table row by the document of its table.",
+        "additionalProperties": {"type": "object"}
+      },
+      "tables": {
+        "type": "object",
+        "description": "Tables listed once for all queries, as search-passage table with the document reference of their rows, the column letters under columns and their headers in the same order under column_headers (left out when no column has one). A row names its table by table_ref; rows of one table under other headings name other entries. A table that did not fit lists omitted_fields.",
+        "additionalProperties": {"type": "object"}
+      },
+      "queries": {
+        "type": "array", "minItems": 2, "maxItems": 32,
+        "items": {
+          "type": "object", "required": ["query", "ok"],
+          "properties": {"query": {"type": "string"}, "ok": {"type": "boolean"}}
+        }
+      }
+    }
+  },
+  "search-profile": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Disjoint wall-clock milliseconds emitted to stderr by documents search --profile after stdout. Batch timings cover all queries against one saved index snapshot. total_ms starts immediately before Store::search_many, excluding CLI startup, argument parsing and project opening; response_ms includes payload decoding, CLI formatting and stdout emission. other_ms covers unassigned internal overhead. Timings exclude emitting this diagnostic record.",
+    "type": "object", "additionalProperties": false,
+    "required": ["kind", "setup_ms", "integrity_ms", "index_update_ms", "sql_ms", "response_ms", "other_ms", "total_ms"],
+    "properties": {
+      "kind": {"const": "document-search-profile"},
+      "setup_ms": {"type": "number", "minimum": 0, "description": "Query analysis and read-only database opening."},
+      "integrity_ms": {"type": "number", "minimum": 0, "description": "Saved index metadata reads and revision calculation; canonical files are not checked by search."},
+      "index_update_ms": {"type": "number", "minimum": 0, "description": "Read-only transaction completion; search does not update the index."},
+      "sql_ms": {"type": "number", "minimum": 0, "description": "Result count, SQL preparation, ranking, deduplication ordering and stepping the result cursor; for a page after the first, reading or saving its ranking and reading its passages."},
+      "response_ms": {"type": "number", "minimum": 0},
+      "other_ms": {"type": "number", "minimum": 0},
+      "total_ms": {"type": "number", "minimum": 0}
+    }
+  },
+  "search-format": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One value of a format property of the indexed text, an item of documents search-formats. Values are as the adopted extraction resolves them, for each character of a cell or shape text: a cell whose runs differ shows the value of each run. Properties come in the order color, theme, font, size, bold, italic, underline, strike, highlight, fill, each with the most hits first. A mark holds on the characters that show it; fill is a filled cell behind the text.",
+    "type": "object", "additionalProperties": false,
+    "required": ["property", "value", "hits", "cells"],
+    "properties": {
+      "property": {"enum": ["color", "theme", "font", "size", "bold", "italic", "underline", "strike", "highlight", "fill"]},
+      "value": {"type": ["string", "number", "boolean"], "description": "Font color as RRGGBB or auto; theme slot of the color; latin or East Asian font name; size in points; true for a mark (bold, italic, underline, strike, highlight, fill)."},
+      "family": {"enum": ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gray", "black", "white"], "description": "For a color, the family a --color filter names it by; auto is black."},
+      "hits": {"type": "integer", "minimum": 1, "description": "The hits of a search filtering by this value alone."},
+      "cells": {"type": "integer", "minimum": 0, "description": "The cells and shape texts with characters in this value, each once."}
+    }
+  },
+  "search-synonyms": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Explicit bidirectional project vocabulary groups; expansion applies to whole whitespace-delimited query terms only, without recursion.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["schema_version", "groups"],
+    "properties": {
+      "schema_version": {"const": "1"},
+      "groups": {
+        "type": "array", "maxItems": 1000,
+        "items": {
+          "type": "array", "minItems": 2, "maxItems": 16, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^\\S+$"}
+        }
+      }
+    }
+  },
+  "search-state": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "State stored in the search index. CLI search responses omit verification hashes, including with --full.",
+    "type": "object", "additionalProperties": false,
+    "required": ["source_sha256", "source_current", "source_missing", "reviewed", "content_differs_from_extraction", "content_sha256"],
+    "properties": {
+      "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "content_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "source_current": {"type": "boolean"},
+      "source_missing": {"type": "boolean"},
+      "reviewed": {"type": "boolean"},
+      "content_differs_from_extraction": {"type": "boolean"}
+    }
+  },
+  "search-passage": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Fragment stored in the search index. CLI search responses omit extraction_sha256, including with --full. Source pointers are relative to extraction.json; offsets are Unicode scalar offsets in the displayed extracted text, not original file bytes.",
+    "type": "object", "additionalProperties": false,
+    "required": ["document_id", "source_path", "extraction_sha256", "kind", "title", "text", "sources", "structure_reviewed"],
+    "properties": {
+      "document_id": {"type": "string"},
+      "source_path": {"type": "string"},
+      "extraction_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "kind": {"enum": ["row", "block", "comment", "drawing", "image", "ocr", "visual"], "description": "ocr is the text of a picture as the structure interpretation holds it, corrected or as the import read it; visual is what a reader recorded of a picture or of the shapes of a sheet: its description and the labels of its relations, at the pointer of the visual's source"},
+      "title": {"type": "string"},
+      "below": {"type": "string", "minLength": 1, "description": "On a short line alone on its row, such as a heading: what the line right under it says, up to 200 characters, cells joined by ' | '. Shown with the hit; not searched."},
+      "text": {"type": "string"},
+      "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},
+      "table": {
+        "type": "object", "additionalProperties": false,
+        "required": ["element", "sheet", "columns"],
+        "description": "The interpreted table a row belongs to. Headings and within come from the tables it is nested in, outermost first.",
+        "properties": {
+          "element": {"type": "string"},
+          "sheet": {"type": "string"},
+          "headings": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Column headers of enclosing tables above this table, each after the headers above it."},
+          "within": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}, "description": "Cells of the enclosing tables' records this table belongs to, by row and column."},
+          "columns": {
+            "type": "array",
+            "description": "One entry per value, in column order: the cell's column and the column headers above it. Headers in the row itself are values, not headers.",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["column", "headers"],
+              "properties": {"column": {"type": "string"}, "headers": {"$ref": "#/$defs/headers"}}
+            }
+          }
+        }
+      },
+      "row": {"type": "integer", "minimum": 1},
+      "values": {"type": "array", "items": {"type": ["string", "number", "null"]}, "description": "Every cell of the row in table.columns order, as the original shows it, an empty cell as an empty string. A cell holding a number that shows as JSON writes it is that number, which an edit gives as before; one shown otherwise (a date, a percentage, digits grouped) is the text shown. unread names why a cell is unread or uncalculated; an unread cell keeps its extracted text, and is null without one, as an uncalculated formula is. A row too long for one passage lists the pieces of this passage, without its empty cells."},
+      "row_context": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}, "description": "Row headers of other rows that head this row, such as a merged item name or a section row, outermost first."},
+      "unread": {"type": "object", "minProperties": 1, "additionalProperties": {"enum": ["unreadable", "not_examined", "uncalculated"]}, "description": "Cells of the row by address without a known text: a reader could not read it or has not examined it, or a formula was saved without its result."},
+      "formulas": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}, "description": "The formulas of the cells of the row holding one, by address, as the extraction writes them; a cell not listed holds the value it shows."},
+      "formatted": {
+        "type": "array", "minItems": 1,
+        "description": "On a hit of a search with a format filter: the sources of this passage with characters in the format, in source order, each with the parts of its text in the format.",
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["pointer", "spans"],
+          "properties": {
+            "pointer": {"type": "string", "description": "The source's pointer into the extraction, as sources give it."},
+            "address": {"type": "string", "minLength": 1, "description": "The cell's address (a Word or PowerPoint paragraph's included); absent for a shape's text."},
+            "spans": {
+              "type": "array", "minItems": 1,
+              "description": "Each part of the source's text in the format, in order: its characters [start, end), counted as the source's start and end are, the text it shows, and its whole format.",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["start", "end", "text", "format"],
+                "properties": {
+                  "start": {"type": "integer", "minimum": 0},
+                  "end": {"type": "integer", "minimum": 1},
+                  "text": {"type": "string", "minLength": 1},
+                  "format": {"$ref": "#/$defs/format"}
+                }
+              }
+            }
+          }
+        }
+      },
+      "structure_reviewed": {"type": "boolean"}
+    },
+    "dependentRequired": {"table": ["row", "values"], "row": ["table"], "values": ["table"], "row_context": ["table"], "unread": ["table"], "formulas": ["table"]},
+    "$defs": {
+      "headers": {"type": "array", "items": {"type": "string"}, "description": "Header texts, those higher in the header chain first, then by row and column."},
+      "field": {
+        "type": "object", "additionalProperties": false, "required": ["headers", "text"],
+        "properties": {"headers": {"$ref": "#/$defs/headers"}, "text": {"type": "string"}}
+      },
+      "source": {
+        "type": "object", "additionalProperties": false,
+        "required": ["pointer", "sheet", "address", "position", "text", "start", "end"],
+        "properties": {
+          "pointer": {"type": "string"}, "sheet": {"type": "string"},
+          "address": {"type": "string"},
+          "position": {"type": ["object", "null"]},
+          "text": {"type": "string", "description": "The text the original shows. A workbook cell shows its value, for a formula its result, under its number format."},
+          "value": {"type": ["string", "number", "boolean"], "description": "The stored value of a workbook cell, when it reads otherwise than text."},
+          "formula": {"type": "string", "description": "The formula of a workbook cell. Its result is the stored value; a formula saved without one shows no text."},
+          "drawing": {"type": "string", "description": "The ID of the worksheet shape or picture whose text or description the source is, as documents drawings and images commands take it."},
+          "formats": {
+            "type": "array", "minItems": 1,
+            "description": "The parts of the source's text in each format, as [start, end, the index's ID of the format]; stored only, responses leave it out.",
+            "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "integer", "minimum": 0}}
+          },
+          "start": {"type": "integer", "minimum": 0},
+          "end": {"type": "integer", "minimum": 0}
+        }
+      },
+      "format": {
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "description": "The format of characters as the adopted extraction resolves it: the effective font where they are, a property that cannot be resolved left out, and each mark they show.",
+        "properties": {
+          "color": {"type": "string", "pattern": "^([0-9A-F]{6}|auto)$", "description": "Font color as RRGGBB, or auto for the automatic color."},
+          "theme": {"type": "string", "minLength": 1, "description": "The theme slot the color comes from."},
+          "latin": {"type": "string", "minLength": 1},
+          "east_asian": {"type": "string", "minLength": 1},
+          "size": {"type": "number", "exclusiveMinimum": 0, "description": "Font size in points."},
+          "bold": {"const": true}, "italic": {"const": true}, "underline": {"const": true},
+          "strike": {"const": true}, "highlight": {"const": true},
+          "fill": {"const": true, "description": "A filled cell behind the text."}
+        }
+      }
+    }
+  }
+}

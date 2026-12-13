@@ -1,0 +1,1534 @@
+mod mapping;
+mod move_edit;
+use mapping::*;
+mod adoption;
+mod approval;
+pub use adoption::Batch;
+mod diagrams;
+mod diff;
+mod export;
+/// The file --export or export --out stands for when given without one: the
+/// original's name in .arp/cache/export, numbered past earlier exports.
+pub const AUTO_EXPORT: &str = "<auto>";
+mod import;
+use import::Carry;
+pub use import::{Converter, Unprotection};
+mod inspection;
+mod result_cache;
+pub mod search;
+mod sheet_edit;
+mod status_cache;
+mod table_add;
+pub use sheet_edit::{Axis, EditKind, Position, SheetEdit};
+mod elements;
+pub(crate) use elements::{CONTENT_VERSION, Description};
+mod cell_edit;
+mod copy_edit;
+mod drawing_add;
+mod drawing_edit;
+mod export_confirmation;
+mod format_edit;
+mod identity;
+mod image_edit;
+mod layout;
+mod link_check;
+mod picture_edit;
+pub(crate) use layout::{
+    Layout, LayoutSheet, Line, Lines, Meta, MetaCell, MetaRow, MetaTableFields, MetaText, Short,
+    metadata_from, metadata_value,
+};
+mod object_edit;
+mod ocr_words;
+mod operation_edit;
+mod reading;
+mod relocation;
+mod render;
+mod renumber;
+mod script_store;
+pub use script_store::ScriptRun;
+mod shape_edit;
+mod slide_edit;
+mod value_edit;
+mod view;
+pub use view::ViewFormat;
+mod visual_elements;
+mod visual_readings;
+pub use cell_edit::CellRequest;
+pub use copy_edit::CopyRequest;
+pub use drawing_add::DrawingAddRequest;
+pub use drawing_edit::DrawingRequest;
+pub use format_edit::FormatRequest;
+pub use image_edit::ImageRequest;
+pub use move_edit::MoveRequest;
+pub use picture_edit::PictureRequest;
+pub use table_add::{RecordsRequest, TableRequest};
+mod worksheet_edit;
+pub use object_edit::{ObjectRequest, invalid_rule, list_formula, rule_formula};
+pub use render::RenderPlace;
+pub use shape_edit::ShapeRequest;
+pub use slide_edit::{SlideEdit, SlideEditKind};
+pub use worksheet_edit::{SheetChangeEdit, WorksheetEdit};
+
+use crate::{
+    data::*,
+    document_source::{Source, is_slide_operation, parse_slide_operations, slide_view},
+    excel,
+    extraction::{Cell, CellKind, CellValue, Extraction, Sheet},
+};
+use anyhow::{Context, Result, bail, ensure};
+use foldhash::HashMap;
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const RECORDS: [&str; 7] = [
+    "document.yml",
+    "mappings.yml",
+    "formation.json",
+    "review.json",
+    "extraction.json",
+    "prompt.txt",
+    "layout.yml",
+];
+
+/// The first positive suffix not already used by this operation prefix.
+fn next_operation_id(recorded: &[Value], prefix: &str) -> String {
+    let used: BTreeSet<_> = recorded.iter().filter_map(|o| o["id"].as_str()).collect();
+    (1..)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| !used.contains(id.as_str()))
+        .unwrap()
+}
+
+pub struct Store {
+    pub root: PathBuf,
+    pub arp: PathBuf,
+}
+pub struct Inspection {
+    pub meta: Value,
+    /// The extraction with the sheets operations add.
+    pub extraction: Extraction,
+    /// The extraction as the original gives it, when operations add sheets.
+    original: Option<Extraction>,
+    pub mappings: Value,
+    /// The extraction as the slide operations of `mappings` leave it, when
+    /// they change it: the default entries are of its cells.
+    operated: Option<Extraction>,
+    /// The complete mapping entries; `mappings` keeps none.
+    entries: Entries,
+    /// Content values and their fonts, by the entry each is the value of.
+    pub content: ContentFields,
+    /// Content file name by validated page ID.
+    pub page_files: BTreeMap<String, String>,
+    pub fingerprint: String,
+    pub reviewed: bool,
+    pub source_current: bool,
+    pub source_missing: bool,
+    /// The identities of the rows and columns of the extraction, which the
+    /// correction journal names cells by.
+    pub axes: crate::document_structure::Axes,
+    /// The digest of the stored rows and columns `axes` is read from.
+    axes_digest: String,
+    /// The digest of the structure interpretation the layout's element
+    /// metadata was classified from (`elements::interpretation_digest`).
+    pub structure_sha256: Option<String>,
+    /// The mapping entries still to be resolved before export.
+    pub pending: usize,
+    /// Whether the content differs from the extraction: an operation is
+    /// pending or a value written back to a cell changed.
+    pub content_edited: bool,
+}
+impl Inspection {
+    /// The complete mapping entries, as mappings.yml writes them.
+    pub fn entries_json(&self) -> Vec<Value> {
+        self.entries().map(|e| e.json().into_owned()).collect()
+    }
+
+    /// The extraction as the original gives it, without the sheets
+    /// operations add, which the structure interpretation is of.
+    pub fn original_extraction(&self) -> &Extraction {
+        self.original.as_ref().unwrap_or(&self.extraction)
+    }
+
+    /// The extraction the default entries are of.
+    fn operated(&self) -> &Extraction {
+        self.operated.as_ref().unwrap_or(&self.extraction)
+    }
+
+    /// The complete mapping entries, in order.
+    pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> {
+        self.entries.iter(self.operated())
+    }
+
+    /// The mapping entry numbered `index`.
+    pub(super) fn entry(&self, index: usize) -> EntryRef<'_> {
+        self.entries.get(index, self.operated())
+    }
+
+    /// Lets go of the content values and fonts and the mapping entries, the
+    /// largest parts besides the extraction, before a step that reads none of
+    /// them, such as replaying the structure.
+    pub(super) fn release_content(&mut self) {
+        self.content = ContentFields::default();
+        self.entries = Entries::default();
+        self.operated = None;
+    }
+}
+
+/// Content values and their fonts, by the number of the mapping entry each
+/// is the value of. A large sheet has a value for each cell, and a map of
+/// them by page, block and field took several times the room of the values.
+#[derive(Clone, Debug, Default)]
+pub struct ContentFields {
+    fields: Vec<Option<Field>>,
+}
+
+impl ContentFields {
+    /// Fields of `entries` entries, none with a value yet.
+    pub(crate) fn new(entries: usize) -> Self {
+        Self {
+            fields: std::iter::repeat_with(|| None).take(entries).collect(),
+        }
+    }
+
+    /// The value of the entry numbered `entry`, if it has one.
+    pub fn get(&self, entry: usize) -> Option<&Field> {
+        self.fields.get(entry)?.as_ref()
+    }
+
+    /// Gives the entry numbered `entry` the value `field`.
+    pub(crate) fn set(&mut self, entry: usize, field: Field) {
+        self.fields[entry] = Some(field);
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Field> {
+        self.fields.iter().flatten()
+    }
+}
+
+impl std::ops::Index<usize> for ContentFields {
+    type Output = Field;
+    fn index(&self, entry: usize) -> &Field {
+        self.get(entry).expect("no content field of the entry")
+    }
+}
+
+/// A content value and its font, if the field has one (see `crate::fonts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub value: Value,
+    pub font: Option<Arc<Value>>,
+}
+fn nonempty(value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty(),
+        "nonempty actor/model/reviewer required"
+    );
+    Ok(())
+}
+
+impl Store {
+    /// The interpretation of the adopted document, or of its proposal, and the
+    /// report of its replay: a view of the extraction plus the corrections in
+    /// mappings.yml.
+    pub fn structure(
+        &self,
+        id: &str,
+        proposal: bool,
+    ) -> Result<(crate::document_structure::Structure, Value)> {
+        let dir = self.structure_dir(id, proposal)?;
+        let (inspected, _) = self.inspect_records(&dir, false, false)?;
+        self.interpretation(&inspected)?
+            .context("document has no structure interpretation")
+    }
+
+    /// The element metadata of every page of the adopted document, or of its
+    /// proposal, with the fonts it refers to resolved, the roles and headers
+    /// of its table cells from the structure interpretation, and the visuals
+    /// its references point to: what is read beside the body, as the
+    /// `document-elements` contract.
+    pub fn elements(&self, id: &str, proposal: bool) -> Result<Value> {
+        Ok(self.elements_on(id, proposal, &[])?.0)
+    }
+
+    /// [`Store::elements`] of the pages of those IDs or sheet names `pages`
+    /// alone; of every page when `pages` is empty. With it the base of a
+    /// value edit of what it reads ([`edit_base`]).
+    pub fn elements_on(
+        &self,
+        id: &str,
+        proposal: bool,
+        pages: &[String],
+    ) -> Result<(Value, Value)> {
+        let (layout, interpretation, base, values) =
+            self.interpreted_layout(id, proposal, pages)?;
+        let out =
+            elements_view(id, proposal, &layout, &interpretation, Some(&values))?.into_value()?;
+        validate("document-elements", &out)?;
+        Ok((out, base))
+    }
+
+    /// The extraction of the adopted document, or of its proposal, in the
+    /// form [`Store::write_extraction_view`] writes, with the base of a value
+    /// edit of what it reads ([`edit_base`]).
+    pub fn extraction_view(
+        &self,
+        id: &str,
+        proposal: bool,
+        pages: &[String],
+    ) -> Result<(Value, Value)> {
+        let dir = self.structure_dir(id, proposal)?;
+        let inspected = self.inspect_records(&dir, false, false)?.0;
+        let base = edit_base(&inspected);
+        let extraction = extraction_pages(id, inspected.original_extraction(), pages)?;
+        let mut reading = crate::extraction::reading(&extraction)?;
+        // The cells as shown now are read with the content values, which the
+        // inspection of the records leaves out.
+        if inspected.content_edited
+            || inspected.mappings["operations"]
+                .as_array()
+                .is_some_and(|operations| !operations.is_empty())
+        {
+            shown_reading(&self.inspect(&dir, false)?, &mut reading)?;
+        }
+        Ok((reading, base))
+    }
+
+    /// Writes [`Store::elements`] to `out`, made as it is written and checked
+    /// a part at a time; returns the number of its pages and the base of a
+    /// value edit of what it writes ([`edit_base`]).
+    /// With `pages`, only the pages of those IDs or sheet names are written.
+    pub fn write_elements(
+        &self,
+        id: &str,
+        proposal: bool,
+        out: &Path,
+        pages: &[String],
+    ) -> Result<(usize, Value)> {
+        let (layout, interpretation, base, values) =
+            self.interpreted_layout(id, proposal, pages)?;
+        check_elements(id, proposal, &layout, &interpretation, &values, |part| {
+            validate("document-elements", part)
+        })?;
+        // A JSON file holds each element outside a table, and each column
+        // and cell of a table, on one line.
+        crate::data::write_lazy_lines(
+            out,
+            elements_view(id, proposal, &layout, &interpretation, Some(&values))?,
+            &["cells", "columns"],
+        )?;
+        Ok((layout.sheets.len(), base))
+    }
+
+    /// The layout of the adopted document, or of its proposal, with the roles
+    /// and headers the structure interpretation gives its table cells, of
+    /// the pages `pages` name ([`keep_pages`]), and the value each element of
+    /// them holds. The extraction and the interpretation are let go once
+    /// they are in it.
+    fn interpreted_layout(
+        &self,
+        id: &str,
+        proposal: bool,
+        pages: &[String],
+    ) -> Result<(Layout, elements::Interpretation, Value, ElementValues)> {
+        let dir = self.structure_dir(id, proposal)?;
+        let (inspected, layout) = self.inspect_records(&dir, false, true)?;
+        let mut layout = layout.context("layout kept")?;
+        let interpretation = self.interpret(&inspected, &layout)?;
+        keep_pages(id, &mut layout, pages)?;
+        let values = ElementValues::read(&dir, &inspected, &layout)?;
+        Ok((layout, interpretation, edit_base(&inspected), values))
+    }
+
+    /// The roles and headers the structure interpretation of the document
+    /// `inspected` gives the table cells of its `layout`.
+    fn interpret(
+        &self,
+        inspected: &Inspection,
+        layout: &Layout,
+    ) -> Result<elements::Interpretation> {
+        // The interpretation of the stored extraction, as import classifies
+        // the layout from, whether or not the original has changed since.
+        let (structure, _) = crate::document_structure::replay_verified_corrections(
+            &self.root,
+            &inspected.mappings["interpretation"],
+            inspected.original_extraction(),
+            string(&inspected.meta["extraction"])?,
+            &inspected.axes,
+        )?;
+        elements::interpret(layout, structure.elements)
+    }
+
+    /// Writes the extraction of the adopted document, or of its proposal, to
+    /// `out` for reading, as the `extraction-view` contract has it
+    /// ([`crate::extraction::write_reading`]); returns the base of a value
+    /// edit of what it writes ([`edit_base`]).
+    pub fn write_extraction_view(
+        &self,
+        id: &str,
+        proposal: bool,
+        out: &Path,
+        pages: &[String],
+    ) -> Result<Value> {
+        let dir = self.structure_dir(id, proposal)?;
+        let inspected = self.inspect_records(&dir, false, false)?.0;
+        let extraction = extraction_pages(id, inspected.original_extraction(), pages)?;
+        crate::extraction::write_reading(&extraction, out)?;
+        Ok(edit_base(&inspected))
+    }
+
+    /// Saves `structure` as the corrections of the adopted document, or of its
+    /// proposal, before it is recorded and adopted.
+    pub fn save_structure(&self, id: &str, structure: &Value, proposal: bool) -> Result<Value> {
+        let dir = self.structure_dir(id, proposal)?;
+        let inspected = self.inspect(&dir, false)?;
+        ensure!(
+            inspected.source_current,
+            "source changed; re-import before saving structure"
+        );
+        ensure!(
+            self.interpretation(&inspected)?.is_some(),
+            "document has no structure interpretation"
+        );
+        let journal = crate::document_structure::record_corrections(
+            &self.root,
+            inspected.original_extraction(),
+            structure,
+            &inspected.axes,
+        )?;
+        let (reconstructed, report) = crate::document_structure::replay_corrections(
+            &self.root,
+            &journal,
+            inspected.original_extraction(),
+            &inspected.axes,
+        )?;
+        ensure!(
+            reconstructed.to_value() == *structure,
+            "structure cannot be reproduced from corrections"
+        );
+        let path = dir.join("mappings.yml");
+        let mut mappings = read_mappings(&path)?;
+        mappings["interpretation"] = journal;
+        ensure!(
+            self.fingerprint(&dir)?.as_deref() == Some(&inspected.fingerprint),
+            "document changed while saving structure"
+        );
+        let mut planned = Planned::new();
+        {
+            let mut layout = identity::load(&dir, &inspected.extraction, &Planned::new())?;
+            ensure!(
+                array(&mappings["operations"])?.is_empty(),
+                "apply row/column operations before changing element structure"
+            );
+            let mut classified =
+                elements::classify(&mut layout, &inspected.extraction, &reconstructed.elements)?;
+            // The pages write what is read of the visuals as saved now.
+            visual_elements::read(
+                &mut layout,
+                inspected.original_extraction(),
+                &mappings["interpretation"],
+            )?;
+            for name in inspected.page_files.values() {
+                let page = self.read_content(&dir, name, &inspected.extraction)?;
+                let groups = classified.remove(string(&page["page_id"])?);
+                let body = elements::encode(page, &mut layout, groups)?;
+                planned.insert(name.clone(), Some(elements::content_bytes(&body, &layout)?));
+            }
+            planned.insert(
+                "layout.yml".into(),
+                Some(identity::stored(layout, &inspected.extraction)?),
+            );
+        }
+        planned.insert(
+            "mappings.yml".into(),
+            Some(stored_mappings(&path, &mappings)?),
+        );
+        self.inspect_with(&dir, false, &planned)?;
+        self.commit(&dir, &planned, &inspected.fingerprint)?;
+        Ok(report)
+    }
+
+    /// The extraction of the document, or of its proposal, from the project
+    /// root: the file `spec structure` reads beside a structure view.
+    pub fn extraction_file(&self, id: &str, proposal: bool) -> Result<String> {
+        let path = self.structure_dir(id, proposal)?.join("extraction.json");
+        let relative = path.strip_prefix(&self.root).unwrap_or(&path);
+        Ok(relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn structure_dir(&self, id: &str, proposal: bool) -> Result<PathBuf> {
+        if proposal {
+            self.proposal(id)
+        } else {
+            self.document(id)
+        }
+    }
+
+    pub fn init(root: &Path, sources: &str) -> Result<Self> {
+        let root = crate::project::init(root, sources)?;
+        Self::open(&root)
+    }
+    pub fn open(root: &Path) -> Result<Self> {
+        let root = crate::project::open(root)?;
+        let arp = under(&root, ".arp")?;
+        Ok(Self { root, arp })
+    }
+    /// The directory holding the originals; document IDs are paths below it.
+    pub fn sources(&self) -> Result<PathBuf> {
+        let config = read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?;
+        under(&self.root, string(&config["sources"])?)
+    }
+    /// The originals below the sources folder that are not documents.
+    pub fn exclusion(&self) -> Result<crate::project::Exclusion> {
+        crate::project::Exclusion::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// What import does with binary Office originals.
+    pub fn binary_originals(&self) -> Result<crate::project::BinaryOriginals> {
+        crate::project::BinaryOriginals::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// Whose word lets apply write a document's edits to its original.
+    pub fn apply_approval(&self) -> Result<crate::project::ApplyApproval> {
+        crate::project::ApplyApproval::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// Whether edits may write what reaches outside the document.
+    pub fn external_references(&self) -> Result<crate::project::ExternalReferences> {
+        crate::project::ExternalReferences::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// What import does with originals that open only with their protection
+    /// removed.
+    pub fn protected_originals(&self) -> Result<crate::project::ProtectedOriginals> {
+        crate::project::ProtectedOriginals::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// Which of the pictures an original shows import leaves out of its
+    /// assets.
+    pub fn asset_limits(&self) -> Result<crate::project::AssetLimits> {
+        crate::project::AssetLimits::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// The largest text original import reads.
+    pub fn text_original_limit(&self) -> Result<crate::project::TextOriginalLimit> {
+        crate::project::TextOriginalLimit::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)
+    }
+    /// Fails when `path`, relative to the sources folder and ending with `/`
+    /// for a folder, is excluded by the project configuration.
+    pub(crate) fn ensure_included(&self, path: &str) -> Result<()> {
+        if let Some(pattern) = self.exclusion()?.pattern(path) {
+            bail!("{path} is excluded by the pattern {pattern} of exclude in .arp/config.yml");
+        }
+        Ok(())
+    }
+    /// The original named by a document ID, if it exists under exactly that name.
+    /// Windows and macOS would also open a file whose name differs in letter case.
+    pub fn original(&self, relative: &str) -> Result<Option<PathBuf>> {
+        let path = under(&self.root, relative)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let actual = crate::data::canonicalize(&path)?;
+        let exact = actual
+            .strip_prefix(&self.root)
+            .is_ok_and(|p| p.to_string_lossy().replace('\\', "/") == relative);
+        Ok(exact.then_some(path))
+    }
+    /// The IDs of the documents (`documents`) or proposals (`changes`) at or below `scope`.
+    /// A directory holding the area's record is an entry; other directories are folders.
+    pub fn ids(&self, area: &str, scope: Option<&str>) -> Result<Vec<String>> {
+        let (marker, base) = match area {
+            "documents" => ("document.yml", under(&self.arp, "documents")?),
+            "changes" => ("proposal.json", under(&self.arp, "changes")?),
+            _ => bail!("unknown document area: {area}"),
+        };
+        let mut out = vec![];
+        let start = match scope {
+            Some(scope) => under(&base, scope)?,
+            None => base.clone(),
+        };
+        let mut pending = vec![start];
+        while let Some(dir) = pending.pop() {
+            if !dir.is_dir() {
+                continue;
+            }
+            if dir != base && dir.join(marker).is_file() {
+                out.push(
+                    dir.strip_prefix(&base)?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+                continue;
+            }
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let meta = entry.metadata()?;
+                ensure!(!is_link(&meta), "links are not allowed: {}", path.display());
+                if meta.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+    pub fn document(&self, id: &str) -> Result<PathBuf> {
+        self.entry("documents", id)
+    }
+    pub fn proposal(&self, id: &str) -> Result<PathBuf> {
+        let dir = self.entry("changes", id)?;
+        if !dir.join("proposal.json").is_file() {
+            bail!("missing proposal: {id}; {}", self.whereabouts(id, true));
+        }
+        Ok(dir)
+    }
+    /// The proposal of `id` for `step`, which takes it: adopt, record or
+    /// discard. An adopted document without one needs no such step: agents
+    /// adopted again a document import --adopt had adopted.
+    pub(crate) fn proposal_to(&self, id: &str, step: &str) -> Result<PathBuf> {
+        let held = |area: &str, file: &str| {
+            self.entry(area, id)
+                .is_ok_and(|dir| dir.join(file).is_file())
+        };
+        if !held("changes", "proposal.json") && held("documents", "document.yml") {
+            return Err(Rejection(json!({"code":"no_proposal","message":format!(
+                "{id} is adopted already and has no proposal to {step}: read, edit or export the adopted document as it stands"
+            )})).into());
+        }
+        self.proposal(id)
+    }
+    /// Whether a command on `id` names its proposal: as `proposal` (given
+    /// --proposal) or `adopted` (given --adopted) say, or else whichever of the
+    /// adopted document and the proposal is there. With both there, the
+    /// command is refused unless it says which: agents named the adopted
+    /// document for a proposal and the reverse.
+    pub fn names_proposal(&self, id: &str, proposal: bool, adopted: bool) -> Result<bool> {
+        if proposal || adopted {
+            return Ok(proposal);
+        }
+        let held = |area: &str, file: &str| {
+            self.entry(area, id)
+                .is_ok_and(|dir| dir.join(file).is_file())
+        };
+        match (held("documents", "document.yml"), held("changes", "proposal.json")) {
+            (true, true) => Err(Rejection(json!({"code":"ambiguous_document","message":format!(
+                "{id} has an adopted document and a proposal: add --proposal for the proposal (an import not adopted yet, or edits before record), or --adopted for the adopted document"
+            )})).into()),
+            (false, true) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+    /// Whether `area`, documents or changes, holds a document or proposal `id`.
+    fn holds(&self, area: &str, id: &str) -> bool {
+        let file = if area == "changes" {
+            "proposal.json"
+        } else {
+            "document.yml"
+        };
+        self.entry(area, id)
+            .is_ok_and(|dir| dir.join(file).is_file())
+    }
+    /// The folder of the originals, from the project root.
+    fn sources_folder(&self) -> Option<String> {
+        let sources = self.sources().ok()?;
+        let folder = sources.strip_prefix(&self.root).ok()?;
+        Some(folder.to_string_lossy().replace('\\', "/"))
+    }
+    /// The document ID of the original at `given`, its path from the project
+    /// root, when `given` is no document or proposal ID itself and the original
+    /// is imported: agents gave the path they imported for the ID. Or the
+    /// one document whose ID is `given` and an extension.
+    pub fn id_of_original(&self, given: &str) -> Option<String> {
+        let held = |id: &str| self.holds("documents", id) || self.holds("changes", id);
+        if held(given) {
+            return None;
+        }
+        let given = given.replace('\\', "/");
+        let given = given.trim_start_matches("./");
+        if let Some(rest) = self
+            .sources_folder()
+            .and_then(|folder| given.strip_prefix(&format!("{folder}/")))
+            && held(rest)
+        {
+            return Some(rest.to_owned());
+        }
+        // The ID without its extension, as agents shorten order.xlsx to
+        // order: the one document or proposal of that name, if one alone.
+        if given.is_empty() || given.contains('.') {
+            return None;
+        }
+        let mut named: Vec<String> = ["documents", "changes"]
+            .iter()
+            .filter_map(|area| self.ids(area, None).ok())
+            .flatten()
+            .filter(|id| {
+                id.rsplit_once('.')
+                    .is_some_and(|(stem, extension)| stem == given && !extension.contains('/'))
+            })
+            .collect();
+        named.sort();
+        named.dedup();
+        (named.len() == 1).then(|| named.remove(0))
+    }
+    /// Why the document or proposal (`proposal`) `id` names is not there, and
+    /// what to give instead. Agents passed the original's path for the ID,
+    /// `--proposal` for an adopted document, and the reverse.
+    pub(crate) fn whereabouts(&self, id: &str, proposal: bool) -> String {
+        let exists = |area: &str, id: &str| self.holds(area, id);
+        let sources = self.sources().ok();
+        let folder = self.sources_folder();
+        if let Some(folder) = &folder
+            && let Some(rest) = id.strip_prefix(&format!("{folder}/"))
+            && (exists("documents", rest) || exists("changes", rest))
+        {
+            return format!("document IDs are paths below {folder}/: give {rest}");
+        }
+        if proposal && exists("documents", id) {
+            return format!(
+                "{id} is adopted and has no proposal: leave out --proposal to read or change the adopted document"
+            );
+        }
+        if !proposal && exists("changes", id) {
+            return format!(
+                "{id} is not adopted yet: leave out --adopted to read or change its proposal, or adopt it first"
+            );
+        }
+        match (&sources, &folder) {
+            (Some(sources), Some(folder)) if sources.join(id).is_file() => {
+                // Agents followed an import without --adopt to a proposal
+                // they then had to record and adopt.
+                format!(
+                    "{id} is not imported: `documents import {folder}/{id} --adopt` imports and adopts it as extracted, to read and edit at once (without --adopt it is a proposal to form, record and adopt first)"
+                )
+            }
+            // The path of an original not imported, as agents read it
+            // before importing it.
+            (Some(sources), Some(folder))
+                if id
+                    .strip_prefix(&format!("{folder}/"))
+                    .is_some_and(|rest| sources.join(rest).is_file()) =>
+            {
+                let rest = &id[folder.len() + 1..];
+                format!(
+                    "{id} is not imported: `documents import {id} --adopt` imports and adopts it as extracted, to read and edit at once; its document ID is then {rest}"
+                )
+            }
+            _ if search_key(id) => no_such_id(id),
+            _ => "documents status lists the document IDs".into(),
+        }
+    }
+    /// The error for a document or proposal folder `dir` that holds no document.
+    pub(crate) fn not_found(&self, dir: &Path) -> anyhow::Error {
+        for (area, proposal) in [("changes", true), ("documents", false)] {
+            if let Ok(id) = dir.strip_prefix(self.arp.join(area)) {
+                let id = id.to_string_lossy().replace('\\', "/");
+                return anyhow::anyhow!("document not found: {}", self.whereabouts(&id, proposal));
+            }
+        }
+        anyhow::anyhow!("document not found")
+    }
+    /// Fails when Git where the project is checked out cannot keep the
+    /// records `names` of document `id`, or its `original`. The adopted
+    /// document's folder is checked, as its path is longer than the proposal's.
+    pub(super) fn check_record_paths<'a>(
+        &self,
+        id: &str,
+        names: impl IntoIterator<Item = &'a str>,
+        original: Option<&Path>,
+    ) -> Result<()> {
+        let folder = self.document(id)?;
+        let mut limits = crate::path_limits::PathLimits::new(&self.root);
+        for name in names {
+            limits.check(&folder.join(name))?;
+        }
+        original.map_or(Ok(()), |original| limits.check(original))
+    }
+    fn entry(&self, area: &str, id: &str) -> Result<PathBuf> {
+        document_id(id)?;
+        let base = under(&self.arp, area)?;
+        // Windows and macOS file names ignore case, so `spec` would open, and adopting
+        // it would replace, the directory of an existing `Spec`.
+        let mut dir = base.clone();
+        for segment in id.split('/') {
+            if !dir.is_dir() {
+                break;
+            }
+            for entry in fs::read_dir(&dir)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                ensure!(
+                    name == segment || name.to_lowercase() != segment.to_lowercase(),
+                    "document ID {id} differs from existing {name} only in letter case"
+                );
+            }
+            dir.push(segment);
+        }
+        under(&base, id)
+    }
+    pub fn management(&self, dir: &Path) -> Result<PathBuf> {
+        Ok(dir.to_owned())
+    }
+    fn logical(&self, dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+        files(dir)
+    }
+    /// The bytes of the image assets (`assets/…` paths) operations add.
+    fn image_assets(&self, dir: &Path, assets: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        let logical = self.logical(dir)?;
+        let mut images = BTreeMap::new();
+        for asset in assets {
+            let path = logical
+                .get(asset)
+                .with_context(|| format!("image asset missing: {asset}"))?;
+            let bytes = fs::read(path)?;
+            excel::validate_image_asset(asset, &bytes)?;
+            images.insert(asset.clone(), bytes);
+        }
+        Ok(images)
+    }
+    pub fn fingerprint(&self, dir: &Path) -> Result<Option<String>> {
+        Ok(self.file_hashes(dir)?.map(|files| fingerprint_of(&files)))
+    }
+    /// The hash of each fingerprinted file, with line endings normalized in text files.
+    /// Records written by ARP are canonical, so a record's hash is also the hash of
+    /// its canonical encoding.
+    fn file_hashes(&self, dir: &Path) -> Result<Option<serde_json::Map<String, Value>>> {
+        self.file_hashes_with(dir, &BTreeMap::new())
+    }
+    /// The document's files as an edit leaves them: the files of `dir` with
+    /// the files `planned` adds, less those it removes.
+    fn planned_files(&self, dir: &Path, planned: &Planned) -> Result<BTreeMap<String, PathBuf>> {
+        let mut files = self.logical(dir)?;
+        for (name, bytes) in planned {
+            if bytes.is_some() {
+                if !files.contains_key(name) {
+                    files.insert(name.clone(), under(dir, name)?);
+                }
+            } else {
+                files.remove(name);
+            }
+        }
+        Ok(files)
+    }
+    /// Like [`Self::file_hashes`], with the files in `planned` holding the given
+    /// bytes, added or removed.
+    fn file_hashes_with(
+        &self,
+        dir: &Path,
+        planned: &Planned,
+    ) -> Result<Option<serde_json::Map<String, Value>>> {
+        if !self.management(dir)?.join("document.yml").exists() {
+            return Ok(None);
+        }
+        let mut map = serde_json::Map::new();
+        for (name, path) in self.planned_files(dir, planned)? {
+            if [
+                "review.json",
+                "formation.json",
+                "proposal.json",
+                "prompt.txt",
+            ]
+            .contains(&name.as_str())
+            {
+                continue;
+            }
+            // A text is hashed with each CRLF as LF; a file a part at a time.
+            let text = ["md", "yml", "yaml", "json"]
+                .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""));
+            let hashed = match planned.get(&name) {
+                Some(Some(bytes)) => crate::data::hash_normalized(bytes, text)?,
+                _ => crate::data::hash_file(&path, text)?,
+            };
+            map.insert(name, json!(hashed));
+        }
+        Ok(Some(map))
+    }
+}
+
+/// Files an edit writes (Some) or removes (None), by name like `mappings.yml`.
+type Planned = BTreeMap<String, Option<Vec<u8>>>;
+
+/// The record `name` at `path`, or its planned bytes when an edit writes it.
+fn read_planned(name: &str, path: &Path, planned: &Planned, schema: &str) -> Result<Value> {
+    let Some(Some(bytes)) = planned.get(name) else {
+        return read(path, Some(schema));
+    };
+    let value = parse(std::str::from_utf8(bytes)?, name.ends_with(".json"))?;
+    validate(schema, &value)?;
+    Ok(value)
+}
+
+/// Reads and validates the stored `layout.yml` at `path` of a document or
+/// proposal, as its documents read it: its rows and columns placed under
+/// the pending operations and its element metadata complete, with what the
+/// stored form leaves out in place.
+pub fn read_layout(path: &Path) -> Result<Value> {
+    let dir = path.parent().context("layout has no document directory")?;
+    let extraction = crate::extraction::read_record(&dir.join("extraction.json"))?;
+    Ok(identity::load(dir, &extraction, &Planned::new())?.to_value())
+}
+
+/// Writes a layout as [`read_layout`] gives it to `layout.yml` at `path`, in
+/// its stored form.
+pub fn write_layout(path: &Path, layout: Value) -> Result<()> {
+    let dir = path.parent().context("layout has no document directory")?;
+    let extraction = crate::extraction::read_record(&dir.join("extraction.json"))?;
+    replace(
+        path,
+        &identity::stored(Layout::from_value(layout)?, &extraction)?,
+    )
+}
+
+/// The block, row and column of the grid of a layout `sheet` that the element
+/// `id` writes to.
+pub fn element_binding(sheet: &Value, id: &str) -> Result<(String, String, String)> {
+    elements::Bindings::of(sheet)?.get(id)
+}
+
+/// The ID of the element of a layout `sheet` at `row` and `column` of `block`.
+pub fn element_id(sheet: &Value, block: &str, row: &str, column: &str) -> Result<String> {
+    elements::Bindings::id(sheet, block, row, column)
+}
+
+/// Replaces the font index of an element or table cell with the font: left
+/// out when it is the page's `element_font`, `default`, and null for none on
+/// a page with one.
+fn resolve_font(sheet: &Value, element: &mut Value, default: Option<&Value>) -> Result<()> {
+    let font = elements::font(sheet, element)?;
+    match default {
+        Some(default) if font == *default => {
+            if let Some(element) = element.as_object_mut() {
+                element.remove("font");
+            }
+        }
+        Some(_) => element["font"] = font,
+        None if !font.is_null() => element["font"] = font,
+        None => {}
+    }
+    Ok(())
+}
+
+/// The font most of the text and formula elements and table cells of the
+/// page `sheet` have, resolved: its `element_font`. None when most have no
+/// font; of fonts as many have, the first in the page's fonts.
+fn element_font(sheet: &LayoutSheet) -> Result<Option<Value>> {
+    let mut counts: BTreeMap<Option<u64>, usize> = BTreeMap::new();
+    for element in &sheet.metadata {
+        match element {
+            Meta::Table { rows, .. } => {
+                for cell in rows.iter().flat_map(|row| &row.cells) {
+                    let index = cell.font().and_then(|font| font.as_u64());
+                    *counts.entry(index).or_default() += 1;
+                }
+            }
+            Meta::Text(text) => {
+                let index = text.get("font").and_then(Value::as_u64);
+                *counts.entry(index).or_default() += 1;
+            }
+            Meta::Other(_) => {}
+        }
+    }
+    let most = counts.values().copied().max().unwrap_or(0);
+    let Some(Some(index)) = counts
+        .into_iter()
+        .find(|&(_, count)| count == most)
+        .map(|(index, _)| index)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(elements::font(&sheet.fields, &json!({"font":index}))?))
+}
+
+/// The `document-elements` read of `layout`, the interpreted layout of the
+/// document `id` or of its proposal, made as it is written: the fonts of
+/// every table cell resolved held several times the memory of the layout.
+/// The base and source_sha256 a value edit of the document `inspected`
+/// gives, which a reading returns: agents read the document, then ran check
+/// for these alone. `values` tells whether documents values edits it: a text
+/// document is edited in its original. `edited` tells whether its content
+/// differs from what was extracted of the original, which a reading of the
+/// extraction does not show.
+/// Makes the cells of the `reading` of a workbook's extraction the cells
+/// the sheets show now: each at its address after the row, column and cell
+/// operations recorded, with the value the content holds for it, without the
+/// cells deleted or emptied, and with the cells given values since (those of
+/// inserted rows and columns among them). A value edit names a cell by the
+/// address read here. The merges of each sheet move with their cells; those
+/// operations add are not listed.
+fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
+    let original = inspected.original_extraction();
+    if !identity::is_excel(original) {
+        return Ok(());
+    }
+    let operations = excel::parse_operations(
+        inspected.mappings["operations"]
+            .as_array()
+            .map_or(&[], Vec::as_slice),
+        &original.sheets,
+    )?;
+    if operations.is_empty() && !inspected.content_edited {
+        return Ok(());
+    }
+    let mut pages = BTreeMap::new();
+    let mut held = BTreeSet::new();
+    for (index, sheet) in original.sheets.iter().enumerate() {
+        let name = string(&sheet["name"])?;
+        pages.insert(identity::page_id(&sheet.fields, index), name);
+        for cell in &sheet.cells {
+            held.insert((name, cell.address()));
+        }
+    }
+    // Where the cell of the row and column keys is shown now.
+    let shown_at = |sheet: &str, row: &str, column: &str| -> Option<String> {
+        let original_row = row
+            .strip_prefix('r')
+            .and_then(|number| number.parse::<u32>().ok());
+        let letters = !column.is_empty() && column.bytes().all(|b| b.is_ascii_uppercase());
+        match (original_row, letters) {
+            (Some(row), true) => {
+                excel::map_coordinate(sheet, &format!("{column}{row}"), &operations).ok()?
+            }
+            (None, true) => {
+                let (operation, number) = row.rsplit_once('-')?;
+                let offset = number.parse::<u32>().ok()?.checked_sub(1)?;
+                excel::resolve_insertion(sheet, operation, offset, Some(column), None, &operations)
+                    .ok()
+            }
+            (Some(row), false) => {
+                let (operation, number) = column.rsplit_once('-')?;
+                let offset = number.parse::<u32>().ok()?.checked_sub(1)?;
+                excel::resolve_insertion(sheet, operation, offset, None, Some(row), &operations)
+                    .ok()
+            }
+            (None, false) => None,
+        }
+    };
+    let mut current: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
+    let mut added: BTreeMap<&str, BTreeMap<String, &Value>> = BTreeMap::new();
+    for (index, entry) in inspected.entries().enumerate() {
+        if !matches!(entry.writeback(), Ok("cell")) {
+            continue;
+        }
+        let Some(field) = inspected.content.get(index) else {
+            continue;
+        };
+        if let Some(MappingTarget::Cell { sheet, cell }) = entry.target()?
+            && held.contains(&(sheet, cell))
+        {
+            current.insert((sheet, cell), &field.value);
+            continue;
+        }
+        let (Ok(page), Ok(Some(position))) = (entry.page(), entry.position()) else {
+            continue;
+        };
+        if let Some(sheet) = pages.get(page)
+            && !field.value.is_null()
+            && let Some(address) = shown_at(sheet, position.row, position.column)
+        {
+            added
+                .entry(*sheet)
+                .or_default()
+                .insert(address, &field.value);
+        }
+    }
+    let sheets: Vec<&mut Value> = match reading.get_mut("sheets") {
+        Some(Value::Array(sheets)) => sheets.iter_mut().collect(),
+        Some(Value::Object(sheets)) => sheets.values_mut().collect(),
+        _ => vec![],
+    };
+    for sheet in sheets {
+        let Some(name) = sheet["name"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let name = name.as_str();
+        if let Some(Value::Array(merges)) = sheet.get_mut("merges") {
+            let mut moved = vec![];
+            for merge in merges.iter() {
+                let Some(range) = merge.as_str() else {
+                    continue;
+                };
+                let (first, last) = range.split_once(':').unwrap_or((range, range));
+                if let (Some(first), Some(last)) = (
+                    excel::map_coordinate(name, first, &operations)?,
+                    excel::map_coordinate(name, last, &operations)?,
+                ) {
+                    moved.push(json!(format!("{first}:{last}")));
+                }
+            }
+            *merges = moved;
+        }
+        let Some(Value::Array(cells)) = sheet.get_mut("cells") else {
+            continue;
+        };
+        let mut shown = vec![];
+        for mut cell in std::mem::take(cells) {
+            let Some(address) = cell["address"].as_str().map(str::to_owned) else {
+                shown.push(cell);
+                continue;
+            };
+            let Some(now) = excel::map_coordinate(name, &address, &operations)? else {
+                continue;
+            };
+            if let Some(value) = current.get(&(name, address.as_str())) {
+                if value.is_null() && cell.get("formula").is_none() {
+                    continue;
+                }
+                if cell.get("formula").is_none() {
+                    cell["value"] = (*value).clone();
+                }
+            }
+            cell["address"] = json!(now);
+            shown.push(cell);
+        }
+        for (address, value) in added.remove(name).unwrap_or_default() {
+            if !shown.iter().any(|cell| cell["address"] == address.as_str()) {
+                shown.push(json!({"address":address,"value":value}));
+            }
+        }
+        shown.sort_by_cached_key(|cell| {
+            cell["address"]
+                .as_str()
+                .and_then(|address| excel::coordinate(address).ok())
+                .map(|(column, row)| (row, column))
+        });
+        *cells = shown;
+    }
+    Ok(())
+}
+
+fn edit_base(inspected: &Inspection) -> Value {
+    let text = inspected.extraction["parser"]
+        .as_str()
+        .is_some_and(|parser| parser.split(';').any(|part| part == "native-text/1"));
+    json!({"base":inspected.fingerprint,"source_sha256":inspected.meta["source"]["sha256"],
+        "values":!text,"edited":inspected.content_edited})
+}
+
+/// Whether `id` is a key of the documents of a search reply, as `d1`.
+fn search_key(id: &str) -> bool {
+    id.strip_prefix('d')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Why `id` names no document or folder, when no document has its name:
+/// agents gave a key of a search reply's documents as a document's ID.
+fn no_such_id(id: &str) -> String {
+    if search_key(id) {
+        format!(
+            "no document or folder of that ID: {id} is no document ID but, in a search reply, the key under documents of a document found, which that reply alone uses; give the document_id listed under it (documents status lists the document IDs)"
+        )
+    } else {
+        "no document or folder of that ID; documents status lists the document IDs".to_owned()
+    }
+}
+
+/// Keeps of `layout` the pages of those IDs or sheet names `pages`; every
+/// page when `pages` is empty. A name no page has is refused with the pages.
+fn keep_pages(id: &str, layout: &mut Layout, pages: &[String]) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    // A page is named by its name, its ID, or its number: the Nth page is
+    // `sheet-N`.
+    let named = |name: &str, page: &str, sheet: &LayoutSheet| {
+        name == page
+            || sheet["name"].as_str() == Some(name)
+            || (name.parse::<u32>().is_ok() && page == format!("sheet-{name}"))
+    };
+    for name in pages {
+        if !layout
+            .sheets
+            .iter()
+            .any(|(page, sheet)| named(name, page, sheet))
+        {
+            let mut all: Vec<(u32, &str, &str)> = layout
+                .sheets
+                .iter()
+                .map(|(page, sheet)| {
+                    let number = page
+                        .strip_prefix("sheet-")
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(u32::MAX);
+                    (
+                        number,
+                        sheet["name"].as_str().unwrap_or(page),
+                        page.as_str(),
+                    )
+                })
+                .collect();
+            all.sort();
+            let all: Vec<String> = all
+                .iter()
+                .map(|(number, name, page)| match number {
+                    &u32::MAX => format!("{name} ({page})"),
+                    number => format!("{number}: {name}"),
+                })
+                .collect();
+            return Err(no_page(id, name, &all));
+        }
+    }
+    layout
+        .sheets
+        .retain(|page, sheet| pages.iter().any(|name| named(name, page, sheet)));
+    Ok(())
+}
+
+/// The refusal of `--page name`, which names none of the pages `listed`.
+fn no_page(id: &str, name: &str, listed: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{id} has no page {name}: give --sheet a page's name or number; its pages are {}",
+        listed.join(", ")
+    )
+}
+
+/// The sheets of `extraction` that `pages` name, by their name or number
+/// (1 for the first), in their order; every sheet without `pages`.
+fn extraction_pages<'a>(
+    id: &str,
+    extraction: &'a crate::extraction::Extraction,
+    pages: &[String],
+) -> Result<std::borrow::Cow<'a, crate::extraction::Extraction>> {
+    if pages.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(extraction));
+    }
+    let named = |name: &str, index: usize, sheet: &crate::extraction::Sheet| {
+        sheet["name"].as_str() == Some(name) || name.parse::<usize>() == Ok(index + 1)
+    };
+    for name in pages {
+        if !extraction
+            .sheets
+            .iter()
+            .enumerate()
+            .any(|(index, sheet)| named(name, index, sheet))
+        {
+            let all: Vec<String> = extraction
+                .sheets
+                .iter()
+                .enumerate()
+                .map(|(index, sheet)| {
+                    format!("{}: {}", index + 1, sheet["name"].as_str().unwrap_or(""))
+                })
+                .collect();
+            return Err(no_page(id, name, &all));
+        }
+    }
+    let mut kept = extraction.clone();
+    let mut index = 0;
+    kept.sheets.retain(|sheet| {
+        index += 1;
+        pages.iter().any(|name| named(name, index - 1, sheet))
+    });
+    Ok(std::borrow::Cow::Owned(kept))
+}
+
+fn elements_view<'a>(
+    id: &'a str,
+    proposal: bool,
+    layout: &'a Layout,
+    interpretation: &'a elements::Interpretation,
+    values: Option<&'a ElementValues>,
+) -> Result<Lazy<'a>> {
+    Ok(Lazy::Object(vec![
+        ("schema_version", Lazy::Value(json!("1"))),
+        ("document_id", Lazy::Value(json!(id))),
+        ("proposal", Lazy::Value(json!(proposal))),
+        ("pages", elements_pages(layout, interpretation, values)?),
+    ]))
+}
+
+/// The value each element of a document holds, as its content gives it:
+/// agents read an element's ID, then read the document again for its text.
+pub(super) struct ElementValues {
+    /// The content page of each page read, by page ID.
+    pages: HashMap<String, elements::GridPage>,
+}
+
+impl ElementValues {
+    /// The values of the pages of `layout`, of the document `inspected` in
+    /// `dir`: only their content pages are read, which an inspection of
+    /// files it found valid before does not read.
+    fn read(dir: &Path, inspected: &Inspection, layout: &Layout) -> Result<Self> {
+        let mut pages = HashMap::default();
+        for page in layout.sheets.keys() {
+            let Some(name) = inspected.page_files.get(page) else {
+                continue;
+            };
+            let path = dir.join(name);
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            let grid = identity::runtime_grid(&text, layout, &inspected.extraction)?;
+            pages.insert(page.clone(), grid);
+        }
+        Ok(Self { pages })
+    }
+
+    /// The text, number or boolean the element `id` of `page`, looked up in
+    /// `lookup`, holds; none when it holds none.
+    fn value(
+        &self,
+        lookup: &identity::SheetLookup<'_>,
+        page: &str,
+        id: &str,
+    ) -> Result<Option<Value>> {
+        let Ok((block, row, column)) = lookup.binding(id)? else {
+            return Ok(None);
+        };
+        // A cell holding a formula holds the formula there, not what it reads.
+        if block == "formulas" {
+            return Ok(None);
+        }
+        let Some((row, column)) = lookup.place(&block, &row, &column)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .pages
+            .get(page)
+            .and_then(|grid| grid.get(&block, &row, &column))
+            .map(|value| &value.value)
+            .filter(|value| matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+            .cloned())
+    }
+}
+
+/// The values of one page of [`ElementValues`], with what looks up its
+/// elements.
+type PageValues<'a> = Option<std::rc::Rc<(&'a ElementValues, identity::SheetLookup<'a>, &'a str)>>;
+
+/// `item`, an element or a table cell, with the value its ID holds in
+/// `values`.
+fn with_value(item: &mut Value, values: &PageValues<'_>) -> Result<()> {
+    if let Some(values) = values
+        && let Some(id) = item["id"].as_str()
+        && let Some(value) = values.0.value(&values.1, values.2, id)?
+    {
+        item["value"] = value;
+    }
+    Ok(())
+}
+
+/// The `pages` of [`elements_view`]: what it reads of the document itself,
+/// with the value of each element in `values`.
+fn elements_pages<'a>(
+    layout: &'a Layout,
+    interpretation: &'a elements::Interpretation,
+    values: Option<&'a ElementValues>,
+) -> Result<Lazy<'a>> {
+    let mut pages = vec![];
+    for (page_id, sheet) in &layout.sheets {
+        let found = &interpretation[page_id];
+        let font = element_font(sheet)?;
+        let mut members = vec![("name", Lazy::Borrowed(&sheet["name"]))];
+        if let Some(font) = &font {
+            members.push(("element_font", Lazy::Value(font.clone())));
+        }
+        let held: PageValues<'a> = values.map(|values| {
+            std::rc::Rc::new((
+                values,
+                identity::SheetLookup::new(sheet, page_id),
+                page_id.as_str(),
+            ))
+        });
+        let metadata = Lazy::Items(Box::new(sheet.metadata.iter().map(move |element| {
+            resolved_element(&sheet.fields, element, found, font.clone(), held.clone())
+        })));
+        members.push(("visuals", Lazy::Borrowed(&sheet["visuals"])));
+        members.push(("element_metadata", metadata));
+        pages.push((page_id.as_str(), Lazy::Object(members)));
+    }
+    Ok(Lazy::Object(pages))
+}
+
+/// The element metadata `element` of the layout `sheet` with its fonts
+/// resolved, but those that are the page's `element_font`, `default`: those
+/// of the cells of each row of a table, made row by row.
+fn resolved_element<'a>(
+    sheet: &'a Value,
+    element: &'a Meta,
+    found: &'a elements::Found,
+    default: Option<Value>,
+    values: PageValues<'a>,
+) -> Result<Lazy<'a>> {
+    let Some(rows) = element.records() else {
+        // Only a text or formula element has a font.
+        let text = matches!(element, Meta::Text(_));
+        let default = default.filter(|_| text);
+        let mut element = element.to_value();
+        resolve_font(sheet, &mut element, default.as_ref())?;
+        // A formula element's value is its formula, which the cell holds.
+        if element["type"] == "text" {
+            with_value(&mut element, &values)?;
+        }
+        // An element outside a table is short: one line of the file.
+        return Ok(Lazy::Line(element));
+    };
+    // The cells of the table, which a cell's headers are among.
+    let present: foldhash::HashSet<&str> = rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .map(|cell| cell.id())
+        .collect::<Result<_>>()?;
+    let mut members = element
+        .table_fields()
+        .context("table metadata missing")?
+        .lazy_members();
+    members.push((
+        "rows",
+        Lazy::Items(Box::new(rows.iter().map(move |row| {
+            let mut row = row.to_value();
+            for cell in row["cells"].as_array_mut().context("table cells missing")? {
+                elements::interpret_cell(cell, found, &present)?;
+                resolve_font(sheet, cell, default.as_ref())?;
+                with_value(cell, &values)?;
+            }
+            Ok(Lazy::Value(row))
+        }))),
+    ));
+    Ok(Lazy::Object(members))
+}
+
+/// The elements or table rows [`check_elements`] checks together.
+const ELEMENTS_PART: usize = 2048;
+
+/// Checks [`elements_view`] of `layout` with `check` a part at a time: each
+/// page with its visuals and no elements, then with at most
+/// [`ELEMENTS_PART`] of its elements, and each table with at most as many of
+/// its rows, as no part of the contract relates the items of a list.
+fn check_elements(
+    id: &str,
+    proposal: bool,
+    layout: &Layout,
+    interpretation: &elements::Interpretation,
+    values: &ElementValues,
+    check: impl Fn(&Value) -> Result<()>,
+) -> Result<()> {
+    let read = |pages: serde_json::Map<String, Value>| {
+        let mut out = json!({"schema_version":"1","document_id":id,"proposal":proposal});
+        out["pages"] = Value::Object(pages);
+        out
+    };
+    check(&read(serde_json::Map::new()))?;
+    for (page_id, typed) in &layout.sheets {
+        let sheet = &typed.fields;
+        let found = &interpretation[page_id];
+        let font = element_font(typed)?;
+        let page = |metadata: Vec<Value>, visuals: Value| {
+            let mut page = json!({"name":sheet["name"],"visuals":visuals});
+            if let Some(font) = &font {
+                page["element_font"] = font.clone();
+            }
+            page["element_metadata"] = Value::Array(metadata);
+            read([(page_id.clone(), page)].into_iter().collect())
+        };
+        check(&page(vec![], sheet["visuals"].clone()))?;
+        let held: PageValues<'_> = Some(std::rc::Rc::new((
+            values,
+            identity::SheetLookup::new(typed, page_id),
+            page_id.as_str(),
+        )));
+        let mut batch = vec![];
+        for element in &typed.metadata {
+            let members = match resolved_element(sheet, element, found, font.clone(), held.clone())?
+            {
+                Lazy::Object(members) => members,
+                other => {
+                    batch.push(other.into_value()?);
+                    if batch.len() == ELEMENTS_PART {
+                        check(&page(std::mem::take(&mut batch), json!({})))?;
+                    }
+                    continue;
+                }
+            };
+            let mut head = serde_json::Map::new();
+            let mut rows = None;
+            for (key, member) in members {
+                match member {
+                    Lazy::Items(items) if key == "rows" => rows = Some(items),
+                    member => {
+                        head.insert(key.to_owned(), member.into_value()?);
+                    }
+                }
+            }
+            let mut rows = rows.context("table rows missing")?.peekable();
+            let mut first = true;
+            while first || rows.peek().is_some() {
+                first = false;
+                let chunk = rows
+                    .by_ref()
+                    .take(ELEMENTS_PART)
+                    .map(|row| row?.into_value())
+                    .collect::<Result<Vec<_>>>()?;
+                let mut table = Value::Object(head.clone());
+                table["rows"] = Value::Array(chunk);
+                check(&page(vec![table], json!({})))?;
+            }
+        }
+        if !batch.is_empty() {
+            check(&page(batch, json!({})))?;
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint_of(files: &serde_json::Map<String, Value>) -> String {
+    hash(&encoded(&Value::Object(files.clone())))
+}
+
+#[cfg(test)]
+mod operation_id_tests {
+    use super::*;
+
+    #[test]
+    fn operation_id_uses_first_gap_and_exact_prefix() {
+        let recorded = vec![
+            json!({"id":"add-rows-1"}),
+            json!({"id":"add-rows-3"}),
+            json!({"id":"add-rows-02"}),
+            json!({"id":"add-columns-2"}),
+        ];
+        assert_eq!(next_operation_id(&recorded, "add-rows"), "add-rows-2");
+        assert_eq!(next_operation_id(&[], "add-slides"), "add-slides-1");
+    }
+
+    #[test]
+    #[ignore = "manual operation ID performance measurement"]
+    fn measure_operation_ids() {
+        for count in [1_000, 4_000] {
+            let recorded: Vec<_> = (1..=count)
+                .map(|n| json!({"id":format!("add-rows-{n}")}))
+                .collect();
+            let mut times = vec![];
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let id = next_operation_id(&recorded, "add-rows");
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(id, format!("add-rows-{}", count + 1));
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!("operation_ids count={count} median_ms={:.3}", times[2]);
+        }
+    }
+}

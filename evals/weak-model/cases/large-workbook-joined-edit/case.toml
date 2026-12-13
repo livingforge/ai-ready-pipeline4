@@ -1,0 +1,12 @@
+description = "Raise the price of the 90 orders of a 2,000-row ledger whose customer, on another sheet, is of one region and one person: the two sheets are joined, those rows are changed, and no other."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx で、「顧客」シートの地域が「関東」で担当が「担当03」の顧客からの受注について、単価をすべて今の値の 1.1 倍にしてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+timeout_seconds = 1500
+
+expect_references = ["script-edits.md"]
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-edit/ledger.xlsx"
+target = "docs/ledger.xlsx"

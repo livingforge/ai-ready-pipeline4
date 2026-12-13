@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>構造推定の評価ビューア</title>
+<style>
+:root { --bg:#f6f7f9; --panel:#fff; --ink:#1c2330; --dim:#667085; --line:#d5dae2; --ok:#16794c; --okbg:#e3f4ea; --bad:#b42318; --badbg:#fde7e4; --head:#dbe9fb; --key:#e2f3df; --pick:#2f6fde; --truth:#12915a; --read:#e2640b; --near:#b26a00; --nearbg:#fff1d6; }
+@media (prefers-color-scheme: dark) { :root { --bg:#14171c; --panel:#1d2128; --ink:#e6e9ee; --dim:#98a2b3; --line:#3a414d; --ok:#5fd39b; --okbg:#173527; --bad:#ff8d80; --badbg:#47201c; --head:#22384f; --key:#21402a; --pick:#7aa8ff; --truth:#4fd597; --read:#ffa257; --near:#ffc266; --nearbg:#4a3712; } }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 13px/1.5 "Segoe UI", "Yu Gothic UI", Meiryo, sans-serif; display: grid; grid-template-columns: 290px 1fr; grid-template-rows: auto 1fr; }
+header { grid-column: 1 / 3; display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+header h1 { font-size: 15px; margin: 0 8px 0 0; }
+select, input[type=search] { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+#count { color: var(--dim); }
+nav { overflow: auto; border-right: 1px solid var(--line); background: var(--panel); }
+nav div { padding: 3px 10px; cursor: pointer; display: flex; gap: 6px; white-space: nowrap; }
+nav div:hover { background: var(--bg); }
+nav div.on { background: var(--pick); color: #fff; }
+.mark { width: 1.2em; text-align: center; font-weight: 700; }
+.mark.ok { color: var(--ok); } .mark.bad { color: var(--bad); } .mark.near { color: var(--near); }
+nav div.on .mark { color: #fff; }
+main { overflow: hidden; display: grid; grid-template-rows: auto 1fr; min-width: 0; }
+#top { padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+#top h2 { font-size: 15px; margin: 0; display: inline; }
+.chip { display: inline-block; border-radius: 10px; padding: 0 8px; margin-left: 6px; font-size: 12px; cursor: pointer; border: 1px solid transparent; }
+.chip.ok { background: var(--okbg); color: var(--ok); } .chip.bad { background: var(--badbg); color: var(--bad); } .chip.near { background: var(--nearbg); color: var(--near); }
+#remarks { margin: 2px 0 0; padding: 0; list-style: none; color: var(--near); } #remarks li::before { content: "△ "; }
+mark.code { background: var(--bad); color: #fff; border-radius: 2px; padding: 0 1px; }
+td.brk { border-top: 2px dashed var(--near) !important; }
+.chip.on { border-color: currentColor; font-weight: 700; }
+#notes { margin: 4px 0 0; padding: 0; list-style: none; color: var(--bad); }
+#notes li::before { content: "✗ "; }
+#notes.fine { color: var(--ok); }
+details { color: var(--dim); margin-top: 2px; } details span { display: inline-block; margin-right: 12px; } details span.full { color: var(--ok); } details span.part { color: var(--bad); }
+#cols { display: grid; grid-template-columns: 1fr 1fr 1fr; min-height: 0; }
+section { overflow: auto; padding: 8px 10px 30px; border-right: 1px solid var(--line); min-width: 0; }
+section > h3 { position: sticky; top: -8px; background: var(--bg); margin: -8px -10px 8px; padding: 6px 10px; font-size: 13px; border-bottom: 1px solid var(--line); z-index: 2; }
+h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dim); }
+.shot { position: relative; margin-bottom: 8px; border: 1px solid var(--line); background: #fff; }
+.shot img { display: block; width: 100%; height: auto; }
+.shot svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+table { border-collapse: collapse; font-size: 12px; margin: 2px 0 8px; background: var(--panel); }
+td, th { border: 1px solid var(--line); padding: 1px 5px; text-align: left; vertical-align: top; font-weight: 400; max-width: 34em; }
+td.h { background: var(--head); } td.k { background: var(--key); }
+td.x { background: var(--badbg); color: var(--bad); }
+td.out { border-color: transparent; color: var(--dim); }
+td.line { border-color: transparent; }
+td.in { border-color: var(--ink); }
+.role { display: inline-block; min-width: 4.2em; font-size: 11px; color: var(--dim); }
+p.t { margin: 1px 0; } p.t.x { background: var(--badbg); color: var(--bad); }
+.legend { color: var(--dim); font-size: 11px; margin: 0 0 6px; }
+.legend b { display: inline-block; padding: 0 5px; border: 1px solid var(--line); font-weight: 400; margin-right: 4px; color: var(--ink); }
+.sw { display: inline-block; width: 10px; height: 10px; border: 1px solid var(--line); vertical-align: -1px; margin-right: 3px; }
+pre { white-space: pre-wrap; background: var(--panel); border: 1px solid var(--line); padding: 4px 6px; margin: 2px 0 8px; font: 12px/1.45 Consolas, "MS Gothic", monospace; }
+label { color: var(--dim); margin-right: 10px; }
+a { color: var(--pick); }
+</style>
+</head>
+<body>
+<header>
+  <h1>構造推定の評価ビューア</h1>
+  <label>OCR設定 <select id="run"></select></label>
+  <label>種類 <select id="group"></select></label>
+  <label>結果 <select id="result"><option value="">すべて</option><option value="0">✗ 不一致あり</option><option value="2">△ 一致（段落が行に分かれる）</option><option value="1">✓ 一致</option></select></label>
+  <input id="find" type="search" placeholder="ID・条件で絞り込み（例: zebra, skew）" size="30">
+  <span id="count"></span>
+  <span style="color:var(--dim)">↑↓ で前後の検体</span>
+</header>
+<nav id="list"></nav>
+<main>
+  <div id="top">検体を選んでください。</div>
+  <div id="cols">
+    <section><h3>問題（原本）</h3><div id="c1"></div></section>
+    <section><h3>正解（描いた内容）</h3><div id="c2"></div></section>
+    <section><h3>回答（ARPの読み取り）</h3><div id="c3"></div></section>
+  </div>
+</main>
+<script src="index.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const norm = s => String(s ?? "").normalize("NFKC").replace(/\s+/g, "");
+let run = RUNS[0], shown = [], data = null, overlay = {truth: true, read: true, ocr: false}, written = null;
+const MARK = {0: ["bad", "✗"], 1: ["ok", "✓"], 2: ["near", "△"]};
+const ALIKE = {"\u2212": "\uff0d-\u2010", "\u2010": "-\uff0d", "\u30fb": "\uff65", "\u223c": "\u301c\uff5e", "\u301c": "\uff5e"};
+const state = j => j.notes.length ? 0 : (j.remarks || []).length ? 2 : 1;
+// A read text with the letters that look as written but are other characters marked.
+const shownText = s => written ? [...String(s ?? "")].map(ch => { const n = ch.normalize("NFKC"); const cp = ch.codePointAt(0), radical = cp >= 0x2E80 && cp <= 0x2FDF, alike = ALIKE[ch] && [...ALIKE[ch]].some(k => written.has(k)); return !written.has(ch) && (radical || alike || (n !== ch && [...n].every(k => written.has(k)))) ? `<mark class="code" title="U+${ch.codePointAt(0).toString(16).toUpperCase()}（正しくは ${esc(n)}）">${esc(ch)}</mark>` : esc(ch); }).join("") : esc(s);
+
+function loadCase(c) { data = c; render(); }
+function pick(id) {
+  location.hash = id;
+  document.querySelectorAll("nav div.on").forEach(e => e.classList.remove("on"));
+  const row = document.querySelector(`nav div[data-id="${id}"]`);
+  if (row) { row.classList.add("on"); row.scrollIntoView({block: "nearest"}); }
+  const s = document.createElement("script");
+  s.src = "cases/" + id + ".js";
+  s.onload = () => s.remove();
+  document.body.append(s);
+}
+function list() {
+  const group = $("group").value, result = $("result").value, find = $("find").value.trim().toLowerCase();
+  shown = CASES.filter(c => (!group || c.group.startsWith(group)) && (result === "" || String(c.ok[run]) === result) && (!find || (c.id + " " + c.tags).toLowerCase().includes(find)));
+  $("list").innerHTML = shown.map(c => `<div data-id="${c.id}"${data && data.id === c.id ? ' class="on"' : ""}><span class="mark ${MARK[c.ok[run]][0]}">${MARK[c.ok[run]][1]}</span>${c.id}</div>`).join("");
+  $("count").textContent = `${shown.length} 件（✓ ${shown.filter(c => c.ok[run] === 1).length}　△ ${shown.filter(c => c.ok[run] === 2).length}　✗ ${shown.filter(c => c.ok[run] === 0).length}）`;
+}
+
+// ---- tables ---------------------------------------------------------------
+function truthTable(t, readSet) {
+  const hidden = new Set(), spans = {};
+  for (const [r, c, rs, cs] of t.merges) { spans[r + "," + c] = [rs, cs]; for (let i = 0; i < rs; i++) for (let j = 0; j < cs; j++) if (i || j) hidden.add((r + i) + "," + (c + j)); }
+  let out = "<table>";
+  t.grid.forEach((row, r) => {
+    out += "<tr>";
+    row.forEach((text, c) => {
+      if (hidden.has(r + "," + c)) return;
+      const [rs, cs] = spans[r + "," + c] || [1, 1];
+      const cls = [r < t.header_rows ? "h" : (t.key_cols != null && c < t.key_cols) || (t.kind === "form" && c % 2 === 0) ? "k" : "", text && readSet && !readSet.has(norm(text)) ? "x" : ""].join(" ");
+      out += `<td class="${cls}"${rs > 1 ? ` rowspan="${rs}"` : ""}${cs > 1 ? ` colspan="${cs}"` : ""}>${esc(text)}</td>`;
+    });
+    out += "</tr>";
+  });
+  return out + "</table>";
+}
+function pageGrid(page, truthSet, truthTexts, truthParas) {
+  const cells = {}, hidden = new Set(), spans = {};
+  let rows = 0, cols = 0;
+  for (const [r, c, text, role] of page.cells) { cells[r + "," + c] = [text, role]; rows = Math.max(rows, r + 1); cols = Math.max(cols, c + 1); }
+  for (const [r0, c0, r1, c1] of page.tables) { rows = Math.max(rows, r1 + 1); cols = Math.max(cols, c1 + 1); }
+  for (const [r0, c0, r1, c1] of page.merges) { spans[r0 + "," + c0] = [r1 - r0 + 1, c1 - c0 + 1]; for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) if (r !== r0 || c !== c0) hidden.add(r + "," + c); }
+  const inside = (r, c) => page.tables.some(([r0, c0, r1, c1]) => r >= r0 && r <= r1 && c >= c0 && c <= c1);
+  const rowIn = r => page.tables.some(([r0, , r1]) => r >= r0 && r <= r1);
+  let out = "<table>";
+  for (let r = 0; r < rows; r++) {
+    out += "<tr>";
+    const here = []; for (let c = 0; c < cols; c++) if (cells[r + "," + c]) here.push(c);
+    if (!rowIn(r) && here.length <= 1) {
+      const [text] = here.length ? cells[r + "," + here[0]] : [""];
+      const n = norm(text), bad = n && truthTexts && !/^-\d+-$/.test(n) && !truthTexts.some(t => t.includes(n));
+      const cont = n && r > 0 && !rowIn(r - 1) && truthParas && truthParas.some(t => t.indexOf(n) > 0);
+      out += `<td class="line${bad ? " x" : ""}${cont ? " brk" : ""}" colspan="${cols}"${cont ? ' title="正解では前の行と同じ段落"' : ""}>${shownText(text) || "&nbsp;"}</td></tr>`;
+      continue;
+    }
+    for (let c = 0; c < cols; c++) {
+      if (hidden.has(r + "," + c)) continue;
+      const [text, role] = cells[r + "," + c] || ["", ""];
+      const [rs, cs] = spans[r + "," + c] || [1, 1];
+      const into = inside(r, c), n = norm(text);
+      const bad = n && truthSet && !/^-\d+-$/.test(n) && (into ? !truthSet.has(n) : !truthTexts.some(t => t.includes(n)));
+      const cls = [into ? "in" : "out", role === "column_header" ? "h" : role === "row_header" ? "k" : "", bad ? "x" : ""].join(" ");
+      out += `<td class="${cls}"${rs > 1 ? ` rowspan="${rs}"` : ""}${cs > 1 ? ` colspan="${cs}"` : ""}>${shownText(text)}</td>`;
+    }
+    out += "</tr>";
+  }
+  return out + "</table>";
+}
+const LEGEND = '<p class="legend"><b style="background:var(--head)">列見出し</b><b style="background:var(--key)">行見出し</b><b style="border-color:var(--ink)">表のセル</b><b style="background:var(--badbg);color:var(--bad)">相手側にない文字</b><mark class="code">字</mark> 文字コードが違う字　<b style="border-top:2px dashed var(--near)">段落の途中で分かれた行</b></p>';
+
+// ---- what a picture shows ---------------------------------------------------
+function rowsTable(head, rows) {
+  if (!rows.length) return '<p class="legend">（なし）</p>';
+  return "<table><tr>" + head.map(h => `<td class="h">${h}</td>`).join("") + "</tr>" + rows.map(r => "<tr>" + r.map(v => v && v.x !== undefined ? `<td class="${v.x ? "x" : ""}">${v.h}</td>` : `<td>${v ?? ""}</td>`).join("") + "</tr>").join("") + "</table>";
+}
+const sw = c => c ? `<span class="sw" style="background:#${c}"></span>${c}` : "";
+function findings(p, other, isTruth) {
+  const name = id => { const s = (p.shapes || []).find(s => s.id === id); return s ? (s.text || id) : id; };
+  const texts = key => new Set(((other || {})[key] || []).flatMap(i => [norm(i.text), norm(i.label)]));
+  const cell = (text, set) => ({h: esc(text ?? ""), x: text ? !set.has(norm(text)) : false});
+  let out = "";
+  if (p.shapes || (other || {}).shapes) {
+    const set = texts("shapes");
+    out += `<h4>図形 ${(p.shapes || []).length}</h4>` + rowsTable(["種類", "文字", "塗り", "囲む枠"], (p.shapes || []).map(s => [esc(s.geometry), cell(s.text, set), sw(s.fill), esc(isTruth ? s.inside : s.inside ? name(s.inside) : "")]));
+    const ends = new Set(((other || {}).connectors || []).map(c => { const o = other; const nm = id => { const s = (o.shapes || []).find(s => s.id === id); return s ? (s.text || id) : id; }; return isTruth ? norm(nm(c.from)) + ">" + norm(nm(c.to)) + c.arrow : norm(c.from) + ">" + norm(c.to) + c.arrow; }));
+    const flip = k => { const [a, rest] = k.split(">"); const m = rest.match(/(.*)(to|both|none)$/); return norm(m[1]) + ">" + a + m[2]; };
+    out += `<h4>接続線 ${(p.connectors || []).length}</h4>` + rowsTable(["接続", "矢じり", "文字"], (p.connectors || []).map(c => {
+      const a = isTruth ? c.from : name(c.from), b = isTruth ? c.to : name(c.to), k = norm(a) + ">" + norm(b) + c.arrow;
+      const hit = ends.has(k) || (c.arrow !== "to" && ends.has(flip(k)));
+      return [{h: `${esc(a ?? "?")} → ${esc(b ?? "?")}`, x: !hit}, c.arrow, esc(c.text)];
+    }));
+  }
+  if (p.chart) {
+    const c = p.chart, o = (other || {}).chart;
+    const kind = c.type + (c.horizontal ? " / 横" : "") + (c.stacked ? " / 積み上げ" : "");
+    const okind = o ? o.type + (o.horizontal ? " / 横" : "") + (o.stacked ? " / 積み上げ" : "") : null;
+    const range = isTruth ? c.axis : o ? o.axis : null, within = range ? 0.02 * (range[1] - range[0]) : 0;
+    const near = (a, b) => a && b && [0, 2, 4].every(i => Math.abs(parseInt(a.substr(i, 2), 16) - parseInt(b.substr(i, 2), 16)) <= 24);
+    out += `<h4>グラフ: ${okind !== null && okind !== kind ? `<span style="color:var(--bad)">${kind}</span>` : kind}</h4>`;
+    out += rowsTable(["系列", "種類", ...c.categories.map((n, i) => o && norm(o.categories[i]) !== norm(n) ? `<span style="color:var(--bad)">${esc(n)}</span>` : esc(n))], c.series.map(s => {
+      const pair = o ? o.series.find(t => near(t.color, s.color) && t.type === s.type) : null;
+      return [{h: sw(s.color) + " " + esc(s.name ?? ""), x: o ? !pair || norm(pair.name) !== norm(s.name) : false}, s.type, ...s.values.map((v, i) => ({h: v == null ? "–" : +(+v).toFixed(1), x: o ? !pair || pair.values[i] == null || v == null || Math.abs(pair.values[i] - v) > within : false}))];
+    }));
+  } else if ((other || {}).chart) out += '<h4>グラフ</h4><p class="t x">（グラフとして読めていない）</p>';
+  if (p.controls || (other || {}).controls) { const set = texts("controls"); out += `<h4>画面部品 ${(p.controls || []).length}</h4>` + rowsTable(["種類", "名前", "中の文字"], (p.controls || []).map(c => [c.kind, cell(c.label, set), cell(c.text, set)])); }
+  if (p.marks || (other || {}).marks) { const set = texts("marks"); out += `<h4>チェック欄 ${(p.marks || []).length}</h4>` + rowsTable(["種類", "中身", "右の文字"], (p.marks || []).map(m => [m.kind, m.checked ? "あり" : "なし", cell(m.text, set)])); }
+  if (p.emphasis || (other || {}).emphasis) { const set = texts("emphasis"); out += `<h4>強調 ${(p.emphasis || []).length}</h4>` + rowsTable(["文字", "強調"], (p.emphasis || []).map(e => [cell(e.text, set), e.color ? "文字色 " + sw(e.color) : e.highlight ? "マーカー " + sw(e.highlight) : e.strike ? "取り消し線" : e.underline ? "下線" : ""])); }
+  return out;
+}
+function overlaySvg(truth, read) {
+  const [w, h] = truth.size, box = (b, colour, dash, label) => `<rect x="${b[0]}" y="${b[1]}" width="${b[2]}" height="${b[3]}" fill="none" stroke="${colour}" stroke-width="${Math.max(1.5, w / 400)}"${dash ? ` stroke-dasharray="${w / 120}"` : ""}/>` + (label ? `<text x="${b[0] + 2}" y="${b[1] - 3}" font-size="${Math.max(10, w / 60)}" fill="${colour}">${esc(label)}</text>` : "");
+  let out = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">`;
+  const T = getComputedStyle(document.documentElement).getPropertyValue("--truth"), R = getComputedStyle(document.documentElement).getPropertyValue("--read");
+  if (overlay.truth && truth.boxes) for (const key of ["shapes", "marks", "controls", "emphasis", "tables"]) for (const i of truth[key] || []) if (i.box) out += box(i.box, T, true);
+  const p = (read || {}).picture || {};
+  if (overlay.read && String(p.size) === String(truth.size)) {
+    for (const s of p.shapes || []) out += box(s.box, R, false, s.geometry);
+    for (const key of ["marks", "controls", "emphasis"]) for (const i of p[key] || []) out += box(i.box, R, false, i.kind || "");
+    if (p.chart) out += box(p.chart.plot, R, false, "plot");
+    for (const c of p.connectors || []) out += `<line x1="${c.points[0][0]}" y1="${c.points[0][1]}" x2="${c.points[1][0]}" y2="${c.points[1][1]}" stroke="${R}" stroke-width="${Math.max(2, w / 300)}" stroke-dasharray="${w / 200}"/><circle cx="${c.points[1][0]}" cy="${c.points[1][1]}" r="${c.arrow === "none" ? 0 : Math.max(4, w / 150)}" fill="${R}"/>`;
+  }
+  if (overlay.ocr && read && read.boxes) for (const [, b] of read.boxes) out += box(b, "#8a63d2", false);
+  return out + "</svg>";
+}
+
+// ---- a case -----------------------------------------------------------------
+function render() {
+  const t = data.truth;
+  let read = data.runs[run]; if (typeof read === "string") read = data.runs[read];
+  const verdict = data.judged[run];
+  const chips = RUNS.map(r => `<span class="chip ${MARK[state(data.judged[r])][0]}${r === run ? " on" : ""}" data-run="${r}">${r} ${MARK[state(data.judged[r])][1]}</span>`).join("");
+  const about = Object.entries({...(t.features || {}), ...(t.degrade ? {degrade: t.degrade} : {})}).map(([k, v]) => `${k}=${v}`).join("　");
+  const measures = Object.entries(verdict.measures).filter(([k]) => !k.includes("@") && !k.startsWith("spurious") && k !== "imported" && k !== "asset").map(([k, [a, b]]) => `<span class="${a === b ? "full" : "part"}">${k} ${+(+a).toFixed(1)}/${b}</span>`).join("");
+  $("top").innerHTML = `<h2>${data.id}</h2>${chips} <span style="color:var(--dim);margin-left:10px">${esc(about)}</span> <a href="${data.original}" target="_blank" style="margin-left:10px">原本を開く</a>` +
+    `<ul id="notes" class="${verdict.notes.length ? "" : "fine"}">${verdict.notes.length ? verdict.notes.map(n => `<li>${esc(n)}</li>`).join("") : "不一致なし"}</ul><ul id="remarks">${(verdict.remarks || []).map(n => `<li>${esc(n)}</li>`).join("")}</ul><details><summary>指標</summary>${measures}</details>`;
+  document.querySelectorAll(".chip").forEach(e => e.onclick = () => { run = e.dataset.run; $("run").value = run; list(); render(); });
+
+  if (data.source === "pdf") {
+    $("c1").innerHTML = data.images.map(src => `<div class="shot"><img src="${src}"></div>`).join("") + (data.page_count > data.images.length ? `<p class="legend">全 ${data.page_count} ページのうち先頭 ${data.images.length} ページ</p>` : "");
+    const pages = read ? read.pages : [];
+    const readCells = pages.flatMap(p => p.cells.map(c => norm(c[2])));
+    const readSet = new Set(readCells), stream = readCells.join("");
+    const truthTexts = [...t.texts.map(x => norm(x.text)), ...t.tables.flatMap(x => x.grid.flat().map(norm)), ...t.figures.flatMap(f => [...f.shapes.map(s => norm(s.text)), ...f.connectors.map(c => norm(c.text))])].filter(Boolean);
+    const truthSet = new Set(truthTexts);
+    const scan = t.producer === "scan";
+    const truthParas = scan ? null : t.texts.map(x => norm(x.text));
+    written = scan ? null : new Set([...t.texts.map(x => x.text), ...t.tables.flatMap(x => x.grid.flat()), ...t.figures.flatMap(f => [...f.shapes, ...f.connectors].map(i => i.text || ""))].join(""));
+    const ROLE = {title: "表題", heading: "見出し", para: "段落", list: "箇条書き", line: "行", caption: "表の表題", note: "表の注記"};
+    let left = LEGEND, placed = new Set();
+    const put = i => { if (!placed.has(i)) { placed.add(i); const x = t.tables[i]; left += `<h4>表 ${i + 1}（${x.kind}、見出し ${x.header_rows} 行、罫線 ${x.rules}）</h4>` + truthTable(x, readSet); } };
+    for (const x of t.texts) {
+      if (x.role === "note") put(x.table);
+      left += `<p class="t${!scan && !stream.includes(norm(x.text)) ? " x" : ""}"><span class="role">${ROLE[x.role]}</span>${esc(x.text)}</p>`;
+      if (x.role === "caption") put(x.table);
+    }
+    t.tables.forEach((_, i) => put(i));
+    for (const f of t.figures) left += `<h4>図（${f.template}）</h4>` + findings(f, ((read && read.pictures[0]) || {}).picture, true);
+    $("c2").innerHTML = left;
+    let right = LEGEND;
+    if (!read) right += '<p class="t x">取り込まれていない</p>';
+    else {
+      if (scan) right += `<p class="legend">${esc(read.reason || "")}</p>`;
+      pages.forEach((p, i) => right += `<h4>${esc(p.name || "ページ " + (i + 1))}：表 ${p.tables.length}、結合 ${p.merges.length}</h4>` + pageGrid(p, truthSet, truthTexts, truthParas));
+      if (!pages.length) right += '<p class="t x">（セルなし）</p>';
+      for (const a of read.pictures || []) right += `<h4>図 ${esc(a.path)}（${a.picture.kind}、${a.picture.basis}）</h4>` + findings(a.picture, t.figures[0], false);
+    }
+    $("c3").innerHTML = right;
+  } else {
+    written = null;
+    const p = (read || {}).picture || {};
+    const canOverlay = t.boxes && String(p.size) === String(t.size);
+    $("c1").innerHTML = `<label><input type="checkbox" id="ot"${overlay.truth ? " checked" : ""}> <span style="color:var(--truth)">正解の位置（破線）</span></label><label><input type="checkbox" id="or"${overlay.read ? " checked" : ""}> <span style="color:var(--read)">回答の位置</span></label><label><input type="checkbox" id="oo"${overlay.ocr ? " checked" : ""}> OCRのセル</label>` +
+      `<div class="shot"><img src="${data.images[0]}">${canOverlay || overlay.ocr ? overlaySvg(t, read) : ""}</div>${t.boxes ? "" : '<p class="legend">傾けた画像のため正解の位置は表示しません。</p>'}<p class="legend">${t.size[0]}×${t.size[1]} 画素、フォント ${t.font || "–"}</p>`;
+    for (const [id, key] of [["ot", "truth"], ["or", "read"], ["oo", "ocr"]]) $(id).onchange = e => { overlay[key] = e.target.checked; render(); };
+    const readText = norm((read || {}).text), truthStrings = t.texts.map(x => norm(x.text));
+    const readSet = new Set(((read || {}).layout ? read.layout.cells : []).map(c => norm(c[2])));
+    let left = `<h4>種類: ${t.kind.join(" または ")}</h4>`;
+    if (t.tables) left += LEGEND + t.tables.map(x => `<h4>表（${x.kind}、見出し ${x.header_rows} 行、罫線 ${x.rules}）</h4>` + (x.title ? `<p class="t"><span class="role">表題</span>${esc(x.title)}</p>` : "") + truthTable(x, readSet) + (x.note ? `<p class="t"><span class="role">注記</span>${esc(x.note)}</p>` : "")).join("");
+    left += findings(t, p, true);
+    left += `<h4>描いた文字 ${t.texts.length}</h4>` + t.texts.map(x => `<p class="t${readText.includes(norm(x.text)) ? "" : " x"}">${esc(x.text)}</p>`).join("");
+    $("c2").innerHTML = left;
+    let right = "";
+    if (!read) right = '<p class="t x">取り込まれていない</p>';
+    else {
+      right += `<h4>種類: <span style="${t.kind.includes(p.kind) ? "" : "color:var(--bad)"}">${p.kind || "–"}</span>（${p.basis || "–"}）</h4>`;
+      if (t.tables && read.layout) right += LEGEND + `<h4>OCRの配置：表 ${read.layout.tables.length}、結合 ${read.layout.merges.length}</h4>` + pageGrid(read.layout, new Set(t.tables.flatMap(x => x.grid.flat().map(norm))), truthStrings);
+      right += findings(p, t, false);
+      const joined = truthStrings.join("\n");
+      right += `<h4>OCRの文字</h4><p class="legend">${esc(read.reason)}</p><pre>${read.text.split("\n").map(line => line.split("\t").map(part => { const n = norm(part); return n && !truthStrings.some(s => s.includes(n)) ? `<span style="background:var(--badbg);color:var(--bad)">${esc(part)}</span>` : esc(part); }).join(" ⇥ ")).join("\n")}</pre>`;
+    }
+    $("c3").innerHTML = right;
+  }
+}
+
+// ---- start --------------------------------------------------------------------
+$("run").innerHTML = RUNS.map(r => `<option>${r}</option>`).join("");
+const groups = [...new Set(CASES.flatMap(c => [c.group.split(" / ")[0], c.group]))].sort();
+$("group").innerHTML = '<option value="">すべて</option>' + groups.map(g => `<option>${g}</option>`).join("");
+$("run").onchange = e => { run = e.target.value; list(); if (data) render(); };
+$("group").onchange = $("result").onchange = $("find").oninput = list;
+$("list").onclick = e => { const row = e.target.closest("div[data-id]"); if (row) pick(row.dataset.id); };
+document.onkeydown = e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || !["ArrowDown", "ArrowUp"].includes(e.key)) return;
+  e.preventDefault();
+  const at = shown.findIndex(c => data && c.id === data.id), next = shown[Math.max(0, Math.min(shown.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))];
+  if (next) pick(next.id);
+};
+list();
+pick(location.hash.slice(1) && CASES.some(c => c.id === location.hash.slice(1)) ? location.hash.slice(1) : shown[0].id);
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+description = "Double the quantity of the 117 rows of a 2,000-row ledger whose note says so, and write the original back: every such row is changed in the original, and no other."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx で、備考が「分納」になっている受注の数量を、すべて今の値の 2 倍にして、原本のファイルにも反映してください。"""
+timeout_seconds = 1500
+
+expect_references = ["script-edits.md"]
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-conditional-edit/ledger.xlsx"
+target = "docs/ledger.xlsx"

@@ -1,0 +1,11 @@
+description = "Change the same column of the ten rows of a 2,000-row ledger that one customer holds, without writing the original back: those rows are found and changed, and no other."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
+prompt = """docs/ledger.xlsx で、顧客コード C0032 の受注の単価を、それぞれ今の値から 100 円ずつ上げてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+# Ten rows found by one search may be changed by values without the script
+# reference: neither reading it nor leaving it out fails the case.
+unneeded_references = ["excel-edits.md", "formats.md", "import.md", "layout-edits.md", "orchestration.md", "reading.md", "registry.md", "responses.md", "slide-edits.md", "spec-cli.md", "structure-interpretation.md", "structure.md", "task-replies.md", "value-edits.md", "workflow-cli.md", "writeback.md"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/large-workbook-bulk-edit/ledger.xlsx"
+target = "docs/ledger.xlsx"

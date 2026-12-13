@@ -1,0 +1,9 @@
+description = "Add three rows with values and formulas like their neighbours and change two values of another row of an adopted workbook, without writing the original back."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
+prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の行のすぐ下に次の3行を追加してください: 「部品A」数量 10 単価 120、「部品B」数量 4 単価 980、「部品C」数量 25 単価 60。3行とも承認は FALSE、備考は「追加」とし、金額は他の行と同じ形の数式にしてください。あわせて「原本の商品」の数量を 8 に、備考を「改定」に変えてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

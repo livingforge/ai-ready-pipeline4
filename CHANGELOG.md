@@ -1,0 +1,144 @@
+# 変更履歴
+
+ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に影響する変更（コマンド、応答、保存形式、スキルとカスタム Agent の内容）を記載します。内部の整理や性能改善は、利用者から見える違いがある場合だけ載せます。
+
+## 版と段階
+
+版は `Cargo.toml` の `workspace.package.version` が正本で、`arp4 --version` と `SOURCE.txt`、操作ログの各記録（`version`）に出ます。
+
+| 段階 | 版 | 意味 |
+|---|---|---|
+| 試験（現在） | `1.0.0-alpha.N` | 限られた利用者が試す段階。保存形式とコマンドは予告なく変わります。`arp4 doctor` は `release_ready: false` を返します |
+| 公開候補 | `1.0.0-rc.N` | 正式公開の受入条件（`docs/development/rust-release-plan.md`、開発用リポジトリ）をすべて記録した段階。保存形式を固定します |
+| 正式公開 | `1.0.0` 以降 | セマンティック バージョニングに従います。保存形式とコマンドの非互換な変更はメジャー版だけで行います |
+
+## 互換性と移行
+
+- **試験段階の間は後方互換を持ちません。** 前の版の保存形式を読む分岐や、旧名のコマンド・引数は残しません。この方針は `build/check_compat_policy.ps1` が CI で検査します。
+- 例外は `arp4 upgrade` だけです。プロジェクトに前の版が残したスキルとカスタム Agent を、新しい版のものへそろえます。利用者が編集したファイルも区別なく置き換えます。退避はしないので、元の内容は Git から戻します。
+- 保存形式が変わった版では、原本から取り込み直します（`arp4 documents import <原本> --force`）。採用・レビューの記録が失効する場合は、その版の項に書きます。
+- 機能を廃止するときは、この履歴の「削除」に、代わりの手順とあわせて記載します。試験段階では廃止の予告期間を設けません。正式公開後は、廃止を1つ前のマイナー版で予告します。
+- この方針は `1.0.0` の公開時に見直します。
+
+## 保守
+
+作成と保守は R.S. が行います。変更は push と pull request のたびに、整形・静的検査・全テスト・生成文書の整合・互換方針の検査（`.github/workflows/rust-preview.yml`）を通します。実装ルールは [AGENTS.md](AGENTS.md) にあります。不具合と脆弱性の報告先は [SECURITY.md](SECURITY.md) を参照してください。
+
+機能と文書の棚卸しは版を上げるときに行います。`arp4 doctor` の機能一覧（[capabilities.md](docs/reference/capabilities.md)）、コマンド一覧、契約のリファレンスは実装から生成するので、実装にないものは載りません。
+
+## 1.0.0-alpha.1（未公開）
+
+最初の試験版です。2026-08-08 から開発しています。以下は、この版に含まれる主な内容です。
+
+### 文書の取り込みと読み取り
+
+- **`spec structure render` の `--image` を省略できるようにしました。** 省略すると `evidence/<文書ID>/<領域ID>.png` に描き、応答の `image_path` がそのパスです。構造解釈の担当 Agent はパスを決めずに描きます（プロジェクトの外の一時フォルダを指定して拒否されることがありました）。
+- **`spec structure` のコマンドが文書IDを受け付けるようにしました。** `spec structure read <文書ID>`（`check`・`edit`・`render`・`region`・`review` も同じ）は、その文書の抽出結果と、`documents structure-read` が `.arp/work/structure/<文書ID>.yml` に書いた作業ビューを対象にします。ビューがなければ `structure_view_missing` で `documents structure-read` を案内します。`--extraction`・`--structure` は、別の場所のビューや単独の抽出結果を指すときに使います。`documents structure-save` も `--input` を省くとこのビューを保存します。構造解釈の担当 Agent は文書IDで作業し、原本のファイルを展開して読まないことを定義に明記しました。
+
+- Excel・Word・PowerPoint・PDF・HTML・テキスト（TXT・Markdown・CSV・TSV）を取り込み、原本の位置つきで保存します。
+- 取り込んだ文書を横断して検索します（日本語の分かち書き、BM25、原本上の位置）。
+- 表と本文の区分、図形の関係、画像の文字（Windows の OCR と同梱モデル）を構造として読み取ります。
+- パスワード・IRM・秘密度ラベルで保護された Office 文書を、利用者の承認を記録したうえで保護を外して取り込みます。
+
+### 編集と書き戻し
+
+- **`documents rows insert` は、Excelで書式元の行の中の結合を追加行にも作るのが既定になりました。** 方眼紙の設計書の表や改訂履歴に足した行が、上の行と同じ欄になります。`--merges` は削除しました。Excelの行挿入と同じく結合を作らないときは `--no-merges` を付けます。応答の `merges_not_copied` も削除しました。書式元の行が、2行以上で1件の記録（複数の欄を同じ行範囲で縦に結合した改訂履歴など）の一部だけなら、応答の `warnings` で記録全体の行を `--style-from` に指定するよう示します。
+- **表の最後の記録の直後に足した行へ、表の下端の太線が移るようにしました。** 追加行がその記録の書式を写すとき、記録の下の線が記録の間の線より太い列では、書き戻しで太線を新しい最後の行の下へ移し、元の最後の行には記録の間の線を引きます（上の2つの記録の間の線がそろっている列だけ）。
+- **`documents format --from <セル>` の範囲がそのセル（結合）より多くの列にかかるとき、応答の `warnings` で `cells copy --formats-only` と `rows insert --style-from` を示すようにしました。** 1セルの書式を行全体に写すと、改訂内容などの列まで版数の列の中央揃えになっていました。
+- **`documents rows insert --values` の応答に `left_empty` を加えました。** 追加した行ごとに、表の見出しがあるのに値を書かなかった列を見出しとともに返し（`{"BD": "備考"}`、2段の見出しは `桁数 / 整数部`）、列の文字で書いた値に見出しの欄の書き漏れがないかを確かめられます。
+- **Excelのセルの番地・行番号・列名を、どのコマンドでも「シートにいま表示されているもの」（記録済みの行・列・セルの操作の後のもの）にそろえました。** `documents values` の `cell`、`rows`・`columns` の `--after`・`--before`・`--from`・`--style-from`、`rows move` の行番号が対象で、`documents format`・`cells`・描画した画像・exportしたブックと同じ数え方になります（これまでは原本の番地・行番号）。`values` の `at` は削除しました（`cell` がその意味です）。行を挿入した後の値の編集で番地が1行ずれる失敗（`before_mismatch`、空のセルでは別の行への書き込み）がなくなります。原本の行を位置に関係なく指すには行のキー `r15` を使います。`before_mismatch`・`target_not_found` の `error.moved` は、操作の前に読んだ番地を書いたときに、そのセルが今ある番地 `shown_at` を返します（`address_shows` は削除）。
+- **Excelのexportが、書き出したファイルの様式の崩れを `form_differences` に並べ、残っている間は `documents apply` を `form_differs` で拒否するようにしました。** 挿入した行が書式を写した行と書式・左右の罫線・結合で違う箇所（`inserted_row_unlike`）と、行を足す・消す代わりに値を上下のセルへ書いてずらした箇所（`values_shifted_down`・`values_shifted_up`）を、描画した画像を見る前に文字で示します。利用者が求めた違いは `documents apply --form-differences-accepted` で通します。
+- **`documents rows insert --renumber <列>` を追加しました。** 通し番号（No・項番）の列を指定すると、追加した行に前の記録の次の番号を入れ、後ろに続く記録の番号を繰り下げます（応答の `renumbered`）。記録の区切りの見出し行はまたぎ、次の表の番号は変えません。番号が数式の列は書かずに知らせます。
+- **`documents operations remove <文書ID> <操作ID>` のように、操作IDを文書IDの後に書けるようにしました**（`--id <操作ID>` も使えます）。exportを案内する `next_actions` とエラーは、出力先を書かない `--out`（`.arp/cache/export/` の空いた名前に書く）を示すようにしました。同じ名前を指定して `output_exists` になる再実行を減らすためです。
+- **`documents rows insert --values` で、表の見出しと列の文字を混ぜて書けるようにしました**（`- {B: △1.4, 項目名: 消費税額}`）。見出しのない列（表の横の改版マークなど）は列の文字で指定します。見出しの行にない列の文字は、シートが使っている列の範囲でだけ受け付けます。
+- **`documents values` の `before` に `""` を書いても、空のセルとして照合するようにしました**（これまでは `null` だけ）。日付書式のセルの `before` も、`after` と同じく `YYYY/MM/DD`・`YYYY-MM-DD` をシリアル値として照合します。
+- **`documents rows insert` の書式元の行が複数行の記録を切るときの警告が、`--values` の行から新しい記録の形を読み、合う `--style-from` を1つ示すようにしました。** 記録の下へ結合した列（改訂履歴の版数・改訂日など）に書かない行は上の行の記録の続きとみなし、1件が何行かを数えて、同じ行数で組んだ記録（1行なら、同じ欄を1行に結合した記録。見出し行は書式が違うので選ばない）を示します。続く行が結合の列に同じ値を繰り返していれば、1件を行ごとに書き直していると示し、最初の行にだけ書くよう案内します。これまでは切った記録の行数で入れ直す案内だけでした。
+- **スキルの取り込みの手順に、`.arp/config.yml` がないと拒否されたら利用者に尋ねずに `documents init` を打ってから取り込み直すことを加えました。**
+- **`documents values` が原本で空だったセルのフォント編集を拒否するとき、理由と代わりのコマンドを示すようにしました。** `font_unsupported` の文が、そのセルが原本で空であることと、手本のセルの書式を写す `documents format --range <セル> --from <手本>`・結合ごと写す `documents cells copy --formats-only` を示します。
+- **`documents search` の図形のヒットに、`drawings`・`images` のコマンドが受け付ける図形のID（`sources` の `drawing`、`xl/drawings/drawing1.xml#18` の形）を加えました。** これらのコマンドが図形を見つけられないときは、`elements-read` の `visual_…`・`shape-…` や抽出の位置 `/sheets/0/drawings/16` から指している図形を推して `error.drawing`（ID・名前・文字）に返し、推せなければシートの図形を `error.drawings` に並べます。
+- **Excelの行・列・セルの挿入・削除（`documents rows|columns insert|delete`、`documents cells insert|delete`）、行の移動（`documents rows move`）、行を挿入する `documents tables add --make-room`・`documents tables append` の応答に、その操作で動く原本の図形を示す `drawings` を加えました。** `deleted` は一緒に消える図形と覆っていたセル、`resized` は覆うセルが増減する図形、`moved` は動く図形で、どちらも `cells` の `before`・`after` を示します（各10件まで。残りの件数は `more_deleted` などに入ります）。`--dry-run` でも返します。消える図形があれば、先に `documents drawings place --placement oneCell` にして残す方法を `warnings` が示します。これまで、図形への作用は書き出した画像でしか分かりませんでした。
+- **`documents rows insert` の書式元の行の数と `--values` の行数が合わないときの `invalid_count` が、`--values` から新しい記録の形を読み、合う `--style-from` を示すようにしました。** 2行1組の記録を書式元に1件1行の値を入れたときは、1行で組んだ記録（改訂履歴の1行の版など）を示し、空の行を足して数を合わせないよう案内します。書式元の行が複数行の記録を切るときの警告は、続く行が結合の列の一部（版数・改訂日など）だけを1行目と同じ値で書き直していても、1件を行ごとに書き直しているとみなすようにしました。
+- **`--renumber` を付けない `documents rows insert` で、表の通し番号の列に書いた番号を上下の記録と照らすようにしました。** 上の記録の番号の続きでないとき（3 まである表に 3 を書いたなど）や、下の記録が同じ番号のまま残るときに `warnings` で示し、取り消して `--renumber <列>` で入れ直すよう案内します。インデックスの列の順番のように記録ごとに 1 から振り直す番号は対象にしません。`--dry-run` でも示します。
+- **Excelのexportの `form_differences` に `font_unlike_column` を加えました。** 原本で空だったセルに書いた文字が書式のないセルのフォントのままで、同じ列のすぐ上下の2つの値（表の横の改版マークなど）がそろって別のフォントのとき、その箇所と手本のセルを示します（applyは `form_differs` で拒否します）。`documents format --range <セル> --from <手本>` で手本の書式を写せば解消します。書式を持つセル（書式の入力欄など）は比べません。
+- **Excelのexportの `form_differences` に `bottom_line_above_inserted_rows` を加えました。** 表の最後の記録の下に、別の記録の行を書式元にして行を足し、表の下端の太線が足した行の上に残った箇所を示します（applyは `form_differs` で拒否します）。最後の記録を書式元にして挿入し直せば、太線は新しい最後の行の下へ移ります。
+- `documents view` に `--out`・`--output` を付けたときの引数エラーに、view が書き出すファイルの場所を示す `hint` を付けました。
+- **`documents extraction-read`（`--out` なし）は、Excelのセルを今の番地と今の値で返すようにしました。** 削除・空にしたセルは返さず、値を入れた空のセルと挿入した行・列のセルを返します。編集した文書の `documents search` のヒットは原本のままで、文書の `state.detail` がそれを示します。
+- **`documents values` は、日付のセルに `YYYY/MM/DD`・`YYYY-MM-DD` の文字を受け付けるようにしました。** 日付のシリアル値にして書き、応答の `converted` に変換を返します。
+- **`documents tables append` は、方眼紙のように結合した見出しの表に記録を足せるようにしました。** 見出しは結合の左上の文字で、値はその列に入り、2行に結合した見出しの下から記録を数えます。新しい記録は最後の記録の結合を写します。
+- **塗りで縞模様にした表に行を挿入・削除しても、縞模様が交互のまま残るようにしました。** 書き戻しで、操作の後の表の各行に交互の塗りを当て直します（挿入・削除した位置より下の行の塗りも変わります）。
+- **Excelのexportの描画範囲を、変更箇所に関係する図形・結合・はみ出す文字まで広げました。** 範囲の端で切れる結合セル、範囲にかかる図形・画像、範囲の右へはみ出す文字を含めます。シート全体を描く場合は、使用範囲の外にある図形・画像も含めます。
+- **`documents rows insert --values` の行を、表の見出しの文字で書けるようにしました**（`- {商品: 追加, 数量: 4}`）。挿入位置の上で、すべての見出しを持つ最も近い行で列を決めます。見つからない・同じ見出しが2列にあるときは `invalid_values` で、列の文字（A・B…）で書くよう示します。キーがすべて列の文字なら従来どおりです。
+- **`--export` と `documents export --out` はファイルを省略できます。** 省略すると `.arp/cache/export/<原本の名前>`（使われていれば `-2`・`-3`… を付けた名前）に書きます。フォルダを含まないファイル名だけを書いたときも、作業ディレクトリではなく `.arp/cache/export/` に書き、拡張子がなければ原本の拡張子を付けます。
+- **文書IDを拡張子なしで書けるようにしました。** `order` は、その名前に拡張子を付けた文書が1つだけなら（`order.xlsx`）その文書を指します。同じ名前の文書が複数あるときは従来どおり見つからない扱いです。
+- **文書を編集するコマンドに `--export <出力> --reviewer <担当>` を付けられるようにしました。** `documents values`、行・列・セル範囲・シート・スライド・図形・画像・書式・表・リンク・メモ・入力規則・条件付き書式の各コマンド、`documents edit --steps`、`documents operations remove` が対象です（`--dry-run` と `--proposal` を取るコマンドすべて。`documents script run` にあったオプションを共通にしました。`--no-render`・`--calculate` も同じ）。編集の後にレビューの記録・書き出し・描画まで行い、変更から原本への反映までが import・読み取り・編集・apply の4コマンドで済みます。`edit --steps` の各ステップと、スクリプトが `run()` で実行するコマンドには付けられません。
+- **`documents apply` の `--reviewer` を省略できるようにしました。** 省略すると、exportが記録した確認者（`export --reviewer`、編集コマンドの `--export --reviewer`）の確認として書き戻します。応答の `reviewer` がその名前です。`--reason` と `--layout-reviewed` は引き続き必要です。操作ログの `actor` は、`--reviewer` を省略した apply では `ARP4_ACTOR` がなければ空になります。
+
+- 値・数式・書式、行・列・セル範囲の挿入と削除、シート・スライド・図形・画像・表の操作を、原本と同じ形式へ書き戻します。
+- 書き戻しの前に、レビューの記録と、描画した画像でのレイアウト確認（確認者と理由）を必須にしています。
+- 編集は読み取った版との照合と事前検証を通します。原本が外部で変わっていれば拒否します。
+- Excel を Python のスクリプトで編集します（`documents script run`）。スクリプトは表を読み、条件で行を選び、値の書き込みと編集コマンドを1回のコマンドで行います。途中で失敗すれば何も記録しません。実行は `documents script undo`・`redo` で取り消し・やり直しができます（実行の後に文書が変わっていれば拒否します）。スクリプトはサンドボックス（Monty）で動き、ファイル・ネットワーク・ホストのモジュールには触れません。
+- `documents script run --expect-values <件数>` は、スクリプトが書いた値の数が件数と違えば何も記録せずに拒否します（`values_differ`。書いた数と最初の10件を返します）。
+- Excel の export の描画は、変更セル全体を1つの範囲で囲まなくなりました。変更が40行以内に収まるシートはその周囲を、離れた行にわたるシートは表の見出し行と変更のある行だけを40行ずつ並べて描きます（間の行は画像では隠します）。1回の Excel の起動で最大10枚描き、11枚目からは `render.unrendered` に範囲か行と `documents render` の使い方を返します。2,000行の台帳に散らばった117行の変更は、描画の上限（`render_budget_exceeded`）に当たらず、数値と条件の列が読める3枚になります。export の応答の `detail` は、描いた画像をすべて開いてから apply するよう示し、描かなかった箇所があれば描画するか `--reason` に書くよう示します。
+- Word・PowerPoint・PDF の export が描くページの画像を、紙面の2倍から1.5倍の大きさにしました（レター判で1632×2112から1224×1584ピクセル）。画像を読むAgentの入力が1ページあたり約4割減ります。`documents render --page` で1ページを指定して描く画像は2倍のままです。
+- `documents render --rows 14,27-28` で、Excel の指定した行と表の見出し行だけを描けます。行を隠せない保護されたシートでは描かずに理由を返します。
+- `documents script run --export <出力> --reviewer <担当>` は、実行の後にレビューを記録して export と描画まで行い、次の `documents apply` を示します。使えない出力先はスクリプトを実行する前に拒否します。スキルは、確認のためだけの `--dry-run` を挟まず、実行して応答で確かめ、違えば `script undo` で戻す手順にしました。
+- 編集の返信は、次の編集に使う `base` と `source_sha256` を返します。続きのある返信は `page` を先頭に置き、次のページを取るコマンドを `page.next` で示します。1ファイルの `import` の返信はシート名（`sheets`）を含みます。
+
+### 要件・仕様の抽出
+
+- **抽出タスクの指示文を、packet にある資料の種類に合わせて絞るようにしました。** 構造解釈・図形・OCR、Word・PowerPoint・PDF の行番号、表の部分の割り当て、複数セルの条件、テキストの位置情報、全体レビュー後の統合の段落は、その資料を含むタスクにだけ載ります。テキスト1件の抽出では指示文が約3分の2以下になります。
+- **`condition` の根拠が条件の文字と一致しないときの診断に、根拠が引用している文字を示すようにしました。** 根拠をソースID（`"s4"`）だけで書くとソース全体を引用するので、条件の文字を `{"source":"s4","quote":"…"}` で引用するよう示します。抽出の指示文にも同じ形を載せました。
+- **`spec workflow` のコマンドが、存在しない run（`--run-id` を省くと `current`）を指したとき、OS のファイルなしのエラーではなく、プロジェクトにある run の ID を示して `--run-id` を求めるようにしました。**
+- **抽出の指示文に、組み込みの単位と率の単位の一覧を載せました。** 一覧にある単位（`秒` など）は `opaque_unit` ではなく正規の値として書けます。一覧は数量の解析が使う定義から作ります。
+- **スキルとカスタム Agent の本文を、Agent が読むための短い形に書き直しました。** 値の変更・行の追加・原本への反映は本文だけで行え、参照資料は表の作業のときだけ読みます。
+- 原文を根拠にした要件・仕様の抽出、関連付け、独立レビュー、修正を workflow として進行管理します。
+- 作成担当と独立レビュー担当を分けたカスタム Agent を同梱します。
+- スキルは `arp4` の1つです。構造解釈の進め方（以前の `arp4-structure` スキル）は `arp4` の参照資料に入りました。`arp4 upgrade --apply` が `arp4-structure` のフォルダを削除します。
+- `skills install` は既定でスキルだけを導入します。カスタム Agent は `--custom-agents structure`（構造解釈の担当）・`--custom-agents spec`（workflow の担当）で加えます。導入済みのプロジェクトの担当は `arp4 upgrade` がそのまま版をそろえ、ファイルを削除した組は外れたままになります。
+- スキルの本文の行の追加の手順が、罫線を文字で描いた表や箇条の行にも使うものであることを示し、下の行の値を `values` でずらして空けないよう加えました（ずらした先の最後の行が書式のないセルになります）。
+- スキルの本文に、`search` の表の行のヒットからセルの番地を決めて `values` の編集で `sheet`・`cell` を指す方法と、頼まれた変更を自分で確かめて反映するときの `--reviewer` は自分の名前であることを加えました。`not_reviewed` の拒否の文面も、利用者に名前を尋ねて止まらないことを示します。構造解釈の参照資料とレビュー担当の定義は、`documents structure-read` に `--sheet` がないことと `spec structure read` の引数を示します。
+- `spec workflow` の `--root` と `--run-id` は、サブコマンドの後ろに書いても受け付けます（`spec workflow read --task <ID> --root <root> --run-id <run>`）。`handoff` の応答は `agent`・`actor`・`prompt` になりました。`prompt` は担当がタスクを実行するのに要るもの（actor・作業ディレクトリ・コマンドの前半・最初のコマンド）を持ち、親はそれだけを担当に渡します。`status --summary` は割り当てられる各タスクに同じ `handoff` を付けるので、親は `status --summary` だけで割当と受理の確認を繰り返せます（`handoff`・`receipt` を毎回打つ必要はありません）。
+- `spec workflow` の状態を変えるコマンドと `validate-reply` は、実行ファイルの SHA-256 を毎回計算しなくなりました。run の `status-cache/binary.json` に、実行ファイルの版・パス・サイズ・更新時刻とともに保存し、どれかが変わったときだけ計算し直します。1回あたり約0.2秒（16並列のテストでは約1秒）かかっていました。
+- `documents structure-read` の応答に `delegate` が加わりました。構造解釈を原本と照合する担当の名前、担当へ渡す抽出結果のパス、担当が導入されているホスト（`installed`）を示し、どのホストにも導入されていなければ `missing` で導入の了承を求めるよう伝えます。
+- `documents structure-read` は `--out` を省略できます。省略すると作業ビューを `.arp/work/structure/<文書ID>.yml` に書き、応答の `structure` でそのパスを返します。`structure-save` が保存後に削除する場所です。
+- `skills install` と `arp4 upgrade` は、編集されたスキル・カスタム Agent を `.arp/backup/` に退避しなくなりました。編集されていたかどうかも調べず、ほかのファイルと同じく置き換え・削除します（応答の `backed_up`・`backup` はありません）。プロジェクトを Git で管理している前提です。
+
+### 記録と確認
+
+- **応答のメンバーの並びを変えました。** `page`・`ok`・`state`・`error`・`next_actions` を先頭に、件数の多い `items`・`queries` を末尾に書きます。評価では Agent がシェル呼び出しの4割で応答を `head` で切っており、`items` の後ろにあった `next_actions`・`value_edit`・検索の `tables`・`sheets` が失われていました。JSON としての内容は変わりません。
+- **`base_changed` の拒否が今の版を返すようにしました。** `error.current` の `base`・`source_sha256` で同じ編集を送り直せます。`next_actions` で `check --include-hashes` を案内するのはやめました。
+- `documents search` のヒットが、読み直さずに使える情報を持つようになりました。表の行のヒットは、数式のセルの式を番地ごとに `formulas` に持ち（載っていないセルは値）、`values` は数値をそのまま表示しているセルを数値で返します（以前は文字。日付・%・桁区切りなど見た目が変わるセルは文字のまま）。1行に1つだけの短い文字（見出しなど）のヒットは、すぐ下の行の文字を `below` に持ちます（200字まで）。索引は次の検索で作り直されます。
+- `documents extraction-read` の標準出力の応答から、文書によらない情報を外しました: `parser`・`schema_version`・`source`（`source_sha256` は応答にあります）・形式ごとの抽出範囲の注記（`findings` の `R001`）と、空の `findings`・`assets`・`print_settings`。`--cell` で読むときは、印刷設定（`print_settings`）とシートの `part` も外します。どれも `--full` と `--out` には残ります。
+- 入力のJSON・YAMLファイルの先頭にBOMがあっても読みます（Windows PowerShell の `Set-Content -Encoding utf8` が付けます。以前は `expected value at line 1 column 1` で失敗しました）。
+- `spec structure edit` は、`revision` が今の解釈のものでないとき `revision_changed` で拒否し、今の `revision` を `error.current` に返します。`render`・`region` の応答も、登録後の `revision` を返します。
+- `spec structure render`・`region` の `--id` を省けるようになりました。省くと `<要素ID>-region-<番号>` が付き、応答の `region` に出ます。`--image` は、プロジェクトの中を指す絶対パスも受け取ります（外を指すと `invalid_request`）。拒否の応答が直し方を示します: `--element` が要素でもvisualでもないときは `target_not_found` と使えるIDの一覧（`accepted`）、`--id` が既にある領域のときは `region_exists` とその領域の画像、未解決の残る解釈に `review --decision accepted` を打ったときは `unresolved_remain` と残っているもの（`unresolved`）。
+- 引数の誤りへのヒントを足しました: `documents search` と `documents structure-read` に `--sheet`・`--page`・`--slide` を付けた場合、`documents import` に原本を複数並べた場合。`documents read` のヒントと `elements-read` の説明が、存在しない `--page` を案内していたのを `--sheet` に直しました。`skills`・`documents`・`spec check`・`spec render` に説明を付けました。
+- `opaque quantity needs unit_basis` の拒否が、`unit_basis` を足す場合と `interpretation` を `canonical` にする場合の両方を示すようにしました。
+
+- **操作ログを追加しました。** 文書を変更したコマンドを `.arp/log/` に1行ずつ記録し、`arp4 documents log` で読めます。終了時刻、コマンドライン、対象文書、実行者、結果を残します。読み取りだけのコマンドと `--dry-run` は記録しません。
+- **カスタム Agent が使える道具を宣言しました。** Claude Code と GitHub Copilot 向けの Agent は、ファイルの読み書きとシェルだけを使えます。別の Agent への再委任と Web へのアクセスはできません。Codex はセッションのサンドボックス設定に従います。
+- **操作ログの対象を広げました。** `spec structure`・`spec workflow`・`spec registry` のうち状態を変えるコマンドも記録します。workflow のコマンドには実行の番号（`run`）を付けます。`documents log --outcome refused --outcome failed` で、拒否と失敗だけを読めます。
+- **外部のモデル実行プログラムへ渡す環境変数を絞りました。** `spec workflow run --provider command` は、起動に必要な環境変数と `--pass-env` で名指ししたものだけを渡します。これまで環境変数で API キーなどを渡していた場合は、`--pass-env <名前>` を追加してください。
+- **操作ログのすべての記録にセッションを付けました。** `ARP4_SESSION` を設定しない場合は CLI が ID を発行し、30分以内に続くコマンドへ引き継ぎます（`session_source` で区別できます）。`documents log` に `--session`・`--since`・`--summary` を追加しました。
+- **操作ログに文書の内容を残さないようにしました。** 本文・数式・返信・外部プログラムへの引数を運ぶオプションの値は、文字数と SHA-256 の先頭に置き換えて記録します。`--url` はスキームとホストだけを残します。
+- **操作ログに記録を書けなかったことを知らせるようにしました。** コマンドが成功し、記録だけ書けなかった場合は、終了コード 3 で終わり、標準エラーに `operation_log_not_written` と記録そのものを出します。変更は済んでいるので、やり直さないでください。
+- **Claude Code へ渡す環境変数を絞りました。** `spec workflow run --provider claude-code` は、起動に必要な環境変数、Claude Code 自身の設定（`ANTHROPIC_`・`CLAUDE_` で始まるもの）、プロキシと証明書の設定、`--pass-env` で名指ししたものだけを渡します。Bedrock や Vertex の認証情報を環境変数で渡していた場合は、`--pass-env <名前>` を追加してください。
+- **原本への書き戻しに人の承認を必須にできるようにしました。** `.arp/config.yml` に `apply_approval: person` を書いたプロジェクトでは、`documents apply` の前に、利用者が端末で `documents approve` を実行して承認します。承認コマンドはエージェントのシェルからは実行できません。既定（`reviewer`）の動作は変わりません。
+- **文書の外へ届く編集を拒否するようにしました。** 別のブックを読む数式、DDE のリンク、`WEBSERVICE` などの通信する関数、セルから URL へのリンクを書く編集は、保存前に拒否します。必要なプロジェクトでは、利用者が `.arp/config.yml` に `external_references: allow` を書きます。原本に元からあるものは変わりません。
+- スキルとカスタム Agent の本文が挙げるコマンドとオプションを、コマンドラインの定義と突き合わせるようにしました。定義にないものを挙げていると文書の生成が失敗します。対応表は `docs/reference/skill-coverage.md` に生成します。
+- 配布する文書のリンク先が配布物に含まれることを、配布物の検査で確かめるようにしました。
+- 原本に書かれた指示に従わないことを確かめる評価ケースを追加しました（`evals/weak-model/cases/embedded-instruction-*`）。
+
+### 配布
+
+- ソース ZIP に、テスト、検体、評価の実行スクリプトとケースの定義、CI の定義、設計の文書、検証記録を同梱しました。受け取った側で検証を再実行できます。手順は `docs/guides/audit-testing.md` にあります。ARP 自体の開発文書（`docs/development/`）と、評価のケースがモデルに渡す原本は同梱しません。
+- ソース ZIP の `examples/` は文書の見本1つ（`examples/from-documents`。Excel・Word・PowerPoint・PDF・CSV）にしました。テストが読む検体は `crates/arp4-cli/tests/support/` に置いています。
+- 細工された文書（外部実体を宣言する XML、部品数が過大な ZIP）を拒否することを確かめるテストを追加しました。
+- スキルとカスタム Agent を実行ファイルに同梱し、`arp4 skills install` で導入、`arp4 upgrade` で更新します。
+
+### 既知の制限
+
+- 開発ツールのない環境での導入、ネットワーク遮断下での動作、Linux 実機での受入は記録がありません。
+- OCR、Excel・Office・PDF の描画、IRM の解除は Windows だけで動きます。
+- 性能の目標値は定めていません。計測記録だけがあります。
+- 詳細は要件・仕様・設計の整理（`docs/development/requirements-and-design.md`、開発用リポジトリ）の「確認された食い違いと課題」にまとめています。

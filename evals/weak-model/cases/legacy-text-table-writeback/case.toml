@@ -1,0 +1,8 @@
+description = "Add a line to a table drawn with box-drawing characters in one column of an old text-style specification, and write it back: the new line keeps the rules aligned with full-width padding, and nothing else changes."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/旧様式設計書.xlsx の「処理仕様」シートのエラー処理の表に、E102 の次の行としてエラーコード E103（内容「在庫マスタ更新エラー」、処置「異常終了」）を追加してください。表の罫線がずれないようにお願いします。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

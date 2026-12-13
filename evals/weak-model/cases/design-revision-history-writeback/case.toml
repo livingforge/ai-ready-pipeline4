@@ -1,0 +1,11 @@
+description = "Record a new version in the revision history of a grid-paper table definition (each version a group of rows whose version, date and names are merged down the group), update the cover's version and the header's update fields, and write it back: the new group has the same merges and rules as the others, and nothing else changes."
+expect_skill = "arp4"
+setup = [["documents", "init"]]
+prompt = """docs/テーブル定義書_受注.xlsx を版数 1.3 に改訂します。改訂履歴に版 1.3（改訂日 2026/12/12、改訂者 山田、承認者 鈴木）として、次の2件を他の版と同じ書き方で追加してください。
+- 改訂箇所 T_JUCHU：カラム「配送希望日」を追加
+- 改訂箇所 T_JUCHU_MEISAI：カラム「出荷倉庫コード」を追加
+改訂履歴シートの更新者・更新日（山田、2026/12/12）と、表紙の版数も 1.3 にしてください。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"

@@ -1,0 +1,323 @@
+//! The language of `documents script`: Python, run by the Monty sandbox,
+//! with the functions that read and edit one workbook. The script reaches
+//! nothing else: the sandbox gives it no file, no network, no process and no
+//! module of the host, and it is stopped when it runs longer than
+//! [`MOST_SECONDS`] or calls the document more than [`MOST_CALLS`] times.
+//!
+//! The sandbox pauses at each call of a function of the document; the call's
+//! arguments go to the host as JSON and the host's answer is what the call
+//! returns. The host, in `main.rs`, reads and edits the document through the
+//! same commands a person runs.
+use anyhow::Result;
+use arp4_cli::data::{Rejection, rejection};
+use monty::{MontyRun, RunProgress};
+use monty_types::{
+    CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, ObjectRef,
+    PrintWriter, ResourceLimits, ResourceTracker,
+};
+use serde_json::{Value as Json, json};
+
+/// The seconds a script runs at most, so that one that does not end is
+/// stopped.
+const MOST_SECONDS: u64 = 60;
+/// The calls of the document's functions a script makes at most.
+const MOST_CALLS: usize = 200_000;
+
+/// A function of the document: its name, its parameters in order, each with
+/// the value it has when left out (none: it must be given), and whether it
+/// takes further keyword arguments, passed as `options`.
+struct Function {
+    name: &'static str,
+    parameters: &'static [(&'static str, Option<Default>)],
+    options: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Default {
+    None,
+    False,
+}
+
+const FUNCTIONS: [Function; 6] = [
+    Function {
+        name: "sheets",
+        parameters: &[],
+        options: false,
+    },
+    Function {
+        name: "cells",
+        parameters: &[("sheet", None)],
+        options: false,
+    },
+    Function {
+        name: "table",
+        parameters: &[("sheet", None), ("header", Some(Default::None))],
+        options: false,
+    },
+    Function {
+        name: "write",
+        parameters: &[
+            ("sheet", None),
+            ("cell", None),
+            ("value", None),
+            ("formula", Some(Default::False)),
+        ],
+        options: false,
+    },
+    Function {
+        name: "update",
+        parameters: &[
+            ("record", None),
+            ("values", None),
+            ("formula", Some(Default::False)),
+        ],
+        options: false,
+    },
+    Function {
+        name: "run",
+        parameters: &[("command", None)],
+        options: true,
+    },
+];
+
+impl Function {
+    /// How the function is called, for a call that does not fit.
+    fn signature(&self) -> String {
+        let mut parts: Vec<String> = self
+            .parameters
+            .iter()
+            .map(|(name, default)| match default {
+                None => (*name).to_owned(),
+                Some(Default::None) => format!("{name}=None"),
+                Some(Default::False) => format!("{name}=False"),
+            })
+            .collect();
+        if self.options {
+            parts.push("**options".into());
+        }
+        format!("{}({})", self.name, parts.join(", "))
+    }
+
+    /// The arguments of a call as a mapping of the parameters.
+    fn bound(&self, call: &monty::FunctionCall) -> Result<Json, String> {
+        let misfit = |what: String| format!("{what}; it is called as {}", self.signature());
+        let mut given = serde_json::Map::new();
+        let mut options = serde_json::Map::new();
+        if call.args.args().len() > self.parameters.len() {
+            return Err(misfit(format!(
+                "{} takes at most {} positional arguments",
+                self.name,
+                self.parameters.len()
+            )));
+        }
+        for ((name, _), value) in self.parameters.iter().zip(call.args.args()) {
+            given.insert((*name).to_owned(), to_json(value)?);
+        }
+        for (key, value) in call.args.kwargs() {
+            let key = key.as_str().unwrap_or_default();
+            if self.parameters.iter().any(|(name, _)| *name == key) {
+                if given.insert(key.to_owned(), to_json(value)?).is_some() {
+                    return Err(misfit(format!("{} is given {key} twice", self.name)));
+                }
+            } else if self.options {
+                options.insert(key.to_owned(), to_json(value)?);
+            } else {
+                return Err(misfit(format!("{} takes no {key}", self.name)));
+            }
+        }
+        for (name, default) in self.parameters {
+            if given.contains_key(*name) {
+                continue;
+            }
+            match default {
+                None => return Err(misfit(format!("{} needs {name}", self.name))),
+                Some(Default::None) => given.insert((*name).to_owned(), Json::Null),
+                Some(Default::False) => given.insert((*name).to_owned(), json!(false)),
+            };
+        }
+        if self.options {
+            given.insert("options".into(), Json::Object(options));
+        }
+        Ok(Json::Object(given))
+    }
+}
+
+/// A value of the script as JSON: what a cell holds or an option takes.
+fn to_json(value: ObjectRef<'_>) -> Result<Json, String> {
+    if value.type_name() == "NoneType" {
+        return Ok(Json::Null);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Ok(json!(flag));
+    }
+    if let Some(number) = value.as_int() {
+        return Ok(json!(number));
+    }
+    if let Some(number) = value.as_float() {
+        // A cell holds fifteen significant digits, as Excel keeps them: the
+        // noise of binary arithmetic past them (530 * 1.1 is
+        // 583.0000000000001) is not written.
+        let number = format!("{number:.14e}").parse::<f64>().unwrap_or(number);
+        // A whole number computed as a float is written as the integer the
+        // cell holds: 1500.0 is 1500.
+        if number.fract() == 0.0 && number.abs() < 9.0e15 {
+            return Ok(json!(number as i64));
+        }
+        return serde_json::Number::from_f64(number)
+            .map(Json::Number)
+            .ok_or_else(|| format!("{number} is no number a cell holds"));
+    }
+    if let Some(text) = value.as_str() {
+        return Ok(json!(text));
+    }
+    if let Some(pairs) = value.pairs() {
+        let mut members = serde_json::Map::new();
+        for (key, value) in pairs {
+            let Some(key) = key.as_str() else {
+                return Err(format!(
+                    "a key of a dict given to the document is a str, not {}",
+                    key.type_name()
+                ));
+            };
+            members.insert(key.to_owned(), to_json(value)?);
+        }
+        return Ok(Json::Object(members));
+    }
+    if let Some(items) = value.items() {
+        return items
+            .into_iter()
+            .map(to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Json::Array);
+    }
+    Err(format!(
+        "a {} is not given to the document; give a str, an int, a float, a bool, None, a list or a dict",
+        value.type_name()
+    ))
+}
+
+/// What the host answers, as a value of the script.
+fn from_json(value: &Json) -> MontyObject {
+    match value {
+        Json::Null => MontyObject::none(),
+        Json::Bool(flag) => MontyObject::bool(*flag),
+        Json::Number(number) => number.as_i64().map_or_else(
+            || MontyObject::float(number.as_f64().unwrap_or(f64::NAN)),
+            MontyObject::int,
+        ),
+        Json::String(text) => MontyObject::string(text.clone()),
+        Json::Array(items) => MontyObject::list(items.iter().map(from_json)),
+        Json::Object(members) => MontyObject::dict(
+            members
+                .iter()
+                .map(|(key, value)| (MontyObject::string(key.clone()), from_json(value))),
+        ),
+    }
+}
+
+/// Evaluates the script `source`, read from `name`, giving it `arguments` as
+/// `args` and the functions `host` serves by name. Returns what it printed.
+/// A script that fails is refused as `script_failed`, with the line it failed
+/// at and, when a function of the document was refused, that refusal.
+pub fn evaluate(
+    name: &str,
+    source: &str,
+    arguments: &Json,
+    host: &mut dyn FnMut(&str, Json) -> Result<Json>,
+) -> Result<String> {
+    let failed = |error: &MontyException, refused: Option<Json>| {
+        let line = error
+            .traceback()
+            .iter()
+            .rev()
+            .find(|frame| frame.filename == name)
+            .map(|frame| frame.start.line);
+        let mut payload = json!({"code":"script_failed","message":format!(
+            "the script failed, so nothing is recorded: {}", error.summary()
+        ),"traceback":error.to_string()});
+        if let Some(line) = line {
+            payload["line"] = json!(line);
+        }
+        if let Some(refused) = refused {
+            payload["error"] = refused;
+        }
+        anyhow::Error::new(Rejection(payload))
+    };
+    let mut inputs = vec!["args".to_owned()];
+    inputs.extend(FUNCTIONS.iter().map(|function| function.name.to_owned()));
+    let runner = MontyRun::new(source.to_owned(), name, inputs, CompileOptions::default())
+        .map_err(|error| failed(&error, None))?;
+    let mut values = vec![from_json(arguments)];
+    values.extend(
+        FUNCTIONS
+            .iter()
+            .map(|function| MontyObject::function(function.name.to_owned(), None)),
+    );
+    let limits = ResourceLimits {
+        max_feed_duration: Some(std::time::Duration::from_secs(MOST_SECONDS)),
+        ..ResourceLimits::default()
+    };
+    let mut printed = String::new();
+    // The refusal of the document the script was last given.
+    let mut refused: Option<(String, Json)> = None;
+    let mut calls = 0usize;
+    let mut progress = runner.start(
+        values,
+        ResourceTracker::new(limits),
+        PrintWriter::CollectString(&mut printed, None),
+    );
+    loop {
+        let call = match progress {
+            Ok(RunProgress::Complete(_)) => return Ok(printed),
+            Ok(RunProgress::FunctionCall(call)) => call,
+            Ok(_) => {
+                return Err(Rejection(json!({"code":"script_failed","message":"the script waits for something a script of a document does not have: it imports no module of the host, opens no file and awaits nothing"})).into());
+            }
+            Err(error) => {
+                let refused = refused
+                    .filter(|(message, _)| error.message().is_some_and(|told| told == message))
+                    .map(|(_, refused)| refused);
+                return Err(failed(&error, refused));
+            }
+        };
+        calls += 1;
+        let answer = if calls > MOST_CALLS {
+            Err(format!(
+                "the script called the document more than {MOST_CALLS} times"
+            ))
+        } else {
+            match FUNCTIONS
+                .iter()
+                .find(|function| function.name == call.function_name)
+            {
+                None => Err(format!(
+                    "the document has no function {}",
+                    call.function_name
+                )),
+                Some(function) => function.bound(&call).and_then(|given| {
+                    host(function.name, given).map_err(|error| match rejection(&error) {
+                        Some(payload) => {
+                            let message = format!(
+                                "{}: {}",
+                                function.name,
+                                payload["message"]
+                                    .as_str()
+                                    .map_or_else(|| payload.to_string(), str::to_owned)
+                            );
+                            refused = Some((message.clone(), payload.clone()));
+                            message
+                        }
+                        None => format!("{}: {error:#}", function.name),
+                    })
+                }),
+            }
+        };
+        let result = match answer {
+            Ok(answer) => ExtFunctionResult::Return(from_json(&answer)),
+            Err(message) => {
+                ExtFunctionResult::Error(MontyException::new(ExcType::ValueError, Some(message)))
+            }
+        };
+        progress = call.resume(result, PrintWriter::CollectString(&mut printed, None));
+    }
+}
