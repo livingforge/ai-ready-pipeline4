@@ -25,12 +25,20 @@ python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析�
 
 ## 1回の実行で行うこと
 
-1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキルを導入する（カスタムAgentは既定では入らない）。
+1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキルを導入する（カスタムAgentは既定では入らない）。同じファイルを扱う汎用スキル（`xlsx`・`docx`・`pptx`・`pdf`）も `.claude/skills/` に置く（下の「競合するスキル」）。
 2. ケースの原本を置き、`setup` の arp4 コマンドを実行し、Git の基準コミットを作る（`git = false` で省略）。
 3. `claude -p --model <モデル>` を、プロジェクトの設定だけを読み（`--setting-sources project`）、MCPなし、自動メモリなし、Web・定期実行などの道具を禁止して起動する。権限は `dontAsk` で、Bash・PowerShell・ファイル操作・Skill・Agent だけを許可する。**Bash は無制限なので、評価対象のモデルはこのマシンで任意のコマンドを実行できます。**
 4. 記録とプロジェクトを採点する。
 
-利用者のホーム（`~/.claude/skills` の同期済みスキルなど）は分離していません。他のスキルがある状態で正しいスキルが選ばれるかも評価に含まれます。実際に見えていたスキル・Agent・MCPは各実行の `result.json` の `analysis` に記録します。
+利用者のホームのスキルは分離していません。他のスキルがある状態で正しいスキルが選ばれるかも評価に含まれます。実際に見えていたスキル・Agent・MCPは各実行の `result.json` の `analysis` に記録します。
+
+### 競合するスキル
+
+claude.ai のアカウントから同期されるスキル（`~/.claude/skills/synced/` の下）は `--setting-sources project` では読み込まれません。その中の Excel・Word・PowerPoint・PDF の汎用スキルは「ファイル名やパスが出たら使う」と強く書かれていて、利用者の環境では ARP のスキルと選択を争います。そのため既定では、同期済みのフォルダのうち最も新しいものから `xlsx`・`docx`・`pptx`・`pdf` を各実行のプロジェクトの `.claude/skills/` へ写します。
+
+- 別のフォルダから写すときは `--competing-skills <フォルダ>`、写さないときは `--no-competing-skills`。同期済みのものが見つからなければ警告を出し、競合なしで評価します。
+- 写したスキルと `SKILL.md` のハッシュは `summary.json` の `environment.competing_skills` に記録します。スキルの更新で結果が変わることがあるため、比べる実行どうしでハッシュがそろっているかを確かめます。
+- 競合スキルを読み込んだ実行の数を集計の `other`（`runs_loading_other_skills`）に出します。合否には使いません（ARP のスキルが読み込まれなければ `skill_not_loaded` で不合格です）。参照資料の採点は ARP のスキルのファイルだけを数えます。
 
 ## 採点
 

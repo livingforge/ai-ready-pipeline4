@@ -14807,6 +14807,42 @@
       }
     }
   },
+  "versions": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The decisions on the versions of one document among the originals, in .arp/versions.yml: a folder often holds 基本設計書v1.0.xlsx beside 基本設計書v1.1.xlsx. documents supersede and documents versions --separate write it; document IDs are paths below the sources folder. The file is not kept when it records nothing.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "superseded",
+      "separate"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "superseded": {
+        "description": "The originals another version supersedes, each with the document ID of the version that supersedes it. They are no documents: folder import leaves them out without listing them, and importing one or moving a document to its path is refused, as for an original matching exclude of .arp/config.yml. Their files stay where they are.",
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+        }
+      },
+      "separate": {
+        "description": "The originals that are documents of their own though their names differ from another's only in what marks a version. Import and documents versions do not list them as candidates.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+        }
+      }
+    }
+  },
   "ocr-words": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "The words of the project in .arp/ocr-words.yml, which the text read from pictures is mended by besides the words built into arp4 and those the document itself writes: a letter read as one that looks like it (\u529b for \u30ab, a large \u30e6 for the small one) is taken for the other where that writes a word listed, and a text written in a word listed is left as read. Import reads the list; originals already imported keep their reading until imported again with --force. documents ocr-words lists the words the imported documents write that arp4 does not know, and adds them with --add.",

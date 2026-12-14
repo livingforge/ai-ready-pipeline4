@@ -34,6 +34,10 @@ DISALLOWED_TOOLS = (
     "ScheduleWakeup Workflow DesignSync EnterWorktree ExitWorktree SendMessage Monitor"
 )
 PROJECT_PREFIX = "arp4-agent-eval"
+# General skills for the same files that a user's Claude Code offers beside ARP's.
+# They come from the claude.ai account, which a run started with --setting-sources
+# project does not load, so each run's project gets a copy.
+COMPETING_SKILLS = ("xlsx", "docx", "pptx", "pdf")
 
 
 def sha256(path):
@@ -56,6 +60,27 @@ def find_claude(explicit):
     if found:
         return max(found)[1]
     return shutil.which("claude") or sys.exit("Claude Code was not found; pass --claude")
+
+
+def find_competing_skills(explicit):
+    """The folders of the COMPETING_SKILLS to put beside ARP's: under an explicit folder,
+    else under the newest folder Claude Code synced from the claude.ai account."""
+    if explicit:
+        roots = [explicit]
+    else:
+        synced = Path.home() / ".claude" / "skills" / "synced"
+        roots = sorted(
+            (p for p in synced.glob("*") if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:1]
+    for root in roots:
+        found = [root / name for name in COMPETING_SKILLS if (root / name / "SKILL.md").is_file()]
+        if found:
+            return found
+    if explicit:
+        sys.exit(f"{explicit} holds none of {', '.join(COMPETING_SKILLS)} with a SKILL.md")
+    return []
 
 
 def child_environment():
@@ -139,10 +164,12 @@ def git(project, *args):
     )
 
 
-def prepare(case, project, arp4):
+def prepare(case, project, arp4, competing_skills=()):
     project.mkdir(parents=True)
     shutil.copy2(arp4, project / "arp4.exe")
     run_arp4(project, "skills", "install", "--agent", "claude")
+    for skill in competing_skills:
+        shutil.copytree(skill, project / ".claude" / "skills" / skill.name)
     for fixture in case["fixtures"]:
         target = project / fixture["target"]
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -235,8 +262,13 @@ def reference_failures(case, analysis):
     """The skill references the case needs and were not read, and those it does not need and were.
 
     `unneeded_references = ["*"]` stands for every reference not in expect_references.
+    Only ARP's skills count: a competing skill's files are not its references.
     """
-    read = {Path(name).name for name in analysis.get("references_read", [])}
+    read = {
+        Path(name).name
+        for name in analysis.get("references_read", [])
+        if name.replace("\\", "/").split("/", 1)[0].startswith("arp4")
+    }
     expected = set(case["expect_references"])
     failures = [f"reference_not_read:{name}" for name in sorted(expected - read)]
     unneeded = set(case["unneeded_references"])
@@ -315,7 +347,7 @@ def execute(case, number, options, work_root, out_root):
     project = work_root / f"{case['id']}-{number}"
     record = {"case": case["id"], "run": number, "project": str(project)}
     try:
-        prepare(case, project, options.arp4)
+        prepare(case, project, options.arp4, options.competing_skills)
     except Exception as error:
         record.update(passed=False, failures=[f"setup failed: {error}"])
         (out / "result.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -443,13 +475,17 @@ def summarize(records):
                 default=None,
             ),
             "runs_viewing_images": sum(1 for a in analyses if a.get("images_viewed")),
+            "runs_loading_other_skills": sum(
+                1 for a in analyses
+                if any(not s.startswith("arp4") for s in a.get("skills_loaded") or [])
+            ),
         }
     return summary
 
 
 def print_summary(summary):
     print(f"{'case':36} {'pass':>7} {'turns':>6} {'cost$':>7} {'sec':>6} {'cmds':>5} {'fail':>5} {'img':>4} "
-          f"{'peak':>7} {'sub':>7} {'input':>8}  failures")
+          f"{'other':>5} {'peak':>7} {'sub':>7} {'input':>8}  failures")
     for case, s in summary.items():
         cost = f"{s['median_cost_usd']:.3f}" if s["median_cost_usd"] is not None else "-"
         reasons = ", ".join(f"{k}×{v}" for k, v in sorted(s["failure_reasons"].items()))
@@ -458,6 +494,7 @@ def print_summary(summary):
             f"{case:36} {s['passed']:>3}/{s['runs']:<3} {fmt(s['median_turns']):>6} {cost:>7} "
             f"{fmt(round(s['median_duration_s'] or 0)):>6} {fmt(s['median_arp4_commands']):>5} "
             f"{fmt(s['median_arp4_failures']):>5} {s.get('runs_viewing_images', 0):>4} "
+            f"{s.get('runs_loading_other_skills', 0):>5} "
             f"{fmt(s.get('median_peak_context_tokens')):>7} "
             f"{fmt(s.get('max_subagent_peak_context_tokens')):>7} "
             f"{fmt(s['median_input_tokens']):>8}  {reasons}"
@@ -488,6 +525,11 @@ def main():
     parser.add_argument("--max-budget-usd", type=float, help="per-run budget overriding the case's")
     parser.add_argument("--out", type=Path, help="results folder (default: out/agent-evaluation/<time>)")
     parser.add_argument("--keep", action="store_true", help="keep the projects of passed runs too")
+    parser.add_argument("--competing-skills", type=Path, metavar="DIR",
+                        help="folder holding the general skills (" + ", ".join(COMPETING_SKILLS)
+                        + ") to put beside ARP's (default: those synced from the claude.ai account)")
+    parser.add_argument("--no-competing-skills", action="store_true",
+                        help="put no general skill beside ARP's")
     parser.add_argument("--rescore", type=Path, metavar="RESULTS",
                         help="grade the runs saved in RESULTS again without calling a model")
     options = parser.parse_args()
@@ -511,6 +553,12 @@ def main():
     if not options.arp4.is_file():
         sys.exit(f"{options.arp4} not found; build it with cargo build --locked --profile evaluation -p arp4-cli")
     options.claude = find_claude(options.claude)
+    options.competing_skills = (
+        [] if options.no_competing_skills else find_competing_skills(options.competing_skills)
+    )
+    if not options.competing_skills and not options.no_competing_skills:
+        print("warning: no synced general skill found; ARP's skills are evaluated without "
+              "competition (pass --competing-skills)", file=sys.stderr)
     cases = select_cases(options.cases)
     # The source distribution leaves out the originals the cases put before
     # the model; stop before any run is paid for.
@@ -540,6 +588,9 @@ def main():
         "arp4": str(options.arp4),
         "arp4_sha256": sha256(options.arp4),
         "skills_differ_from_tree": stale,
+        "competing_skills": {
+            skill.name: sha256(skill / "SKILL.md") for skill in options.competing_skills
+        },
         "repository": repository_state(),
         "repeat": options.repeat,
     }

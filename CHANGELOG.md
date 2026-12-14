@@ -32,6 +32,7 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 
 ### 文書の取り込みと読み取り
 
+- **同じ文書の版違い（`基本設計書v1.0.xlsx` と `基本設計書v1.1.xlsx` など）を、取り込みで候補として挙げ、旧版を文書から外せるようにしました。** `documents import` の応答の `version_candidates` と `documents versions` が、パスの違いが版の表記（`v1.1`・`第2版`・`最新`・`旧`・`(1)`・日付、`旧版`・`old` などのフォルダ）だけの原本を組にして返します。どれが現行かは決めません。`documents supersede <旧版> --by <現行版>` で旧版を記録すると、以後の取り込みは旧版を飛ばします（原本は残ります。`--restore` で取り消し）。旧版の採用済み文書が、取り込み直しでは戻らない作業（記録した構造解釈、レビュー、担当による成形、registryの引用）を持つ場合は、その文書を現行版の文書にします。記録とregistryの引用が現行版の文書IDへ移り、現行版の原本はその候補として取り込まれるので、`documents diff <現行版> --proposal` で版の間の変更を確認できます。Excelの版違いは、行・列を値で照合して対応付け、行・列の識別IDと構造解釈を引き継ぎます（原本そのものを外部で編集した場合の「1セルの変更まで」の制限は変わりません）。作業を持たない旧版の文書は削除し、`--discard` を付けると作業ごと削除します。別の文書だった組は `documents versions --separate <文書ID>...` で候補から外します。記録は `.arp/versions.yml`（`documents schema versions`）で、Gitで管理します。
 - **`spec structure render` の `--image` を省略できるようにしました。** 省略すると `evidence/<文書ID>/<領域ID>.png` に描き、応答の `image_path` がそのパスです。構造解釈の担当 Agent はパスを決めずに描きます（プロジェクトの外の一時フォルダを指定して拒否されることがありました）。
 - **`spec structure` のコマンドが文書IDを受け付けるようにしました。** `spec structure read <文書ID>`（`check`・`edit`・`render`・`region`・`review` も同じ）は、その文書の抽出結果と、`documents structure-read` が `.arp/work/structure/<文書ID>.yml` に書いた作業ビューを対象にします。ビューがなければ `structure_view_missing` で `documents structure-read` を案内します。`--extraction`・`--structure` は、別の場所のビューや単独の抽出結果を指すときに使います。`documents structure-save` も `--input` を省くとこのビューを保存します。構造解釈の担当 Agent は文書IDで作業し、原本のファイルを展開して読まないことを定義に明記しました。
 
@@ -103,6 +104,7 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 - **スキルとカスタム Agent の本文を、Agent が読むための短い形に書き直しました。** 値の変更・行の追加・原本への反映は本文だけで行え、参照資料は表の作業のときだけ読みます。
 - 原文を根拠にした要件・仕様の抽出、関連付け、独立レビュー、修正を workflow として進行管理します。
 - 作成担当と独立レビュー担当を分けたカスタム Agent を同梱します。
+- **`arp4` スキルが Claude Code・GitHub Copilot・Codex に読み込まれなかった不具合を直しました。** スキルの説明（`description`）の `原本文書: Excel` の「`: `」で前付け（YAML）が読めなくなっていました。説明は引用符で囲んで書き出すようにしました。導入済みのプロジェクトは `arp4 upgrade --apply` で直ります。
 - スキルは `arp4` の1つです。構造解釈の進め方（以前の `arp4-structure` スキル）は `arp4` の参照資料に入りました。`arp4 upgrade --apply` が `arp4-structure` のフォルダを削除します。
 - `skills install` は既定でスキルだけを導入します。カスタム Agent は `--custom-agents structure`（構造解釈の担当）・`--custom-agents spec`（workflow の担当）で加えます。導入済みのプロジェクトの担当は `arp4 upgrade` がそのまま版をそろえ、ファイルを削除した組は外れたままになります。
 - スキルの本文の行の追加の手順が、罫線を文字で描いた表や箇条の行にも使うものであることを示し、下の行の値を `values` でずらして空けないよう加えました（ずらした先の最後の行が書式のないセルになります）。

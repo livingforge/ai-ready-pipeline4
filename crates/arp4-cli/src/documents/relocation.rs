@@ -226,10 +226,26 @@ impl Store {
     /// already moved by hand is found at the new place. Reviews, structure
     /// reviews and approvals of what is still the same are kept.
     pub fn relocate(&self, from: &str, to: &str, actor: &str, reason: &str) -> Result<Value> {
-        document_id(from)?;
-        document_id(to)?;
         nonempty(actor)?;
         nonempty(reason)?;
+        self.relocate_records(from, to, actor, reason, false)
+    }
+
+    /// [`Self::relocate`], or with `version` the records of the document
+    /// `from` made those of `to`, the original of a later version of it:
+    /// both originals stay where they are, and the document is one whose
+    /// original changed until `to` is imported. `actor` and `reason` may
+    /// then be empty where no registry cites the document.
+    pub(super) fn relocate_records(
+        &self,
+        from: &str,
+        to: &str,
+        actor: &str,
+        reason: &str,
+        version: bool,
+    ) -> Result<Value> {
+        document_id(from)?;
+        document_id(to)?;
         ensure!(from != to, "the document is already at {to}");
         ensure!(
             !to.starts_with(&format!("{from}/")) && !from.starts_with(&format!("{to}/")),
@@ -255,7 +271,7 @@ impl Store {
         // The originals: where they are, and that each is at one place.
         let source_from = under(&self.root, &self.source_path(from)?)?;
         let source_to = under(&self.root, &self.source_path(to)?)?;
-        let move_source = fs::symlink_metadata(&source_from).is_ok();
+        let move_source = !version && fs::symlink_metadata(&source_from).is_ok();
         if move_source {
             check_tree(&source_from, &source_to)?;
         }
@@ -263,7 +279,14 @@ impl Store {
         let mut originals = BTreeMap::new();
         for id in &moving {
             let new = target(id);
-            let state = if self.original(&self.source_path(id)?)?.is_some() {
+            let state = if version {
+                ensure!(
+                    self.original(&self.source_path(&new)?)?.is_some(),
+                    "the original of {new} is not at {}",
+                    self.source_path(&new)?
+                );
+                "kept"
+            } else if self.original(&self.source_path(id)?)?.is_some() {
                 "moved"
             } else if self.original(&self.source_path(&new)?)?.is_some() {
                 "already_moved"
@@ -332,9 +355,27 @@ impl Store {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            registry::relocate(registry::load(&registry_path)?, &moved, actor, reason)?
+            let registry = registry::load(&registry_path)?;
+            // A later version names who carries the citations only where
+            // there are citations to carry.
+            if version && registry::citing(&registry, &moving)?.is_empty() {
+                None
+            } else {
+                ensure!(
+                    !actor.trim().is_empty() && !reason.trim().is_empty(),
+                    "the registry cites {from}: give --actor and --reason, which its revision records"
+                );
+                registry::relocate(registry, &moved, actor, reason)?
+            }
         } else {
             None
+        };
+
+        // The record of the versions names the originals by their IDs too.
+        let versions = if version {
+            None
+        } else {
+            self.versions_moved(from, to)?
         };
 
         let mut journal = Journal::default();
@@ -359,6 +400,9 @@ impl Store {
             }
             if let Some(registry) = &registry {
                 registry::save(registry, &registry_path)?;
+            }
+            if let Some((path, bytes)) = &versions {
+                journal.write(path, bytes)?;
             }
             Ok(results)
         })();
@@ -570,6 +614,27 @@ impl Store {
         Ok(missing)
     }
 
+    /// Removes the adopted documents and the proposals `ids`, with the
+    /// folders they leave empty. Their originals stay.
+    pub(super) fn drop_records(&self, ids: &BTreeSet<String>) -> Result<()> {
+        for area in ["documents", "changes"] {
+            for id in ids {
+                let dir = under(&self.arp, &format!("{area}/{id}"))?;
+                if dir.exists() {
+                    remove_folder(&dir, "remove the document")?;
+                    remove_empty_directories(dir.parent().unwrap(), &self.arp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the views and the export confirmation the records of `id` had.
+    pub(super) fn forget_derived(&self, id: &str) -> Result<()> {
+        self.remove_views(id, true)?;
+        self.remove_confirmation(id)
+    }
+
     /// Removes the documents and proposals at or below `scope`. Their
     /// originals must be gone already, or with `delete_originals` are deleted
     /// with them, when each holds what was imported. The registry's records
@@ -581,12 +646,14 @@ impl Store {
         ids.extend(self.ids("changes", Some(scope))?);
         ensure!(!ids.is_empty(), "no document at or below {scope}");
         let missing: BTreeSet<_> = self.missing(Some(scope))?.into_iter().collect();
-        // An excluded original is not a document, so it stays where it is.
+        // An excluded or superseded original is not a document, so it stays
+        // where it is.
         let exclusion = self.exclusion()?;
+        let superseded = self.superseded()?;
         let (excluded, present): (Vec<&String>, Vec<&String>) = ids
             .iter()
             .filter(|id| !missing.contains(*id))
-            .partition(|id| exclusion.pattern(id).is_some());
+            .partition(|id| exclusion.pattern(id).is_some() || superseded.contains_key(*id));
         ensure!(
             delete_originals || present.is_empty(),
             "originals still exist: {}; move them with documents move, or delete them too with --delete-originals",
@@ -632,16 +699,7 @@ impl Store {
                 move_path(path, &staged, "delete the original")?;
                 journal.0.push(Step::Moved(path.clone(), staged));
             }
-            for area in ["documents", "changes"] {
-                for id in &ids {
-                    let dir = under(&self.arp, &format!("{area}/{id}"))?;
-                    if dir.exists() {
-                        remove_folder(&dir, "remove the document of a missing original")?;
-                        remove_empty_directories(dir.parent().unwrap(), &self.arp);
-                    }
-                }
-            }
-            Ok(())
+            self.drop_records(&ids)
         })();
         if let Err(error) = removed {
             let failed = journal.undo();
@@ -664,6 +722,15 @@ impl Store {
         }
         if !excluded.is_empty() {
             out["kept_originals"] = json!(excluded);
+        }
+        // The originals the removed documents superseded stay out of import.
+        let earlier: Vec<&String> = superseded
+            .iter()
+            .filter(|(_, by)| ids.contains(*by))
+            .map(|(old, _)| old)
+            .collect();
+        if !earlier.is_empty() {
+            out["still_superseded"] = json!(earlier);
         }
         if !citing.is_empty() {
             out["registry_entries"] = json!(citing);

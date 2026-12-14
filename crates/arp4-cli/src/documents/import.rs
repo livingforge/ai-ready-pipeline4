@@ -59,6 +59,52 @@ fn removal(protected: &Protected) -> &'static str {
     }
 }
 
+/// The originals below the sources folder that are no documents: those the
+/// project excludes and those another version supersedes.
+pub(super) struct LeftOut {
+    sources: PathBuf,
+    exclusion: crate::project::Exclusion,
+    superseded: BTreeMap<String, String>,
+}
+
+impl LeftOut {
+    /// The folders and the files in the folder `dir` of the sources that
+    /// are not left out.
+    pub(super) fn entries(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut folders = vec![];
+        let mut files = vec![];
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            // Hidden files and Office lock files are not documents.
+            if name.starts_with('.') || name.starts_with("~$") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            // Excluded and superseded originals are not documents and are
+            // not listed.
+            let relative = path
+                .strip_prefix(&self.sources)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let folder = meta.is_dir() || is_link(&meta);
+            if self.exclusion.pattern(&relative).is_some()
+                || folder && self.exclusion.pattern(&format!("{relative}/")).is_some()
+                || self.superseded.contains_key(&relative)
+            {
+                continue;
+            }
+            ensure!(!is_link(&meta), "links are not allowed: {}", path.display());
+            if meta.is_dir() {
+                folders.push(path);
+            } else if meta.is_file() {
+                files.push(path);
+            }
+        }
+        Ok((folders, files))
+    }
+}
+
 impl Store {
     /// The original named on the command line and its document ID: an absolute path,
     /// a path from the project root, or a path from the sources folder.
@@ -211,12 +257,27 @@ impl Store {
         let scope = Some(scope.as_str()).filter(|s| !s.is_empty());
         let mut held: BTreeSet<String> = self.ids("documents", scope)?.into_iter().collect();
         held.extend(self.ids("changes", scope)?);
+        let superseded = self.superseded()?;
         let excluded: Vec<&String> = held
             .iter()
-            .filter(|id| exclusion.pattern(id).is_some() && !missing.contains(id))
+            .filter(|id| {
+                (exclusion.pattern(id).is_some() || superseded.contains_key(*id))
+                    && !missing.contains(id)
+            })
             .collect();
         if !excluded.is_empty() {
             result["excluded"] = json!(excluded);
+        }
+        // The originals as import leaves them: a converted one has another name.
+        let ids = self
+            .originals_below(&dir)?
+            .iter()
+            .map(|path| Ok(self.resolve(path)?.1))
+            .collect::<Result<Vec<_>>>()?;
+        let candidates = self.version_candidates(&ids)?;
+        if !candidates.is_empty() {
+            result["version_candidates"] = json!(candidates);
+            result["detail"] = json!(versions::CANDIDATES_DETAIL);
         }
         if !findings.is_empty() {
             result["findings"] = json!(findings);
@@ -243,41 +304,27 @@ impl Store {
 
     /// The files below the folder `dir` of the sources that the project does
     /// not exclude, in the order of their paths.
-    fn originals_below(&self, dir: &Path) -> Result<Vec<PathBuf>> {
-        let sources = crate::data::canonicalize(self.sources()?)?;
-        let exclusion = self.exclusion()?;
+    pub(super) fn originals_below(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let left_out = self.left_out()?;
         let mut pending = vec![dir.to_owned()];
         let mut originals = vec![];
         while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                let name = path.file_name().unwrap().to_string_lossy();
-                // Hidden files and Office lock files are not documents.
-                if name.starts_with('.') || name.starts_with("~$") {
-                    continue;
-                }
-                let meta = fs::symlink_metadata(&path)?;
-                // Excluded originals are not documents and are not listed.
-                let relative = path
-                    .strip_prefix(&sources)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let folder = meta.is_dir() || is_link(&meta);
-                if exclusion.pattern(&relative).is_some()
-                    || folder && exclusion.pattern(&format!("{relative}/")).is_some()
-                {
-                    continue;
-                }
-                ensure!(!is_link(&meta), "links are not allowed: {}", path.display());
-                if meta.is_dir() {
-                    pending.push(path);
-                } else if meta.is_file() {
-                    originals.push(path);
-                }
-            }
+            let (folders, files) = left_out.entries(&dir)?;
+            pending.extend(folders);
+            originals.extend(files);
         }
         originals.sort();
         Ok(originals)
+    }
+
+    /// What tells the originals below the sources folder that are no
+    /// documents from those that are.
+    pub(super) fn left_out(&self) -> Result<LeftOut> {
+        Ok(LeftOut {
+            sources: crate::data::canonicalize(self.sources()?)?,
+            exclusion: self.exclusion()?,
+            superseded: self.superseded()?,
+        })
     }
 
     /// The originals at or below `source` (the sources folder without one)
@@ -786,6 +833,10 @@ impl Store {
                 json!({"document_id":id,"state":"unchanged","pending_proposal":self.proposal_path(&id)?.exists()})
             }
         };
+        if let Some(candidate) = self.versions_of(&id)? {
+            result["version_candidates"] = json!([candidate]);
+            result["detail"] = json!(versions::CANDIDATES_DETAIL);
+        }
         if let Some(record) = converted {
             result["converted"] = record;
         }
@@ -815,6 +866,29 @@ impl Store {
         carry: Option<&Carry>,
         raw: Option<Vec<u8>>,
         earlier: Option<String>,
+    ) -> Result<Value> {
+        self.import_original_as(source, id, carry, raw, earlier, false)
+    }
+
+    /// Imports the original `source`, a later version of the one the
+    /// document `id` was adopted from, as its proposal: the rows and columns
+    /// of an Excel original are those of the version before that aligning
+    /// the values of the two finds, where an original edited outside ARP is
+    /// taken only when its grid is the same.
+    pub(super) fn import_version(&self, source: &Path, id: &str) -> Result<Value> {
+        self.import_original_as(source, id, None, None, None, true)
+    }
+
+    /// [`Self::import_original_with_bytes`], of a later `version` of the
+    /// original the user named when so.
+    fn import_original_as(
+        &self,
+        source: &Path,
+        id: &str,
+        carry: Option<&Carry>,
+        raw: Option<Vec<u8>>,
+        earlier: Option<String>,
+        version: bool,
     ) -> Result<Value> {
         document_id(id)?;
         let ext = extension(source);
@@ -938,6 +1012,20 @@ impl Store {
         // nothing reads them again.
         let extraction_hash =
             crate::extraction::write_stored(&extraction, &ready.join("extraction.json"))?;
+        // The rows and columns of a later version the user named, found by
+        // aligning its values with those of the version before; the IDs of
+        // the operations are of this version alone.
+        let succession =
+            (version && identity::is_excel(&extraction) && carry.is_none()).then(|| {
+                let before = crate::extraction::read_record(&current.join("extraction.json"))?;
+                let mut operations =
+                    crate::document_structure::align_operations(&before, &extraction)?;
+                for operation in &mut operations {
+                    operation.id = format!("v{}-{}", &sha[..8], operation.id);
+                }
+                Ok::<_, anyhow::Error>(operations)
+            });
+        let mut alignment = Value::Null;
         let mut layout = if identity::is_excel(&extraction) && earlier.is_none() {
             let identity_base = if carry.is_none()
                 && destination.join("document.yml").is_file()
@@ -950,7 +1038,36 @@ impl Store {
             } else {
                 &current
             };
-            let mut layout = identity::reimport(identity_base, &extraction, carry.is_some())?;
+            let aligned = match &succession {
+                Some(Ok(operations)) => Some(identity::reimport(
+                    identity_base,
+                    &extraction,
+                    identity::Correspondence::Aligned(operations),
+                )),
+                Some(Err(error)) => Some(Err(anyhow::anyhow!("{error:#}"))),
+                None => None,
+            };
+            let mut layout = match aligned {
+                Some(Ok(layout)) => {
+                    alignment = json!({"state":"aligned"});
+                    layout
+                }
+                // The rows and columns of the later version are named by
+                // where they are, as those of an original first imported.
+                Some(Err(error)) => {
+                    alignment = json!({"state":"not_aligned","reason":format!("{error:#}")});
+                    identity::initial(&extraction)?
+                }
+                None => identity::reimport(
+                    identity_base,
+                    &extraction,
+                    if carry.is_some() {
+                        identity::Correspondence::Applied
+                    } else {
+                        identity::Correspondence::Same
+                    },
+                )?,
+            };
             // The element metadata of the version before is let go: classify
             // gives the groups and the pages encoded below give the metadata
             // again, and it has an entry per cell.
@@ -1135,6 +1252,9 @@ impl Store {
         }
         if !carried.is_null() {
             result["structure"] = carried;
+        }
+        if !alignment.is_null() {
+            result["alignment"] = alignment;
         }
         if let Some(reason) = earlier {
             result["discarded_records"] = json!(reason);
@@ -1336,7 +1456,7 @@ impl Store {
 
 /// Whether a correction journal holds anything to carry: a correction, a
 /// reading, a cell state, an image region or a review.
-fn interpreted(journal: &Value) -> bool {
+pub(super) fn interpreted(journal: &Value) -> bool {
     ["elements", "readings", "cell_states", "visuals", "regions"]
         .iter()
         .any(|key| {

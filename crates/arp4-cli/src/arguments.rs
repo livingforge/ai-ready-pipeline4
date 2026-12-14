@@ -236,6 +236,7 @@ fn paged(command: &Command) -> bool {
                 | DocumentCommand::SearchFormats { .. }
                 | DocumentCommand::LinkCheck { .. }
                 | DocumentCommand::Protected { .. }
+                | DocumentCommand::Versions { .. }
                 | DocumentCommand::OcrWords { .. }
                 | DocumentCommand::Operations {
                     command: OperationCommand::List { .. }

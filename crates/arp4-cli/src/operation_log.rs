@@ -107,7 +107,8 @@ pub(crate) fn changes_documents(command: &DocumentCommand) -> bool {
             | DocumentCommand::Validations { .. }
             | DocumentCommand::ConditionalFormats { .. }
             | DocumentCommand::OcrWords { add: true, .. }
-    )
+            | DocumentCommand::Supersede { .. }
+    ) || matches!(command, DocumentCommand::Versions { separate, .. } if !separate.is_empty())
 }
 
 /// Whether a structure command changes the structure interpretation kept
@@ -693,6 +694,7 @@ mod tests {
             "--at",
             "--author",
             "--base",
+            "--by",
             "--cells",
             "--color",
             "--context-source",
@@ -727,6 +729,7 @@ mod tests {
             "--reviewer",
             "--revision",
             "--run-id",
+            "--separate",
             "--session",
             "--shape",
             "--sheet",

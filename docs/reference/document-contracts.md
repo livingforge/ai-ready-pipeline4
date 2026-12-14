@@ -3289,3 +3289,14 @@
 | <code>/properties/edits/items/allOf/1/anyOf/1</code> | <code>{"required":["font"]}</code> |
 | <code>/properties/reason</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 | <code>/properties/source_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+
+## versions
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The decisions on the versions of one document among the originals, in .arp/versions.yml: a folder often holds 基本設計書v1.0.xlsx beside 基本設計書v1.1.xlsx. documents supersede and documents versions --separate write it; document IDs are paths below the sources folder. The file is not kept when it records nothing.","required":["schema_version","superseded","separate"],"type":"object"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+| <code>/properties/separate</code> | <code>{"description":"The originals that are documents of their own though their names differ from another's only in what marks a version. Import and documents versions do not list them as candidates.","type":"array","uniqueItems":true}</code> |
+| <code>/properties/separate/items</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
+| <code>/properties/superseded</code> | <code>{"description":"The originals another version supersedes, each with the document ID of the version that supersedes it. They are no documents: folder import leaves them out without listing them, and importing one or moving a document to its path is refused, as for an original matching exclude of .arp/config.yml. Their files stay where they are.","propertyNames":{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$"},"type":"object"}</code> |
+| <code>/properties/superseded/additionalProperties</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |

@@ -49,6 +49,8 @@ pub use script_store::ScriptRun;
 mod shape_edit;
 mod slide_edit;
 mod value_edit;
+mod versions;
+pub use versions::Supersession;
 mod view;
 pub use view::ViewFormat;
 mod visual_elements;
@@ -538,10 +540,16 @@ impl Store {
         )?)
     }
     /// Fails when `path`, relative to the sources folder and ending with `/`
-    /// for a folder, is excluded by the project configuration.
+    /// for a folder, is excluded by the project configuration or, an
+    /// original, is superseded by another version.
     pub(crate) fn ensure_included(&self, path: &str) -> Result<()> {
         if let Some(pattern) = self.exclusion()?.pattern(path) {
             bail!("{path} is excluded by the pattern {pattern} of exclude in .arp/config.yml");
+        }
+        if let Some(by) = self.superseded()?.get(path) {
+            bail!(
+                "{path} is superseded by {by} and is no document; documents supersede {path} --restore makes it one again"
+            );
         }
         Ok(())
     }

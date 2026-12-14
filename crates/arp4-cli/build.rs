@@ -12,6 +12,24 @@ fn read(path: &Path) -> String {
         .to_owned()
 }
 
+/// A description as one double-quoted string, which YAML front matter and
+/// TOML read alike. Written bare, a colon and space in it (`原本文書: Excel`)
+/// would break the front matter and the host would not load the file.
+fn quoted(description: &str) -> String {
+    assert!(
+        !description.contains('\n'),
+        "a description is one line: {description}"
+    );
+    let quoted = format!("{description:?}");
+    // Rust writes `\u{..}` for characters it will not show, which neither
+    // YAML nor TOML reads.
+    assert!(
+        !quoted.contains("\\u{"),
+        "a description holds a character that cannot be quoted: {description}"
+    );
+    quoted
+}
+
 fn emit(out: &Path, assets: &mut String, path: &str, body: &str) {
     let file = format!("asset-{}.txt", assets.lines().count());
     fs::write(out.join(&file), body).unwrap();
@@ -53,7 +71,10 @@ fn main() {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            let common = fragment(read("frontmatter.common.yaml"));
+            let common = format!(
+                "name: {skill}\ndescription: {}",
+                quoted(&read("description.txt"))
+            );
             let platform = fragment(read(&format!("frontmatter.{agent}.yaml")));
             // `{{agent:<name>}}` in a skill is the link to that agent's
             // definition on this host, from a file `up` folders below the
@@ -102,7 +123,7 @@ fn main() {
         let common = read(&root.join("surface/agents/common.md"));
         for name in AGENTS {
             let dir = root.join("surface/agents").join(name);
-            let description = read(&dir.join("description.txt"));
+            let description = quoted(&read(&dir.join("description.txt")));
             let body = if name.starts_with("arp4-structure-") {
                 format!("{}\n", read(&dir.join("body.md")))
             } else {
@@ -116,7 +137,7 @@ fn main() {
                 (
                     agent_path(agent, name),
                     format!(
-                        "name = {name:?}\ndescription = {description:?}\ndeveloper_instructions = '''\n{body}'''\n"
+                        "name = {name:?}\ndescription = {description}\ndeveloper_instructions = '''\n{body}'''\n"
                     ),
                 )
             } else {
@@ -133,7 +154,7 @@ fn main() {
                 (
                     agent_path(agent, name),
                     format!(
-                        "---\nname: {name}\ndescription: {description:?}\n{platform}---\n\n{body}"
+                        "---\nname: {name}\ndescription: {description}\n{platform}---\n\n{body}"
                     ),
                 )
             };

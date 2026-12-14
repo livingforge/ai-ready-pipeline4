@@ -165,6 +165,8 @@ Commands:
   convert              Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept
   move                 Move or rename an original, or a folder of originals, with its records
   remove               Remove the documents and proposals at or below an ID
+  versions             List the originals that look like versions of one document, and the originals superseded
+  supersede            Record that an original is an earlier version of another, in .arp/versions.yml (the versions schema)
   discard              Discard one proposal, leaving the original and adopted document untouched
   search               Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index. The index is refreshed first when there is none, another version made it, or the files it was made from were added, removed or changed size or modification time since
   search-formats       List the font colors, theme colors, fonts, sizes and emphasis of the indexed text, each with the hits a search filtering by it alone returns
@@ -554,6 +556,92 @@ Options:
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `arp4 documents versions`
+
+```text
+List the originals that look like versions of one document, and the originals superseded.
+
+Candidates are originals of one format whose paths differ only in what marks a version: v1.1, 第2版, 最新, 旧, a copy's (1), a date, or a folder named so (旧版, old, archive, v1.0). Each lists its documents with their markers and whether they are imported, its basis (version, or date when only dates differ: issues of a series are named so too) and, with two or more imported, the least share of lines two next to each other have in common (similarity). Import lists the same under version_candidates. Nothing tells which is current: decide with the user, then supersede. superseded lists each original superseded with the document that supersedes it. Changes nothing without --separate.
+
+Usage: arp4 documents versions [OPTIONS] [SOURCE]
+
+Arguments:
+  [SOURCE]
+          A folder below the sources folder; all originals without it
+
+Options:
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+
+
+      --separate <SEPARATE>...
+          Record these originals as documents of their own, which are no candidates from then on, in .arp/versions.yml
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `arp4 documents supersede`
+
+```text
+Record that an original is an earlier version of another, in .arp/versions.yml (the versions schema).
+
+The earlier one is no document from then on: import leaves it out of a folder unlisted and refuses it when named, as an original matching exclude of .arp/config.yml. Its original stays where it is.
+
+Its adopted document, when it holds work import does not give again (a structure interpretation someone recorded, a review, a formation by an actor, registry records citing it: carried lists which), becomes the document of the current version: the records take its ID, the registry records cite it, and its original is imported as the proposal, so that diff shows what the version changed. The interpretation is carried along the rows and columns aligned between the two versions by their values (structure), and so are the row and column identities of an Excel original (alignment: aligned, or not_aligned with the reason, as when the sheets changed; the identities then follow the positions). What the current version was imported as before makes way; refused when it holds work too, when the earlier one has a proposal, or when the formats differ. A document that holds no such work is removed, as is any with --discard, which lists the registry records citing it.
+
+Usage: arp4 documents supersede [OPTIONS] <DOCUMENT>
+
+Arguments:
+  <DOCUMENT>
+          The earlier version: its document ID or path
+
+Options:
+      --by <BY>
+          The original that supersedes it: its document ID or path
+
+      --full
+          Return all details (not supported by spec workflow; use read pagination there)
+
+      --root <ROOT>
+
+
+      --discard
+          Remove the earlier version's document with the work it holds instead of carrying it to the current version
+
+      --include-hashes
+          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+
+      --limit <LIMIT>
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+
+      --actor <ACTOR>
+          Who carries the registry records citing the document, recorded in the registry revision. Needed only when records cite it
+
+      --offset <OFFSET>
+          Zero-based item offset (default: 0); use page.next_offset for the next page
+
+      --reason <REASON>
+          Why, recorded in the registry revision
+
+      --restore
+          Take the record back: the original is one to import again
 
   -h, --help
           Print help (see a summary with '-h')

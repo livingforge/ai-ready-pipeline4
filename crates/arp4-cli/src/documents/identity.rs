@@ -2063,6 +2063,15 @@ pub(super) fn formula_key(sheet: &LayoutSheet, page: &str, id: &str) -> Result<O
 
 /// Refresh placements without renaming existing identities or body keys.
 pub(super) fn update(layout: &mut Layout, operations: &[excel::StructuralOperation]) -> Result<()> {
+    update_for(layout, operations, "ARP recorded structural operation")
+}
+
+/// [`update`] with the `reason` the history gives for each operation.
+fn update_for(
+    layout: &mut Layout,
+    operations: &[excel::StructuralOperation],
+    reason: &str,
+) -> Result<()> {
     let history = layout["history"]
         .as_array_mut()
         .context("layout history missing")?;
@@ -2084,7 +2093,7 @@ pub(super) fn update(layout: &mut Layout, operations: &[excel::StructuralOperati
             };
             let mut record = match operation.band {
                 None => {
-                    json!({"id":operation.id,"sheet":operation.sheet,"kind":kind,"at":operation.at,"count":operation.count,"reason":"ARP recorded structural operation"})
+                    json!({"id":operation.id,"sheet":operation.sheet,"kind":kind,"at":operation.at,"count":operation.count,"reason":reason})
                 }
                 // Cells shifted within a band, as the operation names them.
                 Some((first, last)) => {
@@ -2118,7 +2127,7 @@ pub(super) fn update(layout: &mut Layout, operations: &[excel::StructuralOperati
                     } else {
                         "delete_cells"
                     };
-                    json!({"id":operation.id,"sheet":operation.sheet,"kind":kind,"range":range,"shift":shift,"reason":"ARP recorded structural operation"})
+                    json!({"id":operation.id,"sheet":operation.sheet,"kind":kind,"range":range,"shift":shift,"reason":reason})
                 }
             };
             if let excel::OperationKind::MoveColumns { to } = operation.kind {
@@ -2265,10 +2274,34 @@ fn fresh_identity(entries: &Lines, key: &str) -> String {
 /// Cells that only carry formatting are not compared. A row or column without
 /// an identity takes a new one when such a cell is there or, for an external
 /// source, the one cell edited: no value moved there.
-pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Result<Layout> {
+/// How the rows and columns of a version of an original are known to be
+/// those of the version before.
+#[derive(Clone, Copy)]
+pub(super) enum Correspondence<'a> {
+    /// `documents apply` wrote the original: by the operations it recorded.
+    Applied,
+    /// The original was edited outside ARP: they are the same, the grid
+    /// differing in one cell at most. Nothing is guessed.
+    Same,
+    /// The original is a later version the user named (`documents
+    /// supersede`): by these operations, found by aligning the values of the
+    /// two versions. A row or column they leave without an identity takes a
+    /// new one.
+    Aligned(&'a [excel::StructuralOperation]),
+}
+
+/// The reason the history gives for the operations alignment found.
+const ALIGNED: &str = "aligned with the version before";
+
+pub(super) fn reimport(
+    dir: &Path,
+    extraction: &Extraction,
+    correspondence: Correspondence<'_>,
+) -> Result<Layout> {
     if !dir.join("document.yml").exists() {
         return initial(extraction);
     }
+    let trusted = matches!(correspondence, Correspondence::Applied);
     let before = crate::extraction::read_record(&dir.join("extraction.json"))?;
     let mut layout = load(dir, &before, &Planned::new())?;
     if !trusted {
@@ -2282,6 +2315,8 @@ pub(super) fn reimport(dir: &Path, extraction: &Extraction, trusted: bool) -> Re
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
         let operations = excel::parse_operations(array(&mappings["operations"])?, &before.sheets)?;
         update(&mut layout, &operations)?;
+    } else if let Correspondence::Aligned(operations) = correspondence {
+        update_for(&mut layout, operations, ALIGNED)?;
     } else if before.sheets != extraction.sheets {
         let old = &before.sheets;
         let new = &extraction.sheets;

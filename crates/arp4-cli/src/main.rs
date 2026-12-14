@@ -834,6 +834,42 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     actor,
                     reason,
                 } => store.relocate(&from, &to, &actor, &reason)?,
+                DocumentCommand::Versions { source, separate } => {
+                    if !separate.is_empty() {
+                        store.separate_versions(&separate)?
+                    } else {
+                        let mut found = store.versions(source.as_deref())?;
+                        let candidates = found["candidates"].take();
+                        let mut result = output.page(serde_json::from_value(candidates)?);
+                        result["superseded"] = found["superseded"].take();
+                        if result["page"]["total"] != 0 {
+                            result["detail"] = json!(
+                                "Changes nothing. Ask the user which is current unless they said; then documents supersede <earlier> --by <current> (its original stays), or documents versions --separate <ID>... for documents of their own."
+                            );
+                        }
+                        output.emit(result, true);
+                        return Ok(true);
+                    }
+                }
+                DocumentCommand::Supersede {
+                    document,
+                    by,
+                    restore,
+                    discard,
+                    actor,
+                    reason,
+                } => match by {
+                    Some(by) if !restore => store.supersede(
+                        std::path::Path::new(&document),
+                        std::path::Path::new(&by),
+                        &arp4_cli::documents::Supersession {
+                            discard,
+                            actor: actor.as_deref().unwrap_or(""),
+                            reason: reason.as_deref().unwrap_or(""),
+                        },
+                    )?,
+                    _ => store.restore_version(&document)?,
+                },
                 DocumentCommand::Discard { document } => store.discard(&document)?,
                 DocumentCommand::StructureRead {
                     document,

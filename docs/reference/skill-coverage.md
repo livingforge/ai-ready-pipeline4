@@ -6,8 +6,8 @@
 
 スキルとカスタム Agent の本文がコードとして挙げるコマンドを、コマンドラインの定義と突き合わせた結果です。本文が定義にないコマンドやオプションを挙げていると、この文書の生成（`sync_docs`）が失敗します。
 
-- コマンド（末端）: 128 件
-- 本文が挙げているもの: 106 件（83%）
+- コマンド（末端）: 130 件
+- 本文が挙げているもの: 108 件（83%）
 - 本文が挙げていないもの: 22 件。使い方は [コマンド一覧](commands.md) と `--help` で確認します。
 
 挙げていないコマンドは、モデルにスキルを使わせる評価（[評価](../../evals/weak-model/README.md)）の対象にもなりません。
@@ -87,6 +87,7 @@
 | `documents status` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/writeback.md` |
 | `documents structure-read` | `skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
 | `documents structure-save` | `skills/arp4/references/reading.md`、`skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
+| `documents supersede` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md` |
 | `documents tables add` | `skills/arp4/references/excel-edits.md` |
 | `documents tables append` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md` |
 | `documents tables convert` | `skills/arp4/references/excel-edits.md` |
@@ -95,6 +96,7 @@
 | `documents validations clear` | — |
 | `documents validations set` | `skills/arp4/references/excel-edits.md` |
 | `documents values` | `skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/formats.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
+| `documents versions` | `skills/arp4/references/import.md` |
 | `documents view` | `skills/arp4/body.md`、`skills/arp4/references/reading.md` |
 | `skills install` | `skills/arp4/references/import.md`、`skills/arp4/references/orchestration.md`、`skills/arp4/references/structure-interpretation.md` |
 | `spec assign-ids` | `skills/arp4/references/spec-cli.md` |
