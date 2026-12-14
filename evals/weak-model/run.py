@@ -81,6 +81,8 @@ def load_case(directory):
     case.setdefault("max_budget_usd", 2.0)
     case.setdefault("expect_references", [])
     case.setdefault("unneeded_references", [])
+    if case.get("check_case") and not (CASES / case["check_case"] / "check.py").is_file():
+        raise ValueError(f"{directory}: check_case {case['check_case']!r} has no check.py")
     if not case.get("prompt"):
         raise ValueError(f"{directory}: case.toml needs a prompt")
     return case
@@ -193,7 +195,8 @@ class CheckContext:
 
 
 def run_check(case, context):
-    script = case["directory"] / "check.py"
+    directory = CASES / case["check_case"] if case.get("check_case") else case["directory"]
+    script = directory / "check.py"
     if not script.is_file():
         return []
     spec = importlib.util.spec_from_file_location(f"check_{case['id']}", script)

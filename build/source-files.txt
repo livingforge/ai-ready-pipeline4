@@ -537,6 +537,12 @@ evals/weak-model/cases/legacy-text-table-writeback/case.toml
 evals/weak-model/cases/legacy-text-table-writeback/check.py
 evals/weak-model/cases/multi-workbook-conditional-edit/case.toml
 evals/weak-model/cases/multi-workbook-conditional-edit/check.py
+evals/weak-model/cases/parsed-design-check-removal/case.toml
+evals/weak-model/cases/parsed-design-flow-and-check/case.toml
+evals/weak-model/cases/parsed-design-flow-and-check/check.py
+evals/weak-model/cases/parsed-design-index-and-list/case.toml
+evals/weak-model/cases/parsed-design-two-documents/case.toml
+evals/weak-model/cases/parsed-legacy-multi-sheet/case.toml
 evals/weak-model/cases/pptx-title-writeback/case.toml
 evals/weak-model/cases/pptx-title-writeback/check.py
 evals/weak-model/cases/question-without-file-name/case.toml

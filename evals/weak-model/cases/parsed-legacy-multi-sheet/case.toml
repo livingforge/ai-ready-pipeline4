@@ -1,0 +1,22 @@
+description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise an old-style design document across three sheets: delete an item row of a striped, double-ruled item definition and renumber the items, change another item's digits and edit pattern and mark it in the left margin like the other revision marks, add a line to a table drawn with box-drawing characters, and change two cells of a horizontal report list; then write it back. The stripes keep alternating, the drawn rules stay aligned, and nothing else of the three documents changes."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+check_case = "legacy-multi-sheet-writeback"
+prompt = """docs/旧様式設計書.xlsx を版 1.4 に改訂します。古い様式なので崩さないように。
+- 入出力項目定義：「得意先名」の項目は画面から外すので行ごと削除し、後ろの項目の No を詰める。「単価」の桁を 11、編集を ZZ,ZZZ,ZZZ,ZZ9 に変え、単価の行の左欄外に改版マーク「△1.4」を付ける。上の改訂日も 2026/12/12 に
+- 処理仕様：エラー処理の表の E102 の次に E103（内容「在庫マスタ更新エラー」、処置「異常終了」）を追加
+- 帳票仕様：出荷指示書（R002）の部数を 3 に、出力先を「倉庫プリンタ（2台）」に
+終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

@@ -77,6 +77,8 @@ target = "docs/order.xlsx"                                  # プロジェクト
 
 利用者が配布物だけを置いた状態から始めるケースは、`setup` を書かず `git = false` にします。プロジェクトには `arp4.exe`、`skills install` が置く `.claude/` と `.arp/skills.json`、`fixtures` の原本だけがあり、`documents init` もエージェントが行います（`design-check-removal-writeback` などの複合ケース）。
 
+同じ依頼を、取り込みと採用を済ませた状態から始めるケースは `parsed-` で始まります。`setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]` と `git = false` で、プロジェクトには上のものに加えて `.arp/` だけがあります。採点が別のケースと同じなら `check_case = "<ケース名>"` でそのケースの `check.py` を使い、写しを置きません。
+
 依頼文には手順やコマンドを書きません。利用者が実際に書く言葉だけにし、手順はスキルから見つけさせます。観察した失敗は、ケースとして足してから CLI の検査や設計で直し、直ったことをこの評価で確かめます。
 
 ## 読み方の注意

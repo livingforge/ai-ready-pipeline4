@@ -9,8 +9,8 @@ use arp4_cli::{
     documents::{
         Axis, Batch, CellRequest, CopyRequest, DrawingAddRequest, DrawingRequest, EditKind,
         FormatRequest, ImageRequest, ObjectRequest, PictureRequest, Position, RecordsRequest,
-        ShapeRequest, SheetEdit, SlideEdit, SlideEditKind, Store, TableRequest, invalid_rule,
-        list_formula, rule_formula,
+        ShapeRequest, SheetEdit, SlideEdit, SlideEditKind, Store, TableRequest, command_word,
+        invalid_rule, list_formula, rule_formula,
     },
 };
 mod cli;
@@ -875,10 +875,10 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     let proposal = store.names_proposal(&document, proposal, adopted)?;
                     let Some(out) = out else {
                         let (read, base) = store.elements_on(&document, proposal, &pages)?;
-                        let (top, items) =
-                            paged_members(read, "pages", "element_metadata", "sheet")?;
+                        let parts = ("pages", "element_metadata");
+                        let (top, items) = paged_members(read, parts.0, parts.1)?;
                         let target = (document.as_str(), proposal, ReadTarget::Element);
-                        return emit_reading(&store, &output, top, items, base, target);
+                        return emit_reading(&store, &output, top, parts, items, base, target);
                     };
                     ensure!(!out.exists(), "elements output already exists");
                     let (pages, base) = store.write_elements(&document, proposal, &out, &pages)?;
@@ -958,19 +958,24 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     let proposal = store.names_proposal(&document, proposal, adopted)?;
                     let Some(out) = out else {
                         let (read, base) = store.extraction_view(&document, proposal, &pages)?;
-                        let (mut top, mut items) = paged_members(read, "sheets", "cells", "sheet")?;
+                        let parts = ("sheets", "cells");
+                        let (mut top, mut items) = paged_members(read, parts.0, parts.1)?;
                         if !output.full {
                             brief_reading(&mut top, !cells.is_empty());
+                            for (_, cell) in &mut items {
+                                brief_cell(cell);
+                            }
                         }
                         if !cells.is_empty() {
                             let told;
                             (items, told) = cells_at(&document, items, &cells)?;
+                            held_parts(&mut top, parts.0, &mut items);
                             if let (Value::Object(top), Value::Object(told)) = (&mut top, told) {
                                 top.extend(told);
                             }
                         }
                         let target = (document.as_str(), proposal, ReadTarget::Cell);
-                        return emit_reading(&store, &output, top, items, base, target);
+                        return emit_reading(&store, &output, top, parts, items, base, target);
                     };
                     ensure!(!out.exists(), "extraction output already exists");
                     let base = store.write_extraction_view(&document, proposal, &out, &pages)?;
@@ -2426,9 +2431,22 @@ fn run_steps(
             }
             Err(error) => {
                 store.restore_files(id, is_proposal, &before)?;
-                let refused = rejection(&error).cloned().unwrap_or_else(
+                let mut refused = rejection(&error).cloned().unwrap_or_else(
                     || json!({"code":"operation_failed","message":format!("{error:#}")}),
                 );
+                // A file a step names by a relative path is read from the
+                // folder arp4 runs in, not from the folder of the steps file.
+                let missing = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if missing && let Ok(folder) = std::env::current_dir() {
+                    refused["paths"] = json!(format!(
+                        "a relative path in a step is read from the folder arp4 runs in, {}, not from the folder of the steps file: give the path from there, or an absolute path",
+                        folder.display()
+                    ));
+                }
                 return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":refused,"completed":index})).into());
             }
         }
@@ -3416,11 +3434,12 @@ fn edit_report(
         // does not show, and stopped before the export, taking its reviewer
         // for someone else to name.
         // Agents checked the original's hash, or ran diff, to see that the
-        // edit left the original as it was.
+        // edit left the original as it was, and wrote each edit of a
+        // document in a call of its own, waiting for this reply.
         result["detail"] = json!(if proposal {
             "Written as this reply shows; do not read the document again to see it. The original file is unchanged."
         } else {
-            "Written as this reply shows; do not read the document again to see it. The original file is unchanged until documents apply: when the user asked for that, export as reviewer yourself, open the images and apply."
+            "Written as this reply shows; do not read the document again to see it, nor wait for it to write the next edit: the document's other edits go in the same call as this one, the last with --export --reviewer <your-own-name>. The original file is unchanged until documents apply: when the user asked for that, export as reviewer yourself, open the images and apply."
         });
         // The reply tells what the edit wrote: the export writing it back is
         // the next step, as agents otherwise ran diff or status first.
@@ -3740,77 +3759,157 @@ fn run_batch(
     Ok(true)
 }
 
-/// `read` with the members `list` of each of its `parts` taken out, each
-/// marked with the name of its part as `part`, the sheet edits name: a reading a page of which is returned
-/// rather than written to a file. The parts are an array of named parts (the
-/// sheets of an extraction) or an object of them by ID (the pages of the
-/// elements).
-fn paged_members(
-    mut read: Value,
-    parts: &str,
-    list: &str,
-    part: &str,
-) -> Result<(Value, Vec<Value>)> {
+/// `read` with the members `list` of each of its `parts` taken out, each with
+/// the position of its part: a reading a page of which is returned rather
+/// than written to a file. The parts are an array of named parts (the sheets
+/// of an extraction) or an object of them by ID (the pages of the elements).
+fn paged_members(mut read: Value, parts: &str, list: &str) -> Result<(Value, Vec<Member>)> {
     let mut items = vec![];
-    let mut take = |name: Value, members: &mut Value| -> Result<()> {
+    let mut take = |part: usize, members: &mut Value| {
         if let Some(Value::Array(listed)) = members.as_object_mut().and_then(|m| m.remove(list)) {
-            for member in listed {
-                let mut item = serde_json::Map::new();
-                item.insert(part.into(), name.clone());
-                match member {
-                    Value::Object(fields) => item.extend(fields),
-                    other => {
-                        item.insert("value".into(), other);
-                    }
-                }
-                items.push(Value::Object(item));
-            }
+            items.extend(listed.into_iter().map(|member| (part, member)));
         }
-        Ok(())
     };
     match &mut read[parts] {
-        Value::Array(listed) => {
-            for members in listed {
-                take(members["name"].clone(), members)?;
-            }
-        }
-        Value::Object(by_id) => {
-            for members in by_id.values_mut() {
-                take(members["name"].clone(), members)?;
-            }
-        }
+        Value::Array(listed) => listed.iter_mut().enumerate().for_each(|(i, m)| take(i, m)),
+        Value::Object(by_id) => by_id.values_mut().enumerate().for_each(|(i, m)| take(i, m)),
         _ => anyhow::bail!("reading without {parts}"),
     }
     Ok((read, items))
 }
 
-/// A page of the `items` of a reading, with the rest of it `top`: rows are
-/// short, and a page takes up to a hundred.
+/// A member of a part of a reading, with the position of its part.
+type Member = (usize, Value);
+
+/// `reading` without the parts of its array `parts` that none of `items` is
+/// in, and `items` with the positions of their parts in what is left: the
+/// sheets of the cells --cell reads.
+fn held_parts(reading: &mut Value, parts: &str, items: &mut [Member]) {
+    let Some(listed) = reading[parts].as_array_mut() else {
+        return;
+    };
+    let mut positions = vec![None; listed.len()];
+    for (owner, _) in items.iter() {
+        positions[*owner] = Some(0);
+    }
+    for (next, position) in positions.iter_mut().flatten().enumerate() {
+        *position = next;
+    }
+    let mut index = 0;
+    listed.retain(|_| {
+        index += 1;
+        positions[index - 1].is_some()
+    });
+    for (owner, _) in items {
+        *owner = positions[*owner].expect("a part holding the item");
+    }
+}
+
+/// A page of the members `items` of a reading, each in its part of
+/// `reading` (the rest of it) as its member `list`: a part is listed when
+/// the page holds a member of it, or it has none, and by its name alone on
+/// the pages after the one holding its first member. Without --limit, a
+/// page takes the members that fit in a reply with the rest of the reading
+/// and the parts it lists, each part counted once.
 fn emit_reading(
     store: &Store,
     output: &Output,
-    top: Value,
-    items: Vec<Value>,
+    reading: Value,
+    (parts, list): (&str, &str),
+    items: Vec<Member>,
     base: Value,
     (document, proposal, target): (&str, bool, ReadTarget),
 ) -> Result<bool> {
+    let mut result = reading;
+    result["state"] = json!("read");
+    let mut result = with_base(store, result, base, document, proposal, target);
+    let removed = result.as_object_mut().and_then(|m| m.remove(parts));
+    let by_id = matches!(removed, Some(Value::Object(_)));
+    let mut held: Vec<(Option<String>, Value)> = match removed {
+        Some(Value::Array(listed)) => listed.into_iter().map(|part| (None, part)).collect(),
+        Some(Value::Object(by_id)) => by_id
+            .into_iter()
+            .map(|(id, part)| (Some(id), part))
+            .collect(),
+        _ => vec![],
+    };
+    let mut counts = vec![0; held.len()];
+    let (owners, items): (Vec<usize>, Vec<Value>) = items.into_iter().unzip();
+    let offset = output.full.then_some(0).or(output.offset).unwrap_or(0);
+    for (index, &owner) in owners.iter().enumerate() {
+        // A part an earlier page began is listed by its name: that page
+        // listed the rest of it.
+        if counts[owner] == 0 && index < offset && !output.full {
+            held[owner].1 = json!({"name":held[owner].1["name"]});
+        }
+        counts[owner] += 1;
+    }
+    // A part is counted with its member list, and a comma before it.
+    let sizes: Vec<usize> = held
+        .iter()
+        .map(|(id, part)| {
+            response::bytes(part) + list.len() + 7 + id.as_ref().map_or(0, |id| id.len() + 3)
+        })
+        .collect();
+    // The reply besides the members and the parts holding them: the parts
+    // holding none, the page and what the reply tells besides.
+    let mut told = json!({});
+    output.note_ignored(&mut told);
+    let next: usize = std::env::args().map(|word| word.len() + 3).sum();
+    let fixed = response::bytes(&result)
+        + parts.len()
+        + 6
+        + (0..held.len())
+            .filter(|&part| counts[part] == 0)
+            .map(|part| sizes[part])
+            .sum::<usize>()
+        + response::bytes(&told)
+        + 160
+        + next;
+    let mut listed = vec![false; held.len()];
+    let mut extra = |index: usize| {
+        let owner = owners[index];
+        if listed[owner] {
+            0
+        } else {
+            listed[owner] = true;
+            sizes[owner]
+        }
+    };
     let pager = Output {
-        limit: output.limit.or(Some(100)),
+        limit: output.limit,
         offset: output.offset,
         full: output.full,
         ..Output::default()
     };
-    let mut result = pager.page(items);
-    if let Value::Object(members) = top {
-        for (key, value) in members {
-            result[key.as_str()] = value;
+    let budget = response::MAX_RESPONSE_BYTES.saturating_sub(fixed);
+    let mut page = pager.page_reading(items, budget, &mut extra);
+    let offset = page["page"]["offset"].as_u64().unwrap_or(0) as usize;
+    let mut members: Vec<Vec<Value>> = vec![vec![]; held.len()];
+    if let Value::Array(selected) = page["items"].take() {
+        for (index, member) in selected.into_iter().enumerate() {
+            members[owners[offset + index]].push(member);
         }
     }
-    result["state"] = json!("read");
-    output.emit(
-        with_base(store, result, base, document, proposal, target),
-        true,
-    );
+    let kept = held
+        .into_iter()
+        .zip(members)
+        .zip(counts)
+        .filter(|((_, members), count)| !members.is_empty() || *count == 0)
+        .map(|(((id, mut part), members), _)| {
+            part[list] = Value::Array(members);
+            (id, part)
+        });
+    result[parts] = if by_id {
+        Value::Object(
+            kept.map(|(id, part)| (id.unwrap_or_default(), part))
+                .collect(),
+        )
+    } else {
+        Value::Array(kept.map(|(_, part)| part).collect())
+    };
+    result["page"] = page["page"].take();
+    output.emit(result, true);
     Ok(true)
 }
 
@@ -3832,14 +3931,24 @@ fn brief_reading(top: &mut Value, cells: bool) {
     }
     if cells {
         members.remove("print_settings");
-        let sheets: Vec<&mut Value> = match members.get_mut("sheets") {
-            Some(Value::Array(sheets)) => sheets.iter_mut().collect(),
-            Some(Value::Object(sheets)) => sheets.values_mut().collect(),
-            _ => vec![],
-        };
-        for sheet in sheets {
-            if let Some(sheet) = sheet.as_object_mut() {
+    }
+    let sheets: Vec<&mut Value> = match members.get_mut("sheets") {
+        Some(Value::Array(sheets)) => sheets.iter_mut().collect(),
+        Some(Value::Object(sheets)) => sheets.values_mut().collect(),
+        _ => vec![],
+    };
+    for sheet in sheets {
+        if let Some(sheet) = sheet.as_object_mut() {
+            if cells {
                 sheet.remove("part");
+            }
+            for key in ["cell_font", "cell_style"] {
+                if let Some(Value::Object(flags)) = sheet.get_mut(key) {
+                    flags.retain(|_, flag| *flag != json!(false));
+                }
+            }
+            if let Some(Value::Array(drawings)) = sheet.get_mut("drawings") {
+                drawings.iter_mut().for_each(brief_drawing);
             }
         }
     }
@@ -3854,13 +3963,71 @@ fn brief_reading(top: &mut Value, cells: bool) {
     }
 }
 
+/// A drawing of an extraction read on stdout as an edit names and places
+/// it, without what --full and --out keep: its cells (`at`, `E9:M11`) in
+/// place of its anchor, the shapes a connector joins (`connects`, `start`
+/// and `end`) in place of its connections, and no transform or font. The
+/// drawings of a flowchart outweighed the cells of their sheet.
+fn brief_drawing(drawing: &mut Value) {
+    let Some(members) = drawing.as_object_mut() else {
+        return;
+    };
+    members.remove("transform");
+    members.remove("font");
+    let cell = |corner: &Value| {
+        let (column, row) = (corner["col"].as_u64()?, corner["row"].as_u64()?);
+        let column = arp4_cli::excel::column_name(u32::try_from(column + 1).ok()?).ok()?;
+        Some(format!("{column}{}", row + 1))
+    };
+    let anchor = members.get("anchor").cloned().unwrap_or(Value::Null);
+    if let Some(from) = cell(&anchor["from"]) {
+        let at = match cell(&anchor["to"]) {
+            Some(to) if to != from => format!("{from}:{to}"),
+            _ => from,
+        };
+        members.remove("anchor");
+        members.insert("at".into(), json!(at));
+    }
+    if let Some(Value::Array(connections)) = members.get("connections") {
+        let mut connects = serde_json::Map::new();
+        for connection in connections {
+            let end = match connection["end"].as_str() {
+                Some("stCxn") => "start",
+                Some("endCxn") => "end",
+                _ => continue,
+            };
+            connects.insert(end.into(), connection["target"].clone());
+        }
+        if connects.len() == connections.len() {
+            members.remove("connections");
+            members.insert("connects".into(), Value::Object(connects));
+        }
+    }
+}
+
+/// A cell of an extraction read on stdout without what --full and --out
+/// keep: its ID, which no edit names (an edit names a cell by its sheet and
+/// address), and the flags of its font and style that are false, as a flag
+/// not listed is.
+fn brief_cell(cell: &mut Value) {
+    let Some(members) = cell.as_object_mut() else {
+        return;
+    };
+    members.remove("id");
+    for key in ["font", "style"] {
+        if let Some(Value::Object(flags)) = members.get_mut(key) {
+            flags.retain(|_, flag| *flag != json!(false));
+        }
+    }
+}
+
 /// The cells of a reading's `items` at the addresses `cells`, on whichever
 /// page holds them, with the addresses no page holds a value at as
 /// `missing`, and why when the document is `edited` since its extraction.
 /// A cell is named by its address or by the element ID of a cell of the
 /// original, `cell_r<row>_<column>`, which elements-read gives: agents read
 /// an element's ID, then its cell by it. Refused for what is neither.
-fn cells_at(document: &str, items: Vec<Value>, cells: &[String]) -> Result<(Vec<Value>, Value)> {
+fn cells_at(document: &str, items: Vec<Member>, cells: &[String]) -> Result<(Vec<Member>, Value)> {
     let address = |cell: &str| {
         let letters = cell.trim_end_matches(|c: char| c.is_ascii_digit());
         (!letters.is_empty()
@@ -3887,9 +4054,9 @@ fn cells_at(document: &str, items: Vec<Value>, cells: &[String]) -> Result<(Vec<
         };
         wanted.push(at);
     }
-    let kept: Vec<Value> = items
+    let kept: Vec<Member> = items
         .into_iter()
-        .filter(|item| {
+        .filter(|(_, item)| {
             item["address"]
                 .as_str()
                 .is_some_and(|address| wanted.iter().any(|cell| cell == address))
@@ -3899,7 +4066,11 @@ fn cells_at(document: &str, items: Vec<Value>, cells: &[String]) -> Result<(Vec<
     // others are read, and a command run after the reading still runs.
     let missing: Vec<&String> = wanted
         .iter()
-        .filter(|cell| !kept.iter().any(|item| item["address"] == cell.as_str()))
+        .filter(|cell| {
+            !kept
+                .iter()
+                .any(|(_, item)| item["address"] == cell.as_str())
+        })
         .collect();
     let mut told = json!({});
     if !missing.is_empty() {
@@ -3939,7 +4110,7 @@ fn with_base(
         "actor":"<who edits>","reason":"<why>"});
     request["edits"] = match target {
         ReadTarget::Cell => {
-            json!([{"sheet":"<the row's sheet>","cell":"<the row's address>","before":"<its value now>","after":"<the new value>"}])
+            json!([{"sheet":"<the name of the cell's sheet>","cell":"<the cell's address>","before":"<its value now>","after":"<the new value>"}])
         }
         ReadTarget::Element => {
             json!([{"element":"<the element's ID>","before":"<its value now>","after":"<the new value>"}])
@@ -4496,16 +4667,6 @@ fn export_to_file(
     Ok(result)
 }
 
-/// `word` as one word of a command a reply suggests: quoted when it holds a
-/// space or a quote.
-fn command_word(word: &str) -> String {
-    if word.contains([' ', '"']) {
-        format!("\"{}\"", word.replace('"', "\\\""))
-    } else {
-        word.to_owned()
-    }
-}
-
 /// The next step of an export written to a file, `result`, of the document
 /// `id`: apply what the images show, or, when a place was not rendered, open
 /// the output first. With no image at all, apply is not offered: the agent that
@@ -4579,6 +4740,31 @@ fn export_next_steps(result: &mut Value, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_drawing_read_on_stdout_is_placed_by_its_cells() {
+        let mut shape = json!({"anchor":{"from":{"col":4,"row":8},"kind":"twoCellAnchor","to":{"col":12,"row":10}},
+            "font":{"size":9},"geometry":"flowChartProcess","id":"xl/drawings/drawing1.xml#3","kind":"shape",
+            "name":"フロー_入力チェック","text":"入力チェック","transform":{"off":{"x":"1","y":"2"}}});
+        brief_drawing(&mut shape);
+        assert_eq!(
+            shape,
+            json!({"at":"E9:M11","geometry":"flowChartProcess","id":"xl/drawings/drawing1.xml#3",
+                "kind":"shape","name":"フロー_入力チェック","text":"入力チェック"})
+        );
+        let mut line = json!({"anchor":{"from":{"col":0,"row":0},"to":{"col":0,"row":0}},"kind":"connector",
+            "connections":[{"basis":"explicit","end":"stCxn","site":"2","target":"d#2"},
+                {"basis":"explicit","end":"endCxn","site":"0","target":"d#3"}]});
+        brief_drawing(&mut line);
+        assert_eq!(
+            line,
+            json!({"at":"A1","kind":"connector","connects":{"start":"d#2","end":"d#3"}})
+        );
+        // An anchor without cells is kept as it is.
+        let mut placed = json!({"anchor":{"kind":"absoluteAnchor","pos":{"x":"1"}}});
+        brief_drawing(&mut placed);
+        assert_eq!(placed["anchor"]["kind"], "absoluteAnchor");
+    }
+
     #[test]
     fn an_apply_reply_lists_the_first_changes_it_wrote() {
         let change = |n: usize| json!({"sheet":"S","cell":format!("A{n}"),"field":"f","source_cell":"A1","before":n,"after":n + 1});

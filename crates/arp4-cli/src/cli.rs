@@ -871,7 +871,8 @@ pub(crate) enum CellCommand {
         #[command(flatten)]
         cells: CellArgs,
         /// The top left cell to paste to, as the operations recorded before
-        /// leave it.
+        /// leave it, or a range of the size of the copied cells, as Excel
+        /// pastes to a selection of that size.
         #[arg(long)]
         to: String,
         /// Copy the formats and merges only.
@@ -2204,10 +2205,11 @@ pub(crate) enum DocumentCommand {
     /// IDs, table rows and columns, headers, spans and formula kinds of the body.
     /// A .json file holds each element outside a table and each cell of a
     /// table on one line; another extension is written as YAML. Without
-    /// --out, a page of the elements (each with the name of its page as
-    /// sheet, which edits name) is returned
-    /// instead, with the pages' names and fonts; --limit and --offset turn
-    /// the pages, and --sheet reads fewer.
+    /// --out, a page of the elements is returned instead, each in the
+    /// element_metadata of its page, with the pages' names and fonts: as many
+    /// as fit in the reply, or --limit of them. page.next_offset is the
+    /// --offset of the next page, which names a page the page before began
+    /// and lists its elements alone; --sheet reads fewer.
     ElementsRead {
         document: String,
         /// The new file to write the elements to.
@@ -2293,9 +2295,14 @@ pub(crate) enum DocumentCommand {
     /// written out where extraction.json has its index; a sheet gives the font
     /// and style most of its cells have once (cell_font, cell_style), and a
     /// cell only one of its own. A formula's cached result is its value.
-    /// Without --out, a page of the cells (each with its sheet) is returned
-    /// instead, with the rest of the extraction; --limit and --offset turn the
-    /// pages.
+    /// Without --out, a page of the cells is returned instead, each in the
+    /// cells of its sheet, with the rest of the extraction: as many as fit in
+    /// the reply, or --limit of them. page.next_offset is the --offset of the
+    /// next page, which names a sheet the page before began and lists its
+    /// cells alone (the page before listed its merges and drawings). A cell
+    /// lists its font and style flags that are true, and a drawing its cells
+    /// (at) and the shapes a connector joins (connects); --full keeps all,
+    /// each cell's ID, and each drawing's anchor, transform and font.
     ExtractionRead {
         document: String,
         /// The new file to write the extraction to.
@@ -2308,7 +2315,7 @@ pub(crate) enum DocumentCommand {
         pages: Vec<String>,
         /// Only the cell at this address (E2), on the pages read; repeat, or
         /// separate with commas, for several. Read into the reply, not
-        /// written with --out.
+        /// written with --out; the sheets holding none are left out.
         #[arg(long = "cell", conflicts_with = "out", value_delimiter = ',')]
         cells: Vec<String>,
         /// Read the proposal of the document. Without --proposal or --adopted,

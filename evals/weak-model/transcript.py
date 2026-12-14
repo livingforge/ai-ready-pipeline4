@@ -111,9 +111,11 @@ def _context(rows):
     """The input size of each request: the session's own, and per subagent."""
     main, subagents, seen = [], {}, set()
     for row in rows:
+        if row.get("type") != "assistant":
+            continue
         message = row.get("message") or {}
         usage = message.get("usage")
-        if row.get("type") != "assistant" or not usage:
+        if not usage:
             continue
         # One response is streamed as several rows that repeat its usage.
         if message.get("id") is not None:
@@ -143,8 +145,9 @@ def analyze(rows, expect_skill=None):
     uses, outputs = {}, {}
     order = []
     for row in rows:
-        message = row.get("message") or {}
-        content = message.get("content")
+        # A system row's message is text, as a denied permission tells it.
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         for block in content:

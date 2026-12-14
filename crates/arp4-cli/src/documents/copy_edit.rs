@@ -11,7 +11,7 @@ pub struct CopyRequest {
     /// The cells copied, as the operations recorded before leave them.
     pub range: String,
     /// The top left cell of the place pasted to, as the operations recorded
-    /// before leave it.
+    /// before leave it, or the range of the place, of the size of `range`.
     pub to: String,
     /// Copy the formats and merges.
     pub formats: bool,
@@ -272,11 +272,11 @@ impl Store {
                 "cells are copied in Excel workbooks only",
             ));
         }
-        if !extraction
+        let Some(index) = extraction
             .sheets
             .iter()
-            .any(|sheet| sheet["name"] == edit.sheet.as_str())
-        {
+            .position(|sheet| sheet["name"] == edit.sheet.as_str())
+        else {
             let names: Vec<_> = extraction
                 .sheets
                 .iter()
@@ -295,11 +295,73 @@ impl Store {
             };
             Ok(((c0.min(c1), c0.max(c1)), (r0.min(r1), r0.max(r1))))
         };
-        let (columns, rows) = bounds(&edit.range)?;
-        let (to_column, to_row) = excel::coordinate(&edit.to)
-            .map_err(|_| invalid(format!("--to {} is no cell, such as B20", edit.to)))?;
+        let (mut columns, mut rows) = bounds(&edit.range)?;
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
         let recorded = array(&mappings["operations"])?.clone();
+        // A range taking part of a merge takes the whole merge, as Excel
+        // selects a merged cell whole: agents gave the first cell of a
+        // merged margin mark.
+        let operations = excel::parse_operations(&recorded, &extraction.sheets)?;
+        let merges = excel::merges_after(&extraction.sheets[index].fields, &operations)?;
+        let mut widened = true;
+        while widened {
+            widened = false;
+            for merge in array(&merges)? {
+                let (merge_columns, merge_rows) = bounds(string(merge)?)?;
+                let meets = merge_columns.0 <= columns.1
+                    && columns.0 <= merge_columns.1
+                    && merge_rows.0 <= rows.1
+                    && rows.0 <= merge_rows.1;
+                let inside = columns.0 <= merge_columns.0
+                    && merge_columns.1 <= columns.1
+                    && rows.0 <= merge_rows.0
+                    && merge_rows.1 <= rows.1;
+                if meets && !inside {
+                    columns = (
+                        columns.0.min(merge_columns.0),
+                        columns.1.max(merge_columns.1),
+                    );
+                    rows = (rows.0.min(merge_rows.0), rows.1.max(merge_rows.1));
+                    widened = true;
+                }
+            }
+        }
+        let range = format!(
+            "{}{}:{}{}",
+            excel::column_name(columns.0)?,
+            rows.0,
+            excel::column_name(columns.1)?,
+            rows.1
+        );
+        let widened = (bounds(&edit.range)? != (columns, rows)).then(|| {
+            json!({"given":edit.range,"copied":range,
+                "detail":format!("{} takes part of a merged range, so the whole merge is copied, as Excel selects a merged cell whole", edit.range)})
+        });
+        let range = if widened.is_some() {
+            range
+        } else {
+            edit.range.clone()
+        };
+        // A range given as the place is taken as Excel takes a selection of
+        // the copied cells' size: from its top left cell.
+        let (to_column, to_row) = if edit.to.contains(':') {
+            let (to_columns, to_rows) = bounds(&edit.to)?;
+            let first = format!("{}{}", excel::column_name(to_columns.0)?, to_rows.0);
+            if (to_columns.1 - to_columns.0, to_rows.1 - to_rows.0)
+                != (columns.1 - columns.0, rows.1 - rows.0)
+            {
+                return Err(invalid(format!(
+                    "--to {} is not of the size of the copied cells {range}: give the top left cell the copy goes to, --to {first}",
+                    edit.to
+                )));
+            }
+            (to_columns.0, to_rows.0)
+        } else {
+            excel::coordinate(&edit.to)
+                .map_err(|_| invalid(format!("--to {} is no cell, such as B20", edit.to)))?
+        };
+        // The place is recorded as its top left cell.
+        let to = format!("{}{to_row}", excel::column_name(to_column)?);
         if edit.reason.trim().is_empty() {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
@@ -316,7 +378,7 @@ impl Store {
             None => next_operation_id(&recorded, "copy"),
         };
         let operation = json!({"id":op_id,"kind":"copy_cells","sheet":edit.sheet,"reason":edit.reason,
-            "range":edit.range,"to":edit.to});
+            "range":range,"to":to});
         if let Some(existing) = recorded.iter().find(|o| o["id"] == op_id.as_str()) {
             if *existing == operation {
                 return Ok(
@@ -360,8 +422,8 @@ impl Store {
                 proposal,
                 &header,
                 |_, operation| {
-                    operation["range"] = json!(edit.range);
-                    operation["to"] = json!(edit.to);
+                    operation["range"] = json!(range);
+                    operation["to"] = json!(to);
                     Ok(())
                 },
                 |values, inspected| {
@@ -370,6 +432,9 @@ impl Store {
                 unchanged_content,
             )?;
             report["values"] = json!(0);
+            if let Some(widened) = widened {
+                report["range_widened"] = widened;
+            }
             return Ok(report);
         }
         let request = json!({"base":inspected.fingerprint,
@@ -380,6 +445,9 @@ impl Store {
             report["operation"] = operation;
         }
         report["values"] = json!(edits.len());
+        if let Some(widened) = widened {
+            report["range_widened"] = widened;
+        }
         Ok(report)
     }
 }

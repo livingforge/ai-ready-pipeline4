@@ -919,7 +919,11 @@ fn a_missing_document_tells_the_id_to_give() {
         "--cell",
         "A1",
     ]);
-    assert_eq!(cell["items"].as_array().unwrap().len(), 1, "{cell}");
+    assert_eq!(
+        cell["sheets"][0]["cells"].as_array().unwrap().len(),
+        1,
+        "{cell}"
+    );
     assert!(cell.get("print_settings").is_none(), "{cell}");
     assert!(cell["sheets"][0].get("part").is_none(), "{cell}");
     assert!(cell["sheets"][0]["cell_font"].is_object(), "{cell}");
@@ -1056,8 +1060,18 @@ fn a_missing_document_tells_the_id_to_give() {
             "{elements}"
         );
     }
-    // Without --out, a page of the reading is returned, each row with the
+    // Without --out, a page of the reading is returned, each cell in the
     // sheet edits name.
+    let read_cells = |reply: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+        let sheets = reply["sheets"].as_array().unwrap().iter();
+        sheets
+            .flat_map(|sheet| {
+                let name = sheet["name"].as_str().unwrap().to_owned();
+                let cells = sheet["cells"].as_array().unwrap().iter();
+                cells.map(move |cell| (name.clone(), cell.clone()))
+            })
+            .collect()
+    };
     let cells = run(&["documents", "extraction-read", "order.xlsx", "--limit", "2"]);
     assert_eq!(cells["state"], "read", "{cells}");
     // A reading tells the base of a value edit, as import --adopt did.
@@ -1080,15 +1094,14 @@ fn a_missing_document_tells_the_id_to_give() {
             .is_some_and(|action| action.starts_with("arp4 documents values order.xlsx --input")),
         "{cells}"
     );
-    let items = cells["items"].as_array().unwrap();
+    let items = read_cells(&cells);
     assert_eq!(items.len(), 2);
     assert!(
-        items
-            .iter()
-            .all(|cell| cell["sheet"] == "受注" && cell["address"].is_string()),
+        items.iter().all(|(sheet, cell)| sheet == "受注"
+            && cell["address"].is_string()
+            && cell.get("sheet").is_none()),
         "{cells}"
     );
-    assert!(cells["sheets"][0].get("cells").is_none(), "{cells}");
     // A limit above a page's hundred items reads as a hundred.
     let wide = run(&[
         "documents",
@@ -1098,13 +1111,13 @@ fn a_missing_document_tells_the_id_to_give() {
         "500",
     ]);
     assert_eq!(wide["state"], "read", "{wide}");
-    assert!(wide["items"].as_array().unwrap().len() <= 100, "{wide}");
+    assert!(read_cells(&wide).len() <= 100, "{wide}");
     // --cell reads the cells at those addresses alone.
     let cell = run(&["documents", "extraction-read", "order.xlsx", "--cell", "e2"]);
-    let items = cell["items"].as_array().unwrap();
+    let items = read_cells(&cell);
     assert_eq!(items.len(), 1, "{cell}");
-    assert_eq!(items[0]["address"], "E2", "{cell}");
-    assert_eq!(items[0]["sheet"], "受注", "{cell}");
+    assert_eq!(items[0].1["address"], "E2", "{cell}");
+    assert_eq!(items[0].0, "受注", "{cell}");
     let two = run(&[
         "documents",
         "extraction-read",
@@ -1112,7 +1125,7 @@ fn a_missing_document_tells_the_id_to_give() {
         "--cell",
         "A2,C2",
     ]);
-    assert_eq!(two["items"].as_array().unwrap().len(), 2, "{two}");
+    assert_eq!(read_cells(&two).len(), 2, "{two}");
     // A cell of the original is read by the element ID elements-read gives.
     let element = run(&[
         "documents",
@@ -1121,7 +1134,7 @@ fn a_missing_document_tells_the_id_to_give() {
         "--cell",
         "cell_r2_E",
     ]);
-    assert_eq!(element["items"], cell["items"], "{element}");
+    assert_eq!(read_cells(&element), items, "{element}");
     let other = run(&[
         "documents",
         "extraction-read",
@@ -1145,7 +1158,7 @@ fn a_missing_document_tells_the_id_to_give() {
         "E2,Z99",
     ]);
     assert_eq!(missing["ok"], true, "{missing}");
-    assert_eq!(missing["items"].as_array().unwrap().len(), 1, "{missing}");
+    assert_eq!(read_cells(&missing).len(), 1, "{missing}");
     assert_eq!(missing["missing"], serde_json::json!(["Z99"]), "{missing}");
     // extraction-read takes --sheet as elements-read does.
     let page = run(&[
@@ -1157,7 +1170,7 @@ fn a_missing_document_tells_the_id_to_give() {
         "--limit",
         "2",
     ]);
-    assert_eq!(page["items"][0]["sheet"], "受注", "{page}");
+    assert_eq!(read_cells(&page)[0].0, "受注", "{page}");
     let elements = run(&[
         "documents",
         "elements-read",
@@ -1169,15 +1182,13 @@ fn a_missing_document_tells_the_id_to_give() {
         elements["value_edit"]["edits"][0].get("element").is_some(),
         "{elements}"
     );
-    let items = elements["items"].as_array().unwrap();
+    // Each element is in its page, which names it.
+    let pages = elements["pages"].as_object().unwrap();
+    assert_eq!(pages.len(), 1, "{elements}");
+    assert_eq!(pages["sheet-1"]["name"], "受注", "{elements}");
+    let items = pages["sheet-1"]["element_metadata"].as_array().unwrap();
     assert!(
-        !items.is_empty() && items.iter().all(|element| element["sheet"] == "受注"),
-        "{elements}"
-    );
-    assert!(
-        elements["pages"]["sheet-1"]
-            .get("element_metadata")
-            .is_none(),
+        !items.is_empty() && items.iter().all(|element| element.get("sheet").is_none()),
         "{elements}"
     );
     // The plan of an export needs no review; an output outside the project is

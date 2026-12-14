@@ -1,0 +1,23 @@
+description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise a grid-paper table definition in four places: add a table to the table list inside a subsystem whose name is merged down its rows and renumber the tables after it across a section row, add a two-row index to the index definitions like the other two-row index, record a two-change version in the revision history like the other versions, and raise the cover's version; then write it back. The new rows have the merges and rules of their neighbours, and nothing else of the three documents changes."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+check_case = "design-index-and-list-writeback"
+prompt = """docs/テーブル定義書_受注.xlsx を版 1.3 に改訂します。
+- テーブル一覧：受注サブシステムの T_JUCHU_MEISAI の次にテーブル T_JUCHU_HAISO（論理名 受注配送、種別 トラン、概要「受注ごとの配送先と配送希望日」、想定件数は初期 0・年間増分 50000、保存期間 7年）を追加し、後ろのテーブルの No を振り直す
+- T_JUCHU シートのインデックス定義の最後に IX_T_JUCHU_03 を追加（種別 INDEX、一意ではない、構成カラムは 1: KOKYAKU_CD 昇順、2: JUCHU_KBN 昇順、備考「顧客別・区分別の集計用」）
+- 改訂履歴に版 1.3（改訂日 2026/12/12、改訂者 山田、承認者 鈴木）として、改訂箇所 テーブル一覧「T_JUCHU_HAISO を追加」と、改訂箇所 T_JUCHU「インデックス IX_T_JUCHU_03 を追加」の2件を他の版と同じ書き方で追加
+- 表紙の版数を 1.3 に
+様式を崩さないように。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

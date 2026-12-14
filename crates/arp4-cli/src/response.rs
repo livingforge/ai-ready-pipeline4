@@ -11,8 +11,9 @@ pub struct Output {
     /// Return all details (not supported by spec workflow; use read pagination there).
     #[arg(long, global = true, conflicts_with_all = ["limit", "offset"])]
     pub full: bool,
-    /// Maximum items per page (default: 20); at most 100, which a larger
-    /// limit reads as. page.next_offset tells where the next page starts.
+    /// Maximum items per page (default: 20; a reading's page holds as many
+    /// as fit in the reply); at most 100, which a larger limit reads as.
+    /// page.next_offset tells where the next page starts.
     #[arg(long, global = true, value_parser = page_limit)]
     pub limit: Option<u32>,
     /// Zero-based item offset (default: 0); use page.next_offset for the next page.
@@ -33,7 +34,7 @@ fn page_limit(text: &str) -> Result<u32, String> {
 }
 
 /// The length of the JSON of `value`, counted without writing it out.
-fn bytes(value: &Value) -> usize {
+pub fn bytes(value: &Value) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -516,14 +517,35 @@ impl Output {
         self.page_with(items, Some(tables))
     }
 
-    fn page_with(&self, items: Vec<Value>, mut tables: Option<&mut SearchTables>) -> Value {
+    fn page_with(&self, items: Vec<Value>, tables: Option<&mut SearchTables>) -> Value {
+        let limit = self.limit.unwrap_or(20) as usize;
+        self.page_within(items, tables, (limit, PAGE_BYTES), &mut |_| 0)
+    }
+
+    /// A page of the items of a reading: without --limit as many as fit in
+    /// `budget` bytes, each counted with the bytes `extra` gives for its
+    /// index (the part of the reading it is listed in, the first time the
+    /// page lists one). A page holds at least one item.
+    pub fn page_reading(
+        &self,
+        items: Vec<Value>,
+        budget: usize,
+        extra: &mut dyn FnMut(usize) -> usize,
+    ) -> Value {
+        let limit = self.limit.map_or(usize::MAX, |limit| limit as usize);
+        self.page_within(items, None, (limit, budget), extra)
+    }
+
+    fn page_within(
+        &self,
+        items: Vec<Value>,
+        mut tables: Option<&mut SearchTables>,
+        (limit, budget): (usize, usize),
+        extra: &mut dyn FnMut(usize) -> usize,
+    ) -> Value {
         let total = items.len();
         let offset = self.offset.unwrap_or(0).min(total);
-        let limit = if self.full {
-            total
-        } else {
-            self.limit.unwrap_or(20) as usize
-        };
+        let limit = if self.full { total } else { limit };
         let mut selected = Vec::new();
         let mut used = 0;
         for (index, mut item) in items.into_iter().enumerate().skip(offset).take(limit) {
@@ -537,8 +559,8 @@ impl Output {
                 item["index"] = json!(index);
             }
             let listed = new.as_ref().map_or(0, NewListed::bytes);
-            let size = bytes(&item) + 1 + listed;
-            if !self.full && used + size > PAGE_BYTES {
+            let size = bytes(&item) + 1 + listed + extra(index);
+            if !self.full && !selected.is_empty() && used + size > budget {
                 break;
             }
             used += size;

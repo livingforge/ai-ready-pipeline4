@@ -882,6 +882,16 @@ fn read_planned(name: &str, path: &Path, planned: &Planned, schema: &str) -> Res
     Ok(value)
 }
 
+/// `word` as one word of a command a reply suggests: quoted when it holds a
+/// space or a quote.
+pub fn command_word(word: &str) -> String {
+    if word.contains([' ', '"']) {
+        format!("\"{}\"", word.replace('"', "\\\""))
+    } else {
+        word.to_owned()
+    }
+}
+
 /// Reads and validates the stored `layout.yml` at `path` of a document or
 /// proposal, as its documents read it: its rows and columns placed under
 /// the pending operations and its element metadata complete, with what the

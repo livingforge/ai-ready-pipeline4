@@ -181,6 +181,15 @@ fn code_spans(text: &str) -> Vec<String> {
     spans
 }
 
+/// Whether `word` is the program a command line starts with: `arp4`, or its
+/// executable by a path and in quotes (`& '.\arp4.exe'`), which chained
+/// commands start with again.
+fn calls_arp4(word: &str) -> bool {
+    let program = word.trim_matches(|c| c == '\'' || c == '"');
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    name == "arp4" || name == "arp4.exe"
+}
+
 /// The commands the skills and custom agents name in their code, checked
 /// against the command line's definitions: a command or an option that does
 /// not exist fails the generation. Returns the page that tells which
@@ -224,7 +233,8 @@ fn guidance_coverage(root: &Path, cli: &clap::Command) -> Result<String> {
             let mut at = 0;
             while at < words.len() {
                 let word = words[at];
-                if tops.contains(word) && (at == 0 || words[at - 1] == "arp4" || current.is_empty())
+                if tops.contains(word)
+                    && (at == 0 || calls_arp4(words[at - 1]) || current.is_empty())
                 {
                     // Walk down the commands the next words name, past the
                     // options a group takes before its command.

@@ -673,14 +673,19 @@ fn inserted_rows_copy_the_merges_of_style_rows_laid_out_over_two_rows() {
         args.extend(extra);
         cli(&store, &args, expected)
     };
-    // Row 6 alone, the row above, cuts the merges down the record on 5:6.
-    let cut = insert(&["--dry-run"], true);
+    // Row 6 alone, the row above, cuts the merges down the record on 5:6:
+    // without --style-from, the new record takes the rows of that record.
+    let chosen = insert(&["--dry-run"], true);
+    assert_eq!(chosen["operation"]["style_from"], 5, "{chosen}");
+    assert_eq!(chosen["operation"]["style_rows"], 2, "{chosen}");
+    assert_eq!(chosen["operation"]["merges"], true, "{chosen}");
     assert!(
-        cut["warnings"].as_array().is_some_and(|warnings| warnings
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("--style-from 5:6"))),
-        "{cut}"
+        chosen["style_chosen"]
+            .as_str()
+            .is_some_and(|why| why.contains("rows 5:6")),
+        "{chosen}"
     );
+    assert!(chosen["warnings"].is_null(), "{chosen}");
     let odd = insert(&["--style-from", "5:6", "--count", "3"], false);
     assert_eq!(odd["error"]["code"], "count_mismatch", "{odd}");
     fs::write(
@@ -897,28 +902,30 @@ fn revision_history(one_row: bool) -> Vec<u8> {
 
 #[test]
 fn a_style_row_cutting_a_record_of_two_rows_names_the_record_its_values_make() {
-    let warning = |one_row: bool, values: &str| {
+    let insert = |one_row: bool, values: &str, style_from: Option<&str>| {
         let id = "history.xlsx";
         let (_temp, store) = project_bytes(id, &revision_history(one_row), true);
         fs::write(store.root.join("version.yml"), values).unwrap();
-        let reply = cli(
-            &store,
-            &[
-                "rows",
-                "insert",
-                id,
-                "--sheet",
-                "履歴",
-                "--after",
-                "last",
-                "--values",
-                "version.yml",
-                "--reason",
-                "Add a version",
-                "--dry-run",
-            ],
-            true,
-        );
+        let mut args = vec![
+            "rows",
+            "insert",
+            id,
+            "--sheet",
+            "履歴",
+            "--after",
+            "last",
+            "--values",
+            "version.yml",
+            "--reason",
+            "Add a version",
+            "--dry-run",
+        ];
+        if let Some(style) = style_from {
+            args.extend(["--style-from", style]);
+        }
+        cli(&store, &args, true)
+    };
+    let cut = |reply: &Value| {
         reply["warnings"]
             .as_array()
             .and_then(|warnings| {
@@ -930,34 +937,45 @@ fn a_style_row_cutting_a_record_of_two_rows_names_the_record_its_values_make() {
             .unwrap_or_else(|| panic!("no warning of the cut record: {reply}"))
             .to_owned()
     };
+    let chosen = |reply: &Value, row: u64, rows: Option<u64>| {
+        assert_eq!(reply["operation"]["style_from"], row, "{reply}");
+        assert_eq!(reply["operation"]["style_rows"].as_u64(), rows, "{reply}");
+        assert!(reply["style_chosen"].is_string(), "{reply}");
+        assert!(reply["warnings"].is_null(), "{reply}");
+    };
     let one = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n";
-    // A version of one change is laid out like the version of one row (row
-    // 2); the heading row has the same merges but not its format.
-    let named = warning(true, one);
-    assert!(named.contains("give --style-from 2"), "{named}");
-    let named = warning(false, one);
+    // Without --style-from, a version of one change after a version of two
+    // takes the version of one row (row 2), not the row above it; the heading
+    // row has the same merges but not its format.
+    chosen(&insert(true, one, None), 2, None);
+    // With no version of one row, the record of two rows is named.
+    let named = cut(&insert(false, one, None));
     assert!(!named.contains("--style-from 1"), "{named}");
     assert!(
         named.contains("--style-from 4:5 for a record of 2 rows"),
         "{named}"
     );
-    // A second row leaving the merged columns empty continues the version.
-    let two = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {E: 税率を変更}\n";
-    let named = warning(true, two);
+    // Given --style-from cutting the record, the warning names the record
+    // and the command taking the operation back.
+    let named = cut(&insert(true, one, Some("6")));
     assert!(
-        named.contains("1 record(s) of 2 row(s)") && named.contains("give --style-from 5:6"),
+        named.contains("give --style-from 2")
+            && named.contains("(documents operations remove history.xlsx "),
         "{named}"
     );
+    // A second row leaving the merged columns empty continues the version.
+    let two = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {E: 税率を変更}\n";
+    chosen(&insert(true, two, None), 5, Some(2));
     // The version written again on its second row is one record repeated.
     let repeated = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {A: \"1.3\", C: 2026/12/12, E: 税率を変更}\n";
-    let named = warning(true, repeated);
+    let named = cut(&insert(true, repeated, None));
     assert!(
         named.contains("write the same values") && named.contains("give --style-from 5:6"),
         "{named}"
     );
     // So is the version alone written again, the date left to the first row.
     let partly = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {A: \"1.3\", E: 税率を変更}\n";
-    let named = warning(true, partly);
+    let named = cut(&insert(true, partly, None));
     assert!(
         named.contains("write the same values")
             && named.contains("1 record(s) of 2 row(s)")
@@ -996,11 +1014,56 @@ fn a_style_row_cutting_a_record_of_two_rows_names_the_record_its_values_make() {
     );
     // Two versions of one change each are records of one row.
     let versions = "- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {A: \"1.4\", C: 2026/12/13, E: 税率を変更}\n";
-    let named = warning(true, versions);
+    chosen(&insert(true, versions, None), 2, None);
+}
+
+#[test]
+fn an_empty_item_padding_a_record_of_two_rows_names_the_record_of_one_row() {
+    let warnings = |values: &str| {
+        let (_temp, store) = project_bytes("history.xlsx", &revision_history(true), true);
+        fs::write(store.root.join("version.yml"), values).unwrap();
+        let reply = cli(
+            &store,
+            &[
+                "rows",
+                "insert",
+                "history.xlsx",
+                "--sheet",
+                "履歴",
+                "--after",
+                "6",
+                "--style-from",
+                "5:6",
+                "--values",
+                "version.yml",
+                "--reason",
+                "Add a version",
+                "--dry-run",
+            ],
+            true,
+        );
+        reply["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|w| w.contains("write nothing"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // A version of one change written as a version of two with an empty
+    // second row is pointed to the version of one row.
+    let padded = warnings("- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {}\n");
+    assert_eq!(padded.len(), 1, "{padded:?}");
     assert!(
-        named.contains("2 record(s) of 1 row(s)") && named.contains("give --style-from 2"),
-        "{named}"
+        padded[0].contains("item 2 (style row 6)")
+            && padded[0].contains("1 record(s) of 1 row(s)")
+            && padded[0].contains("give --style-from 2"),
+        "{padded:?}"
     );
+    // A version of two changes writes both rows and takes no warning.
+    let two = warnings("- {A: \"1.3\", C: 2026/12/12, E: 単価を追加}\n- {E: 税率を変更}\n");
+    assert!(two.is_empty(), "{two:?}");
 }
 
 #[test]
@@ -3171,6 +3234,61 @@ fn copied_cells_paste_values_formulas_formats_and_merges() {
         true,
     );
     assert_eq!(copied["state"], "written", "{copied}");
+    // A range of the copied cells' size is pasted from its top left cell, as
+    // Excel pastes to a selection; one of another size names that cell.
+    let to = |place: &str, expected: bool| {
+        cli(
+            &store,
+            &[
+                "cells",
+                "copy",
+                "copy.xlsx",
+                "--sheet",
+                "表",
+                "--range",
+                "A1:C2",
+                "--to",
+                place,
+                "--reason",
+                "写す",
+                "--dry-run",
+            ],
+            expected,
+        )
+    };
+    let pasted = to("E6:G7", true);
+    assert_eq!(pasted["ok"], true, "{pasted}");
+    let refused = to("E6:F7", false);
+    assert_eq!(refused["error"]["code"], "invalid_range", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--to E6")),
+        "{refused}"
+    );
+    // A cell of a merge is copied with the whole merge, as Excel selects it.
+    for formats in [false, true] {
+        let mut args = vec![
+            "cells",
+            "copy",
+            "copy.xlsx",
+            "--sheet",
+            "表",
+            "--range",
+            "A1",
+            "--to",
+            "E10",
+            "--reason",
+            "写す",
+            "--dry-run",
+        ];
+        if formats {
+            args.push("--formats-only");
+        }
+        let merged = cli(&store, &args, true);
+        assert_eq!(merged["range_widened"]["given"], "A1", "{merged}");
+        assert_eq!(merged["range_widened"]["copied"], "A1:B1", "{merged}");
+    }
     let refused = cli(
         &store,
         &[
@@ -4917,6 +5035,19 @@ fn steps_are_written_together_or_not_at_all() {
         refused["error"]["error"]["code"], "invalid_reference",
         "{refused}"
     );
+    // A file a step names that is not there tells where relative paths are
+    // read from.
+    let refused = edit(
+        &steps.replace("values: table.yml", "values: work/table.yml"),
+        &[],
+        false,
+    );
+    assert!(
+        refused["error"]["error"]["paths"]
+            .as_str()
+            .is_some_and(|paths| paths.contains("relative path")),
+        "{refused}"
+    );
     assert_eq!(files(&store, "layout.xlsx"), before);
     let planned = edit(steps, &["--dry-run"], true);
     assert_eq!(planned["state"], "planned", "{planned}");
@@ -5653,7 +5784,7 @@ fn rows_and_readings_are_named_as_the_sheet_shows_them_now() {
         ],
         true,
     );
-    let listed: Vec<(&str, &Value)> = read["items"]
+    let listed: Vec<(&str, &Value)> = read["sheets"][0]["cells"]
         .as_array()
         .unwrap()
         .iter()
@@ -5674,6 +5805,118 @@ fn rows_and_readings_are_named_as_the_sheet_shows_them_now() {
     for (address, value) in listed {
         assert_eq!(written.get(address), Some(value), "{address}: {written:?}");
     }
+}
+
+/// A reading on stdout takes as many cells as fit in a reply, more than a
+/// hundred when they are short, and leaves none out to fit: each cell is
+/// listed once, in its sheet, without its sheet, ID or false style flags;
+/// a sheet's merges are on the page of its first cell, and the pages after
+/// list it by its name.
+#[test]
+fn readings_page_their_cells_in_their_sheets_as_many_as_fit() {
+    use crate::support::hard_cases::{BODY, Sheet, workbook};
+    let mut table = Sheet::default();
+    for row in 1..=200 {
+        table.put(&format!("A{row}"), &format!("品目{row}"), BODY);
+        table.put(&format!("B{row}"), &format!("{}", row * 10), BODY);
+        table.put(&format!("C{row}"), "備考", BODY);
+    }
+    for row in 1..=40 {
+        table.merge(&format!("E{row}:F{row}"), "", BODY);
+    }
+    let mut notes = Sheet::default();
+    notes.put("A1", "注記", BODY);
+    let (_temp, store) = project_bytes(
+        "long.xlsx",
+        &workbook(vec![("表".into(), table), ("注記".into(), notes)]),
+        true,
+    );
+    let mut listed = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    let mut pages = 0;
+    loop {
+        let offset_text = offset.to_string();
+        let read = cli(
+            &store,
+            &["extraction-read", "long.xlsx", "--offset", &offset_text],
+            true,
+        );
+        pages += 1;
+        assert!(
+            serde_json::to_vec(&read).unwrap().len() < 16 * 1024,
+            "{read}"
+        );
+        assert!(read.get("omitted_fields").is_none(), "{read}");
+        assert!(read.get("items").is_none(), "{read}");
+        let returned = read["page"]["returned"].as_u64().unwrap();
+        let mut counted = 0;
+        for sheet in read["sheets"].as_array().unwrap() {
+            let name = sheet["name"].as_str().unwrap();
+            let cells = sheet["cells"].as_array().unwrap();
+            if name == "表" {
+                // The merges are on the first page only.
+                assert_eq!(sheet.get("merges").is_some(), offset == 0, "{sheet}");
+                if offset > 0 {
+                    let keys: Vec<&String> = sheet.as_object().unwrap().keys().collect();
+                    assert_eq!(keys, ["cells", "name"], "{sheet}");
+                }
+            }
+            for cell in cells {
+                for key in ["sheet", "id"] {
+                    assert!(cell.get(key).is_none(), "{cell}");
+                }
+                for flags in [&cell["style"], &cell["font"]] {
+                    if let Some(flags) = flags.as_object() {
+                        assert!(flags.values().all(|flag| flag != false), "{cell}");
+                    }
+                }
+                let address = cell["address"].as_str().unwrap();
+                assert!(
+                    listed.insert((name.to_owned(), address.to_owned())),
+                    "{cell}"
+                );
+                counted += 1;
+            }
+        }
+        assert_eq!(counted, returned, "{read}");
+        if offset == 0 {
+            assert!(returned > 100, "{}", read["page"]);
+        }
+        match read["page"]["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => {
+                assert_eq!(listed.len() as u64, read["page"]["total"], "{read}");
+                break;
+            }
+        }
+    }
+    assert!(pages > 1, "{pages}");
+    assert!(listed.contains(&("注記".to_owned(), "A1".to_owned())));
+    // A limit still bounds the page.
+    let limited = cli(
+        &store,
+        &["extraction-read", "long.xlsx", "--limit", "5"],
+        true,
+    );
+    assert_eq!(limited["page"]["returned"], 5, "{limited}");
+    assert_eq!(limited["sheets"][0]["cells"].as_array().unwrap().len(), 5);
+    // Cells read by their addresses are listed in their sheets alone.
+    let cell = cli(
+        &store,
+        &["extraction-read", "long.xlsx", "--cell", "A1"],
+        true,
+    );
+    let sheets: Vec<&Value> = cell["sheets"].as_array().unwrap().iter().collect();
+    assert_eq!(sheets.len(), 2, "{cell}");
+    let cell = cli(
+        &store,
+        &["extraction-read", "long.xlsx", "--cell", "B2"],
+        true,
+    );
+    let sheets = cell["sheets"].as_array().unwrap();
+    assert_eq!(sheets.len(), 1, "{cell}");
+    assert_eq!(sheets[0]["name"], "表", "{cell}");
+    assert_eq!(sheets[0]["cells"][0]["value"], 20, "{cell}");
 }
 
 /// An export says where it no longer keeps the form of the original, and
@@ -5960,7 +6203,7 @@ fn inserted_rows_take_their_numbers_and_the_records_below_follow() {
     assert_eq!(
         reply["renumbered"],
         json!({"column":"A","inserted":{"A4":3},
-            "following":{"first":"A5","last":"A6","cells":2,"by":1,"now":"4-5"}}),
+            "following":{"first":"A5","last":"A6","cells":2,"by":1,"was":"3-4","now":"4-5"}}),
         "{reply}"
     );
     // The column numbered is not one left empty.

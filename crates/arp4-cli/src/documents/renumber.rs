@@ -368,6 +368,9 @@ impl Store {
                 "last": format!("{letters}{to}"),
                 "cells": count,
                 "by": records,
+                // The numbers the cells held: an agent took cells numbered
+                // before for empty ones the renumbering wrote into.
+                "was": format!("{}-{}", expected - i64::from(count), expected - 1),
                 "now": format!("{}-{}", expected - i64::from(count) + i64::from(records), expected - 1 + i64::from(records)),
             });
         }

@@ -24,7 +24,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -52,7 +52,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -77,7 +77,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -105,7 +105,7 @@ Options:
           [possible values: all, claude, github, codex, none]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --custom-agents <CUSTOM_AGENTS>
           Also install the custom agents a kind of work is delegated to, for the hosts --agent selects: structure (the worker and the independent reviewer of structure interpretation) or spec (those of a spec workflow). Give both as structure,spec. Agents installed once are kept in step without it; deleting their files takes them out
@@ -139,7 +139,7 @@ Options:
           Make the changes told
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -171,10 +171,10 @@ Commands:
   link-check           Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target
   search-refresh       Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
   structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself
-  elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements (each with the name of its page as sheet, which edits name) is returned instead, with the pages' names and fonts; --limit and --offset turn the pages, and --sheet reads fewer
+  elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements is returned instead, each in the element_metadata of its page, with the pages' names and fonts: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a page the page before began and lists its elements alone; --sheet reads fewer
   view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
   transform            Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
-  extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells (each with its sheet) is returned instead, with the rest of the extraction; --limit and --offset turn the pages
+  extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells is returned instead, each in the cells of its sheet, with the rest of the extraction: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A cell lists its font and style flags that are true, and a drawing its cells (at) and the shapes a connector joins (connects); --full keeps all, each cell's ID, and each drawing's anchor, transform and font
   structure-save       Save structure corrections; remove a managed work/structure view on success
   rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows. The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check
   columns              Insert or delete Excel worksheet columns, like rows
@@ -218,7 +218,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -252,7 +252,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -284,7 +284,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -318,7 +318,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits. Only where protected_originals of .arp/config.yml is unprotect
@@ -355,7 +355,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -389,7 +389,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits
@@ -429,7 +429,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -472,7 +472,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -511,7 +511,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           Why it moves, recorded in the registry revision
@@ -550,7 +550,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -581,7 +581,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -618,7 +618,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -681,7 +681,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -714,7 +714,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -744,7 +744,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -778,7 +778,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
           Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
@@ -796,7 +796,7 @@ Options:
 ## `arp4 documents elements-read`
 
 ```text
-Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements (each with the name of its page as sheet, which edits name) is returned instead, with the pages' names and fonts; --limit and --offset turn the pages, and --sheet reads fewer
+Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements is returned instead, each in the element_metadata of its page, with the pages' names and fonts: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a page the page before began and lists its elements alone; --sheet reads fewer
 
 Usage: arp4 documents elements-read [OPTIONS] <DOCUMENT>
 
@@ -818,7 +818,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --sheet <PAGES>
           Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, its number (1 for the first page) or its ID (sheet-1); repeat for several. Without it every page is read
@@ -861,7 +861,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
           Show the proposals alone, also of documents already adopted
@@ -906,7 +906,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
           The new file. Refused when it exists
@@ -927,7 +927,7 @@ Options:
 ## `arp4 documents extraction-read`
 
 ```text
-Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells (each with its sheet) is returned instead, with the rest of the extraction; --limit and --offset turn the pages
+Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells is returned instead, each in the cells of its sheet, with the rest of the extraction: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A cell lists its font and style flags that are true, and a drawing its cells (at) and the shapes a connector joins (connects); --full keeps all, each cell's ID, and each drawing's anchor, transform and font
 
 Usage: arp4 documents extraction-read [OPTIONS] <DOCUMENT>
 
@@ -949,13 +949,13 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --sheet <PAGES>
           Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, or its number (1 for the first page); repeat for several. Without it every page is read
 
       --cell <CELLS>
-          Only the cell at this address (E2), on the pages read; repeat, or separate with commas, for several. Read into the reply, not written with --out
+          Only the cell at this address (E2), on the pages read; repeat, or separate with commas, for several. Read into the reply, not written with --out; the sheets holding none are left out
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -995,7 +995,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --proposal
           Save into the proposal, before it is recorded and adopted. Without --proposal or --adopted, into the one of the two the document has
@@ -1034,7 +1034,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1071,7 +1071,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1159,7 +1159,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1234,7 +1234,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1311,7 +1311,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1348,7 +1348,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1427,7 +1427,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1506,7 +1506,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1577,7 +1577,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1614,7 +1614,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1687,7 +1687,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1760,7 +1760,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1787,7 +1787,7 @@ Options:
           Workbooks with a VBA project: accept that the edit leaves the cell addresses in the VBA code as they are, as Excel does. Give it only after a person checked the macros against the lines vba_not_updated lists; it is recorded with the operation
 
       --to <TO>
-          The top left cell to paste to, as the operations recorded before leave it
+          The top left cell to paste to, as the operations recorded before leave it, or a range of the size of the copied cells, as Excel pastes to a selection of that size
 
       --formats-only
           Copy the formats and merges only
@@ -1836,7 +1836,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -1873,7 +1873,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
@@ -1943,7 +1943,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
@@ -2016,7 +2016,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2080,7 +2080,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2146,7 +2146,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2183,7 +2183,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2253,7 +2253,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2323,7 +2323,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2387,7 +2387,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2457,7 +2457,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2521,7 +2521,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2584,7 +2584,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2621,7 +2621,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2715,7 +2715,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2812,7 +2812,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2879,7 +2879,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -2967,7 +2967,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3037,7 +3037,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3123,7 +3123,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3160,7 +3160,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3236,7 +3236,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3306,7 +3306,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3433,7 +3433,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3470,7 +3470,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3554,7 +3554,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3673,7 +3673,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3736,7 +3736,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3773,7 +3773,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3849,7 +3849,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3919,7 +3919,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -3989,7 +3989,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4026,7 +4026,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4104,7 +4104,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4168,7 +4168,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4205,7 +4205,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4280,7 +4280,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4344,7 +4344,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4381,7 +4381,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4496,7 +4496,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4560,7 +4560,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4597,7 +4597,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4699,7 +4699,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4768,7 +4768,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4820,7 +4820,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4860,7 +4860,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4897,7 +4897,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -4943,7 +4943,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --format <FORMAT>
           Format of the --out file; standard output is JSON
@@ -4986,7 +4986,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           What was looked at, and what was found
@@ -5032,7 +5032,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5084,7 +5084,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5121,7 +5121,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --file <FILE>
           The script, a file, or - for stdin
@@ -5190,7 +5190,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5227,7 +5227,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5264,7 +5264,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5301,7 +5301,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --input <INPUT>
           The value-edits request, a JSON or YAML file, or - for stdin. Its base and source_sha256 are those import, extraction-read and elements-read return (value_edit is the request with them)
@@ -5353,7 +5353,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out [<OUT>]
           New file inside .arp/cache/export, with the original's extension; given without a file, the original's name there
@@ -5396,7 +5396,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
           New PNG file to write
@@ -5450,7 +5450,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5487,7 +5487,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5527,7 +5527,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --id <ID>
           ID of the operation, as operations list gives it and as the reply of the edit that recorded it names it (operation.id)
@@ -5584,7 +5584,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --session <SESSION>
           Only the records of this session, as a record's `session` gives it
@@ -5630,7 +5630,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5670,7 +5670,7 @@ Options:
           Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5705,7 +5705,7 @@ Options:
           Return all details (not supported by spec workflow; use read pagination there)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -5750,7 +5750,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5783,7 +5783,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5851,7 +5851,7 @@ Options:
           Omit detailed diagnostics and accounting from the orchestration view
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5880,7 +5880,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5912,7 +5912,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5944,7 +5944,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6024,7 +6024,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>
 
@@ -6059,7 +6059,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6091,7 +6091,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6133,7 +6133,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6163,7 +6163,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6195,7 +6195,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>
 
@@ -6250,7 +6250,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>...
 
@@ -6292,7 +6292,7 @@ Options:
           Absolute or relative path to the provider executable; no shell evaluation
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6369,7 +6369,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6399,7 +6399,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reason <REASON>
           Short inline reason; use --reason-file for quotes or multiline text
@@ -6432,7 +6432,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6459,7 +6459,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6497,7 +6497,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6527,7 +6527,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6558,7 +6558,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6586,7 +6586,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --reply <REPLY>...
 
@@ -6623,7 +6623,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6672,7 +6672,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -6714,7 +6714,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -6764,7 +6764,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6791,7 +6791,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -6827,7 +6827,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -6866,7 +6866,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6890,7 +6890,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6914,7 +6914,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -6938,7 +6938,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -6977,7 +6977,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -7004,7 +7004,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -7031,7 +7031,7 @@ Options:
           Reviewed documents whose canonical structure corrections should be captured
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -7061,7 +7061,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -7085,7 +7085,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -7115,7 +7115,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --model <MODEL>
 
@@ -7161,7 +7161,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page
@@ -7194,7 +7194,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7247,7 +7247,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --out <OUT>
 
@@ -7283,7 +7283,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7325,7 +7325,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7373,7 +7373,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7421,7 +7421,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7480,7 +7480,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --structure <STRUCTURE>
 
@@ -7530,7 +7530,7 @@ Options:
           Save the batch editing request schema instead of the interpretation schema
 
       --limit <LIMIT>
-          Maximum items per page (default: 20); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
 
       --offset <OFFSET>
           Zero-based item offset (default: 0); use page.next_offset for the next page

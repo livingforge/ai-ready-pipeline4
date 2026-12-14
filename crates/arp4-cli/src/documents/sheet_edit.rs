@@ -909,6 +909,9 @@ struct Plan {
     /// The columns each new row given values leaves empty under the headings
     /// of its table, by row key: column letter to heading.
     left_empty: serde_json::Map<String, Value>,
+    /// Why the new rows take other style rows than the row next to them,
+    /// when no --style-from was given.
+    style_chosen: Option<String>,
     /// First and last position of the edited rows or columns on the final sheet.
     span: (u32, u32),
 }
@@ -1358,7 +1361,17 @@ impl Store {
             report["converted"] = json!(plan.conversions);
         }
         if !plan.warnings.is_empty() {
-            report["warnings"] = json!(plan.warnings);
+            // The command taking this operation back, written out to be run.
+            let remove = format!("(documents operations remove {} {op_id})", command_word(id));
+            let warnings: Vec<String> = plan
+                .warnings
+                .iter()
+                .map(|w| w.replace("(documents operations remove)", &remove))
+                .collect();
+            report["warnings"] = json!(warnings);
+        }
+        if let Some(chosen) = &plan.style_chosen {
+            report["style_chosen"] = json!(chosen);
         }
         if !plan.left_empty.is_empty() {
             report["left_empty"] = Value::Object(plan.left_empty.clone());
@@ -1480,6 +1493,7 @@ fn plan(
     let mut conversions = vec![];
     let mut warnings = vec![];
     let mut left_empty = serde_json::Map::new();
+    let mut style_chosen = None;
     ensure!(
         !edit.reason.trim().is_empty(),
         rejection("invalid_reason", "--reason must not be empty")
@@ -1588,7 +1602,8 @@ fn plan(
             );
             operation["at"] = json!(at);
             operation["count"] = json!(count);
-            let (style, merges) = if rows {
+            let mut style_rows = style_rows;
+            let (mut style, merges) = if rows {
                 match &style_spec {
                     Some(spec) => match sheet.parse(spec, true)? {
                         Anchor::Original(row) => (Some(row), true),
@@ -1654,14 +1669,6 @@ fn plan(
                     cut = Some((first, last, top, bottom));
                 }
             }
-            // A new row's values take the types of their columns, as the style
-            // row it takes holds them. A new column is new data, so its values
-            // stay as given.
-            let reference_row = |index: usize| {
-                style
-                    .filter(|_| rows)
-                    .map(|row| row + u32::try_from(index).unwrap_or(0) % style_rows)
-            };
             // A new row is keyed by column letters, or else by the headings
             // of the table it goes in: the nearest row above holding them all,
             // with the letters of columns that have no heading among them.
@@ -1684,6 +1691,60 @@ fn plan(
                 Some(sheet.heading_columns(&keys, from, letters)?)
             } else {
                 None
+            };
+            // Without --style-from, the row next to the new rows, which
+            // Excel would take, can cut a record laid out over several rows.
+            // When the values make records of one size that the sheet lays out
+            // in other rows (a version of one change in a revision history
+            // whose last version has two), the new rows take those rows. Values
+            // writing a record again on each of its rows are left to the
+            // warning below, which asks for them to be written once.
+            if style_from.is_none()
+                && !values.is_empty()
+                && let Some((first, _, top, bottom)) = cut
+            {
+                let records = sheet.records((top, bottom), &values, headings.as_ref())?;
+                if let (false, Some(size), Some((from, to))) =
+                    (records.repeated, records.size, records.like)
+                {
+                    let like = if from == to {
+                        format!("{from}")
+                    } else {
+                        format!("{from}:{to}")
+                    };
+                    style = Some(from);
+                    style_rows = to - from + 1;
+                    cut = None;
+                    operation["style_from"] = json!(from);
+                    match operation.as_object_mut() {
+                        Some(fields) if style_rows == 1 => {
+                            fields.remove("style_rows");
+                        }
+                        _ => operation["style_rows"] = json!(style_rows),
+                    }
+                    let holds = sheet
+                        .merges
+                        .iter()
+                        .any(|merge| from <= merge.rows.0 && merge.rows.1 <= to);
+                    match operation.as_object_mut() {
+                        Some(fields) if *no_merges || !holds => {
+                            fields.remove("merges");
+                        }
+                        _ => operation["merges"] = json!(true),
+                    }
+                    style_chosen = Some(format!(
+                        "row {first} next to the new rows cuts the record laid out over rows {top}:{bottom}; the values make {} record(s) of {size} row(s), so the new rows take the formats and merges of rows {like}, a record of {size} row(s). Give --style-from to take other rows",
+                        records.sizes.len()
+                    ));
+                }
+            }
+            // A new row's values take the types of their columns, as the style
+            // row it takes holds them. A new column is new data, so its values
+            // stay as given.
+            let reference_row = |index: usize| {
+                style
+                    .filter(|_| rows)
+                    .map(|row| row + u32::try_from(index).unwrap_or(0) % style_rows)
             };
             if count % style_rows != 0 {
                 let mut message = format!(
@@ -1877,6 +1938,58 @@ fn plan(
                     }
                 }
             }
+            // An item writing nothing under a style row that holds values
+            // pads the record the style rows lay out with an empty row, as a
+            // version of one change laid out like a version of two: the
+            // items that write make a record of fewer rows.
+            if let Some(first) = style.filter(|_| rows && !laid_out && style_rows > 1) {
+                let last = first + style_rows - 1;
+                let blank = |item: &Value| {
+                    item.as_object()
+                        .is_some_and(|item| item.values().all(Value::is_null))
+                };
+                let holds = |row: u32| {
+                    sheet.cells.values().any(|cells| {
+                        cells.get(&row).is_some_and(|cell| match cell.value() {
+                            CellValue::Null => false,
+                            CellValue::String(text) => !text.trim().is_empty(),
+                            _ => true,
+                        })
+                    })
+                };
+                let padded: Vec<String> = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| blank(item))
+                    .filter_map(|(index, _)| {
+                        let row = first + u32::try_from(index).unwrap_or(0) % style_rows;
+                        holds(row).then(|| format!("item {} (style row {row})", index + 1))
+                    })
+                    .collect();
+                let written: Vec<Value> =
+                    values.iter().filter(|item| !blank(item)).cloned().collect();
+                if !padded.is_empty() && !written.is_empty() {
+                    let mut warning = format!(
+                        "{} of --values write nothing, though the style rows they take hold values: the new rows pad a record laid out like rows {first}:{last} with empty rows. Unless the record is to show them empty, take this operation back (documents operations remove) and insert only the items that write",
+                        padded.join(", ")
+                    );
+                    let records = sheet.records((first, last), &written, headings.as_ref())?;
+                    if let (Some(size), Some((from, to))) = (records.size, records.like)
+                        && (from, to) != (first, last)
+                    {
+                        let style = if from == to {
+                            format!("{from}")
+                        } else {
+                            format!("{from}:{to}")
+                        };
+                        warning.push_str(&format!(
+                            ": they make {} record(s) of {size} row(s), laid out like rows {style}; give --style-from {style}",
+                            records.sizes.len()
+                        ));
+                    }
+                    warnings.push(warning);
+                }
+            }
             (at, at + count - 1)
         }
         EditKind::Delete { from, count } => {
@@ -1922,6 +2035,7 @@ fn plan(
         conversions,
         warnings,
         left_empty,
+        style_chosen,
         span,
     })
 }

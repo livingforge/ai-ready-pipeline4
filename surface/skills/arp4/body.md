@@ -4,7 +4,7 @@
 
 この本文だけで足りる作業（参照資料を読まない）: 資料を探す・読む・質問に答える、セルや表の値・数式を変える、Excelの表に行を足す、原本へ反映する。これらで拒否されたら、応答の `error`・`next_actions` で直す（`--help` も読まない）。
 
-下の表の作業だけ、その資料を最初のコマンドと同じターンで読む。資料の中のリンク先は、その作業に入ったときに読む。
+下の表の作業だけ、その資料を最初のコマンドと同じターンで読む（資料の読み取りをコマンドと並べて1回の応答で送る）。資料の中のリンク先は、その作業に入ったときに読む。
 
 | 作業 | 資料 |
 | --- | --- |
@@ -37,18 +37,21 @@
 
 コマンドは `arp4 documents <サブコマンド>`（`documents` を省かない）。応答は1行JSON（最大16 KiB）。切らずに全部読む。文書IDは応答の `document_id`（ふつう原本のファイル名）で、位置引数で1回書く。`--proposal`・`--adopted` は拒否の `next_actions` が示したときだけ付ける。
 
-1. **取り込む**: 最初に `documents import <原本> --adopt`（取り込み済みでも打つ。`state: unchanged` が返るだけ）。探す語が分かっていれば同じ呼び出しで2の検索を続ける。
+1. **取り込む**: 最初に `documents import <原本> --adopt`（取り込み済みでも打つ。`state: unchanged` が返るだけ）。探す語が分かっていれば同じ呼び出しで2の検索を、依頼が編集するシートを挙げていればその `extraction-read` を続ける。
    - 例: `& '.\arp4.exe' documents import docs/order.xlsx --adopt; & '.\arp4.exe' documents search SO-01417`
    - 応答に編集で使う `base`・`source_sha256`、シート名 `sheets` がある。
    - `no .arp/config.yml found` で拒否されたら、利用者に尋ねずに `documents init --sources <原本のフォルダ>`（原本が `docs/` の下なら `--sources` は省く）を打ってから取り込み直す。init は `.arp/` に設定を作るだけで、原本は変えない。
-2. **探す・読む**: 次のどれか1つ。ヒットで番地と今の値が分かったら読み直さずに3へ。
+2. **探す・読む**: 次のどれか1つ。ヒットで番地と今の値が分かったら読み直さずに3へ。編集するときは、検索で足りなければ編集するシートを `extraction-read` で1回の呼び出しにまとめて読む（`--sheet` を繰り返す: `--sheet 処理設計 --sheet 改訂履歴`）。`page.next_offset` があれば続きも読む。
    - `documents search <語> [<語>…]`（`--document <文書ID>` で1文書）: 表の行のヒットは `tables` の `sheet`・`columns` と項目の `row` で番地が決まる（列 `D`・`row` 1418 → `D1418`）。`values` は数値セルを数値、文字セルを文字で返し、数式は `formulas` にある。見出しだけの短い行は下の行の文字を `below` に持つ。応答中の `d1` などはその応答だけの名前で、他のコマンドには `document_id` を渡す。
    - `documents extraction-read <文書ID> [--sheet <名前>] [--cell <番地>]`: セルと番地。`documents elements-read <文書ID> [--sheet <名前>]`: 編集で指す要素IDと今の `value`（PowerPointのスライドは `--sheet slide-1`）。どちらも応答の `value_edit` が `base`・`source_sha256` を埋めた編集要求の雛形。
-   - `documents view <文書ID> --format md`: 文書全体をファイルに書くので、それを読む。
+   - `documents view <文書ID> --format md`: 文書全体をファイルに書くので、それを読む。行番号・番地がないので、質問に答えるときや文書全体を読むときに使い、編集の下調べには使わない。
    - 一覧と状態: `documents status`。
+
+**編集は文書ごとに1回の呼び出しで書く**: 3〜4の編集と6の書き出しは、入力ファイルを書くところから最後の編集まで1回の呼び出しに続ける。1つ書いて応答を見てから次を書かない（応答は書いた内容を示すだけで、次の編集に要る値はない。拒否されたコマンドは何も書かず、後ろのコマンドは走らない。前のコマンドが書いたものは残るので、拒否されたコマンドから後ろを直して打ち直す）。順序は、先に3の `values`（読んだ `base`、読んだときの番地）、次に4の行の挿入・削除を下の行から（上の行の番号は変わらない）、最後のコマンドに6の `--export --reviewer <自分の名前>`。挿入の後に `values` を書くと `base` が変わっていて拒否されるので、挿入した行の値は `--values` に入れる。ファイルは毎回新しい名前にする。
+   - 例（PowerShell）: `Set-Content -Encoding utf8 v1.json '<編集JSON>'; Set-Content -Encoding utf8 r1.yml '- {項目: 単価, チェック内容: 0以上}'; Set-Content -Encoding utf8 r2.yml '- {版数: "1.3", 改訂内容: 単価チェックを追加}'; & '.\arp4.exe' documents values <文書ID> --input v1.json; if ($?) { & '.\arp4.exe' documents rows insert <文書ID> --sheet 処理設計 --after 36 --renumber A --values r1.yml --reason "<理由>" }; if ($?) { & '.\arp4.exe' documents rows insert <文書ID> --sheet 改訂履歴 --after 4 --values r2.yml --reason "<理由>" --export --reviewer <自分の名前> }`。bashはヒアドキュメントでファイルを書き、コマンドを `&&` でつなぐ。
+
 3. **値を変える**: `documents values <文書ID> --input <編集JSON>`。
    - 編集JSON: `{"actor":"<自分の名前>","reason":"<理由>","base":"…","source_sha256":"…","edits":[{"sheet":"<シート>","cell":"D1418","before":<今の値>,"after":<新しい値>}]}`。数値セルの `after` は数値（`50`。`"50"` ではない）。日付のセルは `"2026/12/12"` と書けば日付になる（応答の `converted`）。`before` は検索の `values` か読んだ値。Wordの表のセルも同じ形で、`sheet` と番地はヒットのもの、値は文字。PowerPointなど要素で指すときは `elements-read` の `value_edit` を使う。
-   - ファイルを書いて実行するのを1回の呼び出しにする: PowerShell `Set-Content -Encoding utf8 <ファイル> '<JSON>'; & '.\arp4.exe' documents values …`、bashはヒアドキュメントの後に `&&`。ファイルは毎回新しい名前にする。
    - 応答の `written` が書いた内容。確かめるために読み直さない。
 4. **Excelで行と行の間に行を足す**（表の記録、罫線を文字で描いた表の行、箇条の行など）: `documents rows insert <文書ID> --sheet <シート> --after <行番号> --values <YAMLファイル> --reason "<理由>"`。
    - 下の行の値を `values` で1行ずつずらして空けない: 書式・結合・行の高さが付いてこず、ずらした先の最後の行は書式のないセルになる。
@@ -56,6 +59,7 @@
    - 数式は挿入後の番地で書く（3行目の後に入れた行は4行目）。書式と、その行の中の結合（方眼紙の欄）は上の行から写る。表の最後に記録を足すだけなら `--after` にその最後の行（表の下端の太線は新しい最後の行の下へ移る）。そのときの `--style-from` は付けないか、その最後の行（別の記録の行を書式元にすると、太線が新しい行の上に残る）。
    - 通し番号（No・項番）のある表では `--renumber <番号の列の文字>` を付ける（`--renumber A`）。新しい行に前の記録の次の番号が入り、後ろの記録の番号も繰り下がる（応答の `renumbered`）。番号は `--values` に書かず、後ろの番号を `values` で1つずつ直さない。書いた番号が上の記録の続きでないか下の記録と重なれば、応答の `warnings` が示すので、取り消して `--renumber` で入れ直す。
    - 応答の `written`・`converted` が書いた値。確かめるための `--dry-run` は要らない。
+   - `--style-from` を付けないとき、すぐ上の行が複数行の記録（2行で1件の版など）を切るなら、CLIが値の形に合う記録の行を書式元に選ぶ（応答の `style_chosen`）。取り消して入れ直さない。
    - 行番号とセルの番地は、どのコマンドでも「今のシートに見えているもの」。行を挿入すると、その下の行は挿入した行数だけ番号が増える（20行目の後に1行入れると、新しい行が21行目、元の21行目は22行目）。挿入の後の `values` の `cell` や次の `rows insert` は、増えた後の番号で書く。応答の `span` が新しい行の番号、`neighbors` がその上下の行。
    - 図形のあるシートで行・列・セルを挿入・削除・移動すると、応答の `drawings` が動く図形を示す: `deleted`（一緒に消える図形と、覆っていたセル `cells`）、`resized`（覆うセルが増減する）、`moved`（動く）。後の2つは `cells` の `before`・`after`。依頼が消すと言っていない図形が `deleted` にあれば、`warnings` のとおり先に `drawings place … --placement oneCell` にしてから削除し直す。
    - 応答の `left_empty` は、追加した行で値のない列と、その表の見出し。依頼がその見出しの値を言っていれば `values` で書き足す。依頼のかぎかっこの中は、「空」「なし」などの語を含んでもその列に書く文字（「説明は「指定なし」」なら説明の列に `指定なし`）。

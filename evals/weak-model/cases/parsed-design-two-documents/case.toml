@@ -1,0 +1,29 @@
+description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), carry one change through two design documents: add a column to a table definition (renumbering the columns after it) and record a one-change version in its revision history like the other one-change version, raise the cover's version, then add a check and its message to the function design and record a version there, and write both back. The new rows look like their neighbours, and nothing else of the three documents changes."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+check_case = "design-two-documents-writeback"
+prompt = """受注に「配送希望日」の項目を追加するので、設計書を2つ直してください。
+
+1. docs/テーブル定義書_受注.xlsx
+- T_JUCHU シートのカラム定義で、「備考」(BIKOU) の次にカラム「配送希望日」を追加（物理名 HAISO_KIBO_DATE、データ型 DATE、NOT NULL ではない、備考「受注日以降」）。No は通し番号なので後ろのカラムも振り直す
+- 改訂履歴に版 1.3（改訂日 2026/12/12、改訂箇所 T_JUCHU、改訂内容「カラム「配送希望日」を追加」、改訂者 山田、承認者 鈴木）を他の版と同じ書き方で追加し、表紙の版数も 1.3 に
+
+2. docs/機能設計書_受注登録.xlsx
+- 処理設計シートの入力チェックの表の最後に No.6「配送希望日」（チェック内容「省略可。受注日以降の日付」、メッセージID E006）を追加
+- メッセージ一覧に E006（区分 エラー、メッセージ「配送希望日は受注日以降を指定してください。」）を追加
+- 改訂履歴シートに版 1.3（改訂日 2026/12/12、改訂内容「配送希望日のチェックを追加」、改訂者 山田）を追加し、処理設計の更新日を 2026/12/12 に
+
+どちらも様式を崩さないように。終わったら両方とも原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"

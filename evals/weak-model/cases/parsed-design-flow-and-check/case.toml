@@ -1,0 +1,22 @@
+description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise the shape-heavy function design in one go: rename a flowchart step and reword the callout beside it, add a check to the check table and its message to the message list, record a version in the revision history and update the date, and write it back. The new rows look like their neighbours, the tables' thick bottom edges move to the new last rows, the shapes keep their places (the picture and callout below the inserted rows move down with them), and nothing else of the three documents changes."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """docs/機能設計書_受注登録.xlsx を版 1.3 に改訂します。
+- 処理フローの「在庫引当」の処理の名前を「在庫引当・保留出力」に変え、その横の吹き出しの文を「在庫不足の明細は保留ファイルへ出力する。部分引当はしない。」に
+- 処理設計シートの入力チェックの表の最後に No.6「単価」を追加（チェック内容「0以上。省略時は商品マスタの標準単価」、メッセージID E006）
+- メッセージ一覧に E006 を追加（区分 エラー、メッセージ「単価は0以上で入力してください。」）
+- 改訂履歴シートに版 1.3（改訂日 2026/12/12、改訂内容「在庫引当の保留出力と単価チェックを追加」、改訂者 山田）を追加し、処理設計の更新日を 2026/12/12 に
+図形や画像もある設計書なので、レイアウトを崩さないように。終わったら原本に反映してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx"
+target = "docs/機能設計書_受注登録.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx"
+target = "docs/テーブル定義書_受注.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx"
+target = "docs/旧様式設計書.xlsx"
