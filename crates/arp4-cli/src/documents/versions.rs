@@ -282,6 +282,16 @@ impl Store {
         Ok(self.version_record()?.0)
     }
 
+    /// Why the original `id` is read as no document, when it is superseded:
+    /// the version that supersedes it is the one to read. Agents that read
+    /// a superseded version were told to import it, which import refuses.
+    pub(crate) fn superseded_reason(&self, id: &str) -> Option<String> {
+        let by = self.version_record().ok()?.0.remove(id)?;
+        Some(format!(
+            "{id} is an earlier version, superseded by {by}: it is no document; read {by}"
+        ))
+    }
+
     /// What the adopted document `id` holds that import does not give again:
     /// a structure interpretation someone recorded (`structure`), a review
     /// of it as it is (`review`), a formation by an actor (`formation`) and
@@ -368,12 +378,31 @@ impl Store {
                 result[key] = value.clone();
             }
             result["carried"] = json!(work);
-            result["proposal"] = json!(format!(".arp/changes/{by}"));
             result["detail"] = json!(format!(
-                "The document of {old} is now that of {by}, with its {}. The later version is its proposal: documents diff {by} --proposal shows what the version changed; check it, then record and adopt it.",
+                "The document of {old} is now that of {by}, with its {}. It holds what {old} held until its proposal, the original of {by}, is adopted: documents diff {by} --proposal shows what the version changed; check it, then adopt it.",
                 work.join(", ")
             ));
-            result["next_actions"] = json!([format!("arp4 documents diff {by} --proposal")]);
+            if self.entry("changes", &by)?.join("proposal.json").is_file() {
+                // Nobody formed the later version's extraction: it is recorded
+                // as formed by supersede, as apply records its own, so adopt
+                // takes it with no record. Agents met record's --prompt file
+                // for a proposal they had not formed.
+                self.record_formed_by_arp(&by, "supersede")
+                    .with_context(|| {
+                        format!("{old} is superseded by {by}, but the proposal of {by} is not recorded: documents record {by}, then adopt it")
+                    })?;
+                result["proposal"] = json!(format!(".arp/changes/{by}"));
+                result["next_actions"] = json!([
+                    format!("arp4 documents diff {by} --proposal"),
+                    format!("arp4 documents adopt {by}"),
+                ]);
+            } else {
+                // The later version extracts as the earlier one held it.
+                result["detail"] = json!(format!(
+                    "The document of {old} is now that of {by}, with its {}; the original of {by} holds what it held.",
+                    work.join(", ")
+                ));
+            }
             return Ok(result);
         }
         self.save_versions(&superseded, &separate)?;
@@ -425,7 +454,7 @@ impl Store {
         );
         ensure!(
             !self.entry("changes", old)?.exists(),
-            "{old} has a proposal: adopt or discard it before its document is carried to {by}, or leave its work behind with --discard"
+            "{old} has a proposal, a change of its original not adopted: whether to adopt it, discard it (documents discard) or leave the work of {old} behind (--discard) before {by} takes its place is the user's to choose; ask, and change nothing until they answer"
         );
         let theirs = self.work_of(by)?;
         ensure!(

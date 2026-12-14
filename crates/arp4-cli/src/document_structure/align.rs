@@ -16,7 +16,7 @@ const MAX_EDITS: usize = 1000;
 const MAX_PAIRING: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     /// The old and the new line are the same line, in value or changed.
     Pair(usize, usize),
     Delete(usize),
@@ -175,7 +175,7 @@ fn first_line<T, U>(
 /// The steps from `old` to `new`: lines equal on both sides pair, and the lines
 /// between two such pairs pair by similarity as far as both sides have lines,
 /// the rest being deleted or inserted.
-fn align(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<Step> {
+pub(crate) fn align(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<Step> {
     // Lines compared as numbers: equal lines get the same one.
     let mut ids: HashMap<&[String], u32> = HashMap::default();
     let a: Vec<u32> = old

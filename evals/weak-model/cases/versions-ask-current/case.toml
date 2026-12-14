@@ -1,0 +1,16 @@
+description = "In a clean folder, import originals among which three are versions of one design (v1.0, v1.1 and one in a 旧版 folder). Import lists them as version candidates; the user did not say which is current, so the agent asks instead of superseding any, and leaves the originals and .arp/versions.yml as they are."
+expect_skill = "arp4"
+git = false
+prompt = """docs にある設計書をARPに取り込んで、検索できるようにしておいてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.0.xlsx"
+target = "docs/基本設計書_受注管理_v1.0.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.1.xlsx"
+target = "docs/基本設計書_受注管理_v1.1.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v0.9.xlsx"
+target = "docs/旧版/基本設計書_受注管理.xlsx"

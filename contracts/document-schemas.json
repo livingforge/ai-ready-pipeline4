@@ -11905,9 +11905,10 @@
       "by": {
         "enum": [
           "import",
-          "apply"
+          "apply",
+          "supersede"
         ],
-        "description": "The content is what ARP extracted from the original, adopted without forming: by import as imported, by apply as re-extracted after writing back a confirmed export. No actor, model or prompt."
+        "description": "The content is what ARP extracted from the original, adopted without forming: by import as imported, by apply as re-extracted after writing back a confirmed export, by supersede as the later version a document carried from the earlier one takes. No actor, model or prompt."
       },
       "content": {
         "pattern": "^[a-f0-9]{64}$",

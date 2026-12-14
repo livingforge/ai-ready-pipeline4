@@ -12,6 +12,7 @@ use arp4_cli::{
         ShapeRequest, SheetEdit, SlideEdit, SlideEditKind, Store, TableRequest, command_word,
         invalid_rule, list_formula, rule_formula,
     },
+    project::DEFAULT_SOURCES,
 };
 mod cli;
 mod edit_steps;
@@ -191,7 +192,11 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             } else {
                 let mut root = std::env::current_dir()?;
                 if !matches!(command, DocumentCommand::Init { .. }) {
-                    root = arp4_cli::project::discover(&root)?;
+                    root = match arp4_cli::project::discover(&root) {
+                        Ok(found) => found,
+                        Err(_) if imports_below_default_sources(&command, &root) => root,
+                        Err(error) => return Err(error),
+                    };
                 }
                 root
             };
@@ -199,6 +204,23 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 fs::create_dir_all(&root)?;
             }
             let root = arp4_cli::data::canonicalize(&root)?;
+            // The first import of an original below docs/ initializes the
+            // project, as init does with its default sources folder: agents
+            // imported first, met the refusal and ran init, which the skill
+            // had them run without asking anyway.
+            let initialized = !under(&root, ".arp/config.yml")?.is_file()
+                && imports_below_default_sources(&command, &root);
+            // A root named with --root that holds no project is refused as
+            // one found by none, before the lock below makes .arp there.
+            if !initialized
+                && !matches!(command, DocumentCommand::Init { .. })
+                && !under(&root, ".arp/config.yml")?.is_file()
+            {
+                anyhow::bail!(
+                    "no .arp/config.yml found in {}; run documents init",
+                    root.display()
+                );
+            }
             // Rebuilding the search index writes only a cache, and is not
             // recorded, but two must not run together.
             let mutate = operation_log::changes_documents(&command)
@@ -224,6 +246,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 Store::init(&root, &sources)?;
                 output.emit(json!({"state":"initialized","root":root}), true);
                 return Ok(true);
+            }
+            if initialized {
+                Store::init(&root, DEFAULT_SOURCES)?;
             }
             let store = Store::open(&root)?;
             exportable_after(&store, &export)?;
@@ -670,6 +695,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         } else {
                             "unchanged"
                         });
+                        if initialized {
+                            result["initialized"] = json!(".arp/config.yml");
+                        }
                         if failed_any {
                             result["error"] = json!({"code":"operation_failed","message":"Some originals could not be imported or adopted; see failed. The other originals were."});
                             output.emit(result, false);
@@ -727,6 +755,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             && let Ok(names) = store.page_names(id)
                         {
                             result["sheets"] = json!(names);
+                        }
+                        if initialized {
+                            result["initialized"] = json!(".arp/config.yml");
                         }
                         result
                     }
@@ -1215,27 +1246,42 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         } else {
                             let mut changes = vec![];
                             let mut summary = json!({});
+                            let mut records = serde_json::Map::new();
                             // With one comparison kind, summary already names it.
                             let several = array(&result["comparisons"])?.len() > 1;
                             for comparison in array(&result["comparisons"])? {
                                 let kind = string(&comparison["kind"])?;
-                                let listed = array(&comparison["changes"])?;
-                                let repeated = repeated_history(listed);
-                                summary[kind] =
-                                    json!(listed.len() - usize::from(repeated.is_some()));
-                                for (index, change) in listed.iter().enumerate() {
-                                    if repeated == Some(index) {
+                                let mut listed = 0;
+                                for change in array(&comparison["changes"])? {
+                                    // The records of the extraction and of row
+                                    // and column identities follow the content:
+                                    // agents read a row's identity added as an
+                                    // empty row ARP inserted. They are counted;
+                                    // --full and a saved diff list them.
+                                    let file = change["path"]
+                                        .as_str()
+                                        .and_then(|path| path.split('/').nth(1))
+                                        .filter(|file| INTERNAL_RECORDS.contains(file));
+                                    if let Some(file) = file {
+                                        let count =
+                                            records.entry(file.to_owned()).or_insert(json!(0));
+                                        *count = json!(count.as_u64().unwrap_or(0) + 1);
                                         continue;
                                     }
+                                    listed += 1;
                                     let mut item = change.clone();
                                     if several {
                                         item["comparison"] = json!(kind);
                                     }
                                     changes.push(item);
                                 }
+                                summary[kind] = json!(listed);
                             }
                             let mut page = output.page(changes);
                             page["summary"] = summary;
+                            if !records.is_empty() {
+                                page["records_changed"] = Value::Object(records);
+                            }
                             page["authority_changed"] = result["authority_changed"].clone();
                             page
                         };
@@ -1343,6 +1389,31 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether `command` imports an original, or a folder of them, below
+/// `docs/` of the folder `root`: the one import initializes, when the folder
+/// holds no project, as init does with its default sources folder. A path
+/// is read as import reads it, from the root or from the sources folder.
+fn imports_below_default_sources(command: &DocumentCommand, root: &std::path::Path) -> bool {
+    let DocumentCommand::Import { source, .. } = command else {
+        return false;
+    };
+    let sources = root.join(DEFAULT_SOURCES);
+    let path = if source.is_absolute() {
+        source.clone()
+    } else if root.join(source).exists() {
+        root.join(source)
+    } else {
+        sources.join(source)
+    };
+    match (
+        arp4_cli::data::canonicalize(&path),
+        arp4_cli::data::canonicalize(&sources),
+    ) {
+        (Ok(path), Ok(sources)) => path.starts_with(&sources),
+        _ => false,
+    }
 }
 
 /// What a hit tells of its document goes under `document`, which the page
@@ -3542,32 +3613,10 @@ fn count_carried_cells(carried: &mut Value) {
     }
 }
 
-/// The change of the layout's history among `changes` that tells nothing the
-/// change of the pending operations beside it does not: the layout records
-/// each operation the mappings hold, with a fixed reason in place of the
-/// operation's. `--full` and a saved diff keep it.
-fn repeated_history(changes: &[Value]) -> Option<usize> {
-    let ids = |list: &Value| -> Vec<String> {
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|operation| operation["id"].as_str().map(str::to_owned))
-            .collect()
-    };
-    let at = changes
-        .iter()
-        .position(|change| change["path"] == "/layout.yml/history")?;
-    let operations = changes
-        .iter()
-        .find(|change| change["path"] == "/mappings.yml/operations")?;
-    let (before, after) = (ids(&changes[at]["before"]), ids(&changes[at]["after"]));
-    let pending = ids(&operations["after"]);
-    let kept = before.iter().all(|id| after.contains(id));
-    let told = after
-        .iter()
-        .all(|id| before.contains(id) || pending.contains(id));
-    (kept && told).then_some(at)
-}
+/// The files of a document's records a page of a diff counts rather than
+/// lists: what the extraction was made from, and the identities and layout
+/// of rows and columns.
+const INTERNAL_RECORDS: [&str; 2] = ["document.yml", "layout.yml"];
 
 /// Replace an export report's detail arrays with counts under `summary` and drop
 /// verification hashes unless requested; the full report stays in `.report.json`.

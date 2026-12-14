@@ -277,6 +277,17 @@ impl Store {
         }
         Ok(adopted)
     }
+    /// Records the proposal of `id`, which ARP made by `by` without anyone
+    /// forming it, as formed so, ready to adopt with no record, as apply
+    /// records the extraction it makes.
+    pub(super) fn record_formed_by_arp(&self, id: &str, by: &str) -> Result<()> {
+        let dir = self.proposal(id)?;
+        let (formed, _) = self.inspect_records(&dir, false, false)?;
+        write(
+            &dir.join("formation.json"),
+            &json!({"schema_version":"1","content":formed.fingerprint,"by":by}),
+        )
+    }
     pub fn record(&self, id: &str, model: &str, actor: &str, prompt: &Path) -> Result<Value> {
         nonempty(model)?;
         nonempty(actor)?;
@@ -327,13 +338,22 @@ impl Store {
         if self.holds_as_extracted(id, &proposal, &plan, &result.fingerprint)? {
             return self.adopt_import(id);
         }
-        self.adopt_inspected(
+        // What apply or supersede extracted holds no edits to review: status
+        // lists it adopted as extracted, and so does the reply.
+        let extracted = self
+            .formation(&proposal)
+            .is_ok_and(|(f, _)| formed_by_arp(&f));
+        let mut adopted = self.adopt_inspected(
             &proposal,
             &plan,
             &result.meta["document_id"],
             &result.fingerprint,
             result.source_current,
-        )
+        )?;
+        if extracted && adopted.get("state").is_none() {
+            adopted["state"] = json!("adopted_as_extracted");
+        }
+        Ok(adopted)
     }
     /// Whether the proposal of `id` holds what import extracted, not
     /// recorded, so that `documents adopt` takes it as extracted.
@@ -396,6 +416,7 @@ impl Store {
             );
         }
         let review = self.kept_review(&current, proposal, &formation)?;
+        let registry_entries = self.registry_entries_changed(&current, proposal)?;
         let dest = current.clone();
         fs::create_dir_all(dest.parent().unwrap())?;
         let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
@@ -448,7 +469,41 @@ impl Store {
             adopted["state"] = json!("reviewed");
             adopted["review"] = json!("kept");
         }
+        if !registry_entries.is_empty() {
+            adopted["detail"] = json!(format!(
+                "The registry records in registry_entries quote passages this adoption changed or removed, or passages beside them, or depend on records that do; their evidence and approvals stay as they were: tell the user, then capture {doc_id} again and check them with spec registry apply"
+            ));
+            adopted["registry_entries"] = json!(registry_entries);
+        }
         Ok(adopted)
+    }
+}
+impl Store {
+    /// The registry records that adopting the proposal at `proposal` leaves
+    /// to be checked again: those quoting passages of the document at
+    /// `current` it changes or removes, or passages under the same headings,
+    /// and those depending on them, as diff --proposal tells in source_impact.
+    /// Only text originals are compared so.
+    fn registry_entries_changed(&self, current: &Path, proposal: &Path) -> Result<Vec<String>> {
+        if !under(&self.arp, "registry")?
+            .join("registry.json")
+            .is_file()
+        {
+            return Ok(vec![]);
+        }
+        let after = self.inspect_records(proposal, false, false)?.0.extraction;
+        let Some(impact) = self.source_impact(current, &after)? else {
+            return Ok(vec![]);
+        };
+        let mut entries = BTreeSet::new();
+        for change in array(&impact["changes"])? {
+            if change["review_required"] == true {
+                for entry in array(&change["affected_entries"])? {
+                    entries.insert(string(entry)?.to_owned());
+                }
+            }
+        }
+        Ok(entries.into_iter().collect())
     }
 }
 /// Whether formation `f` records content ARP extracted, by import or by

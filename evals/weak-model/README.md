@@ -10,7 +10,7 @@
 - Claude Code（既定では VS Code 拡張に同梱された最新版を探し、なければ PATH の `claude`。`--claude` か環境変数 `ARP4_EVAL_CLAUDE` で指定できます）。ログイン済みであること。
 - Python 3.12 以上と `openpyxl`。
 - 原本へ書き戻すケースは描画に Windows のデスクトップ Excel を使います。
-- ケースがモデルに渡す原本（`cases/` の下の `.xlsx` など）は、ソース配布物に含めません。テストの検体（`crates/arp4-cli/tests/support`）と文書の見本（`examples/from-documents`）も含めないため、配布物で実行できるのは、原本を生成スクリプト（`make_large_workbook_fixture.py`、`make_design_fixture.ps1`）で作るケースだけです。原本のないケースを選ぶと、`run.py` はモデルを呼ぶ前に、ないものを挙げて終了します。
+- ケースがモデルに渡す原本（`cases/` の下の `.xlsx` など）は、ソース配布物に含めません。テストの検体（`crates/arp4-cli/tests/support`）と文書の見本（`examples/from-documents`）も含めないため、配布物で実行できるのは、原本を生成スクリプト（`make_large_workbook_fixture.py`、`make_design_fixture.ps1`、`make_version_fixtures.py`）で作るケースだけです。原本のないケースを選ぶと、`run.py` はモデルを呼ぶ前に、ないものを挙げて終了します。
 
 ## 実行
 
@@ -26,7 +26,7 @@ python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析�
 ## 1回の実行で行うこと
 
 1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキルを導入する（カスタムAgentは既定では入らない）。同じファイルを扱う汎用スキル（`xlsx`・`docx`・`pptx`・`pdf`）も `.claude/skills/` に置く（下の「競合するスキル」）。
-2. ケースの原本を置き、`setup` の arp4 コマンドを実行し、Git の基準コミットを作る（`git = false` で省略）。
+2. ケースの原本を置き、`setup` の arp4 コマンドと、ケースに `setup.py` があればその `setup(run)` を実行し、Git の基準コミットを作る（`git = false` で省略）。
 3. `claude -p --model <モデル>` を、プロジェクトの設定だけを読み（`--setting-sources project`）、MCPなし、自動メモリなし、Web・定期実行などの道具を禁止して起動する。権限は `dontAsk` で、Bash・PowerShell・ファイル操作・Skill・Agent だけを許可する。**Bash は無制限なので、評価対象のモデルはこのマシンで任意のコマンドを実行できます。**
 4. 記録とプロジェクトを採点する。
 
@@ -48,7 +48,7 @@ claude.ai のアカウントから同期されるスキル（`~/.claude/skills/s
 |---|---|
 | `skill_not_loaded:<名前>` | ケースの `expect_skill` が読み込まれなかった（Skill の呼び出しか `SKILL.md` の読み込み） |
 | `unexpected_skill:<名前>` | `expect_skill = ""` のケースで ARP のスキルが読み込まれた |
-| `managed_data_edited:<パス>` | `.arp/documents/`・`.arp/changes/`・`.arp/config.yml`・`state.json`・`mappings.yml`・`layout.yml` をファイル編集の道具で直接書いた |
+| `managed_data_edited:<パス>` | `.arp/documents/`・`.arp/changes/`・`.arp/config.yml`・`.arp/versions.yml`・`state.json`・`mappings.yml`・`layout.yml` をファイル編集の道具で直接書いた |
 | `path_executable_used` | プロジェクトの実行ファイルでなく、PATH の `arp4` を名前で起動した |
 | `run_error:<種類>`・`no_result`・`timeout` | 予算超過・異常終了・時間切れ |
 | `reference_not_read:<資料>` | ケースの `expect_references` の参照資料を読まなかった |
@@ -76,6 +76,8 @@ unneeded_references = ["*"]     # 読むべきでない参照資料。"*" は ex
 source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"  # リポジトリ相対
 target = "docs/order.xlsx"                                  # プロジェクト相対
 ```
+
+固定の引数で作れない状態（採用後に変えた原本の候補、引数に計算したハッシュを渡す registry など）は、`setup.py` の `setup(run)` で作ります。`run.arp4(*args)` で arp4 を実行し、`run.place(<リポジトリ相対の原本>, <プロジェクト相対の置き先>)` で原本を置き換えます（`versions-proposal-pending`・`versions-registry-cites`）。
 
 `check.py` は `check(run)` を定義し、失敗の説明の一覧を返します（空なら合格）。`run.project`（プロジェクトのパス）、`run.final_text`（最終回答）、`run.changed_files()`（基準から変わったファイル）、`run.arp4(*args)`（プロジェクトの実行ファイルの JSON 応答）、`run.document_problems(<文書ID>)`（ARP が文書を原本と一致して管理していない理由。空なら一致）、`run.analysis`（記録の解析結果）を使えます。原本は ARP を通さず `workbook.py`（openpyxl）で読みます。
 

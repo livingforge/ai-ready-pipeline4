@@ -45,18 +45,118 @@ fn compare(before: &Value, after: &Value, path: &str, out: &mut Vec<Value>) {
             if ids(a) != ids(b) {
                 out.push(json!({"path":format!("{path}/order"),"before":ids(a),"after":ids(b),"kind":"changed"}));
             }
-        } else if path.starts_with("/content/") && a.len() == b.len() {
-            // Array bodies bind values by slot. Keep scalar edits readable;
-            // structural identity moves are reported separately from layout.
-            for (index, (x, y)) in a.iter().zip(b).enumerate() {
-                compare(x, y, &format!("{path}/{index}"), out);
-            }
+        } else if path.starts_with("/content/") {
+            compare_items(a, b, path, out);
         } else {
             out.push(json!({"path":path,"before":before,"after":after,"kind":"changed"}));
         }
     } else {
         out.push(json!({"path":path,"before":before,"after":after,"kind":"changed"}));
     }
+}
+
+impl Store {
+    /// How the text extraction `after` changes the passages of the adopted
+    /// document at `current`, with the registry records citing them: the
+    /// source_impact of a proposal. None unless both are text extractions.
+    pub(super) fn source_impact(
+        &self,
+        current: &Path,
+        after: &Extraction,
+    ) -> Result<Option<Value>> {
+        let native_text = |e: &Extraction| {
+            e["parser"]
+                .as_str()
+                .is_some_and(|p| p.contains(";native-text/"))
+        };
+        // Only then is the current one read.
+        if !current.exists() || !native_text(after) {
+            return Ok(None);
+        }
+        let before = self.inspect_records(current, false, false)?.0.extraction;
+        if !native_text(&before) {
+            return Ok(None);
+        }
+        let registry_path = under(&self.arp, "registry")?;
+        let registry = if registry_path.join("registry.json").exists() {
+            Some(crate::registry::load(&registry_path)?)
+        } else {
+            None
+        };
+        Ok(Some(crate::source_impact::compare(
+            &before,
+            after,
+            registry.as_ref(),
+        )?))
+    }
+}
+
+/// The changes between the items `a` and `b` of a content array, a table's
+/// rows above all: equal items pair, those between pair by the values they
+/// share, and the rest are added or removed. A paired item's changes are
+/// told under its index in `b`, with the record it changes in `row`, a
+/// removed one's under its index in `a`. A row added to a version is so one
+/// item, not the table before and after.
+fn compare_items(a: &[Value], b: &[Value], path: &str, out: &mut Vec<Value>) {
+    use crate::document_structure::align::{Step, align};
+    let values = |items: &[Value]| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| match item {
+                Value::Object(fields) => fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}\u{1f}{v}"))
+                    .collect(),
+                Value::Array(cells) => cells.iter().map(Value::to_string).collect(),
+                other => vec![other.to_string()],
+            })
+            .collect()
+    };
+    for step in align(&values(a), &values(b)) {
+        match step {
+            Step::Pair(i, j) => {
+                let at = out.len();
+                compare(&a[i], &b[j], &format!("{path}/{j}"), out);
+                // A record's change names its row, which a position alone
+                // does not: agents read the table again to say whose it was.
+                // A record is a table row, its values all plain; the element
+                // holding the table is none. One of a single value, such as
+                // a paragraph's text, is the change itself.
+                let record = b[j].as_object().is_some_and(|fields| {
+                    fields.len() > 1 && fields.values().all(|v| !v.is_object() && !v.is_array())
+                });
+                if record {
+                    for change in &mut out[at..] {
+                        change["row"] = b[j].clone();
+                    }
+                }
+            }
+            Step::Delete(i) => out.push(
+                json!({"path":format!("{path}/{i}"),"before":a[i],"after":null,"kind":"removed"}),
+            ),
+            Step::Insert(j) => out.push(
+                json!({"path":format!("{path}/{j}"),"before":null,"after":b[j],"kind":"added"}),
+            ),
+        }
+    }
+}
+
+/// The content files of `files` that `others` holds none of the same name,
+/// with the page each is of.
+fn pages_alone<'a>(
+    files: &'a BTreeMap<String, DiffFile>,
+    others: &BTreeMap<String, DiffFile>,
+) -> Result<Vec<(Option<String>, &'a String)>> {
+    files
+        .iter()
+        .filter(|(name, _)| name.starts_with("content/") && !others.contains_key(*name))
+        .map(|(name, file)| {
+            Ok((
+                file.value(name)?["page_id"].as_str().map(str::to_owned),
+                name,
+            ))
+        })
+        .collect()
 }
 
 /// The changes between two sets of files, in file name order.
@@ -72,11 +172,27 @@ fn compare_files(
         .chain(after.keys())
         .filter(|name| *name != "extraction.json")
         .collect();
+    // A page renamed, as a sheet a later version names otherwise, is the
+    // content file of one name before and of another after: the two of one
+    // page are compared under the later name, and its title tells the
+    // rename, rather than the page removed and added whole.
+    let removed: HashMap<String, &String> = pages_alone(before, after)?
+        .into_iter()
+        .filter_map(|(page, name)| Some((page?, name)))
+        .collect();
+    let renamed: HashMap<&String, &String> = pages_alone(after, before)?
+        .into_iter()
+        .filter_map(|(page, name)| Some((name, *removed.get(&page?)?)))
+        .collect();
     for name in names {
         let path = format!("/{name}");
-        match (before.get(name), after.get(name)) {
+        if renamed.values().any(|earlier| *earlier == name) {
+            continue;
+        }
+        let earlier = renamed.get(name).map_or(name, |earlier| *earlier);
+        match (before.get(earlier), after.get(name)) {
             (Some(DiffFile::Text(a)), Some(DiffFile::Text(b))) if a == b => {}
-            (Some(a), Some(b)) => compare(&a.value(name)?, &b.value(name)?, &path, &mut out),
+            (Some(a), Some(b)) => compare(&a.value(earlier)?, &b.value(name)?, &path, &mut out),
             (a, b) => {
                 let (x, y) = (
                     a.map(|a| a.value(name)).transpose()?,
@@ -339,7 +455,7 @@ impl Store {
         semantic: bool,
     ) -> Result<Value> {
         let mut comparisons = vec![];
-        let mut source_impact = None;
+        let source_impact;
         let changed;
         let pairs = if let Some(id) = proposal {
             let p = self.proposal(id)?;
@@ -347,28 +463,7 @@ impl Store {
             let plan = read(&p.join("proposal.json"), Some("proposal"))?;
             let current = self.document(string(&plan["document_id"])?)?;
             changed = self.fingerprint(&current)? != plan["base"].as_str().map(str::to_owned);
-            let native_text = |e: &Extraction| {
-                e["parser"]
-                    .as_str()
-                    .is_some_and(|p| p.contains(";native-text/"))
-            };
-            // Source impact compares two text extractions; only then is the current one read.
-            if current.exists() && native_text(&after) {
-                let before = self.inspect_records(&current, false, false)?.0.extraction;
-                if native_text(&before) {
-                    let registry_path = under(&self.arp, "registry")?;
-                    let registry = if registry_path.join("registry.json").exists() {
-                        Some(crate::registry::load(&registry_path)?)
-                    } else {
-                        None
-                    };
-                    source_impact = Some(crate::source_impact::compare(
-                        &before,
-                        &after,
-                        registry.as_ref(),
-                    )?);
-                }
-            }
+            source_impact = self.source_impact(&current, &after)?;
             vec![("current_to_proposal", Some(current), Some(p))]
         } else {
             let current = self.document(document.context("document or proposal required")?)?;
@@ -527,6 +622,118 @@ mod performance_tests {
             "diff_files_ms={:.3} files={}",
             start.elapsed().as_secs_f64() * 1000.0,
             files.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(count: usize) -> Vec<Value> {
+        (1..=count)
+            .map(|n| json!({"No":n,"名前":format!("項目{n}"),"備考":""}))
+            .collect()
+    }
+
+    #[test]
+    fn a_table_of_a_later_version_tells_its_rows_added_removed_and_changed() {
+        let before = rows(500);
+        let mut after = before.clone();
+        after[300]["備考"] = json!("変更");
+        after.remove(400);
+        after.insert(100, json!({"No":0,"名前":"追加","備考":""}));
+        let mut out = vec![];
+        compare(
+            &json!({"rows":before}),
+            &json!({"rows":after}),
+            "/content/一覧.yml",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                json!({"path":"/content/一覧.yml/rows/100","before":null,
+                    "after":{"No":0,"名前":"追加","備考":""},"kind":"added"}),
+                json!({"path":"/content/一覧.yml/rows/301/備考","before":"",
+                    "after":"変更","kind":"changed",
+                    "row":{"No":301,"名前":"項目301","備考":"変更"}}),
+                json!({"path":"/content/一覧.yml/rows/400","before":{"No":401,"名前":"項目401","備考":""},
+                    "after":null,"kind":"removed"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_renamed_is_compared_under_its_later_name() {
+        let page = |title: &str, value: &str| {
+            DiffFile::Text(
+                json!({"page_id":"sheet-1","title":title,"rows":[{"ID":"a","A":"x"},{"ID":"b","A":value}]})
+                    .to_string(),
+            )
+        };
+        let before = BTreeMap::from([("content/台帳.yml".to_owned(), page("台帳", "1"))]);
+        let after = BTreeMap::from([("content/一覧.yml".to_owned(), page("一覧", "2"))]);
+        let out = compare_files(&before, &after).unwrap();
+        assert_eq!(
+            out,
+            [
+                json!({"path":"/content/一覧.yml/rows/1/A","before":"1","after":"2",
+                    "kind":"changed","row":{"ID":"b","A":"2"}}),
+                json!({"path":"/content/一覧.yml/title","before":"台帳","after":"一覧",
+                    "kind":"changed"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_changed_in_a_table_element_is_told_with_its_row_alone() {
+        let page = |value: &str| {
+            json!({"elements":[{"table":{"columns":["ID","値"],
+                "rows":[{"ID":"a","値":"1"},{"ID":"b","値":value}]}}]})
+        };
+        let mut out = vec![];
+        compare(&page("2"), &page("3"), "/content/表.yml", &mut out);
+        assert_eq!(
+            out,
+            [
+                json!({"path":"/content/表.yml/elements/0/table/rows/1/値","before":"2",
+                "after":"3","kind":"changed","row":{"ID":"b","値":"3"}})
+            ]
+        );
+    }
+
+    #[test]
+    fn a_paragraph_changed_is_told_without_a_row() {
+        let page = |text: &str| json!({"elements":[{"text":"見出し"},{"text":text}]});
+        let mut out = vec![];
+        compare(
+            &page("前日から復旧する"),
+            &page("直近から復旧する"),
+            "/content/text.yml",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                json!({"path":"/content/text.yml/elements/1/text","before":"前日から復旧する",
+                "after":"直近から復旧する","kind":"changed"})
+            ]
+        );
+    }
+
+    #[test]
+    fn arrays_outside_the_content_are_compared_whole() {
+        let mut out = vec![];
+        compare(
+            &json!([1, 2]),
+            &json!([1, 2, 3]),
+            "/mappings.yml/x",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [json!({"path":"/mappings.yml/x","before":[1,2],"after":[1,2,3],"kind":"changed"})]
         );
     }
 }

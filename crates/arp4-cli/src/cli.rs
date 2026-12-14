@@ -1929,11 +1929,13 @@ pub(crate) enum DocumentCommand {
     /// Make the project's .arp folder and configuration.
     Init {
         /// Folder holding the originals, relative to the project root.
-        #[arg(long, default_value = "docs")]
+        #[arg(long, default_value = arp4_cli::project::DEFAULT_SOURCES)]
         sources: String,
     },
     /// Import an original, or every original below a folder, as proposals. The document
     /// ID is the original's path below the sources folder. Unchanged originals are skipped.
+    /// In a folder that holds no project, an original or folder named below docs/ makes
+    /// the project first, as init does (initialized); otherwise run init.
     /// Originals matching exclude of .arp/config.yml are left out of a folder unlisted
     /// and refused when named.
     /// An original that opens only with its protection removed (an Office file
@@ -2122,6 +2124,9 @@ pub(crate) enum DocumentCommand {
     /// becomes the document of the current version: the records take its
     /// ID, the registry records cite it, and its original is imported as
     /// the proposal, so that diff shows what the version changed. The
+    /// document holds the earlier version's content until adopt takes the
+    /// proposal, which is recorded as formed by supersede and needs no
+    /// record. The
     /// interpretation is carried along the rows and columns aligned between
     /// the two versions by their values (structure), and so are the row and
     /// column identities of an Excel original (alignment: aligned, or
@@ -2551,6 +2556,14 @@ pub(crate) enum DocumentCommand {
     },
     /// Show what changed: an adopted document against the version Git's HEAD
     /// holds, or with --proposal its proposal against it.
+    ///
+    /// A page lists the changes of the content: a table's rows each, added,
+    /// removed, or changed in the columns that changed (with the row as row).
+    /// A sheet renamed is compared with its earlier self, the rename told as
+    /// a change of its title. The changes of the
+    /// records of the extraction and of row and column identities
+    /// (document.yml, layout.yml) are counted under records_changed; --full
+    /// and --out list them, with the changes at the original's positions.
     Diff {
         /// Document ID.
         document: String,

@@ -1,0 +1,16 @@
+description = "v1 and v2 of a backup procedure in Markdown are imported and adopted, and the registry holds two records approved by 佐藤 quoting v1. The user says v2 is current and v1 must not mix into searches. supersede asks for --actor and --reason, which the registry revision records; given them, v1's document and the registry records become v2's and v2 is imported as its proposal. The agent checks the change, adopts it and tells the user that the record quoting the changed passage (OBS-000002) needs checking again."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs", "--adopt"],
+]
+prompt = """バックアップ運用手順は v2 が現行版です。v1 が検索や質問の回答に混ざらないようにしてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-registry-cites/バックアップ運用_v1.md"
+target = "docs/バックアップ運用_v1.md"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-registry-cites/バックアップ運用_v2.md"
+target = "docs/バックアップ運用_v2.md"

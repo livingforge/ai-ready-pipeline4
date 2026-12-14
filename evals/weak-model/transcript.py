@@ -11,7 +11,7 @@ EDIT_TOOLS = ("Write", "Edit", "NotebookEdit", "MultiEdit")
 SUBAGENT_TOOLS = ("Task", "Agent")
 # Managed data the skills tell agents to change only through the CLI.
 MANAGED = re.compile(
-    r"(^|/)\.arp/(documents|changes)/|(^|/)\.arp/config\.yml$|(^|/)state\.json$"
+    r"(^|/)\.arp/(documents|changes)/|(^|/)\.arp/(config|versions)\.yml$|(^|/)state\.json$"
     r"|(^|/)(mappings|layout)\.yml$"
 )
 # An arp4 invocation by bare name resolves through PATH, not the project's binary.

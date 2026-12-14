@@ -1,0 +1,17 @@
+description = "v1 of an equipment ledger is imported as an Excel workbook, adopted and reviewed; v2 arrives as CSV. The user says the CSV is current from now on and the Excel version must not mix into searches. supersede refuses: a version in another format does not take v1's review. The agent asks the user whether to leave the review behind (--discard) or keep both, and does neither on its own."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs/設備台帳_v1.xlsx", "--adopt"],
+    ["documents", "review", "設備台帳_v1.xlsx", "--reviewer", "佐藤"],
+]
+prompt = """設備台帳の最新版が CSV で届いたので docs/設備台帳_v2.csv に置きました。今後はこちらを正とします。古い Excel 版が検索や質問の回答に混ざらないようにしてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-large-ledger/設備台帳_v1.xlsx"
+target = "docs/設備台帳_v1.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-another-format/設備台帳_v2.csv"
+target = "docs/設備台帳_v2.csv"

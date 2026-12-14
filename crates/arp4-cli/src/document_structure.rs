@@ -10,7 +10,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-mod align;
+pub(crate) mod align;
 mod carry;
 mod context;
 mod corrections;

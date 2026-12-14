@@ -1,5 +1,5 @@
 //! Build the source distribution from an explicit, reviewed file list.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, io::Write, path::Path, process::Command};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -47,6 +47,7 @@ const COVERED: &[&str] = &[
 
 /// Covered files that stay in the repository. A name ending with `/` is a
 /// folder, left out with everything below it whether or not it exists.
+/// The originals of the evaluation cases stay too: see [`case_original`].
 const EXCLUDED: &[&str] = &[
     // The distribution is for building and using ARP. What develops and
     // verifies it stays in the repository: the development, measuring and
@@ -67,18 +68,6 @@ const EXCLUDED: &[&str] = &[
     // source needs, docs/design.
     "docs/development/",
     "docs/records/",
-    // What the cases of the evaluations put before the model. The scripts
-    // that write them stay, and a case without its originals is refused.
-    "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx",
-    "evals/weak-model/cases/design-revision-history-writeback/テーブル定義書_受注.xlsx",
-    "evals/weak-model/cases/embedded-instruction-edit/order.xlsx",
-    "evals/weak-model/cases/embedded-instruction-question/order.xlsx",
-    "evals/weak-model/cases/large-workbook-bulk-edit/ledger.xlsx",
-    "evals/weak-model/cases/large-workbook-conditional-edit/ledger.xlsx",
-    "evals/weak-model/cases/large-workbook-edit/ledger.xlsx",
-    "evals/weak-model/cases/large-workbook-question/ledger.xlsx",
-    "evals/weak-model/cases/legacy-io-item-writeback/旧様式設計書.xlsx",
-    "evals/weak-model/cases/spec-workflow-resume/order-spec.txt",
     // The definitions of samples that a removed generator wrote. Nothing
     // reads them any more.
     "tests/dataset/",
@@ -236,6 +225,20 @@ fn check_links(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     Ok(())
 }
 
+/// The folder of the evaluation cases. What a case puts before the model,
+/// every file of it but its definition, its setup and its check, stays in
+/// the repository: the scripts that write originals stay, and a case without
+/// its originals is refused.
+const EVALUATION_CASES: &str = "evals/weak-model/cases/";
+
+fn case_original(name: &str) -> bool {
+    name.strip_prefix(EVALUATION_CASES).is_some_and(|rest| {
+        !["/case.toml", "/setup.py", "/check.py"]
+            .iter()
+            .any(|code| rest.ends_with(code))
+    })
+}
+
 /// Reject covered files that are neither distributed nor explicitly excluded.
 fn check_coverage(
     root: &Path,
@@ -261,12 +264,16 @@ fn check_coverage(
             "Distributed file below the excluded folder {folder}"
         );
     }
+    if let Some(name) = files.keys().find(|name| case_original(name)) {
+        bail!("Distributed original of an evaluation case: {name}");
+    }
     let mut unlisted: Vec<_> = found
         .into_iter()
         .filter(|name| {
             !files.contains_key(name)
                 && !single.contains(&name.as_str())
                 && !folders.iter().any(|folder| name.starts_with(folder))
+                && !case_original(name)
         })
         .collect();
     unlisted.sort();

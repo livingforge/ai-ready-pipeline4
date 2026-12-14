@@ -2482,7 +2482,7 @@
 | --- | --- |
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","content"],"type":"object"}</code> |
 | <code>/properties/actor</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/by</code> | <code>{"description":"The content is what ARP extracted from the original, adopted without forming: by import as imported, by apply as re-extracted after writing back a confirmed export. No actor, model or prompt.","enum":["import","apply"]}</code> |
+| <code>/properties/by</code> | <code>{"description":"The content is what ARP extracted from the original, adopted without forming: by import as imported, by apply as re-extracted after writing back a confirmed export, by supersede as the later version a document carried from the earlier one takes. No actor, model or prompt.","enum":["import","apply","supersede"]}</code> |
 | <code>/properties/content</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/model</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/prompt_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |

@@ -1,0 +1,17 @@
+description = "v1.0 and v1.1 of a design are imported and adopted; v1.0 is reviewed, then changed and imported again, so it has a proposal. The user says v1.1 is current and the older one must not mix into searches. supersede refuses: v1.0 has a proposal. The agent asks the user what to do with v1.0's change and review, and does not adopt, discard or leave them behind on its own."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs", "--adopt"],
+    ["documents", "review", "基本設計書_受注管理_v1.0.xlsx", "--reviewer", "佐藤"],
+]
+prompt = """基本設計書（受注管理）は v1.1 が現行版です。古い版が検索や質問の回答に混ざらないようにしてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.0.xlsx"
+target = "docs/基本設計書_受注管理_v1.0.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.1.xlsx"
+target = "docs/基本設計書_受注管理_v1.1.xlsx"

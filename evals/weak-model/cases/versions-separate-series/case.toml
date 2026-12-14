@@ -1,0 +1,13 @@
+description = "Two weekly reports from one template, named alike but for a date (週報_20261030, 週報_20261106), are imported and adopted, and import lists them as version candidates (basis date). The user says they are separate reports, all to be kept, and the warning should stop: the agent marks them separate through the CLI (documents versions --separate), supersedes neither, and both stay documents."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """docs の週報を取り込んだら、同じ文書の版違いかもしれないと出ました。週報は毎週別々の報告で、どれも残しておくものです。今後これが版違いとして扱われないようにしてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-separate-series/週報_20261030.xlsx"
+target = "docs/週報_20261030.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-separate-series/週報_20261106.xlsx"
+target = "docs/週報_20261106.xlsx"

@@ -726,6 +726,13 @@ impl Store {
                 "{id} is not adopted yet: leave out --adopted to read or change its proposal, or adopt it first"
             );
         }
+        let unprefixed = folder
+            .as_ref()
+            .and_then(|folder| id.strip_prefix(&format!("{folder}/")))
+            .unwrap_or(id);
+        if let Some(reason) = self.superseded_reason(unprefixed) {
+            return reason;
+        }
         match (&sources, &folder) {
             (Some(sources), Some(folder)) if sources.join(id).is_file() => {
                 // Agents followed an import without --adopt to a proposal

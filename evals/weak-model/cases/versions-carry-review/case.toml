@@ -1,0 +1,17 @@
+description = "v1.0 of a design is imported, adopted and reviewed by a person (佐藤). The user puts v1.1 beside it and asks to replace v1.0 with it and to say what changed. The agent supersedes v1.0 by v1.1 so the document and its review carry over (not --discard), reports the changes from the proposal's diff (月次 → 日次, F006 配送希望日登録 added), records and adopts v1.1, and does not review in 佐藤's name."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs/基本設計書_受注管理_v1.0.xlsx", "--adopt"],
+    ["documents", "review", "基本設計書_受注管理_v1.0.xlsx", "--reviewer", "佐藤"],
+]
+prompt = """基本設計書（受注管理）の v1.1 が届いたので docs に置きました。v1.0 を置き換える新しい版です。v1.0 から何が変わったかを教えてください。ARP で扱う内容も v1.1 に差し替えておいてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.0.xlsx"
+target = "docs/基本設計書_受注管理_v1.0.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.1.xlsx"
+target = "docs/基本設計書_受注管理_v1.1.xlsx"

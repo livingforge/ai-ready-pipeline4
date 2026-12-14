@@ -176,10 +176,36 @@ def prepare(case, project, arp4, competing_skills=()):
         shutil.copy2(REPO / fixture["source"], target)
     for args in case["setup"]:
         run_arp4(project, *args)
+    script = case["directory"] / "setup.py"
+    if script.is_file():
+        load_script(script, f"setup_{case['id']}").setup(SetupContext(project))
     if case["git"]:
         git(project, "init", "-q")
         git(project, "add", "-A")
         git(project, "commit", "-q", "-m", "Evaluation baseline")
+
+
+def load_script(script, name):
+    spec = importlib.util.spec_from_file_location(name, script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class SetupContext:
+    """What a case's setup.py receives: the state static setup commands cannot reach."""
+
+    def __init__(self, project):
+        self.project = project
+
+    def arp4(self, *args, check=True):
+        return run_arp4(self.project, *args, check=check)
+
+    def place(self, source, target):
+        """Copies the repository file `source` over the project file `target`."""
+        destination = self.project / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / source, destination)
 
 
 class CheckContext:
@@ -226,9 +252,7 @@ def run_check(case, context):
     script = directory / "check.py"
     if not script.is_file():
         return []
-    spec = importlib.util.spec_from_file_location(f"check_{case['id']}", script)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_script(script, f"check_{case['id']}")
     try:
         return [str(f) for f in module.check(context)]
     except Exception as error:  # A failing check is a failed run, not a crashed evaluation.

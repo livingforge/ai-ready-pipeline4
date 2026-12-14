@@ -8,7 +8,7 @@
 
 | 作業 | 資料 |
 | --- | --- |
-| 原本の取り込みの問題（形式・変換・保護・移動・削除） | [取り込みと採用](references/import.md)、[対応形式](references/formats.md) |
+| 原本の取り込みの問題（形式・変換・保護・移動・削除）、版違いの原本（現行版の指定、旧版を検索から外す） | [取り込みと採用](references/import.md)、[対応形式](references/formats.md) |
 | viewやMarkdownの作成、別形式への書き出し、OCR・画像の読み方 | [本文の読み方と検索](references/reading.md) |
 | フォント・書式付き文字・Wordの段落など、値以外の文字の編集 | [値・数式・フォントの編集](references/value-edits.md) |
 | Excelで条件に合う多数の行・セルの一括変更、別シートを条件にした選択、シート全体の集計・突き合わせ、複数文書への同じ変更、スクリプトの取り消し | [スクリプトによるExcelの編集](references/script-edits.md) |
@@ -40,7 +40,7 @@
 1. **取り込む**: 最初に `documents import <原本> --adopt`（取り込み済みでも打つ。`state: unchanged` が返るだけ）。探す語が分かっていれば同じ呼び出しで2の検索を、依頼が編集するシートを挙げていればその `extraction-read` を続ける。
    - 例: `& '.\arp4.exe' documents import docs/order.xlsx --adopt; & '.\arp4.exe' documents search SO-01417`
    - 応答に編集で使う `base`・`source_sha256`、シート名 `sheets` がある。
-   - `no .arp/config.yml found` で拒否されたら、利用者に尋ねずに `documents init --sources <原本のフォルダ>`（原本が `docs/` の下なら `--sources` は省く）を打ってから取り込み直す。init は `.arp/` に設定を作るだけで、原本は変えない。
+   - 未初期化のフォルダでは、`docs/` の下の原本のimportが先に初期化する（応答の `initialized`。`.arp/` に設定を作るだけで、原本は変えない）。原本が `docs/` の外にあって `no .arp/config.yml found` で拒否されたら、利用者に尋ねずに `documents init --sources <原本のフォルダ>` を打ってから取り込み直す。
 2. **探す・読む**: 次のどれか1つ。ヒットで番地と今の値が分かったら読み直さずに3へ。編集するときは、検索で足りなければ編集するシートを `extraction-read` で1回の呼び出しにまとめて読む（`--sheet` を繰り返す: `--sheet 処理設計 --sheet 改訂履歴`）。`page.next_offset` があれば続きも読む。
    - `documents search <語> [<語>…]`（`--document <文書ID>` で1文書）: 表の行のヒットは `tables` の `sheet`・`columns` と項目の `row` で番地が決まる（列 `D`・`row` 1418 → `D1418`）。`values` は数値セルを数値、文字セルを文字で返し、数式は `formulas` にある。見出しだけの短い行は下の行の文字を `below` に持つ。応答中の `d1` などはその応答だけの名前で、他のコマンドには `document_id` を渡す。
    - `documents extraction-read <文書ID> [--sheet <名前>] [--cell <番地>]`: セルと番地。`documents elements-read <文書ID> [--sheet <名前>]`: 編集で指す要素IDと今の `value`（PowerPointのスライドは `--sheet slide-1`）。どちらも応答の `value_edit` が `base`・`source_sha256` を埋めた編集要求の雛形。

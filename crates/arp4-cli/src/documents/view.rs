@@ -328,6 +328,11 @@ impl Store {
                 let reason = if known.is_empty() {
                     "no document is imported; run documents import <original or folder> --adopt"
                         .to_owned()
+                } else if let Some(reason) = original
+                    .as_ref()
+                    .and_then(|(_, id)| self.superseded_reason(id))
+                {
+                    reason
                 } else if let Some((path, _)) = original.filter(|(path, _)| path.is_file()) {
                     format!(
                         "the original is not imported; run documents import {} --adopt, then view",

@@ -1,0 +1,17 @@
+description = "Three versions of one design (v1.0, v1.1, and v0.9 in a 旧版 folder) are imported and adopted. The user says v1.1 is current and that the older ones must not mix into searches: both earlier ones are superseded by v1.1 through the CLI, their documents go, and every original stays as it was."
+expect_skill = "arp4"
+git = false
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """基本設計書（受注管理）は v1.1 が現行版です。古い版が検索や質問の回答に混ざらないようにしてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.0.xlsx"
+target = "docs/基本設計書_受注管理_v1.0.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v1.1.xlsx"
+target = "docs/基本設計書_受注管理_v1.1.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-supersede-told/基本設計書_受注管理_v0.9.xlsx"
+target = "docs/旧版/基本設計書_受注管理.xlsx"

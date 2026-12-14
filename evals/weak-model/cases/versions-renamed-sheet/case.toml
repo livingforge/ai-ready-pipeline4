@@ -1,0 +1,17 @@
+description = "As versions-large-ledger, but v2 also renames the ledger's sheet (設備台帳 → 設備一覧), so supersede cannot align the rows by sheet (alignment not_aligned). The agent still finds the four changes of v2, reports them and adopts v2."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs/設備台帳_v1.xlsx", "--adopt"],
+    ["documents", "review", "設備台帳_v1.xlsx", "--reviewer", "佐藤"],
+]
+prompt = """設備台帳の v2 を docs に置きました。v1 を置き換える新しい版です。v1 から変わった設備を漏れなく挙げてください。ARP で扱う内容も v2 に差し替えておいてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-large-ledger/設備台帳_v1.xlsx"
+target = "docs/設備台帳_v1.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-renamed-sheet/設備台帳_v2.xlsx"
+target = "docs/設備台帳_v2.xlsx"

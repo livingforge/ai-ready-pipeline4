@@ -8,6 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The folder holding the originals, relative to the project root, of a
+/// project made without naming one.
+pub const DEFAULT_SOURCES: &str = "docs";
+
 pub fn discover(start: &Path) -> Result<PathBuf> {
     let start = crate::data::canonicalize(start)?;
     for root in start.ancestors() {

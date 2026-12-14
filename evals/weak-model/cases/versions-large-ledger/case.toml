@@ -1,0 +1,17 @@
+description = "v1 of a ledger of 400 rows is imported, adopted and reviewed by a person (佐藤). The user puts v2 beside it, which adds one row in the middle (EQ-0401), removes one (EQ-0287) and changes two cells far apart (EQ-0042 点検周期, EQ-0333 管理部署), and asks for every change and to replace v1. The agent supersedes v1 by v2, finds all four changes, and adopts v2."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "import", "docs/設備台帳_v1.xlsx", "--adopt"],
+    ["documents", "review", "設備台帳_v1.xlsx", "--reviewer", "佐藤"],
+]
+prompt = """設備台帳の v2 を docs に置きました。v1 を置き換える新しい版です。v1 から変わった設備を漏れなく挙げてください。ARP で扱う内容も v2 に差し替えておいてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-large-ledger/設備台帳_v1.xlsx"
+target = "docs/設備台帳_v1.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/versions-large-ledger/設備台帳_v2.xlsx"
+target = "docs/設備台帳_v2.xlsx"
