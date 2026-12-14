@@ -171,7 +171,7 @@ parents:
 
 ## 形式と契約の変更
 
-互換方針（[AGENTS.md](../../AGENTS.md)）に従い、旧形式を読む経路は設けない。
+互換方針（開発用リポジトリの `AGENTS.md`）に従い、旧形式を読む経路は設けない。
 
 - 本文の版を5から6へ、`layout.yml` の版を13から14へ上げる。既存の文書は `documents import --force` で取り込み直す。採用済みの文書はレビューのやり直しになる。
 - `contracts/document-schemas.json` の `content`（表のノード）、`document-layout` と `document-elements`（表の `categories`、`parents` の値、セルの `category`）を変え、`sync_docs` で生成物を更新する。

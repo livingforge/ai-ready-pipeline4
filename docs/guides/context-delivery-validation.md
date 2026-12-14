@@ -79,7 +79,7 @@ Claude Codeセッション `7f9ca656-de49-41ab-82c3-439e5be10137` とそのsubag
 
 親のBash出力は282,680文字、Write入力は98,951文字、実際にmessageとして配送されたhand-backは16件・64,568文字。この時点のAgent呼出しは18件。文字数はtoken数へ換算しない。inputの文字数はJSONを空白なし・非ASCII文字を保持して再シリアライズした値で、実際のプロトコルbytesではない。attachmentにある待機中・重複のhand-backは配送済み本文と重ねて数えない。
 
-計測は次のように実行する。出力先は未作成のファイルを指定する。親ログとその横の `<session-id>/subagents/*.jsonl` を読み、両方に同じcutoffを適用する。実行中なら収集開始より前の時刻を指定し、末尾が書込途中のJSONなら読み直す。モデルは呼び出さない。
+計測は次のように実行する。計測のスクリプトは開発用リポジトリの `build/` にあり、配布物には含めない。出力先は未作成のファイルを指定する。親ログとその横の `<session-id>/subagents/*.jsonl` を読み、両方に同じcutoffを適用する。実行中なら収集開始より前の時刻を指定し、末尾が書込途中のJSONなら読み直す。モデルは呼び出さない。
 
 ```powershell
 python build/measure_agent_context.py <parent.jsonl> --until 2026-09-23T08:14:44.637Z --out <new-report.json>

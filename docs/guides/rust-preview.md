@@ -121,5 +121,5 @@ JSONの `release_ready: false` と未実装機能を確認できます。未実�
 
 - [設計書生成の進行管理](semantic-workflow.md): 抽出・修正・独立レビュー・再開。
 - [正本管理](registry.md): 要件・仕様の継続保守。
-- [配布ソースの確認と再検証](audit-testing.md): ハッシュの照合、ZIPからのビルド、テストの再実行。
-- [文書一覧](../index.md): 仕様、検証記録、設計案。
+- [配布ソースの確認と再検証](audit-testing.md): ハッシュの照合、ZIPからのビルド。
+- [文書一覧](../index.md): 仕様、設計案。

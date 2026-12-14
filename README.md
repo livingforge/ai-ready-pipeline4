@@ -21,7 +21,7 @@ arp4 documents init --root <project>
 
 AI エージェントに導入を任せる場合は、[セットアップ手順](docs/guides/install.md) を渡してください。必要なツールや PATH の設定、更新方法もそこに記載しています。導入後の使い方は [基本操作ガイド](docs/guides/rust-preview.md) を参照してください。
 
-ソース ZIP には、ビルドと利用に必要なファイルに加えて、テスト、検体、評価、設計と開発の文書が入っています。同梱ファイルの一覧は `build/source-files.txt`、梱包時のコミットと未コミットの変更の有無は `SOURCE.txt`、各ファイルの SHA-256 値は `SHA256SUMS` で確認できます。
+ソース ZIP には、ビルドと利用に必要なファイルと、利用・設計の文書、スキルの評価が入っています。テストと検体、開発用のスクリプト、CI、開発と検証の記録は開発用リポジトリにあり、ソース ZIP には含めません。同梱ファイルとその SHA-256 値は `SHA256SUMS`、梱包時のコミットと未コミットの変更の有無は `SOURCE.txt` で確認できます。
 
 ## やりたいことから探す
 
@@ -47,5 +47,5 @@ AI エージェントに導入を任せる場合は、[セットアップ手順]
 | 要件・仕様・設計の全体と、既知の課題を読む | 要件・仕様・設計の整理（`docs/development/requirements-and-design.md`、開発用リポジトリ） |
 | CLI・スキル・カスタム Agent の役割分担と、人が判断する箇所を知る | [役割と権限](docs/design/agent-roles.md) |
 | 何をどう試験しているかを知る | 検証方針（`docs/development/test-strategy.md`）・スキルと Agent の評価（`docs/development/evaluation.md`）（開発用リポジトリ） |
-| 配布物を検証し、テストを再実行する | [配布ソースの確認と再検証](docs/guides/audit-testing.md) |
+| 配布物を検証し、ソースからビルドする | [配布ソースの確認と再検証](docs/guides/audit-testing.md) |
 | すべての文書の一覧 | [ドキュメント一覧](docs/index.md) |

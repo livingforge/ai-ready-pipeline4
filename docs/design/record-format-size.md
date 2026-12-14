@@ -1,10 +1,10 @@
 # 文書記録の保存形式の縮小（設計メモ）
 
-状態：第1段（`layout.yml` 版5、`documents elements-read`）と第2段（`extraction.json` のフォント・書式の表化、`documents extraction-read`）は実装済み。第3段は、layout の重複のうち `groups` を保存しない形で実装した（`layout.yml` 版6）。その後、`layout.yml` 版11で表・記録行・空白要素のID、表の列の並び、結合幅、抽出結果と同じフォントを保存しない形にし、`mappings.tables` を廃止した（[文書操作](../guides/documents.md)）。2026-10-13 には、第3段のうち `extraction.json` を1セル1行で保存する形（`5e486352`）と、表セルの役割・見出しを保存せず `documents elements-read` が構造解釈を再生して求める形（`layout.yml` 版12、`266462fb`）を実装した。現在の `layout.yml` は版14で、現行の形式は[文書操作](../guides/documents.md)の説明を正とする。2026-10-26 には、`extraction.json`（版3）から値と数式で決まるセルの型、Excel以外のセルの位置で決まるIDと空の表示形式、0の図形オフセットを除き、印刷設定を同じ並びの部品ごとにまとめた（[記録](../records/measurement-summary.md)）。続けて版4で、シートの既定フォント・書式と結合範囲の1行を加え、`documents extraction-read` の出力を1セル1行・フォントと書式の中身はシートの既定と異なるときだけの形にした（[記録](../records/measurement-summary.md)）。残りは設計案で未実装。以下の分析と数値は 2026-10-11 時点のコード（`8dd16753`）と計測に基づく。
+状態：第1段（`layout.yml` 版5、`documents elements-read`）と第2段（`extraction.json` のフォント・書式の表化、`documents extraction-read`）は実装済み。第3段は、layout の重複のうち `groups` を保存しない形で実装した（`layout.yml` 版6）。その後、`layout.yml` 版11で表・記録行・空白要素のID、表の列の並び、結合幅、抽出結果と同じフォントを保存しない形にし、`mappings.tables` を廃止した（[文書操作](../guides/documents.md)）。2026-10-13 には、第3段のうち `extraction.json` を1セル1行で保存する形（`5e486352`）と、表セルの役割・見出しを保存せず `documents elements-read` が構造解釈を再生して求める形（`layout.yml` 版12、`266462fb`）を実装した。現在の `layout.yml` は版14で、現行の形式は[文書操作](../guides/documents.md)の説明を正とする。2026-10-26 には、`extraction.json`（版3）から値と数式で決まるセルの型、Excel以外のセルの位置で決まるIDと空の表示形式、0の図形オフセットを除き、印刷設定を同じ並びの部品ごとにまとめた（記録は開発用リポジトリの `docs/records/measurement-summary.md`）。続けて版4で、シートの既定フォント・書式と結合範囲の1行を加え、`documents extraction-read` の出力を1セル1行・フォントと書式の中身はシートの既定と異なるときだけの形にした（記録は開発用リポジトリの `docs/records/measurement-summary.md`）。残りは設計案で未実装。以下の分析と数値は 2026-10-11 時点のコード（`8dd16753`）と計測に基づく。
 
 ## 背景
 
-`.arp/documents/<ID>/` の `extraction.json` と `layout.yml` は、原本や本文に比べて大きい。どちらも Git で管理する共有データなので（[導入先リポジトリのフォルダ管理](../guides/repository-layout.md)）、取り込み直すたびにこの大きさがコミットされる。読み込み時の解析時間とメモリもこの大きさで決まる（[大きな表の構造推論の計算量](../records/measurement-summary.md)の「残る課題」）。
+`.arp/documents/<ID>/` の `extraction.json` と `layout.yml` は、原本や本文に比べて大きい。どちらも Git で管理する共有データなので（[導入先リポジトリのフォルダ管理](../guides/repository-layout.md)）、取り込み直すたびにこの大きさがコミットされる。読み込み時の解析時間とメモリもこの大きさで決まる（開発用リポジトリの `docs/records/measurement-summary.md` にある、大きな表の構造推論の計算量の「残る課題」）。
 
 手元の検体238件（原本の合計10.8 MB、約24.5万セル）を現行コードで取り込んだ結果：
 
@@ -80,7 +80,7 @@
 
 ### 第2段：extraction.json のフォント・スタイルの表化と `cached` の削除
 
-実装済み。メモリ上でも保存形式のまま持ち、フォント・書式を読む箇所と、セルをハッシュ・比較する箇所だけが表を引く（`crate::extraction`）。セルのハッシュは各セルにフォント・書式・`cached` を戻した形で求めるので、照合の結果は変わらない。Agent は `documents extraction-read` で従来の形を読む。経緯は[検査のメモリ削減の記録](../records/measurement-summary.md)を参照。
+実装済み。メモリ上でも保存形式のまま持ち、フォント・書式を読む箇所と、セルをハッシュ・比較する箇所だけが表を引く（`crate::extraction`）。セルのハッシュは各セルにフォント・書式・`cached` を戻した形で求めるので、照合の結果は変わらない。Agent は `documents extraction-read` で従来の形を読む。経緯は開発用リポジトリの `docs/records/measurement-summary.md`（検査のメモリ削減の記録）を参照。
 
 - シートごとに `fonts`・`styles` 表を持ち、セルは番号で参照する。`cached` は保存しない。
 - 試算：抽出結果 137.7 MB → 64.8 MB（−53%）。第1段と合わせて記録全体で −47%。
@@ -100,7 +100,7 @@
 
 ## 移行
 
-互換方針（[AGENTS.md](../../AGENTS.md)）に従い、旧形式を読む経路は設けない。各段の変更後は次のようになる。
+互換方針（開発用リポジトリの `AGENTS.md`）に従い、旧形式を読む経路は設けない。各段の変更後は次のようになる。
 
 - 既存の文書は `documents import --force` で取り込み直す。記録のバイトが変わるため、取り込み直した文書の指紋が変わり、採用済みの文書はレビューのやり直しになる。export の確認記録も無効になる。
 - 第2段は抽出結果のハッシュも変える。補正記録の `baseline_extraction_hash` とセルの `sha256` が合わなくなるので、構造解釈のレビューは保留に戻る。読み取りの記録も、照合できなかったものは落ちる。仕様台帳の根拠は、取り込み直した抽出結果に対して古いものとして報告される。

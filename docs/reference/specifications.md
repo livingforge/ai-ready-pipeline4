@@ -6,7 +6,7 @@
 
 Rust CLI の `spec` はパース結果を固定化し、Agentが抽出したメタモデルを検証して Markdown 設計書を生成します。`spec workflow run` は設定したClaude Codeまたは共通JSON方式の外部プログラムを起動できます。個別の `capture`・`check`・`render` はモデルを呼び出しません。
 
-実資料での検証方法と対象範囲は [実資料の検証手順](../records/specification-experiments.md) を参照してください。
+実資料での検証方法と対象範囲は、開発用リポジトリの `docs/records/specification-experiments.md` にあります。
 
 ## 実行手順
 

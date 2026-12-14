@@ -10,7 +10,7 @@
 - Claude Code（既定では VS Code 拡張に同梱された最新版を探し、なければ PATH の `claude`。`--claude` か環境変数 `ARP4_EVAL_CLAUDE` で指定できます）。ログイン済みであること。
 - Python 3.12 以上と `openpyxl`。
 - 原本へ書き戻すケースは描画に Windows のデスクトップ Excel を使います。
-- ケースがモデルに渡す原本（`cases/` の下の `.xlsx` など）は、ソース配布物に含めません。配布物では、原本を `crates/arp4-cli/tests/support` か `examples/from-documents` から読むケースだけを実行できます。原本のないケースを選ぶと、`run.py` はモデルを呼ぶ前に、ないものを挙げて終了します。
+- ケースがモデルに渡す原本（`cases/` の下の `.xlsx` など）は、ソース配布物に含めません。テストの検体（`crates/arp4-cli/tests/support`）と文書の見本（`examples/from-documents`）も含めないため、配布物で実行できるのは、原本を生成スクリプト（`make_large_workbook_fixture.py`、`make_design_fixture.ps1`）で作るケースだけです。原本のないケースを選ぶと、`run.py` はモデルを呼ぶ前に、ないものを挙げて終了します。
 
 ## 実行
 

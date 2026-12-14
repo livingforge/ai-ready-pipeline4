@@ -4,9 +4,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, io::Write, path::Path, process::Command};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-/// Build inputs, user documents, and what verifies them: tests with their
-/// samples, evaluations, CI and the design and development documents. Every
-/// file below them must be listed or excluded.
+/// Build inputs, user documents, and what develops and verifies them: tests
+/// with their samples, evaluations, CI and the design and development
+/// documents. Every file below them must be listed or excluded.
 const COVERED: &[&str] = &[
     ".cargo",
     ".config",
@@ -48,21 +48,25 @@ const COVERED: &[&str] = &[
 /// Covered files that stay in the repository. A name ending with `/` is a
 /// folder, left out with everything below it whether or not it exists.
 const EXCLUDED: &[&str] = &[
-    // The distribution carries one sample, examples/from-documents. The
-    // larger corpora are what the measuring tools in build/ read; the samples
-    // the tests read are under crates/arp4-cli/tests/support.
-    "examples/complex-excel/",
-    "examples/excel-design-corpus/",
-    "examples/kotonoha/",
-    "examples/sales-corpus/",
-    // Development measurements: the distribution carries their summary,
-    // docs/records/measurement-summary.md.
-    "build/benchmarks/",
-    "docs/records/development/",
-    // How ARP itself is developed: the reasons for the design, the test and
-    // release plans and the dated records of changes. The distribution
-    // carries what a user or a reader of the source needs, docs/design.
+    // The distribution is for building and using ARP. What develops and
+    // verifies it stays in the repository: the development, measuring and
+    // publishing scripts (with this very list), the tests with their samples,
+    // CI, the Git hooks and the rules for the agents that implement ARP.
+    "build/",
+    "crates/arp4-cli/tests/",
+    ".github/workflows/",
+    ".githooks/",
+    ".config/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    // Samples and the corpora the measuring tools read.
+    "examples/",
+    // How ARP itself is developed and verified: the reasons for the design,
+    // the test and release plans, and the records of measurements and
+    // evaluations. The distribution carries what a user or a reader of the
+    // source needs, docs/design.
     "docs/development/",
+    "docs/records/",
     // What the cases of the evaluations put before the model. The scripts
     // that write them stay, and a case without its originals is refused.
     "evals/weak-model/cases/design-check-row-writeback/機能設計書_受注登録.xlsx",
