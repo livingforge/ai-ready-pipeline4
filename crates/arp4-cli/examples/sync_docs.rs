@@ -182,8 +182,8 @@ fn code_spans(text: &str) -> Vec<String> {
 }
 
 /// Whether `word` is the program a command line starts with: `arp4`, or its
-/// executable by a path and in quotes (`& '.\arp4.exe'`), which chained
-/// commands start with again.
+/// executable by a path (`.\arp4.exe`, `./arp4.exe`), which chained commands
+/// start with again.
 fn calls_arp4(word: &str) -> bool {
     let program = word.trim_matches(|c| c == '\'' || c == '"');
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
@@ -225,7 +225,14 @@ fn guidance_coverage(root: &Path, cli: &clap::Command) -> Result<String> {
             .unwrap_or(source)
             .to_string_lossy()
             .replace('\\', "/");
-        for span in code_spans(&fs::read_to_string(source)?) {
+        // The commands as the hosts are given them: `{{run: …}}` for both shells.
+        let text = arp4_cli::shell_examples::render(
+            &fs::read_to_string(source)?,
+            arp4_cli::shell_examples::Shells::Both,
+        )
+        .map_err(anyhow::Error::msg)
+        .with_context(|| file.clone())?;
+        for span in code_spans(&text) {
             let words: Vec<&str> = span.split_whitespace().collect();
             // The commands the words so far name: several where the text
             // writes alternatives (`slides hide|show`).

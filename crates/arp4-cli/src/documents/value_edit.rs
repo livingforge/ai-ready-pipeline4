@@ -451,7 +451,7 @@ impl Store {
             .checked
             .as_ref()
             .map_or(&inspected.fingerprint, |checked| &checked.fingerprint);
-        let mut result = json!({"state":state,"content":content,"edits":edits.len(),"verification":plan.verification,"layout_status":"unconfirmed"});
+        let mut result = json!({"state":state,"content":content,"edits":edits.len(),"verification":plan.verification});
         if plan.new_cells > 0 {
             result["new_cells"] = json!(plan.new_cells);
         }

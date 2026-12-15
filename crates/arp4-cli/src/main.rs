@@ -89,9 +89,10 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     root,
                     agent,
                     custom_agents,
+                    shell,
                 },
         } => {
-            let installed = arp4_cli::skills::install(&root, agent, &custom_agents)?;
+            let installed = arp4_cli::skills::install(&root, agent, &custom_agents, shell)?;
             let mut result = installed.report();
             result["state"] = json!(if installed.files == 0 {
                 "skipped"
@@ -317,10 +318,12 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         ignored: Vec::new(),
                     };
                     let first = &batch.results[0];
-                    let summary = json!({"indexed_documents":first.indexed_documents,
-                        "indexed_at_unix":first.indexed_at_unix,
-                        "source_checked_this_search":first.index_refreshed,
-                        "refreshed_documents":first.refreshed_documents});
+                    let summary = search_summary(
+                        output.full,
+                        first.indexed_documents,
+                        first.indexed_at_unix,
+                        first.index_refreshed.then_some(first.refreshed_documents),
+                    );
                     let failed = first.failed.clone();
                     let mut responses = Vec::with_capacity(query.len());
                     let mut tables = response::SearchTables::default();
@@ -406,10 +409,12 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     let inventory = store.search_formats(document.as_deref())?;
                     let ok = inventory.failed.is_empty();
                     let mut result = output.page(inventory.items);
-                    result["summary"] = json!({"indexed_documents":inventory.indexed_documents,
-                        "indexed_at_unix":inventory.indexed_at_unix,
-                        "source_checked_this_search":inventory.refreshed.is_some(),
-                        "refreshed_documents":inventory.refreshed.unwrap_or(0)});
+                    result["summary"] = search_summary(
+                        output.full,
+                        inventory.indexed_documents,
+                        inventory.indexed_at_unix,
+                        inventory.refreshed,
+                    );
                     result["failed"] = json!(inventory.failed);
                     result["scope"] = json!("adopted_extraction");
                     if !ok {
@@ -509,7 +514,15 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         store.names_proposal(&document, proposal, adopted)?,
                     );
                     let request = request_file(&input)?;
-                    let result = store.edit_values(id, proposal, &request, dry_run)?;
+                    let mut result = store.edit_values(id, proposal, &request, dry_run)?;
+                    // The request gave each edit's before, and it was checked.
+                    if !output.full
+                        && let Some(edits) = result["written"]["edits"].as_array_mut()
+                    {
+                        for edit in edits {
+                            edit.as_object_mut().map(|edit| edit.remove("before"));
+                        }
+                    }
                     edit_report(&store, id, proposal, result, include_hashes)?
                 }
                 DocumentCommand::Log {
@@ -1028,7 +1041,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         let parts = ("sheets", "cells");
                         let (mut top, mut items) = paged_members(read, parts.0, parts.1)?;
                         if !output.full {
-                            brief_reading(&mut top, !cells.is_empty());
+                            brief_reading(&mut top);
                             for (_, cell) in &mut items {
                                 brief_cell(cell);
                             }
@@ -1039,6 +1052,11 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             held_parts(&mut top, parts.0, &mut items);
                             if let (Value::Object(top), Value::Object(told)) = (&mut top, told) {
                                 top.extend(told);
+                            }
+                        }
+                        if !output.full {
+                            for (_, cell) in &mut items {
+                                line_cell(cell);
                             }
                         }
                         let target = (document.as_str(), proposal, ReadTarget::Cell);
@@ -1384,7 +1402,10 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 }
                 _ => unreachable!(),
             };
-            let result = export_after(&store, result, &export, include_hashes);
+            let mut result = export_after(&store, result, &export, include_hashes);
+            if !output.full {
+                lean_reply(&mut result);
+            }
             output.emit(result, true);
         }
     }
@@ -3544,9 +3565,9 @@ fn edit_report(
         // edit left the original as it was, and wrote each edit of a
         // document in a call of its own, waiting for this reply.
         result["detail"] = json!(if proposal {
-            "Written as this reply shows; do not read the document again to see it. The original file is unchanged."
+            "Written as shown: do not read the document again. The original is unchanged."
         } else {
-            "Written as this reply shows; do not read the document again to see it, nor wait for it to write the next edit: the document's other edits go in the same call as this one, the last with --export --reviewer <your-own-name>. The original file is unchanged until documents apply: when the user asked for that, export as reviewer yourself, open the images and apply."
+            "Written as shown: do not read the document again. Its other edits go in one call with this one, the last with --export --reviewer <your-own-name>. The original is unchanged until documents apply: when the user asked for that, export as reviewer yourself, open the images and apply."
         });
         // The reply tells what the edit wrote: the export writing it back is
         // the next step, as agents otherwise ran diff or status first.
@@ -3565,11 +3586,11 @@ fn edit_report(
     }
     // What the next value edit is based on, which agents otherwise read
     // check or the document again for, or sent the base the edit made old.
+    // The original's hash is the one the request gave: an edit leaves it.
     if result["state"] != "planned"
-        && let Ok((base, source)) = store.edit_bases(id, proposal)
+        && let Ok((base, _)) = store.edit_bases(id, proposal)
     {
         result["base"] = json!(base);
-        result["source_sha256"] = source;
     }
     omit_hashes(&mut result, &["content"], include_hashes);
     Ok(result)
@@ -3681,7 +3702,10 @@ fn summarize_export(report: &mut Value, include_hashes: bool) -> Result<Vec<Valu
             .context("export report")?
             .remove(category)
             .unwrap_or(json!([]));
-        counts[category] = json!(array(&values)?.len());
+        // A category holding nothing is not counted: a count not given is 0.
+        if !array(&values)?.is_empty() {
+            counts[category] = json!(array(&values)?.len());
+        }
         if category == "excluded" {
             // What the content never writes back holds of the document
             // whatever was edited: counted by reason, not listed.
@@ -4002,9 +4026,9 @@ fn emit_reading(
 /// for every document of its format or told beside it, which --full and
 /// --out keep: the parser, the schema version, the source (the reply gives
 /// source_sha256), the note of what the format's extraction leaves out, and
-/// members holding nothing. Asked for cells (`cells`), the print settings
-/// and each sheet's part go too: a cell is read for its value and font.
-fn brief_reading(top: &mut Value, cells: bool) {
+/// members holding nothing, the print settings (the original's XML) and
+/// the part each sheet is stored in: a reading is for values and fonts.
+fn brief_reading(top: &mut Value) {
     let Some(members) = top.as_object_mut() else {
         return;
     };
@@ -4014,9 +4038,7 @@ fn brief_reading(top: &mut Value, cells: bool) {
     if let Some(findings) = members.get_mut("findings").and_then(Value::as_array_mut) {
         findings.retain(|finding| finding["code"] != "R001");
     }
-    if cells {
-        members.remove("print_settings");
-    }
+    members.remove("print_settings");
     let sheets: Vec<&mut Value> = match members.get_mut("sheets") {
         Some(Value::Array(sheets)) => sheets.iter_mut().collect(),
         Some(Value::Object(sheets)) => sheets.values_mut().collect(),
@@ -4024,9 +4046,9 @@ fn brief_reading(top: &mut Value, cells: bool) {
     };
     for sheet in sheets {
         if let Some(sheet) = sheet.as_object_mut() {
-            if cells {
-                sheet.remove("part");
-            }
+            sheet.remove("part");
+            // A list holding nothing: the sheet has no merge, or no drawing.
+            sheet.retain(|_, listed| listed.as_array().is_none_or(|list| !list.is_empty()));
             for key in ["cell_font", "cell_style"] {
                 if let Some(Value::Object(flags)) = sheet.get_mut(key) {
                     flags.retain(|_, flag| *flag != json!(false));
@@ -4037,7 +4059,7 @@ fn brief_reading(top: &mut Value, cells: bool) {
             }
         }
     }
-    for key in ["findings", "assets", "print_settings"] {
+    for key in ["findings", "assets"] {
         if members
             .get(key)
             .and_then(Value::as_array)
@@ -4104,6 +4126,73 @@ fn brief_cell(cell: &mut Value) {
             flags.retain(|_, flag| *flag != json!(false));
         }
     }
+}
+
+/// Takes out of a reply what it tells twice or what only names the
+/// original's storage, which --full keeps: the parts of the file an edit or
+/// export changed, and the document ID and the checks of an export made
+/// with an edit that the edit's reply gives beside it.
+fn lean_reply(result: &mut Value) {
+    let Some(members) = result.as_object_mut() else {
+        return;
+    };
+    for key in ["verification", "export", "report"] {
+        if let Some(Value::Object(inner)) = members.get_mut(key) {
+            inner.remove("changed_parts");
+        }
+    }
+    let export = match members.get_mut("export") {
+        Some(Value::Object(export)) => {
+            export.remove("document_id");
+            export.clone()
+        }
+        _ => serde_json::Map::new(),
+    };
+    if let Some(Value::Object(verification)) = members.get_mut("verification") {
+        verification.retain(|key, value| export.get(key) != Some(value));
+        if verification.is_empty() {
+            members.remove("verification");
+        }
+    }
+}
+
+/// What a search tells of its index: the documents in it, whether the
+/// search checked the originals first (`refreshed` documents then), and,
+/// with --full, when it was written and the count of none refreshed.
+fn search_summary(full: bool, indexed: usize, at: u64, refreshed: Option<usize>) -> Value {
+    let mut summary = json!({"indexed_documents":indexed,
+        "source_checked_this_search":refreshed.is_some()});
+    let count = refreshed.unwrap_or(0);
+    if full || count > 0 {
+        summary["refreshed_documents"] = json!(count);
+    }
+    if full {
+        summary["indexed_at_unix"] = json!(at);
+    }
+    summary
+}
+
+/// A cell of an extraction read on stdout as its address and value,
+/// `["A2","EQ-0001"]`, with what else it holds (its formula, number format,
+/// font and style) as a third member: the names of a cell's members
+/// outweighed its value in a sheet of short values. A cell a reply bounds
+/// for its size is left as it is, for the members it omits to be named.
+fn line_cell(cell: &mut Value) {
+    if response::bytes(cell) > 1024 {
+        return;
+    }
+    let Some(members) = cell.as_object_mut() else {
+        return;
+    };
+    let Some(address) = members.remove("address") else {
+        return;
+    };
+    let value = members.remove("value").unwrap_or(Value::Null);
+    let mut line = vec![address, value];
+    if !members.is_empty() {
+        line.push(Value::Object(std::mem::take(members)));
+    }
+    *cell = Value::Array(line);
 }
 
 /// The cells of a reading's `items` at the addresses `cells`, on whichever
@@ -4175,9 +4264,9 @@ enum ReadTarget {
     Element,
 }
 
-/// `result` with the `base` and `source_sha256` of `base`, which a value
-/// edit of what it read gives as they are, and the request of such an edit
-/// with them filled in: agents otherwise looked up its contract first.
+/// `result` with the request of a value edit of what it read, the `base`
+/// and `source_sha256` of `base` filled in: agents otherwise looked up its
+/// contract first. A reading no value edit takes gives the two beside it.
 fn with_base(
     store: &Store,
     mut result: Value,
@@ -4208,6 +4297,11 @@ fn with_base(
     }
     if !editable {
         return result;
+    }
+    // The request holds them: a reply gave each hash twice.
+    if let Some(members) = result.as_object_mut() {
+        members.remove("base");
+        members.remove("source_sha256");
     }
     result["value_edit"] = request;
     let flag = if proposal { " --proposal" } else { "" };
@@ -4759,15 +4853,55 @@ fn export_to_file(
 fn export_next_steps(result: &mut Value, id: &str) {
     // What no longer keeps the form is put right before anything is looked
     // at: apply refuses the export as it is.
-    if let Some(count) = result["form_differences"]
+    if let Some(differences) = result["form_differences"]
         .as_array()
-        .map(Vec::len)
-        .filter(|count| *count > 0)
+        .filter(|differences| !differences.is_empty())
     {
-        result["detail"] = json!(format!(
-            "form_differences lists {count} place{} where the export no longer keeps the form of the original, and apply refuses it as it is. Put them right, then export again. inserted_row_unlike: the inserted row `row` differs from `like_row` in the columns of `differs`; take back the format laid over it (documents operations list, then operations remove), or lay the look of like_row over it with documents cells copy --formats-only. values_shifted_down, values_shifted_up: the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete. bottom_line_above_inserted_rows: the rows `rows` went in under the last record of a table, `line_under_row`, with the format of another record, so the table's bottom line stays above them in `columns`; take the insertion back (documents operations remove) and insert again with --style-from line_under_row, which moves the line under the new rows. font_unlike_column: the text written into `cell`, empty in the original, is in `font`, while the values of its column around it, `like_cell` the nearest, are in `like_font` (a mark beside a table written in the font of the empty cell); give it their look with documents format <document> --sheet <sheet> --range <cell> --from <like_cell> --reason <why>, or documents cells copy <document> --sheet <sheet> --range <like_cell> --to <cell> --formats-only --reason <why> to take its merge too.",
+        // How each kind listed is put right: the kinds not listed are not
+        // told, as the reply of one difference told of all five.
+        const REMEDIES: [(&str, &str); 5] = [
+            (
+                "inserted_row_unlike",
+                "the inserted row `row` differs from `like_row` in the columns of `differs`; take back the format laid over it (documents operations list, then operations remove), or lay the look of like_row over it with documents cells copy --formats-only.",
+            ),
+            (
+                "values_shifted_down",
+                "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
+            ),
+            (
+                "values_shifted_up",
+                "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
+            ),
+            (
+                "bottom_line_above_inserted_rows",
+                "the rows `rows` went in under the last record of a table, `line_under_row`, with the format of another record, so the table's bottom line stays above them in `columns`; take the insertion back (documents operations remove) and insert again with --style-from line_under_row, which moves the line under the new rows.",
+            ),
+            (
+                "font_unlike_column",
+                "the text written into `cell`, empty in the original, is in `font`, while the values of its column around it, `like_cell` the nearest, are in `like_font` (a mark beside a table written in the font of the empty cell); give it their look with documents format <document> --sheet <sheet> --range <cell> --from <like_cell> --reason <why>, or documents cells copy <document> --sheet <sheet> --range <like_cell> --to <cell> --formats-only --reason <why> to take its merge too.",
+            ),
+        ];
+        let count = differences.len();
+        let mut detail = format!(
+            "form_differences lists {count} place{} where the export no longer keeps the form of the original, and apply refuses it as it is. Put them right, then export again.",
             if count == 1 { "" } else { "s" }
-        ));
+        );
+        let listed = |kind: &str| differences.iter().any(|d| d["kind"] == kind);
+        let mut told: Vec<&str> = vec![];
+        for (kind, remedy) in REMEDIES {
+            if !listed(kind) {
+                continue;
+            }
+            // The two shifts are put right alike, and told once.
+            if told.contains(&remedy) {
+                let at = detail.rfind(": the cells took").expect("the remedy told");
+                detail.insert_str(at, &format!(", {kind}"));
+                continue;
+            }
+            told.push(remedy);
+            detail.push_str(&format!(" {kind}: {remedy}"));
+        }
+        result["detail"] = json!(detail);
         return;
     }
     let rendered = |key: &str| {
@@ -4953,6 +5087,146 @@ mod tests {
             detail.starts_with("Open all 3 images of render.images before apply")
                 && detail.contains("1 more place is in render.unrendered"),
             "{detail}"
+        );
+    }
+
+    /// A cell read on stdout is its address and value, with what else it
+    /// holds as a third member; one too large for a line stays an object.
+    #[test]
+    fn a_cell_read_on_stdout_is_its_address_and_value() {
+        let mut plain = json!({"address":"A2","value":"EQ-0001"});
+        line_cell(&mut plain);
+        assert_eq!(plain, json!(["A2", "EQ-0001"]));
+        let mut formula =
+            json!({"address":"C3","value":12,"formula":"A3*B3","style":{"bold":true}});
+        line_cell(&mut formula);
+        assert_eq!(
+            formula,
+            json!(["C3", 12, {"formula":"A3*B3","style":{"bold":true}}])
+        );
+        let mut empty = json!({"address":"D4","formula":"A4"});
+        line_cell(&mut empty);
+        assert_eq!(empty, json!(["D4", null, {"formula":"A4"}]));
+        let mut long = json!({"address":"A1","value":"字".repeat(600)});
+        line_cell(&mut long);
+        assert_eq!(long["address"], "A1", "{long}");
+    }
+
+    /// A reply tells once what an export made with an edit tells too, and
+    /// leaves the parts of the file to --full.
+    #[test]
+    fn a_reply_tells_once_what_its_export_tells() {
+        let mut reply = json!({"state":"written","document_id":"a.docx",
+            "verification":{"format":"docx","layout_review_required":true,"text_changes":1,
+                "changed_parts":["word/document.xml"]},
+            "export":{"document_id":"a.docx","format":"docx","layout_review_required":true,
+                "text_changes":1,"state":"written","changed_parts":["word/document.xml"],
+                "render":{"failures":[],"images":[{"image":"1.png"}]}}});
+        // render.failures stays when it lists none: it says all was drawn.
+        lean_reply(&mut reply);
+        assert!(reply.get("verification").is_none(), "{reply}");
+        assert_eq!(
+            reply["export"],
+            json!({"format":"docx","layout_review_required":true,"text_changes":1,
+                "state":"written","render":{"failures":[],"images":[{"image":"1.png"}]}})
+        );
+        // What the export does not tell stays.
+        let mut reply = json!({"verification":{"layout_review_required":true,
+            "requires_excel_recalculation":false,"changed_parts":["xl/worksheets/sheet1.xml"]},
+            "render":{"failures":[{"reason":"no Excel"}]}});
+        lean_reply(&mut reply);
+        assert_eq!(
+            reply,
+            json!({"verification":{"layout_review_required":true,
+                "requires_excel_recalculation":false},
+                "render":{"failures":[{"reason":"no Excel"}]}})
+        );
+    }
+
+    /// An export that no longer keeps the form tells how the kinds it lists
+    /// are put right, and no other.
+    #[test]
+    fn form_differences_tell_how_the_listed_kinds_are_put_right() {
+        let detail = |kinds: &[&str]| {
+            let listed: Vec<Value> = kinds.iter().map(|kind| json!({"kind":kind})).collect();
+            let mut result = json!({"form_differences":listed});
+            export_next_steps(&mut result, "book.xlsx");
+            assert!(result.get("next_actions").is_none(), "{result}");
+            result["detail"].as_str().unwrap().to_owned()
+        };
+        let one = detail(&["inserted_row_unlike"]);
+        assert!(
+            one.starts_with("form_differences lists 1 place where")
+                && one.contains("inserted_row_unlike: the inserted row")
+                && !one.contains("values_shifted")
+                && !one.contains("font_unlike_column")
+                && !one.contains("bottom_line_above_inserted_rows"),
+            "{one}"
+        );
+        // The two shifts are put right alike, and told once.
+        let shifts = detail(&[
+            "values_shifted_up",
+            "values_shifted_down",
+            "font_unlike_column",
+        ]);
+        assert!(
+            shifts.contains("values_shifted_down, values_shifted_up: the cells took")
+                && shifts.matches("the cells took").count() == 1
+                && shifts.contains("font_unlike_column: the text written")
+                && !shifts.contains("inserted_row_unlike"),
+            "{shifts}"
+        );
+    }
+
+    /// A search tells when its index was written, and of no document
+    /// refreshed, with --full alone.
+    #[test]
+    fn a_search_summary_leaves_the_index_time_to_full() {
+        assert_eq!(
+            search_summary(false, 3, 1_797_263_596, None),
+            json!({"indexed_documents":3,"source_checked_this_search":false})
+        );
+        assert_eq!(
+            search_summary(false, 3, 1_797_263_596, Some(2)),
+            json!({"indexed_documents":3,"source_checked_this_search":true,"refreshed_documents":2})
+        );
+        assert_eq!(
+            search_summary(true, 3, 1_797_263_596, Some(0)),
+            json!({"indexed_documents":3,"source_checked_this_search":true,
+                "refreshed_documents":0,"indexed_at_unix":1_797_263_596u64})
+        );
+    }
+
+    /// The list of a group's commands tells each in a sentence, and an
+    /// editing command by its own description: the options that export
+    /// after an edit are added to it without theirs.
+    #[test]
+    fn a_list_of_commands_tells_each_in_a_sentence() {
+        fn walk(command: &clap::Command, path: &str, long: &mut Vec<String>) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+                if about.len() > 180 {
+                    long.push(format!("{path} ({})", about.len()));
+                }
+                walk(sub, &path, long);
+            }
+        }
+        let command = cli::command();
+        let mut long = vec![];
+        walk(&command, "arp4", &mut long);
+        assert!(long.is_empty(), "{long:?}");
+        let insert = command
+            .find_subcommand("documents")
+            .and_then(|documents| documents.find_subcommand("rows"))
+            .and_then(|rows| rows.find_subcommand("insert"))
+            .unwrap();
+        let about = insert.get_about().unwrap().to_string();
+        assert!(about.starts_with("Insert rows"), "{about}");
+        assert!(
+            insert
+                .get_arguments()
+                .any(|argument| argument.get_id() == "export")
         );
     }
 

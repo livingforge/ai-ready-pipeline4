@@ -3,6 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Only Both is rendered here: the other shells are for `skills install`.
+#[allow(dead_code)]
+#[path = "src/shell_examples.rs"]
+mod shell_examples;
+
 fn read(path: &Path) -> String {
     println!("cargo:rerun-if-changed={}", path.display());
     fs::read_to_string(path)
@@ -10,6 +15,17 @@ fn read(path: &Path) -> String {
         .replace("\r\n", "\n")
         .trim()
         .to_owned()
+}
+
+/// A manuscript as it is bundled: its commands stay in the notation that
+/// `skills install` gives for the shells the project chose. Rendering it here
+/// refuses a mistaken one at build time.
+fn manuscript(path: &Path) -> String {
+    let text = read(path);
+    if let Err(e) = shell_examples::render(&text, shell_examples::Shells::Both) {
+        panic!("{}: {e}", path.display());
+    }
+    text
 }
 
 /// A description as one double-quoted string, which YAML front matter and
@@ -56,6 +72,7 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut assets = String::new();
+    println!("cargo:rerun-if-changed=src/shell_examples.rs");
     for (agent, skill_root) in [
         ("claude", ".claude/skills"),
         ("github", ".github/skills"),
@@ -89,7 +106,7 @@ fn main() {
                 assert!(!text.contains("{{agent:"), "unknown agent in {skill}");
                 text
             };
-            let body = linked(read("body.md"), 3);
+            let body = linked(manuscript(&dir.join("body.md")), 3);
             let front = [common, platform]
                 .into_iter()
                 .filter(|v| !v.is_empty())
@@ -115,19 +132,19 @@ fn main() {
                         &out,
                         &mut assets,
                         &format!("{skill_root}/{skill}/references/{name}"),
-                        &format!("{}\n", linked(read(&format!("references/{name}")), 4)),
+                        &format!("{}\n", linked(manuscript(&path), 4)),
                     );
                 }
             }
         }
-        let common = read(&root.join("surface/agents/common.md"));
+        let common = manuscript(&root.join("surface/agents/common.md"));
         for name in AGENTS {
             let dir = root.join("surface/agents").join(name);
             let description = quoted(&read(&dir.join("description.txt")));
             let body = if name.starts_with("arp4-structure-") {
-                format!("{}\n", read(&dir.join("body.md")))
+                format!("{}\n", manuscript(&dir.join("body.md")))
             } else {
-                format!("{}\n\n{common}\n", read(&dir.join("body.md")))
+                format!("{}\n\n{common}\n", manuscript(&dir.join("body.md")))
             };
             let (path, content) = if agent == "codex" {
                 assert!(

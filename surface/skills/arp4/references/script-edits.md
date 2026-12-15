@@ -20,7 +20,7 @@
           update(r, {"数量": r["数量"] * 2})
   ```
 
-  ```
+  ```run
   arp4 documents script run ledger.xlsx --file double.py --reason "分納の受注の数量を2倍にする"
   ```
 

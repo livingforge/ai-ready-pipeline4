@@ -8,15 +8,14 @@ const PAGE_BYTES: usize = 12 * 1024;
 
 #[derive(clap::Args, Default)]
 pub struct Output {
-    /// Return all details (not supported by spec workflow; use read pagination there).
+    /// Return every detail, unpaged (spec workflow pages instead).
     #[arg(long, global = true, conflicts_with_all = ["limit", "offset"])]
     pub full: bool,
-    /// Maximum items per page (default: 20; a reading's page holds as many
-    /// as fit in the reply); at most 100, which a larger limit reads as.
-    /// page.next_offset tells where the next page starts.
+    /// Items per page: 20 by default (a reading's page holds as many as
+    /// fit), at most 100.
     #[arg(long, global = true, value_parser = page_limit)]
     pub limit: Option<u32>,
-    /// Zero-based item offset (default: 0); use page.next_offset for the next page.
+    /// Zero-based offset of the page: page.next_offset of the page before.
     #[arg(long, global = true)]
     pub offset: Option<usize>,
     /// Options the command took without effect, reported with each response.

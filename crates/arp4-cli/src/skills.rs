@@ -73,6 +73,37 @@ impl CustomAgents {
     }
 }
 
+/// The shells the skill and custom agents give their commands for, chosen
+/// with `skills install --shell` and kept in the record: a host that runs
+/// one shell only reads its commands alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Shell {
+    Powershell,
+    Bash,
+    #[default]
+    Both,
+}
+
+impl Shell {
+    pub fn name(self) -> &'static str {
+        match self {
+            Shell::Powershell => "powershell",
+            Shell::Bash => "bash",
+            Shell::Both => "both",
+        }
+    }
+
+    /// The shell a record names; None: it names none, as a broken record or
+    /// one written before a shell was chosen, and the default is taken.
+    fn recorded(record: &[u8]) -> Option<Self> {
+        let record: Value = serde_json::from_slice(record).ok()?;
+        Shell::value_variants()
+            .iter()
+            .copied()
+            .find(|shell| record["shell"] == shell.name())
+    }
+}
+
 /// A host that reads skills and custom agents from folders of the project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Host {
@@ -113,9 +144,29 @@ impl Host {
     }
 }
 
+/// A file arp4 bundles: its commands in the notation of
+/// [`crate::shell_examples`], given for a shell by [`Asset::rendered`].
 pub struct Asset<'a> {
     pub path: &'a str,
     pub body: &'a [u8],
+}
+
+impl Asset<'_> {
+    /// The file as a project that chose `shell` holds it.
+    pub fn rendered(&self, shell: Shell) -> Vec<u8> {
+        let shells = match shell {
+            Shell::Powershell => crate::shell_examples::Shells::PowerShell,
+            Shell::Bash => crate::shell_examples::Shells::Bash,
+            Shell::Both => crate::shell_examples::Shells::Both,
+        };
+        match std::str::from_utf8(self.body) {
+            // The build rendered every manuscript once and refused a mistake.
+            Ok(text) => crate::shell_examples::render(text, shells)
+                .expect("bundled manuscripts render")
+                .into_bytes(),
+            Err(_) => self.body.to_vec(),
+        }
+    }
 }
 
 pub fn bundled() -> Vec<Asset<'static>> {
@@ -138,7 +189,8 @@ pub fn skill_hash(bytes: &[u8]) -> String {
 }
 
 /// One hash for all the files this build bundles: the record of a project
-/// whose skills are in step with this build holds it.
+/// whose skills are in step with this build holds it, with the shell they are
+/// given for.
 pub fn bundle_hash() -> String {
     hash_of(&bundled())
 }
@@ -203,6 +255,8 @@ pub struct Sync {
     /// The hosts whose files are kept in step: those the project has files
     /// of and those added.
     pub hosts: Vec<Host>,
+    /// The shell the commands are given for.
+    pub shell: Shell,
     /// The files this build bundles for those hosts.
     pub files: usize,
     /// Files written: missing, or of another content than this build's,
@@ -218,6 +272,7 @@ impl Sync {
     pub fn report(&self) -> Value {
         let mut report = json!({
             "hosts": self.hosts.iter().map(|host| host.name()).collect::<Vec<_>>(),
+            "shell": self.shell.name(),
             "files": self.files,
         });
         for (key, list) in [("written", &self.written), ("removed", &self.removed)] {
@@ -280,9 +335,9 @@ fn installed(root: &Path, host: Host, found: &mut BTreeMap<String, Vec<u8>>) -> 
     Ok(())
 }
 
-/// The record of the build whose skills are installed, as the file is.
-/// Nothing is decided by what it holds: a record of another content, an
-/// earlier build's or a broken one, is written again.
+/// The record of the build whose skills are installed, as the file is. Only
+/// the shell is taken from it: a record of another content, an earlier
+/// build's or a broken one, is written again.
 fn recorded(root: &Path) -> Result<Option<Vec<u8>>> {
     let path = checked(root, RECORD)?;
     if !path.exists() {
@@ -295,15 +350,20 @@ fn recorded(root: &Path) -> Result<Option<Vec<u8>>> {
 /// the hosts it has files of, and `added`, get every file of the skill
 /// bundled for them; arp4's files no longer bundled are removed. Custom
 /// agents are written for a host only where it has agents of their set
-/// already, or where the host is added with the set among `agents`. A file
-/// edited in the project is replaced or removed like any other.
+/// already, or where the host is added with the set among `agents`. The
+/// commands are given for `shell`, or without it for the shell the record
+/// names. A file edited in the project is replaced or removed like any other.
 fn plan(
     root: &Path,
     assets: &[Asset<'_>],
     added: &[Host],
     agents: &[CustomAgents],
+    shell: Option<Shell>,
 ) -> Result<Plan> {
     let record = recorded(root)?;
+    let shell = shell
+        .or_else(|| record.as_deref().and_then(Shell::recorded))
+        .unwrap_or_default();
     let mut found = BTreeMap::new();
     let mut hosts = BTreeSet::new();
     for host in Host::ALL {
@@ -327,6 +387,7 @@ fn plan(
     }
     let mut sync = Sync {
         hosts: hosts.iter().copied().collect(),
+        shell,
         ..Sync::default()
     };
     let mut changes = Vec::new();
@@ -342,7 +403,8 @@ fn plan(
         })
         .collect();
     for asset in &selected {
-        let hash = skill_hash(asset.body);
+        let body = asset.rendered(shell);
+        let hash = skill_hash(&body);
         let target = checked(root, asset.path)?;
         let existing = found.remove(asset.path);
         if target.exists() && existing.is_none() {
@@ -350,8 +412,8 @@ fn plan(
         }
         match existing {
             Some(bytes) if skill_hash(&bytes) == hash => continue,
-            Some(bytes) => changes.push((target, Some(bytes), Some(asset.body.to_vec()))),
-            None => changes.push((target, None, Some(asset.body.to_vec()))),
+            Some(bytes) => changes.push((target, Some(bytes), Some(body))),
+            None => changes.push((target, None, Some(body))),
         }
         sync.written.push(asset.path.to_owned());
     }
@@ -369,6 +431,7 @@ fn plan(
         let mut bytes = serde_json::to_vec_pretty(&json!({
             "schema_version": "1",
             "bundle": hash_of(assets),
+            "shell": shell.name(),
         }))
         .expect("JSON value");
         bytes.push(b'\n');
@@ -435,17 +498,19 @@ fn apply(root: &Path, changes: &[Change]) -> Result<()> {
 }
 
 /// Brings the skills of the project at `root` in step with `assets`, adding
-/// the hosts `added` with the custom agents `agents`; with `write` false only
-/// tells what it would change.
+/// the hosts `added` with the custom agents `agents`, their commands given for
+/// `shell` (None: the recorded one); with `write` false only tells what it
+/// would change.
 fn run(
     root: &Path,
     assets: &[Asset<'_>],
     added: &[Host],
     agents: &[CustomAgents],
+    shell: Option<Shell>,
     write: bool,
 ) -> Result<Sync> {
     let root = crate::data::canonicalize(root).context("cannot resolve project root")?;
-    let planned = plan(&root, assets, added, agents)?;
+    let planned = plan(&root, assets, added, agents, shell)?;
     if !write || planned.changes.is_empty() {
         return Ok(planned.sync);
     }
@@ -461,7 +526,7 @@ fn run(
         file: Some(file),
     };
     // Planned again under the lock: another run may have changed the files.
-    let outcome = plan(&root, assets, added, agents)
+    let outcome = plan(&root, assets, added, agents, shell)
         .and_then(|planned| apply(&root, &planned.changes).map(|()| planned.sync));
     drop(lock);
     crate::data::remove_empty_directories(&root.join(".arp"), &root);
@@ -470,20 +535,27 @@ fn run(
 
 /// Installs the skill of the hosts `agent` names into the project at `root`,
 /// with the custom agents `agents`, and brings the skill and custom agents of
-/// the hosts it has already in step.
-pub fn install(root: &Path, agent: Agent, agents: &[CustomAgents]) -> Result<Sync> {
+/// the hosts it has already in step. Their commands are given for `shell`;
+/// None keeps the shell the project chose before, or gives both.
+pub fn install(
+    root: &Path,
+    agent: Agent,
+    agents: &[CustomAgents],
+    shell: Option<Shell>,
+) -> Result<Sync> {
     if agent.hosts().is_empty() && !root.exists() {
         return Ok(Sync::default());
     }
     fs::create_dir_all(root)
         .with_context(|| format!("cannot create project directory: {}", root.display()))?;
-    run(root, &bundled(), agent.hosts(), agents, true)
+    run(root, &bundled(), agent.hosts(), agents, shell, true)
 }
 
 /// Brings the skills and agents of the project at `root` in step with this
-/// build; with `write` false only tells what that would change.
+/// build, for the shell it chose; with `write` false only tells what that
+/// would change.
 pub fn upgrade(root: &Path, write: bool) -> Result<Sync> {
-    run(root, &bundled(), &[], &[], write)
+    run(root, &bundled(), &[], &[], None, write)
 }
 
 /// Whether the skills of the project at `root` are not those of this build.
@@ -505,7 +577,7 @@ pub fn outdated(root: &Path) -> bool {
         // Without a record, the files decide: one to write or remove. A
         // record missing alone is not told.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            plan(&root, &bundled(), &[], &[])
+            plan(&root, &bundled(), &[], &[], None)
                 .map(|planned| !planned.sync.written.is_empty() || !planned.sync.removed.is_empty())
                 .unwrap_or(false)
         }
@@ -545,7 +617,7 @@ mod tests {
 
     /// Adds the hosts with the custom agents of a spec workflow.
     fn sync(root: &Path, added: &[Host]) -> Sync {
-        run(root, &assets(), added, &[CustomAgents::Spec], true).unwrap()
+        run(root, &assets(), added, &[CustomAgents::Spec], None, true).unwrap()
     }
 
     #[test]
@@ -580,13 +652,18 @@ mod tests {
         let record: Value = serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
         assert_eq!(
             record,
-            json!({"schema_version": "1", "bundle": hash_of(&assets())})
+            json!({"schema_version": "1", "bundle": hash_of(&assets()), "shell": "both"})
         );
         crate::data::validate("skills-record", &record).unwrap();
         // In step: nothing more to change, and the record is not rewritten.
-        let again = run(root, &assets(), &[], &[], false).unwrap();
+        let again = run(root, &assets(), &[], &[], None, false).unwrap();
         assert!(again.written.is_empty() && again.removed.is_empty());
-        assert!(plan(root, &assets(), &[], &[]).unwrap().changes.is_empty());
+        assert!(
+            plan(root, &assets(), &[], &[], None)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
     }
 
     #[test]
@@ -613,7 +690,7 @@ mod tests {
             path: SKILL,
             body: b"skill 3\n",
         }];
-        let synced = run(root, &later, &[], &[], true).unwrap();
+        let synced = run(root, &later, &[], &[], None, true).unwrap();
         assert_eq!(synced.written, [SKILL]);
         assert_eq!(synced.removed, [AGENT]);
     }
@@ -658,7 +735,7 @@ mod tests {
 ",
             );
             put(root, RECORD, record);
-            let synced = run(root, &assets(), &[], &[], true).unwrap();
+            let synced = run(root, &assets(), &[], &[], None, true).unwrap();
             assert_eq!(synced.written, [SKILL]);
             let record: Value =
                 serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
@@ -668,15 +745,50 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_are_given_for_the_shell_chosen_until_another_is() {
+        let assets = [Asset {
+            path: SKILL,
+            body: b"call {{run: arp4 x}}\n",
+        }];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let synced = run(root, &assets, &[Host::Github], &[], Some(Shell::Bash), true).unwrap();
+        assert_eq!(synced.shell, Shell::Bash);
+        assert_eq!(
+            fs::read(root.join(SKILL)).unwrap(),
+            b"call `./arp4.exe x`\n"
+        );
+        let record: Value = serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
+        assert_eq!(record["shell"], "bash");
+        crate::data::validate("skills-record", &record).unwrap();
+        // Without a shell, as upgrade runs, the recorded one is kept.
+        let kept = run(root, &assets, &[Host::Github], &[], None, true).unwrap();
+        assert_eq!(kept.shell, Shell::Bash);
+        assert!(kept.written.is_empty());
+        // Another shell chosen writes the files again.
+        let both = run(root, &assets, &[], &[], Some(Shell::Both), true).unwrap();
+        assert_eq!(both.written, [SKILL]);
+        assert_eq!(
+            fs::read(root.join(SKILL)).unwrap(),
+            b"call PowerShell `.\\arp4.exe x`\xe3\x80\x81bash `./arp4.exe x`\n"
+        );
+        // A record that names no shell gives both.
+        put(root, RECORD, br#"{"schema_version":"1","bundle":"0"}"#);
+        let defaulted = run(root, &assets, &[], &[], None, false).unwrap();
+        assert_eq!(defaulted.shell, Shell::Both);
+        assert!(defaulted.written.is_empty());
+    }
+
+    #[test]
     fn a_running_installation_holds_off_another() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         put(root, LOCK, b"another installer");
-        assert!(run(root, &assets(), &[Host::Github], &[], true).is_err());
+        assert!(run(root, &assets(), &[Host::Github], &[], None, true).is_err());
         assert_eq!(fs::read(root.join(LOCK)).unwrap(), b"another installer");
         assert!(!root.join(".github").exists());
         // Telling what would change takes no lock.
-        let planned = run(root, &assets(), &[Host::Github], &[], false).unwrap();
+        let planned = run(root, &assets(), &[Host::Github], &[], None, false).unwrap();
         assert_eq!(planned.written, [SKILL]);
     }
 
@@ -689,7 +801,7 @@ mod tests {
             body: b"structure 2\n",
         });
         let run = |root: &Path, added: &[Host], agents: &[CustomAgents]| {
-            run(root, &assets, added, agents, true).unwrap()
+            run(root, &assets, added, agents, None, true).unwrap()
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

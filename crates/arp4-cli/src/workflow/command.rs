@@ -76,9 +76,12 @@ pub enum WorkflowCommand {
         #[arg(long)]
         task: String,
     },
-    /// Read the complete task, automatically traversing nested data in bounded pages.
-    /// Start without --pointer. Continue with page.next_command for your shell,
-    /// keeping the same executable and workflow root/run-id prefix until page.complete.
+    /// Read the complete task, automatically traversing nested data in bounded
+    /// pages.
+    ///
+    /// Start without --pointer. Continue with page.next_command for your
+    /// shell, keeping the same executable and workflow root/run-id prefix
+    /// until page.complete.
     Read {
         #[arg(long)]
         task: String,
@@ -114,9 +117,13 @@ pub enum WorkflowCommand {
     },
     /// Inspect provider calls and external intervention history.
     History,
-    /// Attach measured deltas to one external submission, including a retired task,
-    /// or the cost of a provider run that recorded none.
-    /// Existing measurements may be repeated identically, but never overwritten or added twice.
+    /// Attach measured usage or cost to an external submission or a provider
+    /// run.
+    ///
+    /// Attach measured deltas to one external submission, including a retired
+    /// task, or the cost of a provider run that recorded none. Existing
+    /// measurements may be repeated identically, but never overwritten or
+    /// added twice.
     RecordUsage {
         #[arg(long)]
         task: String,

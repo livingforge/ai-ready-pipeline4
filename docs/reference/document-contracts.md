@@ -3232,9 +3232,10 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The build whose skills and custom agents are installed in the project, in .arp/skills.json, written by skills install and upgrade.","required":["schema_version","bundle"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The build whose skills and custom agents are installed in the project, in .arp/skills.json, written by skills install and upgrade.","required":["schema_version","bundle","shell"],"type":"object"}</code> |
 | <code>/properties/bundle</code> | <code>{"description":"One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
+| <code>/properties/shell</code> | <code>{"description":"The shell the skill and custom agents give their commands for, chosen with skills install --shell: powershell or bash alone, or both. skills install without --shell and upgrade keep it.","enum":["powershell","bash","both"]}</code> |
 
 ## value-edits
 

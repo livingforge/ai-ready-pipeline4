@@ -131,10 +131,15 @@ impl Workflow {
         } else {
             ""
         };
+        let (exe, quoted) = executable_word(binary, &working);
+        let powershell = if quoted {
+            format!(" (PowerShell: & {exe} ...)")
+        } else {
+            String::new()
+        };
         let prompt = format!(
-            "ARP workflow task {task_ref} ({subject}). actor: {actor}{review}\ncwd: {cwd}\nprefix: \"{exe}\" spec workflow --root {root} --run-id {run}\nfirst: <prefix> read --task {task_ref} --max-bytes 12000\nEvery command is <prefix> <subcommand> ... in cwd (PowerShell: & \"{exe}\" ...). Report only 完了, or 中断 and a blocker absent from CLI records.",
+            "ARP workflow task {task_ref} ({subject}). actor: {actor}{review}\ncwd: {cwd}\nprefix: {exe} spec workflow --root {root} --run-id {run}\nfirst: <prefix> read --task {task_ref} --max-bytes 12000\nEvery command is <prefix> <subcommand> ... in cwd{powershell}. Report only 完了, or 中断 and a blocker absent from CLI records.",
             cwd = working.display(),
-            exe = binary.display(),
             run = self.run_id(),
         );
         members.insert("agent".into(), json!(agent));
@@ -539,4 +544,66 @@ fn continue_known(mut page: Value, known: Option<&str>) -> Value {
         }
     }
     page
+}
+
+/// The executable as a command line starts with it, alike in PowerShell and
+/// bash: by its path from the working directory when it lies below it, with
+/// `/` between names, and without quotes. A host that approves commands by
+/// their first word can then approve the executable: VS Code takes `&` for
+/// the first word of `& "…"`, and the rule it saves matches no command. A
+/// path holding a character either shell reads otherwise is quoted, which
+/// PowerShell runs only behind `&`; the second value tells which.
+fn executable_word(binary: &Path, working: &Path) -> (String, bool) {
+    let working = crate::data::canonicalize(working).unwrap_or_else(|_| working.to_owned());
+    let path = match binary.strip_prefix(&working) {
+        Ok(below) => Path::new(".").join(below),
+        Err(_) => binary.to_owned(),
+    };
+    let text = path.display().to_string();
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    };
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-:".contains(c))
+    {
+        (text, false)
+    } else {
+        (format!("\"{text}\""), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::executable_word;
+
+    #[test]
+    fn the_executable_is_a_bare_path_from_the_working_directory_or_quoted() {
+        let temp = tempfile::tempdir().unwrap();
+        let working = crate::data::canonicalize(temp.path()).unwrap();
+        let below = working.join("tools").join("arp4.exe");
+        assert_eq!(
+            executable_word(&below, &working),
+            ("./tools/arp4.exe".to_owned(), false)
+        );
+        let elsewhere = working.parent().unwrap().join("bin").join("arp4.exe");
+        let (word, quoted) = executable_word(&elsewhere, &working);
+        assert!(
+            !quoted && !word.contains('\\') && word.ends_with("/bin/arp4.exe"),
+            "{word}"
+        );
+        let spaced = working
+            .parent()
+            .unwrap()
+            .join("Program Files")
+            .join("arp4.exe");
+        let (word, quoted) = executable_word(&spaced, &working);
+        assert!(
+            quoted && word.starts_with('"') && word.ends_with("/Program Files/arp4.exe\""),
+            "{word}"
+        );
+    }
 }

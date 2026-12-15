@@ -95,7 +95,7 @@ arp4 documents search "注文" --document 設計 --root C:/project
   },
   "page": {"offset": 0, "returned": 1, "total": 1, "next_offset": null},
   "revision": "7356723b…",
-  "summary": {"indexed_at_unix": 1791596348, "indexed_documents": 2, "refreshed_documents": 0, "source_checked_this_search": false}
+  "summary": {"indexed_documents": 2, "source_checked_this_search": false}
 }
 ```
 
@@ -325,7 +325,7 @@ groups:
 
 例えば原本のMarkdownで「30秒」を「60秒」に書き換えた場合、次の検索でも「タイムアウトは30秒とする。」が返り、`source_current` が `false` になります。「60秒」で検索できるようになるのは、`documents import`・`record`・`adopt` で採用し直した後です。
 
-`summary.indexed_at_unix` は索引を最後に更新した時刻（Unix時間の秒）です。
+`summary.indexed_at_unix` は索引を最後に更新した時刻（Unix時間の秒）で、`--full` を付けたときに返ります。
 
 ## 困ったとき
 

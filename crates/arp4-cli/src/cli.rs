@@ -133,10 +133,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SpecCommand,
     },
+    /// Show the version, the response limits and the capabilities.
+    ///
     /// The version, the response limits and the capabilities: those that are
     /// on or off and those that list formats or commands. The capabilities
-    /// told in a sentence are named under described; give words of their
-    /// names to read them, or --full for all.
+    /// told in a sentence are named under described; give words of their names
+    /// to read them, or --full for all.
     Doctor {
         /// Words of capability names, such as html or search: the
         /// capabilities whose name holds one are returned whole.
@@ -148,14 +150,15 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SkillCommand,
     },
+    /// Bring the project's skills and custom agents in step with this arp4.
+    ///
     /// Bring the project in step with this arp4 after it replaced an earlier
     /// one: its skills and custom agents become this build's, those no longer
     /// bundled are removed. A file edited in the project is replaced or
-    /// removed like the others, and no copy is kept: the project's Git
-    /// holds it. Without --apply, tells what would change and changes
-    /// nothing. Run it, not a copy of the
-    /// folders of a checkout: a copy leaves the files an earlier build had
-    /// and this one does not.
+    /// removed like the others, and no copy is kept: the project's Git holds
+    /// it. Without --apply, tells what would change and changes nothing. Run
+    /// it, not a copy of the folders of a checkout: a copy leaves the files an
+    /// earlier build had and this one does not.
     Upgrade {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -168,8 +171,7 @@ pub(crate) enum Command {
     Documents {
         #[arg(long, global = true)]
         root: Option<PathBuf>,
-        /// Include verification hashes in output: the content hash and the original's
-        /// SHA-256 in check and status, and those of edits, reviews and exports.
+        /// Include the verification hashes replies leave out (content, original).
         #[arg(long, global = true)]
         include_hashes: bool,
         #[command(subcommand)]
@@ -435,10 +437,13 @@ pub(crate) enum Format {
 }
 #[derive(Subcommand)]
 pub(crate) enum SkillCommand {
+    /// Install the ARP skill for a host and bring the project's skills in step
+    /// with this build.
+    ///
     /// Install the ARP skill and its references for the selected host, and
-    /// bring the skill and custom agents of the hosts the project has
-    /// already in step with this build, as upgrade does. Custom agents are
-    /// installed only with --custom-agents.
+    /// bring the skill and custom agents of the hosts the project has already
+    /// in step with this build, as upgrade does. Custom agents are installed
+    /// only with --custom-agents.
     Install {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -452,6 +457,12 @@ pub(crate) enum SkillCommand {
         /// takes them out
         #[arg(long, value_enum, value_delimiter = ',')]
         custom_agents: Vec<arp4_cli::skills::CustomAgents>,
+        /// The shell the skill and custom agents give their commands for:
+        /// powershell or bash alone, for a host that runs one shell only,
+        /// or both. Without it, the shell chosen before is kept, or both
+        /// are given; upgrade keeps it too.
+        #[arg(long, value_enum)]
+        shell: Option<arp4_cli::skills::Shell>,
     },
 }
 /// The document, sheet and record of a row or column edit.
@@ -553,17 +564,18 @@ pub(crate) enum RowCommand {
         #[arg(long, default_value_t = 1)]
         count: u32,
     },
-    /// Excel only: move rows of the original to the place --after or
-    /// --before names, as Excel inserts cut rows: recorded as rows inserted
-    /// there with the formats, heights and merges of the rows moved
-    /// (<id>-insert), their values and formulas copied there (<id>-copy),
-    /// their links, notes, validations and drawings set there, and the rows
-    /// deleted (<id>-delete); the formulas reading the rows, there or
-    /// elsewhere, are given the text Excel gives them, and the formats
-    /// recorded on the rows recorded where they go. A move Excel would make
-    /// otherwise is refused: one with names whose ends move, rules over only
-    /// the rows or only the place they go to, or drawings over the rows and
-    /// others.
+    /// Move Excel rows to another place, as Excel inserts cut rows.
+    ///
+    /// Excel only: move rows of the original to the place --after or --before
+    /// names, as Excel inserts cut rows: recorded as rows inserted there with
+    /// the formats, heights and merges of the rows moved (<id>-insert), their
+    /// values and formulas copied there (<id>-copy), their links, notes,
+    /// validations and drawings set there, and the rows deleted (<id>-delete);
+    /// the formulas reading the rows, there or elsewhere, are given the text
+    /// Excel gives them, and the formats recorded on the rows recorded where
+    /// they go. A move Excel would make otherwise is refused: one with names
+    /// whose ends move, rules over only the rows or only the place they go to,
+    /// or drawings over the rows and others.
     Move {
         #[command(flatten)]
         target: EditTarget,
@@ -842,6 +854,9 @@ pub(crate) struct CellArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum CellCommand {
+    /// Insert empty cells over a range, shifting the cells there down or
+    /// right.
+    ///
     /// Insert empty cells over the range, shifting the cells there and below
     /// it down (--shift down) or right of it right (--shift right) within the
     /// range's columns or rows. The new cells take the format of the cell
@@ -862,11 +877,13 @@ pub(crate) enum CellCommand {
         #[arg(long, value_parser = ["up", "left"])]
         shift: String,
     },
+    /// Copy the cells of a range to another place of the same sheet.
+    ///
     /// Copy the cells of the range to the place at --to of the same sheet, as
     /// Excel pastes them: the values and formulas, their relative references
     /// moved by the distance, as value edits, and the formats and merges as a
-    /// copy_cells operation, written together. The cells pasted over holding
-    /// a value a formula would replace, or a formula, are refused.
+    /// copy_cells operation, written together. The cells pasted over holding a
+    /// value a formula would replace, or a formula, are refused.
     Copy {
         #[command(flatten)]
         cells: CellArgs,
@@ -918,6 +935,8 @@ pub(crate) struct ObjectArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum LinkCommand {
+    /// Link the cells of a range to a place in the workbook or to a URL.
+    ///
     /// Link the cells of the range to a place in the workbook (--location,
     /// Sheet!A1 or a defined name) or to a URL (--url), replacing the links
     /// there. The cells' values stay: give them a text with documents values.
@@ -1002,10 +1021,12 @@ pub(crate) struct ValidationArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum ValidationCommand {
-    /// Give the cells of the range a data validation, taking the range out
-    /// of the validations there: a list (--list a,b,c or --source of the
-    /// cells listing the items), or values of a --type compared by
-    /// --operator with --value1 (and --value2), or a --formula.
+    /// Give the cells of a range a data validation.
+    ///
+    /// Give the cells of the range a data validation, taking the range out of
+    /// the validations there: a list (--list a,b,c or --source of the cells
+    /// listing the items), or values of a --type compared by --operator with
+    /// --value1 (and --value2), or a --formula.
     Set(Box<ValidationArgs>),
     /// Take the cells of the range out of their data validations.
     Clear {
@@ -1015,6 +1036,8 @@ pub(crate) enum ValidationCommand {
 }
 #[derive(Subcommand)]
 pub(crate) enum ConditionalFormatCommand {
+    /// Add a conditional format to the cells of a range.
+    ///
     /// Add a conditional format to the cells of the range, ahead of the
     /// others: a --formula true for the cells formatted (relative to the top
     /// left cell, such as =$C5>100), or values compared by --cell-is with
@@ -1057,6 +1080,8 @@ pub(crate) enum ConditionalFormatCommand {
 }
 #[derive(Subcommand)]
 pub(crate) enum TableCommand {
+    /// Lay a new table on an Excel sheet from a YAML or JSON file.
+    ///
     /// Lay a table on an Excel sheet from a top left cell: a row of headings
     /// and rows of values from a YAML or JSON file ({columns: [..], rows:
     /// [[..], ..]}), with thin lines around its cells and bold headings, or
@@ -1064,8 +1089,8 @@ pub(crate) enum TableCommand {
     /// they are; below the sheet's last value, rows are added for it. A place
     /// holding values, merges or drawings is refused (range_occupied, with
     /// what it holds and free_at) unless --make-room inserts rows for it
-    /// there. The rows, values and formats are recorded as the operations
-    /// and value edits of the other commands, together or not at all.
+    /// there. The rows, values and formats are recorded as the operations and
+    /// value edits of the other commands, together or not at all.
     Add {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1112,6 +1137,8 @@ pub(crate) enum TableCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Add records under the last record of a table, named by its headings.
+    ///
     /// Add records under the last record of a table of an Excel sheet, their
     /// values named by the table's headings: --header is the row of the
     /// headings as the operations recorded before leave it, and the records
@@ -1157,11 +1184,13 @@ pub(crate) enum TableCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Make a range of an Excel sheet an Excel table.
+    ///
     /// Make a range of an Excel sheet an Excel table: its first row gives the
     /// headings (texts that differ) and the rows under it the values, with a
     /// filter and a table style. The cells keep their values and formats;
-    /// merged cells and cells of another table are refused. The range is
-    /// named as the operations recorded before leave it, and grows with rows
+    /// merged cells and cells of another table are refused. The range is named
+    /// as the operations recorded before leave it, and grows with rows
     /// inserted inside it after.
     Convert {
         #[command(flatten)]
@@ -1178,15 +1207,17 @@ pub(crate) enum TableCommand {
 }
 #[derive(Subcommand)]
 pub(crate) enum DrawingCommand {
-    /// Move or resize a shape, picture, group or chart of an Excel sheet by the
-    /// cells of its corners (--from, --to) or by a size in points from its top
-    /// left corner (--width, --height), or change how later row and column
-    /// changes move it
-    /// (--placement: twoCell moves and sizes it with the cells, oneCell moves
-    /// it keeping its size, absolute keeps it in place). The cells are named as
-    /// the operations recorded before leave them. Objects inside a group move
-    /// with the group; connectors joined to what moves keep their places and
-    /// are named in joined_connectors.
+    /// Move or resize a drawing of an Excel sheet, or change how it moves with
+    /// cells.
+    ///
+    /// Move or resize a shape, picture, group or chart of an Excel sheet by
+    /// the cells of its corners (--from, --to) or by a size in points from its
+    /// top left corner (--width, --height), or change how later row and column
+    /// changes move it (--placement: twoCell moves and sizes it with the
+    /// cells, oneCell moves it keeping its size, absolute keeps it in place).
+    /// The cells are named as the operations recorded before leave them.
+    /// Objects inside a group move with the group; connectors joined to what
+    /// moves keep their places and are named in joined_connectors.
     Place {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1236,14 +1267,16 @@ pub(crate) enum DrawingCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Add a text box or a shape with text to an Excel sheet.
+    ///
     /// Add a text box or a shape with text to an Excel sheet, its corners at
-    /// the top left of two cells named as the operations recorded before
-    /// leave them. Like a picture added, it moves with its top left cell and
-    /// keeps its size. A text box has no fill and no outline unless given; a
-    /// shape has a black outline. The text is black unless --font-color is
-    /// given. The drawings of the original it lies over are named in
-    /// overlaps. Once the export is applied its text is edited like that of
-    /// any shape; until then take the operation back and add it again.
+    /// the top left of two cells named as the operations recorded before leave
+    /// them. Like a picture added, it moves with its top left cell and keeps
+    /// its size. A text box has no fill and no outline unless given; a shape
+    /// has a black outline. The text is black unless --font-color is given.
+    /// The drawings of the original it lies over are named in overlaps. Once
+    /// the export is applied its text is edited like that of any shape; until
+    /// then take the operation back and add it again.
     Add {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1315,12 +1348,14 @@ pub(crate) enum DrawingCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Take a picture, shape, connector or group of the original away from
-    /// an Excel sheet. It leaves the content with its text (deleted_text in
-    /// the report) and what was read of it; documents operations remove
-    /// brings it back. A group goes with what it holds. Connectors joined to
-    /// it are deleted first (joined_connectors in the refusal); charts and
-    /// form controls are deleted in Excel.
+    /// Take a picture, shape, connector or group of the original away from an
+    /// Excel sheet.
+    ///
+    /// It leaves the content with its text (deleted_text in the report) and
+    /// what was read of it; documents operations remove brings it back. A
+    /// group goes with what it holds. Connectors joined to it are deleted
+    /// first (joined_connectors in the refusal); charts and form controls are
+    /// deleted in Excel.
     Delete {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1356,8 +1391,10 @@ pub(crate) enum DrawingCommand {
 #[derive(Subcommand)]
 pub(crate) enum ImageCommand {
     /// Add a PNG picture from the document's assets folder, its corners at the
-    /// top left of two cells. Like a picture Excel inserts, it moves with its
-    /// top left cell and keeps its size.
+    /// top left of two cells.
+    ///
+    /// Like a picture Excel inserts, it moves with its top left cell and keeps
+    /// its size.
     Add {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1398,10 +1435,11 @@ pub(crate) enum ImageCommand {
         dry_run: bool,
     },
     /// Show another PNG picture in a picture of the original, keeping its
-    /// place, size, crop and rotation. The report tells the image replaced
-    /// and, with stretched, that the new image has other proportions than it:
-    /// resize the picture with documents drawings place. What was read of the
-    /// old image leaves the content.
+    /// place, size, crop and rotation.
+    ///
+    /// The report tells the image replaced and, with stretched, that the new
+    /// image has other proportions than it: resize the picture with documents
+    /// drawings place. What was read of the old image leaves the content.
     Replace {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1539,6 +1577,8 @@ pub(crate) enum SheetCommand {
         #[command(flatten)]
         place: SheetPlace,
     },
+    /// Copy a worksheet of the original, as Excel does.
+    ///
     /// Copy a worksheet of the original, as Excel's Move or Copy with Create a
     /// copy does: cells, formats, rows and columns, merges, rules, links,
     /// notes, drawings, charts, tables and print settings. Formulas, rules,
@@ -1559,20 +1599,24 @@ pub(crate) enum SheetCommand {
         #[command(flatten)]
         place: SheetPlace,
     },
-    /// Delete a worksheet of the original, as Excel deletes a sheet:
-    /// formulas, rules, chart series and names naming it read #REF!, its
-    /// own names go, links are left as they are. Its content page goes with
-    /// the operations and value edits recorded on it (dropped_operations).
-    /// Export deletes it after every other edit. Refused for the last
-    /// visible sheet and a sheet a pivot table reads from.
+    /// Delete a worksheet of the original, as Excel does.
+    ///
+    /// Delete a worksheet of the original, as Excel deletes a sheet: formulas,
+    /// rules, chart series and names naming it read #REF!, its own names go,
+    /// links are left as they are. Its content page goes with the operations
+    /// and value edits recorded on it (dropped_operations). Export deletes it
+    /// after every other edit. Refused for the last visible sheet and a sheet
+    /// a pivot table reads from.
     Delete {
         #[command(flatten)]
         target: SheetChangeTarget,
     },
-    /// Rename a worksheet of the original, as Excel renames a sheet:
-    /// formulas, rules, chart series and names naming it name it so, links
-    /// are left as they are. Export renames it after every other edit, so
-    /// the other commands keep naming it by its name in the original.
+    /// Rename a worksheet of the original, as Excel does.
+    ///
+    /// Rename a worksheet of the original, as Excel renames a sheet: formulas,
+    /// rules, chart series and names naming it name it so, links are left as
+    /// they are. Export renames it after every other edit, so the other
+    /// commands keep naming it by its name in the original.
     Rename {
         #[command(flatten)]
         target: SheetChangeTarget,
@@ -1656,9 +1700,11 @@ pub(crate) struct SheetPlace {
 }
 #[derive(Subcommand)]
 pub(crate) enum SlideCommand {
+    /// Insert a copy of a slide and its notes page.
+    ///
     /// Insert a copy of a slide and its notes page, as PowerPoint's Duplicate
-    /// Slide does, with their text in new content pages named by the operation ID
-    /// (content/<ID>.yml, content/notes-<ID>.yml). Comments are not copied.
+    /// Slide does, with their text in new content pages named by the operation
+    /// ID (content/<ID>.yml, content/notes-<ID>.yml). Comments are not copied.
     Insert {
         #[command(flatten)]
         target: SlideTarget,
@@ -1669,6 +1715,8 @@ pub(crate) enum SlideCommand {
         #[command(flatten)]
         place: SlidePlace,
     },
+    /// Add a new slide made from a slide layout.
+    ///
     /// Add a new slide made from a slide layout, as PowerPoint's New Slide
     /// does: one empty placeholder for each of the layout's placeholders (but
     /// date, footer and slide number), whose text is written in the new
@@ -1693,8 +1741,10 @@ pub(crate) enum SlideCommand {
         slide: String,
     },
     /// Move a slide, with its notes page, next to another slide in the show
-    /// order. In a presentation with sections it joins the other slide's
-    /// section. Custom shows keep their own order.
+    /// order.
+    ///
+    /// In a presentation with sections it joins the other slide's section.
+    /// Custom shows keep their own order.
     Move {
         #[command(flatten)]
         target: SlideTarget,
@@ -1775,8 +1825,9 @@ pub(crate) struct ScriptTarget {
     #[arg(long, conflicts_with = "proposal")]
     pub adopted: bool,
 }
-/// The options that export a document in the command that edited it, so
-/// that what is left is to open the images and apply.
+// The options that export a document in the command that edited it, so
+// that what is left is to open the images and apply. Not a doc comment:
+// added to a command, it would take the place of the command's own help.
 #[derive(clap::Args, Default)]
 pub(crate) struct ExportAfter {
     /// After the edit, record the review by --reviewer and export the
@@ -1807,15 +1858,18 @@ pub(crate) struct ExportAfter {
 }
 #[derive(Subcommand)]
 pub(crate) enum ScriptCommand {
+    /// Run a Python script that reads and edits an Excel workbook in one
+    /// command.
+    ///
     /// Run a script on an Excel workbook: it reads the cells as every pending
-    /// change leaves them, chooses among them, and writes values and runs
-    /// edit commands, all in one command. The script is Python, run in a
-    /// sandbox without files, network or the host's modules, with sheets(),
+    /// change leaves them, chooses among them, and writes values and runs edit
+    /// commands, all in one command. The script is Python, run in a sandbox
+    /// without files, network or the host's modules, with sheets(),
     /// cells(sheet), table(sheet, header=None), write(sheet, cell, value,
     /// formula=False), update(record, values), run(command, **options) and
-    /// args. What it writes is recorded together: when the script fails or
-    /// an edit is refused (script_failed, with the line and the refusal),
-    /// nothing is recorded. A run that wrote is kept for script undo.
+    /// args. What it writes is recorded together: when the script fails or an
+    /// edit is refused (script_failed, with the line and the refusal), nothing
+    /// is recorded. A run that wrote is kept for script undo.
     Run {
         #[command(flatten)]
         target: ScriptTarget,
@@ -1878,6 +1932,8 @@ pub(crate) enum OperationCommand {
         #[arg(long, conflicts_with = "proposal")]
         adopted: bool,
     },
+    /// Take back a pending operation with what it did to the content.
+    ///
     /// Take back a pending operation with what it did to the content: the
     /// values of rows, columns and slides it inserted leave the content, and
     /// those it deleted come back as the original holds them. Refused while
@@ -1915,6 +1971,8 @@ pub(crate) enum OperationCommand {
 }
 #[derive(Subcommand)]
 pub(crate) enum DocumentCommand {
+    /// Print a JSON contract by name.
+    ///
     /// Print a JSON contract by name, as a list of its properties; --pointer
     /// selects one node and --full prints all of it. An unknown name lists the
     /// contracts.
@@ -1932,25 +1990,26 @@ pub(crate) enum DocumentCommand {
         #[arg(long, default_value = arp4_cli::project::DEFAULT_SOURCES)]
         sources: String,
     },
-    /// Import an original, or every original below a folder, as proposals. The document
-    /// ID is the original's path below the sources folder. Unchanged originals are skipped.
-    /// In a folder that holds no project, an original or folder named below docs/ makes
-    /// the project first, as init does (initialized); otherwise run init.
-    /// Originals matching exclude of .arp/config.yml are left out of a folder unlisted
-    /// and refused when named.
-    /// An original that opens only with its protection removed (an Office file
-    /// encrypted with a password, by IRM or by a sensitivity label, and a PDF
-    /// that needs a password or wraps an encrypted document) is not imported:
-    /// a folder lists it under skipped with its protection, and it is refused
-    /// when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot,
-    /// .ppt, .pot, .pps) is not imported either: a folder lists it under
-    /// skipped, and it is refused when named. See convert. Where
-    /// binary_originals of .arp/config.yml is convert, it is converted to
-    /// Open XML first as convert does. See protected and unprotect. Where protected_originals of
-    /// .arp/config.yml is unprotect, an encrypted Office original is decrypted
-    /// and saved over without its encryption first: a password with
-    /// --password-stdin, IRM and sensitivity labels by desktop Office on
-    /// Windows with the signed-in account's rights.
+    /// Import an original, or every original below a folder, as proposals.
+    ///
+    /// The document ID is the original's path below the sources folder.
+    /// Unchanged originals are skipped. In a folder that holds no project, an
+    /// original or folder named below docs/ makes the project first, as init
+    /// does (initialized); otherwise run init. Originals matching exclude of
+    /// .arp/config.yml are left out of a folder unlisted and refused when
+    /// named. An original that opens only with its protection removed (an
+    /// Office file encrypted with a password, by IRM or by a sensitivity
+    /// label, and a PDF that needs a password or wraps an encrypted document)
+    /// is not imported: a folder lists it under skipped with its protection,
+    /// and it is refused when named. A binary Office original (.xls, .xlsb,
+    /// .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder
+    /// lists it under skipped, and it is refused when named. See convert.
+    /// Where binary_originals of .arp/config.yml is convert, it is converted
+    /// to Open XML first as convert does. See protected and unprotect. Where
+    /// protected_originals of .arp/config.yml is unprotect, an encrypted
+    /// Office original is decrypted and saved over without its encryption
+    /// first: a password with --password-stdin, IRM and sensitivity labels by
+    /// desktop Office on Windows with the signed-in account's rights.
     Import {
         source: PathBuf,
         /// Re-extract even when the original's SHA-256 matches a proposal or adopted document.
@@ -1967,16 +2026,21 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         adopt: bool,
     },
+    /// List the originals import skips because they are protected.
+    ///
     /// List the originals that import does not read because they open only
     /// with their protection removed: Office files encrypted with a password
-    /// (removal: password), by IRM or by a sensitivity label (removal: office),
-    /// both removed by unprotect, and PDFs that need a password or wrap an
-    /// encrypted document (removal: manual), which are replaced with a copy
-    /// unprotected outside ARP. Changes nothing.
+    /// (removal: password), by IRM or by a sensitivity label (removal:
+    /// office), both removed by unprotect, and PDFs that need a password or
+    /// wrap an encrypted document (removal: manual), which are replaced with a
+    /// copy unprotected outside ARP. Changes nothing.
     Protected {
         /// A folder or original below the sources folder; all originals without it.
         source: Option<PathBuf>,
     },
+    /// Remove the encryption of protected Office originals, so that import
+    /// reads them.
+    ///
     /// Remove the encryption of an Office original, or of every protected
     /// Office original below a folder, and save each over without it; import
     /// then reads them. Run only after the user approved removing the
@@ -2018,10 +2082,12 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         add: bool,
     },
+    /// Convert originals in a format import does not read to one it reads.
+    ///
     /// Convert an original that import does not read for its format, or every
     /// one below a folder: a binary Office original to Open XML, a text
-    /// original in another encoding than UTF-8 to UTF-8; import then reads
-    /// it. Run only after the user approved converting these originals: the
+    /// original in another encoding than UTF-8 to UTF-8; import then reads it.
+    /// Run only after the user approved converting these originals: the
     /// converted file takes the original's place and the original is not kept.
     ///
     /// A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot,
@@ -2160,9 +2226,11 @@ pub(crate) enum DocumentCommand {
     /// Discard one proposal, leaving the original and adopted document untouched.
     Discard { document: String },
     /// Search adopted extraction passages with Japanese segmentation, BM25 and
-    /// source locations from the local index. The index is refreshed first when
-    /// there is none, another version made it, or the files it was made from
-    /// were added, removed or changed size or modification time since.
+    /// source locations from the local index.
+    ///
+    /// The index is refreshed first when there is none, another version made
+    /// it, or the files it was made from were added, removed or changed size
+    /// or modification time since.
     Search {
         /// One to 32 quoted queries against one saved index snapshot. Within each query,
         /// whitespace separates literal AND terms; punctuation is not query syntax.
@@ -2227,6 +2295,8 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         document: Option<String>,
     },
+    /// Check the links of adopted HTML documents.
+    ///
     /// Check the links of adopted HTML documents: where each <a href> points
     /// among the imported pages and their anchors (id, and name of a). Lists
     /// the links that point to no page or anchor, to a file not imported or
@@ -2239,19 +2309,24 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         all: bool,
     },
-    /// Reconcile canonical documents with the local search index, checking every
-    /// byte, as a search does by itself when files change size or modification time.
+    /// Bring the search index in step with the documents, checking every byte.
+    ///
+    /// Reconcile canonical documents with the local search index, checking
+    /// every byte, as a search does by itself when files change size or
+    /// modification time.
     SearchRefresh {
         /// Recreate the disposable index before refreshing all documents.
         #[arg(long)]
         rebuild: bool,
     },
-    /// Write a derived structure view from the document's canonical corrections,
-    /// with the report of how they replay on its extraction. delegate names
-    /// the custom agents that check the view against the original, the
-    /// extraction to hand them and the hosts that have them (installed), or
-    /// tells that no host has them (missing): the agent that took the view
-    /// hands it over and checks nothing of it itself.
+    /// Write a structure view of the document, to check and correct.
+    ///
+    /// Write a derived structure view from the document's canonical
+    /// corrections, with the report of how they replay on its extraction.
+    /// delegate names the custom agents that check the view against the
+    /// original, the extraction to hand them and the hosts that have them
+    /// (installed), or tells that no host has them (missing): the agent that
+    /// took the view hands it over and checks nothing of it itself.
     StructureRead {
         document: String,
         /// Where to write the view. Without it, the view is written to
@@ -2269,16 +2344,18 @@ pub(crate) enum DocumentCommand {
         #[arg(long, conflicts_with = "proposal")]
         adopted: bool,
     },
-    /// Write the element metadata of every page, with current fonts resolved, and
-    /// the visuals its references point to (the document-elements contract): the
-    /// IDs, table rows and columns, headers, spans and formula kinds of the body.
-    /// A .json file holds each element outside a table and each cell of a
-    /// table on one line; another extension is written as YAML. Without
-    /// --out, a page of the elements is returned instead, each in the
+    /// Read the elements of each page: their IDs, values, fonts and places.
+    ///
+    /// Write the element metadata of every page, with current fonts resolved,
+    /// and the visuals its references point to (the document-elements
+    /// contract): the IDs, table rows and columns, headers, spans and formula
+    /// kinds of the body. A .json file holds each element outside a table and
+    /// each cell of a table on one line; another extension is written as YAML.
+    /// Without --out, a page of the elements is returned instead, each in the
     /// element_metadata of its page, with the pages' names and fonts: as many
     /// as fit in the reply, or --limit of them. page.next_offset is the
-    /// --offset of the next page, which names a page the page before began
-    /// and lists its elements alone; --sheet reads fewer.
+    /// --offset of the next page, which names a page the page before began and
+    /// lists its elements alone; --sheet reads fewer.
     ElementsRead {
         document: String,
         /// The new file to write the elements to.
@@ -2298,21 +2375,24 @@ pub(crate) enum DocumentCommand {
         #[arg(long, conflicts_with = "proposal")]
         adopted: bool,
     },
+    /// Write a page showing the content laid out as the original, for a person
+    /// to read.
+    ///
     /// Write a page that shows the content laid out as the original lays it
     /// out, for a person to read: values where the original shows them, with
     /// its sizes, merges, fills, borders, fonts, shapes and pictures, and the
-    /// values and fonts the content changes marked with the original's, and
-    /// a structure view of how the content YAML reads each table cell.
-    /// Saved to .arp/view/<document>.html (a proposal's to
-    /// .arp/view/proposal/<document>.html), which is not tracked; the
-    /// content and the original are not changed. Several documents are
-    /// viewed at once, each listed under views or, with the reason, failed.
-    /// A document not adopted yet is shown by its proposal. With --format md
-    /// the view is Markdown (.arp/view/<document>.md) and holds the content
-    /// in reading order instead: each page a section, its texts, tables (the
-    /// value of a category written in every record it heads), diagrams,
-    /// check boxes and what is read of its pictures, then the values the
-    /// content changes with the original's.
+    /// values and fonts the content changes marked with the original's, and a
+    /// structure view of how the content YAML reads each table cell. Saved to
+    /// .arp/view/<document>.html (a proposal's to
+    /// .arp/view/proposal/<document>.html), which is not tracked; the content
+    /// and the original are not changed. Several documents are viewed at once,
+    /// each listed under views or, with the reason, failed. A document not
+    /// adopted yet is shown by its proposal. With --format md the view is
+    /// Markdown (.arp/view/<document>.md) and holds the content in reading
+    /// order instead: each page a section, its texts, tables (the value of a
+    /// category written in every record it heads), diagrams, check boxes and
+    /// what is read of its pictures, then the values the content changes with
+    /// the original's.
     View {
         /// Document IDs, or folder IDs for every document below them; the
         /// path of an original or of a folder of originals is taken as its ID.
@@ -2329,18 +2409,20 @@ pub(crate) enum DocumentCommand {
         #[arg(long, value_enum, default_value = "html")]
         format: ViewFormat,
     },
-    /// Write the content of a document as a new file of another format: a
-    /// Word document (docx), an Excel workbook (xlsx), a PowerPoint
-    /// presentation (pptx) or Markdown (md), whatever format the original
-    /// has. What the content says and how it is arranged is written, in the
-    /// order of the content, not how the original looks: each page a
-    /// section, worksheet or run of slides, tables with their headings and
-    /// records (the value of a category merged down the records it heads),
-    /// pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and
-    /// diagrams as lists of their shapes and lines. left_out names what the
-    /// format did not take, such as formulas written as text. The document,
-    /// its content and its original are not changed, and the new file is no
-    /// document of the project until it is imported.
+    /// Write a document's content as a new docx, xlsx, pptx or Markdown file.
+    ///
+    /// Write the content of a document as a new file of another format: a Word
+    /// document (docx), an Excel workbook (xlsx), a PowerPoint presentation
+    /// (pptx) or Markdown (md), whatever format the original has. What the
+    /// content says and how it is arranged is written, in the order of the
+    /// content, not how the original looks: each page a section, worksheet or
+    /// run of slides, tables with their headings and records (the value of a
+    /// category merged down the records it heads), pictures kept as PNG, JPEG
+    /// or GIF in Word and PowerPoint files, and diagrams as lists of their
+    /// shapes and lines. left_out names what the format did not take, such as
+    /// formulas written as text. The document, its content and its original
+    /// are not changed, and the new file is no document of the project until
+    /// it is imported.
     Transform {
         /// The document ID.
         document: String,
@@ -2359,19 +2441,25 @@ pub(crate) enum DocumentCommand {
         #[arg(long, conflicts_with = "proposal")]
         adopted: bool,
     },
-    /// Write the extraction for reading (the extraction-view contract): as
-    /// extraction.json stores it, one cell per line, with each font and style
-    /// written out where extraction.json has its index; a sheet gives the font
-    /// and style most of its cells have once (cell_font, cell_style), and a
-    /// cell only one of its own. A formula's cached result is its value.
-    /// Without --out, a page of the cells is returned instead, each in the
-    /// cells of its sheet, with the rest of the extraction: as many as fit in
-    /// the reply, or --limit of them. page.next_offset is the --offset of the
-    /// next page, which names a sheet the page before began and lists its
-    /// cells alone (the page before listed its merges and drawings). A cell
-    /// lists its font and style flags that are true, and a drawing its cells
-    /// (at) and the shapes a connector joins (connects); --full keeps all,
-    /// each cell's ID, and each drawing's anchor, transform and font.
+    /// Read the cells of a document, each with its address and value.
+    ///
+    /// Without --out, a page of the cells is returned, each in the cells of
+    /// its sheet as [address, value], with a third member for what else the
+    /// cell holds (formula, number_format, and a font or style of its own:
+    /// the sheet gives those most of its cells have once, as cell_font and
+    /// cell_style). A formula's cached result is its value. A page holds as
+    /// many cells as fit in the reply, or --limit of them; page.next_offset
+    /// is the --offset of the next page, which names a sheet the page before
+    /// began and lists its cells alone (the page before listed its merges
+    /// and drawings). A drawing gives its cells (at) and the shapes a
+    /// connector joins (connects). --full gives each cell as an object with
+    /// its ID, each drawing's anchor, transform and font, the print settings
+    /// and the part of each sheet.
+    ///
+    /// With --out, the extraction is written to a file as the extraction-view
+    /// contract describes: as extraction.json stores it, one cell per line,
+    /// with each font and style written out where extraction.json has its
+    /// index.
     ExtractionRead {
         document: String,
         /// The new file to write the extraction to.
@@ -2410,9 +2498,11 @@ pub(crate) enum DocumentCommand {
         #[arg(long, conflicts_with = "proposal")]
         adopted: bool,
     },
-    /// Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and
-    /// table rows. The operation in mappings.yml and the content values it adds or
-    /// removes are written together, after the same validation as check.
+    /// Insert or delete Excel worksheet rows, or Word and PowerPoint
+    /// paragraphs and table rows.
+    ///
+    /// The operation in mappings.yml and the content values it adds or removes
+    /// are written together, after the same validation as check.
     Rows {
         #[command(subcommand)]
         command: RowCommand,
@@ -2422,6 +2512,8 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: ColumnCommand,
     },
+    /// Insert, delete or copy a range of Excel cells.
+    ///
     /// Insert or delete a range of Excel cells, shifting the cells beside it
     /// within its rows or columns, as Excel's Insert and Delete do. The
     /// insert_cells or delete_cells operation in mappings.yml and the content
@@ -2432,50 +2524,62 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: CellCommand,
     },
-    /// Add an empty Excel worksheet or a copy of one. The operation in
-    /// mappings.yml, the sheet's content page (content/<name>.yml) and its
-    /// layout are written together, after a trial write and the same
-    /// validation as check.
+    /// Add an empty Excel worksheet or a copy of one.
+    ///
+    /// The operation in mappings.yml, the sheet's content page
+    /// (content/<name>.yml) and its layout are written together, after a trial
+    /// write and the same validation as check.
     Sheets {
         #[command(subcommand)]
         command: SheetCommand,
     },
-    /// Copy, add, delete, move, hide or show PowerPoint slides. The operation in
-    /// mappings.yml and the content pages it adds or removes are written
-    /// together, after the same validation as check.
+    /// Copy, add, delete, move, hide or show PowerPoint slides.
+    ///
+    /// The operation in mappings.yml and the content pages it adds or removes
+    /// are written together, after the same validation as check.
     Slides {
         #[command(subcommand)]
         command: SlideCommand,
     },
     /// Change, add or delete shapes, pictures and connectors of a PowerPoint
-    /// slide. Places and sizes are points on the slide, as the extraction's
-    /// drawings give them; a shape is named by its drawing ID
-    /// (<slide part>#<id>) or by the operation ID of the operation adding it.
+    /// slide.
+    ///
+    /// Places and sizes are points on the slide, as the extraction's drawings
+    /// give them; a shape is named by its drawing ID (<slide part>#<id>) or by
+    /// the operation ID of the operation adding it.
     Shapes {
         #[command(subcommand)]
         command: ShapeCommand,
     },
-    /// Add PNG pictures to an Excel worksheet over a cell range, or show another
-    /// PNG picture in a picture of the original. The operation in mappings.yml
-    /// is written after a trial write and the same validation as check.
+    /// Add PNG pictures to an Excel sheet, or replace a picture of the
+    /// original.
+    ///
+    /// Add PNG pictures to an Excel worksheet over a cell range, or show
+    /// another PNG picture in a picture of the original. The operation in
+    /// mappings.yml is written after a trial write and the same validation as
+    /// check.
     Images {
         #[command(subcommand)]
         command: ImageCommand,
     },
+    /// Change the format of a range of Excel cells.
+    ///
     /// Change the format of a range of Excel cells: copy a cell's whole format
     /// (--from), alignment (--wrap, --shrink, --horizontal, --vertical), bold,
     /// italic, strike and underline, fill, borders, number format, row
     /// heights, column widths, or merge and take apart merges. The range names
     /// cells as the row and column operations recorded before leave them, as
     /// export writes them and layout_warnings names them; operations recorded
-    /// after move it with the cells. Values stay. The format_cells operation in
-    /// mappings.yml is written after a trial write and the same validation as
-    /// check.
+    /// after move it with the cells. Values stay. The format_cells operation
+    /// in mappings.yml is written after a trial write and the same validation
+    /// as check.
     Format(FormatArgs),
     /// Move, resize or change the placement of Excel drawing objects, add a
-    /// text box or shape, or take a picture away. The place_drawing,
-    /// add_drawing or delete_drawing operation in mappings.yml is written
-    /// after a trial write and the same validation as check.
+    /// text box or shape, or take a picture away.
+    ///
+    /// The place_drawing, add_drawing or delete_drawing operation in
+    /// mappings.yml is written after a trial write and the same validation as
+    /// check.
     Drawings {
         #[command(subcommand)]
         command: DrawingCommand,
@@ -2487,10 +2591,12 @@ pub(crate) enum DocumentCommand {
         command: TableCommand,
     },
     /// Link Excel cells to places in the workbook or to URLs, or take their
-    /// links off. The set_link or clear_links operation in mappings.yml names
-    /// the cells as the row and column operations recorded before leave them;
-    /// those recorded after move it with the cells. It is written last on
-    /// export, after a trial write and the same validation as check.
+    /// links off.
+    ///
+    /// The set_link or clear_links operation in mappings.yml names the cells
+    /// as the row and column operations recorded before leave them; those
+    /// recorded after move it with the cells. It is written last on export,
+    /// after a trial write and the same validation as check.
     Links {
         #[command(subcommand)]
         command: Box<LinkCommand>,
@@ -2501,6 +2607,8 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: Box<NoteCommand>,
     },
+    /// Give Excel cells data validations, or take them out of theirs.
+    ///
     /// Give Excel cells data validations (drop-down lists, allowed values) or
     /// take them out of theirs, as set_validation and clear_validations
     /// operations, placed and written like links; rows and columns inserted
@@ -2535,11 +2643,13 @@ pub(crate) enum DocumentCommand {
         targets: Targets,
     },
     /// Approve, as a person, writing the reviewed edits of a document to its
-    /// original. Needed by apply where apply_approval of .arp/config.yml is
-    /// person. Run by the user at a terminal: it shows the document and asks
-    /// for its ID to be typed, and is refused where there is no terminal, so
-    /// an agent asks the user to run it and waits. An edit made after it
-    /// leaves the document unapproved; the apply it allows uses it up.
+    /// original.
+    ///
+    /// Needed by apply where apply_approval of .arp/config.yml is person. Run
+    /// by the user at a terminal: it shows the document and asks for its ID to
+    /// be typed, and is refused where there is no terminal, so an agent asks
+    /// the user to run it and waits. An edit made after it leaves the document
+    /// unapproved; the apply it allows uses it up.
     Approve {
         document: String,
         /// The name of the person approving.
@@ -2582,6 +2692,8 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Write the latest export of a reviewed document to its original.
+    ///
     /// Write the latest export of a reviewed document to its original once its
     /// layout is confirmed, then extract the original again and adopt that,
     /// recorded as formed by apply. Open the images export rendered (or the
@@ -2607,17 +2719,19 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         form_differences_accepted: bool,
     },
+    /// Run several edit commands on one document as the steps of a file.
+    ///
     /// Run several edit commands on one document as the steps of a YAML or
     /// JSON file ({steps: [{command: rows insert, sheet: .., after: ..,
     /// reason: ..}, ..]}): each step is a documents edit command (rows,
-    /// columns, cells, sheets, format, drawings, images, tables, links,
-    /// notes, validations, conditional-formats, slides, shapes) with its
-    /// options as members, an underscore for a hyphen, a flag as true, and
-    /// values takes edits and a reason in place of a request file (its base
-    /// and hash are taken as the document stands). A value may name the
-    /// result of an earlier step, such as $1.table.range. The steps are
-    /// written together: when one is refused (step_failed, with the step
-    /// and its refusal), none is recorded.
+    /// columns, cells, sheets, format, drawings, images, tables, links, notes,
+    /// validations, conditional-formats, slides, shapes) with its options as
+    /// members, an underscore for a hyphen, a flag as true, and values takes
+    /// edits and a reason in place of a request file (its base and hash are
+    /// taken as the document stands). A value may name the result of an
+    /// earlier step, such as $1.table.range. The steps are written together:
+    /// when one is refused (step_failed, with the step and its refusal), none
+    /// is recorded.
     Edit {
         /// Document ID.
         document: String,
@@ -2640,13 +2754,16 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: ScriptCommand,
     },
-    /// Edit values, formulas, table labels, shape texts and fonts of Office and
-    /// PDF content, and give values to empty Excel cells, as the value-edits
-    /// contract describes (documents schema value-edits). Targets are cells of
-    /// the extraction or element IDs of elements-read, so the values of rows
-    /// and slides operations insert are edited too. Every edit is checked, and
-    /// written by the original's writer to a scratch file, before any is saved;
-    /// the request is recorded with the content.
+    /// Edit values, formulas, texts and fonts, as a value-edits request gives
+    /// them.
+    ///
+    /// Edit values, formulas, table labels, shape texts and fonts of Office
+    /// and PDF content, and give values to empty Excel cells, as the
+    /// value-edits contract describes (documents schema value-edits). Targets
+    /// are cells of the extraction or element IDs of elements-read, so the
+    /// values of rows and slides operations insert are edited too. Every edit
+    /// is checked, and written by the original's writer to a scratch file,
+    /// before any is saved; the request is recorded with the content.
     Values {
         /// Document ID.
         document: String,
@@ -2666,6 +2783,9 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Plan the export of a reviewed document, or write and render it with
+    /// --out.
+    ///
     /// Without --out, plan the export of a reviewed document: what it writes
     /// to its original and what it leaves out. With --out, write the original
     /// with the edits to a new file and its report beside it, and render the
@@ -2690,10 +2810,13 @@ pub(crate) enum DocumentCommand {
         #[arg(long, requires = "out")]
         calculate: bool,
     },
+    /// Render a page of an exported candidate to a PNG image.
+    ///
     /// Render a page of an exported candidate to a PNG image, to look at a
     /// place export did not render before apply: an Excel sheet or range, a
-    /// Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or
-    /// PowerPoint for their documents); PDF pages are rendered by Windows.
+    /// Word or PDF page, or a PowerPoint slide. Needs Windows and desktop
+    /// Office (Excel; Word or PowerPoint for their documents); PDF pages are
+    /// rendered by Windows.
     Render {
         document: String,
         /// The exported file, beside its .report.json.
@@ -2727,22 +2850,24 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: OperationCommand,
     },
+    /// List the commands that changed the project, newest first.
+    ///
     /// List the commands that changed the project, newest first, as the
     /// operation log (.arp/log) records them: when each ended, the command
     /// line, the document it named, who it was run for (--reviewer, --actor,
-    /// --approved-by, or the ARP4_ACTOR environment variable), the session
-    /// it belongs to and how it ended (done, refused or failed). Every
-    /// record has a session: the one the caller gave in ARP4_SESSION, or one
-    /// the CLI issued and continues while commands follow each other within
-    /// 30 minutes; --session keeps one session's records. The values of
-    /// options that carry text (--text, --formula and the like) are recorded
-    /// as a length and a digest. Reading commands and --dry-run are not
-    /// recorded. The spec commands that change a structure interpretation, a
-    /// workflow run (with the run they resumed) or the registry are recorded
-    /// too. --outcome keeps the records that ended so, --since those from a
-    /// time on, and --summary counts what is kept instead of listing it:
-    /// `documents log --since 2026-12-10 --summary` is what a check for
-    /// trouble reads. Changes nothing.
+    /// --approved-by, or the ARP4_ACTOR environment variable), the session it
+    /// belongs to and how it ended (done, refused or failed). Every record has
+    /// a session: the one the caller gave in ARP4_SESSION, or one the CLI
+    /// issued and continues while commands follow each other within 30
+    /// minutes; --session keeps one session's records. The values of options
+    /// that carry text (--text, --formula and the like) are recorded as a
+    /// length and a digest. Reading commands and --dry-run are not recorded.
+    /// The spec commands that change a structure interpretation, a workflow
+    /// run (with the run they resumed) or the registry are recorded too.
+    /// --outcome keeps the records that ended so, --since those from a time
+    /// on, and --summary counts what is kept instead of listing it: `documents
+    /// log --since 2026-12-10 --summary` is what a check for trouble reads.
+    /// Changes nothing.
     Log {
         /// Document or folder ID; every record when left out.
         document: Option<String>,
@@ -2761,9 +2886,13 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         summary: bool,
     },
+    /// Check the state of documents and proposals, and what keeps each from
+    /// its next step.
+    ///
     /// Check documents and proposals as edits leave them: their state, and the
-    /// blockers or error keeping each from the next step. --include-hashes adds
-    /// the content hash and the original's SHA-256 that value edits are based on.
+    /// blockers or error keeping each from the next step. --include-hashes
+    /// adds the content hash and the original's SHA-256 that value edits are
+    /// based on.
     Check {
         /// Document or folder ID; every document and proposal when left out.
         document: Option<String>,

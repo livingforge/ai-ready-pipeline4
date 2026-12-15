@@ -25,6 +25,7 @@ pub mod rights_management;
 pub mod semantic;
 pub mod semantic_contract;
 pub mod semantic_operations;
+pub mod shell_examples;
 pub mod skills;
 pub mod source_impact;
 pub mod specification_ids;

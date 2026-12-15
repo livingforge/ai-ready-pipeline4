@@ -27,10 +27,10 @@
 
 ## 実行ファイル
 
-プロジェクトのルート（`.arp/` のあるフォルダ）の `arp4.exe`（Linuxは `arp4`）をパスで呼ぶ: PowerShell `& '.\arp4.exe' …`、bash `./arp4.exe …`。
+プロジェクトのルート（`.arp/` のあるフォルダ）の `arp4.exe`（Linuxは `arp4`）をパスで呼ぶ: {{run: arp4 …}}。パスを引用符で囲まず、前に `&` を付けない（コマンドを承認するホストが実行ファイルを許可できるように）。
 
 - 存在確認（`ls`・`Test-Path`・`which`・`--version`）をせず、最初のコマンドを打つ。見つからずに失敗したときだけ以後PATHの `arp4` を使う（`|| arp4` の予備は書かない）。両方なければ利用者に導入（ルートに置くかPATHを通す）を頼む。
-- 前の応答を見なくても書けるコマンドは1回の呼び出しに続けて書く（PowerShell `;`、bash `&&`）。
+- 前の応答を見なくても書けるコマンドは1回の呼び出しに続けて書く。前が失敗したら止めるつなぎ方: {{run: arp4 <1つ目> && arp4 <2つ目>}}。
 - 作業の途中で実行ファイルを切り替えない。ルートの実行ファイルを置き換えるのは頼まれたときだけ。置き換えた後や応答に `skills_outdated` があるときは、`arp4 upgrade` の変更（`written`・`removed`）を利用者に示して了承を得てから `arp4 upgrade --apply` を打ち、スキルを読み込み直す。
 
 ## 基本の流れ
@@ -38,17 +38,17 @@
 コマンドは `arp4 documents <サブコマンド>`（`documents` を省かない）。応答は1行JSON（最大16 KiB）。切らずに全部読む。文書IDは応答の `document_id`（ふつう原本のファイル名）で、位置引数で1回書く。`--proposal`・`--adopted` は拒否の `next_actions` が示したときだけ付ける。
 
 1. **取り込む**: 最初に `documents import <原本> --adopt`（取り込み済みでも打つ。`state: unchanged` が返るだけ）。探す語が分かっていれば同じ呼び出しで2の検索を、依頼が編集するシートを挙げていればその `extraction-read` を続ける。
-   - 例: `& '.\arp4.exe' documents import docs/order.xlsx --adopt; & '.\arp4.exe' documents search SO-01417`
+   - 例: {{run: arp4 documents import docs/order.xlsx --adopt && arp4 documents search SO-01417}}
    - 応答に編集で使う `base`・`source_sha256`、シート名 `sheets` がある。
    - 未初期化のフォルダでは、`docs/` の下の原本のimportが先に初期化する（応答の `initialized`。`.arp/` に設定を作るだけで、原本は変えない）。原本が `docs/` の外にあって `no .arp/config.yml found` で拒否されたら、利用者に尋ねずに `documents init --sources <原本のフォルダ>` を打ってから取り込み直す。
 2. **探す・読む**: 次のどれか1つ。ヒットで番地と今の値が分かったら読み直さずに3へ。編集するときは、検索で足りなければ編集するシートを `extraction-read` で1回の呼び出しにまとめて読む（`--sheet` を繰り返す: `--sheet 処理設計 --sheet 改訂履歴`）。`page.next_offset` があれば続きも読む。
    - `documents search <語> [<語>…]`（`--document <文書ID>` で1文書）: 表の行のヒットは `tables` の `sheet`・`columns` と項目の `row` で番地が決まる（列 `D`・`row` 1418 → `D1418`）。`values` は数値セルを数値、文字セルを文字で返し、数式は `formulas` にある。見出しだけの短い行は下の行の文字を `below` に持つ。応答中の `d1` などはその応答だけの名前で、他のコマンドには `document_id` を渡す。
-   - `documents extraction-read <文書ID> [--sheet <名前>] [--cell <番地>]`: セルと番地。`documents elements-read <文書ID> [--sheet <名前>]`: 編集で指す要素IDと今の `value`（PowerPointのスライドは `--sheet slide-1`）。どちらも応答の `value_edit` が `base`・`source_sha256` を埋めた編集要求の雛形。
+   - `documents extraction-read <文書ID> [--sheet <名前>] [--cell <番地>]`: セルを `[番地, 値]` で返す。`documents elements-read <文書ID> [--sheet <名前>]`: 編集で指す要素IDと今の `value`（PowerPointのスライドは `--sheet slide-1`）。どちらも応答の `value_edit` が `base`・`source_sha256` を埋めた編集要求の雛形。
    - `documents view <文書ID> --format md`: 文書全体をファイルに書くので、それを読む。行番号・番地がないので、質問に答えるときや文書全体を読むときに使い、編集の下調べには使わない。
    - 一覧と状態: `documents status`。
 
 **編集は文書ごとに1回の呼び出しで書く**: 3〜4の編集と6の書き出しは、入力ファイルを書くところから最後の編集まで1回の呼び出しに続ける。1つ書いて応答を見てから次を書かない（応答は書いた内容を示すだけで、次の編集に要る値はない。拒否されたコマンドは何も書かず、後ろのコマンドは走らない。前のコマンドが書いたものは残るので、拒否されたコマンドから後ろを直して打ち直す）。順序は、先に3の `values`（読んだ `base`、読んだときの番地）、次に4の行の挿入・削除を下の行から（上の行の番号は変わらない）、最後のコマンドに6の `--export --reviewer <自分の名前>`。挿入の後に `values` を書くと `base` が変わっていて拒否されるので、挿入した行の値は `--values` に入れる。ファイルは毎回新しい名前にする。
-   - 例（PowerShell）: `Set-Content -Encoding utf8 v1.json '<編集JSON>'; Set-Content -Encoding utf8 r1.yml '- {項目: 単価, チェック内容: 0以上}'; Set-Content -Encoding utf8 r2.yml '- {版数: "1.3", 改訂内容: 単価チェックを追加}'; & '.\arp4.exe' documents values <文書ID> --input v1.json; if ($?) { & '.\arp4.exe' documents rows insert <文書ID> --sheet 処理設計 --after 36 --renumber A --values r1.yml --reason "<理由>" }; if ($?) { & '.\arp4.exe' documents rows insert <文書ID> --sheet 改訂履歴 --after 4 --values r2.yml --reason "<理由>" --export --reviewer <自分の名前> }`。bashはヒアドキュメントでファイルを書き、コマンドを `&&` でつなぐ。
+   - 例: {{run: write v1.json '<編集JSON>' ; write r1.yml '- {項目: 単価, チェック内容: 0以上}' ; write r2.yml '- {版数: "1.3", 改訂内容: 単価チェックを追加}' ; arp4 documents values <文書ID> --input v1.json && arp4 documents rows insert <文書ID> --sheet 処理設計 --after 36 --renumber A --values r1.yml --reason "<理由>" && arp4 documents rows insert <文書ID> --sheet 改訂履歴 --after 4 --values r2.yml --reason "<理由>" --export --reviewer <自分の名前>}}。
 
 3. **値を変える**: `documents values <文書ID> --input <編集JSON>`。
    - 編集JSON: `{"actor":"<自分の名前>","reason":"<理由>","base":"…","source_sha256":"…","edits":[{"sheet":"<シート>","cell":"D1418","before":<今の値>,"after":<新しい値>}]}`。数値セルの `after` は数値（`50`。`"50"` ではない）。日付のセルは `"2026/12/12"` と書けば日付になる（応答の `converted`）。`before` は検索の `values` か読んだ値。Wordの表のセルも同じ形で、`sheet` と番地はヒットのもの、値は文字。PowerPointなど要素で指すときは `elements-read` の `value_edit` を使う。

@@ -32,6 +32,16 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 
 ### 文書の取り込みと読み取り
 
+- **CLIの応答とヘルプから、重複する内容と原本の内部の名前を減らしました。** Agentが読む量を減らすための変更で、応答の形が次のとおり変わります。
+  - `documents extraction-read`（`--out` なし）は、セルを `{"address": …, "value": …}` ではなく `["A2", "EQ-0001"]` の形で返します。数式・表示形式・そのセルだけのフォントと書式があれば、3つ目にまとめます（`["E4", 1200, {"formula": "B4*C4"}]`）。1ページに入るセルが増えます。印刷設定（`print_settings`）、シートの部品名（`part`）、空の `merges` は返しません。`--full` はこれまでの形ですべて返します。
+  - `extraction-read`・`elements-read` の応答は、`base`・`source_sha256` を `value_edit`（値の編集要求の雛形）の中だけに持ちます。編集コマンドの応答は `base` だけを返します（`source_sha256` は編集で変わらないため、要求に書いた値をそのまま使います）。
+  - `documents values` の応答は、`written.edits` に `before` を載せず（要求に書いた値です）、常に同じ値だった `layout_status` を返しません。
+  - 編集・export・applyの応答は、原本の部品名（`changed_parts`）を返しません（`--full` とexportのreportにあります）。編集と同じコマンドでexportしたとき、exportと同じ内容の `verification` の項目と `export.document_id` を省きます。
+  - exportの `summary` は、0件の区分を載せません（載っていない区分は0件です）。
+  - 検索の `summary` は、`indexed_at_unix` を `--full` のときだけ、`refreshed_documents` を1件以上のときだけ返します。
+  - exportが原本の体裁を保てなかったとき（`form_differences`）の `detail` は、起きた種類の直し方だけを示します。編集の応答の `detail` を短くしました。
+  - ヘルプのコマンド一覧（`arp4 documents --help` など）は、各コマンドを1文で示します。詳しい説明は各コマンドの `--help` にあります。`documents --help` は約16,000字から約6,000字になりました。
+- **編集コマンド（`documents values`・`rows insert` など）の `--help` が、そのコマンドの説明ではなく `--export` の説明を表示していたのを直しました。**
 - **未初期化のフォルダで `docs/` の下の原本を取り込むと、`documents import` が先にプロジェクトを初期化するようにしました。** `documents init` と同じ既定の設定を作り、応答の `initialized` に示します。原本が `docs/` の外にある場合は、これまでどおり `documents init --sources <フォルダ>` が必要です。
 - **registryが引用する文書の候補を `documents adopt` したとき、版の変更で引用箇所が変わった記録を応答の `registry_entries` に返すようにしました。** テキスト形式（Markdown・TXT・CSV・TSV）の原本で、`documents diff --proposal` の `source_impact` が確認を求める変更（引用した段落の変更・削除、同じ見出しの下の追加など）に関わる記録と、それに依存する記録です。根拠と承認はそのまま残るので、応答の `detail` のとおり利用者に伝え、captureし直して `spec registry apply` で確認します。これまでは採用しても何も示さず、旧版を引用した承認済みの記録が変わった本文の上に残ることに気づけませんでした。
 - **`documents supersede` が、旧版に採用していない候補があって拒否するとき、候補を採用するか捨てるか、旧版の作業を `--discard` で捨てるかは利用者が決めることだと示すようにしました。** これまでの「採用するか捨ててから」という案内で、Agentが利用者に尋ねずに旧版の原本の変更を捨てることがありました。
@@ -151,6 +161,8 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 - ソース ZIP は、ビルドと利用に必要なファイル、利用・設計の文書、評価の実行スクリプトとケースの定義にしました。テストと検体、文書の見本（`examples/`）、開発・計測・配布用のスクリプト（`build/`）、CI の定義、Git のフック、実装ルール（`AGENTS.md`）、ARP 自体の開発文書と検証の記録（`docs/development/`、`docs/records/`）、評価のケースがモデルに渡す原本は同梱しません。配布物の確認手順は `docs/guides/audit-testing.md` にあります。
 - 細工された文書（外部実体を宣言する XML、部品数が過大な ZIP）を拒否することを確かめるテストを追加しました。
 - スキルとカスタム Agent を実行ファイルに同梱し、`arp4 skills install` で導入、`arp4 upgrade` で更新します。
+- **スキルとカスタム Agent が示すコマンドを、PowerShell と bash の両方の形で示し、PowerShell では実行ファイルを `& '.\arp4.exe'` ではなく `.\arp4.exe` で呼ぶようにしました。** VS Code（GitHub Copilot）はコマンドの最初の語で許可の規則を作るため、`&` で始まるコマンドでは「Always Allow」を選んでも、保存された規則がどのコマンドにも一致せず、毎回承認を求められていました。`spec workflow handoff` の `prefix:` も、作業ディレクトリの下の実行ファイルは `./arp4.exe` のように、それ以外は `/` 区切りのパスで、引用符を付けずに示します。空白などを含むパスだけを引用符で囲み、PowerShell では前に `&` を付けると添えます。
+- **`skills install --shell powershell|bash|both` で、スキルとカスタム Agent が示すコマンドの形を選べるようにしました。** 標準は両方です。エージェントが一方のシェルしか使わない場合（Windows の GitHub Copilot は PowerShell）は、その形だけになり、例が短くなります。選んだシェルは `.arp/skills.json` の `shell` に記録し、`--shell` なしの `skills install` と `arp4 upgrade` も同じ形でそろえます。
 
 ### 既知の制限
 

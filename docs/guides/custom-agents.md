@@ -62,7 +62,7 @@
 
 ## 配布と確認
 
-正本は `surface/skills/` と `surface/agents/`。build.rsがホスト別のファイルを生成してCLIに埋め込み、`skills install` と `arp4 upgrade` が導入先へ配置します。導入先のファイルを直接編集せず、原稿を直します。導入先で編集されたスキル・Agent・参照ファイルも、`skills install` と `arp4 upgrade` が新しい版に置き換えます。編集されていたかどうかは調べず、退避もしません（プロジェクトをGitで管理している前提です）。
+正本は `surface/skills/` と `surface/agents/`。build.rsがホスト別のファイルを生成してCLIに埋め込み、`skills install` と `arp4 upgrade` が導入先へ配置します。コマンドは配置するときに、`skills install --shell` で選んだシェル（標準はPowerShellとbashの両方）の形にします。導入先のファイルを直接編集せず、原稿を直します。導入先で編集されたスキル・Agent・参照ファイルも、`skills install` と `arp4 upgrade` が新しい版に置き換えます。編集されていたかどうかは調べず、退避もしません（プロジェクトをGitで管理している前提です）。
 
 ホスト側でカスタムAgentと委任ツールが利用可能であることを確認してください。新規配置の反映方法と再開操作はホストに依存します。委任できない場合は独立セッションへ引き継ぎ、レビューを実施済みと扱いません。
 

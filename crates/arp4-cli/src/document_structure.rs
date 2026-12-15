@@ -158,8 +158,11 @@ pub enum Decision {
 
 #[derive(Subcommand)]
 pub enum StructureCommand {
-    /// Render an element or visual's Excel range to PNG and register it as evidence.
-    /// Requires Windows and desktop Excel; does not save changes to the workbook.
+    /// Render an element or visual's Excel range to PNG and register it as
+    /// evidence.
+    ///
+    /// Requires Windows and desktop Excel; does not save changes to the
+    /// workbook.
     Render {
         #[arg(long)]
         extraction: PathBuf,
@@ -196,11 +199,13 @@ pub enum StructureCommand {
         #[arg(long)]
         structure: PathBuf,
     },
-    /// Read the interpretation with the original: each sheet with its elements,
-    /// whose cells hold the original's value and format beside their role and
-    /// headers, its compact drawings and its visuals, and the verified image
-    /// paths. A document too large for one response lists its sheets
-    /// (sheets_listed) to read with --sheet; --full returns all of it.
+    /// Read a document's structure interpretation beside its original.
+    ///
+    /// Read the interpretation with the original: each sheet with its
+    /// elements, whose cells hold the original's value and format beside their
+    /// role and headers, its compact drawings and its visuals, and the
+    /// verified image paths. A document too large for one response lists its
+    /// sheets (sheets_listed) to read with --sheet; --full returns all of it.
     Read {
         #[arg(long)]
         extraction: PathBuf,
@@ -218,8 +223,11 @@ pub enum StructureCommand {
         #[arg(skip)]
         whole: bool,
     },
-    /// Batch upsert/remove elements and visuals against the revision returned by read.
-    /// Validate the whole interpretation and reset review only when content changes.
+    /// Batch upsert/remove elements and visuals against the revision returned
+    /// by read.
+    ///
+    /// Validate the whole interpretation and reset review only when content
+    /// changes.
     Edit {
         #[arg(long)]
         extraction: PathBuf,

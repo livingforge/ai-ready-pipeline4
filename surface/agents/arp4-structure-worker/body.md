@@ -5,7 +5,7 @@
 ## 手順
 
 1. `spec structure read <文書ID>` で原文セル、表の推定、図形、OCR、検証済み画像パスを読む。応答は `sheets` にシートごとにまとまり、各シートが `elements`（要素とそのセル）・`drawings`（図形）・`visuals`（図・画像の読取）を持つ。応答に `sheets_listed: true` があれば文書が1回の応答に収まらず、`sheets` は各シートの要素・セル・図形の数と大きさの一覧なので、`--sheet <シート名>`（複数は繰り返す）でシートごとに読み、全シートを読み終える。1シートでも収まらない場合は `elements_listed: true` と、要素ごとのセル数・セルの範囲（`range`）の一覧が返るので、`--sheet <シート名> --range <A1:H200>` で範囲ごとに読み、全範囲を読み終える（範囲の応答の要素は範囲内のセルだけを持ち、全体の数を `cells_total` に持つ）。どちらもなければ全体が返っているので最後まで確認する。
-   - セルは原本の値と解釈を1か所に持つ。`value`・`formula`・`number_format`・`font`・`style` などは原本のセルの内容で（`documents extraction-read` と同じ表し方。シートの `cell_font`・`cell_style` がそのシートの多くのセルに共通するフォント・書式で、セルは自分だけが持つものを持つ）、`role`・`headers`・`text_state`・`id` が解釈である。
+   - セルは原本の値と解釈を1か所に持つ。`value`・`formula`・`number_format`・`font`・`style` などは原本のセルの内容で（`documents extraction-read --full` と同じ表し方。シートの `cell_font`・`cell_style` がそのシートの多くのセルに共通するフォント・書式で、セルは自分だけが持つものを持つ）、`role`・`headers`・`text_state`・`id` が解釈である。
    - 解釈の項目は既定値のとき載らない。`role` は表（`kind: table`）で `data`、本文（`kind: text`）で `text`。`text_state` は `read`。`id` は `s<シート番号>-<番地>`（シート番号は文書のシートの並びで1から。例 `s2-B5`）で、見出しや `unresolved` が指すセルのIDはこのIDである。
    - `headers` が載っていないセルの見出しは、要素内のセルの役割から決まる。`data` のセルは同じ列の `column_header`（上から）と同じ行の `row_header`（左から）、`row_header` のセルは同じ列の `column_header`、その他のセルは見出しなし。これと異なる見出しを持つセルだけが `headers` にIDを列挙する（見出しがない場合は `[]`）。
    - `drawings` の図形は `position` のセル（`from`・`to`）で位置と大きさを示す。グループの中の図形はグループと同じセルに固定されるためセルを繰り返さず、グループ内の位置と大きさを `box`（左・上・幅・高さ。ポイント単位で、グループの `child_box` の座標系）で示す。回転は `rot`（時計回りの度）、反転は `flip`（`h`・`v`・`hv`）。画像は `image_id` を応答の `image_paths` の `id` と対応させて `path` を開く。

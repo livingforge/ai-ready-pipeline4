@@ -421,13 +421,35 @@ def execute(case, number, options, work_root, out_root):
     return record
 
 
+# What an installed file holds in place of a draft's notation: a {{agent:<name>}} link
+# (group 2), a {{run: ...}} command or a ```run block, which skills install gives for the
+# shell chosen.
+DRAFT_NOTATION = re.compile(r"(?ms)^([ \t]*)```run\n.*?^\1```$|\{\{agent:([^}]+)\}\}|\{\{run:.*?\}\}")
+
+
+def draft_pattern(draft):
+    """A pattern an installed file generated from `draft` matches."""
+    parts, at = [], 0
+    for m in DRAFT_NOTATION.finditer(draft):
+        parts.append(re.escape(draft[at:m.start()]))
+        if m.group(2):
+            parts.append(r"[^)\s]*" + re.escape(m.group(2)) + r"\.md")
+        elif m.group(0).startswith("{{run:"):
+            parts.append(r"[^\n]*?")
+        else:
+            parts.append(r".*?")
+        at = m.end()
+    parts.append(re.escape(draft[at:]))
+    return "".join(parts)
+
+
 def bundled_skills_match(arp4):
     """Skill files the binary installs that differ from their drafts in surface/skills.
 
     The repository holds no installed copy, so each installed file is compared with the
     draft it is generated from: SKILL.md without its front matter with body.md, and each
     reference with the same file, a draft's {{agent:<name>}} link matching any installed
-    path to <name>.md.
+    path to <name>.md and its commands matching them in any shell's form.
     """
     def text(path):
         return path.read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -452,10 +474,7 @@ def bundled_skills_match(arp4):
             if not draft.is_file():
                 differing.append(relative.as_posix())
                 continue
-            pattern = "".join(
-                r"[^)\s]*" + re.escape(m.group(1)) + r"\.md" if m.group(1) else re.escape(m.group(0))
-                for m in re.finditer(r"\{\{agent:([^}]+)\}\}|[^{]+|\{", text(draft).strip("\n"))
-            )
+            pattern = draft_pattern(text(draft).strip("\n"))
             if not re.fullmatch(pattern, installed.strip("\n"), flags=re.S):
                 differing.append(relative.as_posix())
         return sorted(differing)

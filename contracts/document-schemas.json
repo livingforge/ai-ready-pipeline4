@@ -14876,7 +14876,8 @@
     "additionalProperties": false,
     "required": [
       "schema_version",
-      "bundle"
+      "bundle",
+      "shell"
     ],
     "properties": {
       "schema_version": {
@@ -14886,6 +14887,14 @@
         "description": "One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.",
         "type": "string",
         "pattern": "^[a-f0-9]{64}$"
+      },
+      "shell": {
+        "description": "The shell the skill and custom agents give their commands for, chosen with skills install --shell: powershell or bash alone, or both. skills install without --shell and upgrade keep it.",
+        "enum": [
+          "powershell",
+          "bash",
+          "both"
+        ]
       }
     }
   },

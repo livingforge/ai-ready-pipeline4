@@ -13,21 +13,21 @@ Usage: arp4 [OPTIONS] <COMMAND>
 
 Commands:
   spec       Build and validate evidence-backed specification models
-  doctor     The version, the response limits and the capabilities: those that are on or off and those that list formats or commands. The capabilities told in a sentence are named under described; give words of their names to read them, or --full for all
+  doctor     Show the version, the response limits and the capabilities
   skills     Install the arp4 skill, and the custom agents asked for, into the project for the hosts named
-  upgrade    Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed. A file edited in the project is replaced or removed like the others, and no copy is kept: the project's Git holds it. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
+  upgrade    Bring the project's skills and custom agents in step with this arp4
   documents  Import originals, read and search their content, edit it and write the edits back to the originals
   help       Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -39,7 +39,9 @@ Options:
 ## `arp4 doctor`
 
 ```text
-The version, the response limits and the capabilities: those that are on or off and those that list formats or commands. The capabilities told in a sentence are named under described; give words of their names to read them, or --full for all
+Show the version, the response limits and the capabilities.
+
+The version, the response limits and the capabilities: those that are on or off and those that list formats or commands. The capabilities told in a sentence are named under described; give words of their names to read them, or --full for all.
 
 Usage: arp4 doctor [OPTIONS] [NAMES]...
 
@@ -49,16 +51,16 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 skills`
@@ -69,18 +71,18 @@ Install the arp4 skill, and the custom agents asked for, into the project for th
 Usage: arp4 skills [OPTIONS] <COMMAND>
 
 Commands:
-  install  Install the ARP skill and its references for the selected host, and bring the skill and custom agents of the hosts the project has already in step with this build, as upgrade does. Custom agents are installed only with --custom-agents
+  install  Install the ARP skill for a host and bring the project's skills in step with this build
   help     Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -89,13 +91,15 @@ Options:
 ## `arp4 skills install`
 
 ```text
-Install the ARP skill and its references for the selected host, and bring the skill and custom agents of the hosts the project has already in step with this build, as upgrade does. Custom agents are installed only with --custom-agents
+Install the ARP skill for a host and bring the project's skills in step with this build.
+
+Install the ARP skill and its references for the selected host, and bring the skill and custom agents of the hosts the project has already in step with this build, as upgrade does. Custom agents are installed only with --custom-agents.
 
 Usage: arp4 skills install [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           [default: .]
@@ -105,7 +109,7 @@ Options:
           [possible values: all, claude, github, codex, none]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --custom-agents <CUSTOM_AGENTS>
           Also install the custom agents a kind of work is delegated to, for the hosts --agent selects: structure (the worker and the independent reviewer of structure interpretation) or spec (those of a spec workflow). Give both as structure,spec. Agents installed once are kept in step without it; deleting their files takes them out
@@ -115,7 +119,12 @@ Options:
           - spec:      The worker and the independent reviewer of a spec workflow
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
+
+      --shell <SHELL>
+          The shell the skill and custom agents give their commands for: powershell or bash alone, for a host that runs one shell only, or both. Without it, the shell chosen before is kept, or both are given; upgrade keeps it too
+
+          [possible values: powershell, bash, both]
 
   -h, --help
           Print help (see a summary with '-h')
@@ -124,13 +133,15 @@ Options:
 ## `arp4 upgrade`
 
 ```text
-Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed. A file edited in the project is replaced or removed like the others, and no copy is kept: the project's Git holds it. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not
+Bring the project's skills and custom agents in step with this arp4.
+
+Bring the project in step with this arp4 after it replaced an earlier one: its skills and custom agents become this build's, those no longer bundled are removed. A file edited in the project is replaced or removed like the others, and no copy is kept: the project's Git holds it. Without --apply, tells what would change and changes nothing. Run it, not a copy of the folders of a checkout: a copy leaves the files an earlier build had and this one does not.
 
 Usage: arp4 upgrade [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           [default: .]
@@ -139,13 +150,13 @@ Options:
           Make the changes told
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents`
@@ -156,74 +167,74 @@ Import originals, read and search their content, edit it and write the edits bac
 Usage: arp4 documents [OPTIONS] <COMMAND>
 
 Commands:
-  schema               Print a JSON contract by name, as a list of its properties; --pointer selects one node and --full prints all of it. An unknown name lists the contracts
+  schema               Print a JSON contract by name
   init                 Make the project's .arp folder and configuration
-  import               Import an original, or every original below a folder, as proposals. The document ID is the original's path below the sources folder. Unchanged originals are skipped. In a folder that holds no project, an original or folder named below docs/ makes the project first, as init does (initialized); otherwise run init. Originals matching exclude of .arp/config.yml are left out of a folder unlisted and refused when named. An original that opens only with its protection removed (an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document) is not imported: a folder lists it under skipped with its protection, and it is refused when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder lists it under skipped, and it is refused when named. See convert. Where binary_originals of .arp/config.yml is convert, it is converted to Open XML first as convert does. See protected and unprotect. Where protected_originals of .arp/config.yml is unprotect, an encrypted Office original is decrypted and saved over without its encryption first: a password with --password-stdin, IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights
-  protected            List the originals that import does not read because they open only with their protection removed: Office files encrypted with a password (removal: password), by IRM or by a sensitivity label (removal: office), both removed by unprotect, and PDFs that need a password or wrap an encrypted document (removal: manual), which are replaced with a copy unprotected outside ARP. Changes nothing
-  unprotect            Remove the encryption of an Office original, or of every protected Office original below a folder, and save each over without it; import then reads them. Run only after the user approved removing the protection of these originals: the encrypted file is not kept. A password is read with --password-stdin; IRM and sensitivity labels are removed by desktop Office on Windows with the signed-in account's rights (owner or export). An original whose protection cannot be removed stays as it was
+  import               Import an original, or every original below a folder, as proposals
+  protected            List the originals import skips because they are protected
+  unprotect            Remove the encryption of protected Office originals, so that import reads them
   ocr-words            List the words of the adopted documents that arp4 knows no word for, as candidates for .arp/ocr-words.yml; add them with --add
-  convert              Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept
+  convert              Convert originals in a format import does not read to one it reads
   move                 Move or rename an original, or a folder of originals, with its records
   remove               Remove the documents and proposals at or below an ID
   versions             List the originals that look like versions of one document, and the originals superseded
   supersede            Record that an original is an earlier version of another, in .arp/versions.yml (the versions schema)
   discard              Discard one proposal, leaving the original and adopted document untouched
-  search               Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index. The index is refreshed first when there is none, another version made it, or the files it was made from were added, removed or changed size or modification time since
+  search               Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index
   search-formats       List the font colors, theme colors, fonts, sizes and emphasis of the indexed text, each with the hits a search filtering by it alone returns
-  link-check           Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target
-  search-refresh       Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
-  structure-read       Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself
-  elements-read        Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements is returned instead, each in the element_metadata of its page, with the pages' names and fonts: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a page the page before began and lists its elements alone; --sheet reads fewer
-  view                 Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
-  transform            Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
-  extraction-read      Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells is returned instead, each in the cells of its sheet, with the rest of the extraction: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A cell lists its font and style flags that are true, and a drawing its cells (at) and the shapes a connector joins (connects); --full keeps all, each cell's ID, and each drawing's anchor, transform and font
+  link-check           Check the links of adopted HTML documents
+  search-refresh       Bring the search index in step with the documents, checking every byte
+  structure-read       Write a structure view of the document, to check and correct
+  elements-read        Read the elements of each page: their IDs, values, fonts and places
+  view                 Write a page showing the content laid out as the original, for a person to read
+  transform            Write a document's content as a new docx, xlsx, pptx or Markdown file
+  extraction-read      Read the cells of a document, each with its address and value
   structure-save       Save structure corrections; remove a managed work/structure view on success
-  rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows. The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check
+  rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows
   columns              Insert or delete Excel worksheet columns, like rows
-  cells                Insert or delete a range of Excel cells, shifting the cells beside it within its rows or columns, as Excel's Insert and Delete do. The insert_cells or delete_cells operation in mappings.yml and the content values it moves or removes are written together, after a trial write and the same validation as check: a value stays with its cell, shown at the row and column the cell ends in
-  sheets               Add an empty Excel worksheet or a copy of one. The operation in mappings.yml, the sheet's content page (content/<name>.yml) and its layout are written together, after a trial write and the same validation as check
-  slides               Copy, add, delete, move, hide or show PowerPoint slides. The operation in mappings.yml and the content pages it adds or removes are written together, after the same validation as check
-  shapes               Change, add or delete shapes, pictures and connectors of a PowerPoint slide. Places and sizes are points on the slide, as the extraction's drawings give them; a shape is named by its drawing ID (<slide part>#<id>) or by the operation ID of the operation adding it
-  images               Add PNG pictures to an Excel worksheet over a cell range, or show another PNG picture in a picture of the original. The operation in mappings.yml is written after a trial write and the same validation as check
-  format               The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  drawings             Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away. The place_drawing, add_drawing or delete_drawing operation in mappings.yml is written after a trial write and the same validation as check
+  cells                Insert, delete or copy a range of Excel cells
+  sheets               Add an empty Excel worksheet or a copy of one
+  slides               Copy, add, delete, move, hide or show PowerPoint slides
+  shapes               Change, add or delete shapes, pictures and connectors of a PowerPoint slide
+  images               Add PNG pictures to an Excel sheet, or replace a picture of the original
+  format               Change the format of a range of Excel cells
+  drawings             Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away
   tables               Lay a table of headings and values on an Excel sheet, with its lines, or make a range of cells an Excel table
-  links                Link Excel cells to places in the workbook or to URLs, or take their links off. The set_link or clear_links operation in mappings.yml names the cells as the row and column operations recorded before leave them; those recorded after move it with the cells. It is written last on export, after a trial write and the same validation as check
+  links                Link Excel cells to places in the workbook or to URLs, or take their links off
   notes                Give Excel cells notes, change their text or delete them, as set_note and clear_notes operations, placed and written like links
-  validations          Give Excel cells data validations (drop-down lists, allowed values) or take them out of theirs, as set_validation and clear_validations operations, placed and written like links; rows and columns inserted after the cells later take them too, as in Excel
+  validations          Give Excel cells data validations, or take them out of theirs
   conditional-formats  Add conditional formats to Excel cells or take them out of theirs, as add_conditional_format and clear_conditional_formats operations, placed and written like validations
   record               Record who formed a proposal, with which model and prompt. A folder ID or --all records every proposal below it that needs a record
   adopt                Adopt a recorded proposal as the document without marking it reviewed. A folder ID or --all adopts every proposal below it that is ready
-  approve              Approve, as a person, writing the reviewed edits of a document to its original. Needed by apply where apply_approval of .arp/config.yml is person. Run by the user at a terminal: it shows the document and asks for its ID to be typed, and is refused where there is no terminal, so an agent asks the user to run it and waits. An edit made after it leaves the document unapproved; the apply it allows uses it up
+  approve              Approve, as a person, writing the reviewed edits of a document to its original
   review               Review the edits of an adopted document. A folder ID or --all reviews every document below it that needs a review
   diff                 Show what changed: an adopted document against the version Git's HEAD holds, or with --proposal its proposal against it
-  apply                Write the latest export of a reviewed document to its original once its layout is confirmed, then extract the original again and adopt that, recorded as formed by apply. Open the images export rendered (or the exported file) first
-  edit                 The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  apply                Write the latest export of a reviewed document to its original
+  edit                 Run several edit commands on one document as the steps of a file
   script               Edit an Excel workbook with a script, and undo or redo a run of one
-  values               The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  export               Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it, and render the places it changed to PNG images beside it (Windows and desktop Office; PDF pages by Windows), to look at before apply
-  render               Render a page of an exported candidate to a PNG image, to look at a place export did not render before apply: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
+  values               Edit values, formulas, texts and fonts, as a value-edits request gives them
+  export               Plan the export of a reviewed document, or write and render it with --out
+  render               Render a page of an exported candidate to a PNG image
   operations           List or take back pending row, column, slide, shape and image operations
-  log                  List the commands that changed the project, newest first, as the operation log (.arp/log) records them: when each ended, the command line, the document it named, who it was run for (--reviewer, --actor, --approved-by, or the ARP4_ACTOR environment variable), the session it belongs to and how it ended (done, refused or failed). Every record has a session: the one the caller gave in ARP4_SESSION, or one the CLI issued and continues while commands follow each other within 30 minutes; --session keeps one session's records. The values of options that carry text (--text, --formula and the like) are recorded as a length and a digest. Reading commands and --dry-run are not recorded. The spec commands that change a structure interpretation, a workflow run (with the run they resumed) or the registry are recorded too. --outcome keeps the records that ended so, --since those from a time on, and --summary counts what is kept instead of listing it: `documents log --since 2026-12-10 --summary` is what a check for trouble reads. Changes nothing
-  check                Check documents and proposals as edits leave them: their state, and the blockers or error keeping each from the next step. --include-hashes adds the content hash and the original's SHA-256 that value edits are based on
+  log                  List the commands that changed the project, newest first
+  check                Check the state of documents and proposals, and what keeps each from its next step
   status               The state of documents and proposals, like check
   help                 Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -232,7 +243,9 @@ Options:
 ## `arp4 documents schema`
 
 ```text
-Print a JSON contract by name, as a list of its properties; --pointer selects one node and --full prints all of it. An unknown name lists the contracts
+Print a JSON contract by name.
+
+Print a JSON contract by name, as a list of its properties; --pointer selects one node and --full prints all of it. An unknown name lists the contracts.
 
 Usage: arp4 documents schema [OPTIONS] <KIND>
 
@@ -242,7 +255,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --pointer <POINTER>
           Select a schema node using a JSON Pointer, e.g. /properties/entries/items
@@ -251,16 +264,16 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents init`
@@ -272,7 +285,7 @@ Usage: arp4 documents init [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -283,13 +296,13 @@ Options:
           [default: docs]
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -298,7 +311,9 @@ Options:
 ## `arp4 documents import`
 
 ```text
-Import an original, or every original below a folder, as proposals. The document ID is the original's path below the sources folder. Unchanged originals are skipped. In a folder that holds no project, an original or folder named below docs/ makes the project first, as init does (initialized); otherwise run init. Originals matching exclude of .arp/config.yml are left out of a folder unlisted and refused when named. An original that opens only with its protection removed (an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document) is not imported: a folder lists it under skipped with its protection, and it is refused when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder lists it under skipped, and it is refused when named. See convert. Where binary_originals of .arp/config.yml is convert, it is converted to Open XML first as convert does. See protected and unprotect. Where protected_originals of .arp/config.yml is unprotect, an encrypted Office original is decrypted and saved over without its encryption first: a password with --password-stdin, IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights
+Import an original, or every original below a folder, as proposals.
+
+The document ID is the original's path below the sources folder. Unchanged originals are skipped. In a folder that holds no project, an original or folder named below docs/ makes the project first, as init does (initialized); otherwise run init. Originals matching exclude of .arp/config.yml are left out of a folder unlisted and refused when named. An original that opens only with its protection removed (an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document) is not imported: a folder lists it under skipped with its protection, and it is refused when named. A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is not imported either: a folder lists it under skipped, and it is refused when named. See convert. Where binary_originals of .arp/config.yml is convert, it is converted to Open XML first as convert does. See protected and unprotect. Where protected_originals of .arp/config.yml is unprotect, an encrypted Office original is decrypted and saved over without its encryption first: a password with --password-stdin, IRM and sensitivity labels by desktop Office on Windows with the signed-in account's rights.
 
 Usage: arp4 documents import [OPTIONS] <SOURCE>
 
@@ -311,16 +326,16 @@ Options:
           Re-extract even when the original's SHA-256 matches a proposal or adopted document
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits. Only where protected_originals of .arp/config.yml is unprotect
@@ -329,16 +344,18 @@ Options:
           Adopt each new proposal as extracted, without record and review: the document is `adopted_as_extracted` until edited. A proposal whose adopted document has edits or a review is kept for record and adopt (`not_adopted`)
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents protected`
 
 ```text
-List the originals that import does not read because they open only with their protection removed: Office files encrypted with a password (removal: password), by IRM or by a sensitivity label (removal: office), both removed by unprotect, and PDFs that need a password or wrap an encrypted document (removal: manual), which are replaced with a copy unprotected outside ARP. Changes nothing
+List the originals import skips because they are protected.
+
+List the originals that import does not read because they open only with their protection removed: Office files encrypted with a password (removal: password), by IRM or by a sensitivity label (removal: office), both removed by unprotect, and PDFs that need a password or wrap an encrypted document (removal: manual), which are replaced with a copy unprotected outside ARP. Changes nothing.
 
 Usage: arp4 documents protected [OPTIONS] [SOURCE]
 
@@ -348,28 +365,30 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents unprotect`
 
 ```text
-Remove the encryption of an Office original, or of every protected Office original below a folder, and save each over without it; import then reads them. Run only after the user approved removing the protection of these originals: the encrypted file is not kept. A password is read with --password-stdin; IRM and sensitivity labels are removed by desktop Office on Windows with the signed-in account's rights (owner or export). An original whose protection cannot be removed stays as it was
+Remove the encryption of protected Office originals, so that import reads them.
+
+Remove the encryption of an Office original, or of every protected Office original below a folder, and save each over without it; import then reads them. Run only after the user approved removing the protection of these originals: the encrypted file is not kept. A password is read with --password-stdin; IRM and sensitivity labels are removed by desktop Office on Windows with the signed-in account's rights (owner or export). An original whose protection cannot be removed stays as it was.
 
 Usage: arp4 documents unprotect [OPTIONS] --approved-by <APPROVED_BY> <SOURCE>
 
@@ -382,25 +401,25 @@ Options:
           The user who approved removing the protection of these originals
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --password-stdin
           Read passwords of encrypted originals from standard input, one per line; each encrypted original is opened with the first that fits
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents ocr-words`
@@ -414,7 +433,7 @@ Usage: arp4 documents ocr-words [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --min-count <MIN_COUNT>
           Leave out the words written fewer times than this in all documents
@@ -428,13 +447,13 @@ Options:
           Add the candidates to .arp/ocr-words.yml, making it where there is none. The file is written anew in the order of its words
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help (see a summary with '-h')
@@ -443,6 +462,8 @@ Options:
 ## `arp4 documents convert`
 
 ```text
+Convert originals in a format import does not read to one it reads.
+
 Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept.
 
 A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is saved as Open XML by desktop Office under the same name. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint.
@@ -462,7 +483,7 @@ Options:
           The user who approved converting these originals
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -471,13 +492,13 @@ Options:
           The encoding the text originals not in UTF-8 are written in, a WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le, utf-16be and others. Without it the encoding is found as above
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help (see a summary with '-h')
@@ -504,22 +525,22 @@ Options:
           Who moves it, recorded in the registry revision
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reason <REASON>
           Why it moves, recorded in the registry revision
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help (see a summary with '-h')
@@ -543,19 +564,19 @@ Options:
           Also delete the originals that still exist
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help (see a summary with '-h')
@@ -576,7 +597,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -585,13 +606,13 @@ Options:
           Record these originals as documents of their own, which are no candidates from then on, in .arp/versions.yml
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help (see a summary with '-h')
@@ -617,7 +638,7 @@ Options:
           The original that supersedes it: its document ID or path
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -626,16 +647,16 @@ Options:
           Remove the earlier version's document with the work it holds instead of carrying it to the current version
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --actor <ACTOR>
           Who carries the registry records citing the document, recorded in the registry revision. Needed only when records cite it
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why, recorded in the registry revision
@@ -660,19 +681,19 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -681,7 +702,9 @@ Options:
 ## `arp4 documents search`
 
 ```text
-Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index. The index is refreshed first when there is none, another version made it, or the files it was made from were added, removed or changed size or modification time since
+Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index.
+
+The index is refreshed first when there is none, another version made it, or the files it was made from were added, removed or changed size or modification time since.
 
 Usage: arp4 documents search [OPTIONS] [QUERY]...
 
@@ -694,7 +717,7 @@ Options:
           Only hits with text in this font color: RRGGBB, a family (red, orange, yellow, green, cyan, blue, purple, pink, gray, black, white), a theme slot (accent1, dk1, ...) or auto. Repeat for any of several
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -703,13 +726,13 @@ Options:
           Only hits with text in this font, latin or East Asian, compared as search terms are. Repeat for any of several
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --size <SIZE>
           Only hits with text in this size in points: N, N..M, N.. or ..M
@@ -745,7 +768,7 @@ Options:
           Pin pagination to a previous index and query revision
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents search-formats`
@@ -760,19 +783,19 @@ Options:
           Restrict to a document ID or folder ID
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -781,7 +804,9 @@ Options:
 ## `arp4 documents link-check`
 
 ```text
-Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target
+Check the links of adopted HTML documents.
+
+Check the links of adopted HTML documents: where each <a href> points among the imported pages and their anchors (id, and name of a). Lists the links that point to no page or anchor, to a file not imported or from the site root; --all lists every link with its target.
 
 Usage: arp4 documents link-check [OPTIONS]
 
@@ -790,7 +815,7 @@ Options:
           Restrict to the links of a document ID or folder ID
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -799,28 +824,30 @@ Options:
           List every link, with the document and cell it points to
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents search-refresh`
 
 ```text
-Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time
+Bring the search index in step with the documents, checking every byte.
+
+Reconcile canonical documents with the local search index, checking every byte, as a search does by itself when files change size or modification time.
 
 Usage: arp4 documents search-refresh [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --rebuild
           Recreate the disposable index before refreshing all documents
@@ -829,22 +856,24 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents structure-read`
 
 ```text
-Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself
+Write a structure view of the document, to check and correct.
+
+Write a derived structure view from the document's canonical corrections, with the report of how they replay on its extraction. delegate names the custom agents that check the view against the original, the extraction to hand them and the hosts that have them (installed), or tells that no host has them (missing): the agent that took the view hands it over and checks nothing of it itself.
 
 Usage: arp4 documents structure-read [OPTIONS] <DOCUMENT>
 
@@ -854,7 +883,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
           Where to write the view. Without it, the view is written to .arp/work/structure/<document>.yml, the place structure-save removes it from once it is saved; structure in the response is its path from the project root. Leave it out unless the view is to be kept elsewhere: a view among the originals is taken for one
@@ -863,10 +892,10 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --proposal
           Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
@@ -875,16 +904,18 @@ Options:
           The adopted document, when the document has a proposal too
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents elements-read`
 
 ```text
-Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements is returned instead, each in the element_metadata of its page, with the pages' names and fonts: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a page the page before began and lists its elements alone; --sheet reads fewer
+Read the elements of each page: their IDs, values, fonts and places.
+
+Write the element metadata of every page, with current fonts resolved, and the visuals its references point to (the document-elements contract): the IDs, table rows and columns, headers, spans and formula kinds of the body. A .json file holds each element outside a table and each cell of a table on one line; another extension is written as YAML. Without --out, a page of the elements is returned instead, each in the element_metadata of its page, with the pages' names and fonts: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a page the page before began and lists its elements alone; --sheet reads fewer.
 
 Usage: arp4 documents elements-read [OPTIONS] <DOCUMENT>
 
@@ -894,7 +925,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
           The new file to write the elements to
@@ -903,16 +934,16 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --sheet <PAGES>
           Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, its number (1 for the first page) or its ID (sheet-1); repeat for several. Without it every page is read
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --proposal
           Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
@@ -921,13 +952,15 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents view`
 
 ```text
-Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's
+Write a page showing the content laid out as the original, for a person to read.
+
+Write a page that shows the content laid out as the original lays it out, for a person to read: values where the original shows them, with its sizes, merges, fills, borders, fonts, shapes and pictures, and the values and fonts the content changes marked with the original's, and a structure view of how the content YAML reads each table cell. Saved to .arp/view/<document>.html (a proposal's to .arp/view/proposal/<document>.html), which is not tracked; the content and the original are not changed. Several documents are viewed at once, each listed under views or, with the reason, failed. A document not adopted yet is shown by its proposal. With --format md the view is Markdown (.arp/view/<document>.md) and holds the content in reading order instead: each page a section, its texts, tables (the value of a category written in every record it heads), diagrams, check boxes and what is read of its pictures, then the values the content changes with the original's.
 
 Usage: arp4 documents view [OPTIONS] [DOCUMENTS]...
 
@@ -940,16 +973,16 @@ Options:
           View every document
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --proposal
           Show the proposals alone, also of documents already adopted
@@ -961,16 +994,18 @@ Options:
           [possible values: html, md]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents transform`
 
 ```text
-Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported
+Write a document's content as a new docx, xlsx, pptx or Markdown file.
+
+Write the content of a document as a new file of another format: a Word document (docx), an Excel workbook (xlsx), a PowerPoint presentation (pptx) or Markdown (md), whatever format the original has. What the content says and how it is arranged is written, in the order of the content, not how the original looks: each page a section, worksheet or run of slides, tables with their headings and records (the value of a category merged down the records it heads), pictures kept as PNG, JPEG or GIF in Word and PowerPoint files, and diagrams as lists of their shapes and lines. left_out names what the format did not take, such as formulas written as text. The document, its content and its original are not changed, and the new file is no document of the project until it is imported.
 
 Usage: arp4 documents transform [OPTIONS] --out <OUT> <DOCUMENT>
 
@@ -980,7 +1015,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -991,16 +1026,16 @@ Options:
           [possible values: md, docx, xlsx, pptx]
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --out <OUT>
           The new file. Refused when it exists
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --proposal
           Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
@@ -1009,13 +1044,17 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents extraction-read`
 
 ```text
-Write the extraction for reading (the extraction-view contract): as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index; a sheet gives the font and style most of its cells have once (cell_font, cell_style), and a cell only one of its own. A formula's cached result is its value. Without --out, a page of the cells is returned instead, each in the cells of its sheet, with the rest of the extraction: as many as fit in the reply, or --limit of them. page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A cell lists its font and style flags that are true, and a drawing its cells (at) and the shapes a connector joins (connects); --full keeps all, each cell's ID, and each drawing's anchor, transform and font
+Read the cells of a document, each with its address and value.
+
+Without --out, a page of the cells is returned, each in the cells of its sheet as [address, value], with a third member for what else the cell holds (formula, number_format, and a font or style of its own: the sheet gives those most of its cells have once, as cell_font and cell_style). A formula's cached result is its value. A page holds as many cells as fit in the reply, or --limit of them; page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A drawing gives its cells (at) and the shapes a connector joins (connects). --full gives each cell as an object with its ID, each drawing's anchor, transform and font, the print settings and the part of each sheet.
+
+With --out, the extraction is written to a file as the extraction-view contract describes: as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index.
 
 Usage: arp4 documents extraction-read [OPTIONS] <DOCUMENT>
 
@@ -1025,7 +1064,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
           The new file to write the extraction to
@@ -1034,10 +1073,10 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --sheet <PAGES>
           Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, or its number (1 for the first page); repeat for several. Without it every page is read
@@ -1046,7 +1085,7 @@ Options:
           Only the cell at this address (E2), on the pages read; repeat, or separate with commas, for several. Read into the reply, not written with --out; the sheets holding none are left out
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --proposal
           Read the proposal of the document. Without --proposal or --adopted, the one of the two the document has is read
@@ -1055,7 +1094,7 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents structure-save`
@@ -1071,7 +1110,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
           The view to save. Without it, the one structure-read wrote to .arp/work/structure/<document>.yml
@@ -1080,10 +1119,10 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --proposal
           Save into the proposal, before it is recorded and adopted. Without --proposal or --adopted, into the one of the two the document has
@@ -1092,7 +1131,7 @@ Options:
           The adopted document, when the document has a proposal too
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -1101,40 +1140,42 @@ Options:
 ## `arp4 documents rows`
 
 ```text
-Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows. The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check
+Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows.
+
+The operation in mappings.yml and the content values it adds or removes are written together, after the same validation as check.
 
 Usage: arp4 documents rows [OPTIONS] <COMMAND>
 
 Commands:
-  insert  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  move    The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  insert  Insert rows and write their values under the keys <operation ID>-<n>
+  delete  Delete rows of the original together with their content values
+  move    Move Excel rows to another place, as Excel inserts cut rows
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents rows insert`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Insert rows and write their values under the keys <operation ID>-<n>
 
 Usage: arp4 documents rows insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -1144,7 +1185,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1156,13 +1197,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1222,7 +1263,7 @@ Options:
 ## `arp4 documents rows delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete rows of the original together with their content values
 
 Usage: arp4 documents rows delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <DOCUMENT>
 
@@ -1232,7 +1273,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1244,13 +1285,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1297,7 +1338,9 @@ Options:
 ## `arp4 documents rows move`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Move Excel rows to another place, as Excel inserts cut rows.
+
+Excel only: move rows of the original to the place --after or --before names, as Excel inserts cut rows: recorded as rows inserted there with the formats, heights and merges of the rows moved (<id>-insert), their values and formulas copied there (<id>-copy), their links, notes, validations and drawings set there, and the rows deleted (<id>-delete); the formulas reading the rows, there or elsewhere, are given the text Excel gives them, and the formats recorded on the rows recorded where they go. A move Excel would make otherwise is refused: one with names whose ends move, rules over only the rows or only the place they go to, or drawings over the rows and others.
 
 Usage: arp4 documents rows move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -1307,7 +1350,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1319,13 +1362,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1372,7 +1415,7 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents columns`
@@ -1383,26 +1426,26 @@ Insert or delete Excel worksheet columns, like rows
 Usage: arp4 documents columns [OPTIONS] <COMMAND>
 
 Commands:
-  move    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  insert  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  move    Move a contiguous column block. Apply insertion/deletion operations first
+  insert  Insert columns and write their values under the keys <operation ID>-<n>
+  delete  Delete columns of the original together with their content values
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -1411,7 +1454,7 @@ Options:
 ## `arp4 documents columns move`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Move a contiguous column block. Apply insertion/deletion operations first
 
 Usage: arp4 documents columns move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -1421,7 +1464,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1433,13 +1476,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1490,7 +1533,7 @@ Options:
 ## `arp4 documents columns insert`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Insert columns and write their values under the keys <operation ID>-<n>
 
 Usage: arp4 documents columns insert [OPTIONS] --sheet <SHEET> --reason <REASON> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -1500,7 +1543,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1512,13 +1555,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1569,7 +1612,7 @@ Options:
 ## `arp4 documents columns delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete columns of the original together with their content values
 
 Usage: arp4 documents columns delete [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <DOCUMENT>
 
@@ -1579,7 +1622,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1591,13 +1634,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet name; for Word the part (document, header-N, ...), for PowerPoint the page (slide-N, notes-N, or the operation ID of an inserted slide)
@@ -1644,40 +1687,44 @@ Options:
 ## `arp4 documents cells`
 
 ```text
-Insert or delete a range of Excel cells, shifting the cells beside it within its rows or columns, as Excel's Insert and Delete do. The insert_cells or delete_cells operation in mappings.yml and the content values it moves or removes are written together, after a trial write and the same validation as check: a value stays with its cell, shown at the row and column the cell ends in
+Insert, delete or copy a range of Excel cells.
+
+Insert or delete a range of Excel cells, shifting the cells beside it within its rows or columns, as Excel's Insert and Delete do. The insert_cells or delete_cells operation in mappings.yml and the content values it moves or removes are written together, after a trial write and the same validation as check: a value stays with its cell, shown at the row and column the cell ends in.
 
 Usage: arp4 documents cells [OPTIONS] <COMMAND>
 
 Commands:
-  insert  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  copy    The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  insert  Insert empty cells over a range, shifting the cells there down or right
+  delete  Delete the cells of the range with their values, shifting the cells below it up (--shift up) or right of it left (--shift left) within the range's columns or rows
+  copy    Copy the cells of a range to another place of the same sheet
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents cells insert`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Insert empty cells over a range, shifting the cells there down or right.
+
+Insert empty cells over the range, shifting the cells there and below it down (--shift down) or right of it right (--shift right) within the range's columns or rows. The new cells take the format of the cell above or left of them, as in Excel, and take values with documents values set or in the content.
 
 Usage: arp4 documents cells insert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> <DOCUMENT>
 
@@ -1687,7 +1734,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1699,13 +1746,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -1744,13 +1791,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents cells delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete the cells of the range with their values, shifting the cells below it up (--shift up) or right of it left (--shift left) within the range's columns or rows
 
 Usage: arp4 documents cells delete [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --shift <SHIFT> <DOCUMENT>
 
@@ -1760,7 +1807,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1772,13 +1819,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -1823,7 +1870,9 @@ Options:
 ## `arp4 documents cells copy`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Copy the cells of a range to another place of the same sheet.
+
+Copy the cells of the range to the place at --to of the same sheet, as Excel pastes them: the values and formulas, their relative references moved by the distance, as value edits, and the formats and merges as a copy_cells operation, written together. The cells pasted over holding a value a formula would replace, or a formula, are refused.
 
 Usage: arp4 documents cells copy [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --to <TO> <DOCUMENT>
 
@@ -1833,7 +1882,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1845,13 +1894,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -1896,47 +1945,49 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents sheets`
 
 ```text
-Add an empty Excel worksheet or a copy of one. The operation in mappings.yml, the sheet's content page (content/<name>.yml) and its layout are written together, after a trial write and the same validation as check
+Add an empty Excel worksheet or a copy of one.
+
+The operation in mappings.yml, the sheet's content page (content/<name>.yml) and its layout are written together, after a trial write and the same validation as check.
 
 Usage: arp4 documents sheets [OPTIONS] <COMMAND>
 
 Commands:
-  add     The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  copy    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  rename  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  add     Add an empty worksheet, as Excel's Insert Sheet does, with the default row height of the first sheet
+  copy    Copy a worksheet of the original, as Excel does
+  delete  Delete a worksheet of the original, as Excel does
+  rename  Rename a worksheet of the original, as Excel does
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents sheets add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add an empty worksheet, as Excel's Insert Sheet does, with the default row height of the first sheet
 
 Usage: arp4 documents sheets add [OPTIONS] --name <NAME> --reason <REASON> <DOCUMENT>
 
@@ -1946,7 +1997,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -1958,16 +2009,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2006,7 +2057,9 @@ Options:
 ## `arp4 documents sheets copy`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Copy a worksheet of the original, as Excel does.
+
+Copy a worksheet of the original, as Excel's Move or Copy with Create a copy does: cells, formats, rows and columns, merges, rules, links, notes, drawings, charts, tables and print settings. Formulas, rules, chart series and names naming the sheet copied name the copy, names of the workbook referring to the sheet are given to the copy, and tables take new names as Excel gives them. The copy's content page takes the sheet's current values, and the formats, placements, pictures and what cells carry recorded on the sheet are recorded on the copy too (copied_operations). Refused for sheets with pivot tables, threaded comments, controls or embedded objects, and for sheets with row, column or cell operations recorded: copy the sheet first.
 
 Usage: arp4 documents sheets copy [OPTIONS] --name <NAME> --reason <REASON> --sheet <SHEET> <DOCUMENT>
 
@@ -2016,7 +2069,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2028,16 +2081,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --name <NAME>
           Name of the new sheet: at most 31 characters, none of : \ / ? * [ ], unlike the workbook's other sheets
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
@@ -2073,13 +2126,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents sheets delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete a worksheet of the original, as Excel does.
+
+Delete a worksheet of the original, as Excel deletes a sheet: formulas, rules, chart series and names naming it read #REF!, its own names go, links are left as they are. Its content page goes with the operations and value edits recorded on it (dropped_operations). Export deletes it after every other edit. Refused for the last visible sheet and a sheet a pivot table reads from.
 
 Usage: arp4 documents sheets delete [OPTIONS] --sheet <SHEET> --reason <REASON> <DOCUMENT>
 
@@ -2089,7 +2144,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2101,13 +2156,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original, by its name in the original
@@ -2137,13 +2192,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents sheets rename`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Rename a worksheet of the original, as Excel does.
+
+Rename a worksheet of the original, as Excel renames a sheet: formulas, rules, chart series and names naming it name it so, links are left as they are. Export renames it after every other edit, so the other commands keep naming it by its name in the original.
 
 Usage: arp4 documents sheets rename [OPTIONS] --sheet <SHEET> --reason <REASON> --name <NAME> <DOCUMENT>
 
@@ -2153,7 +2210,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2165,13 +2222,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original, by its name in the original
@@ -2204,49 +2261,53 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents slides`
 
 ```text
-Copy, add, delete, move, hide or show PowerPoint slides. The operation in mappings.yml and the content pages it adds or removes are written together, after the same validation as check
+Copy, add, delete, move, hide or show PowerPoint slides.
+
+The operation in mappings.yml and the content pages it adds or removes are written together, after the same validation as check.
 
 Usage: arp4 documents slides [OPTIONS] <COMMAND>
 
 Commands:
-  insert  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  add     The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  move    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  hide    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  show    The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  insert  Insert a copy of a slide and its notes page
+  add     Add a new slide made from a slide layout
+  delete  Delete a slide of the original with its notes page and their content pages. Refused while another slide links to it
+  move    Move a slide, with its notes page, next to another slide in the show order
+  hide    Hide a slide from the slide show; it stays in the presentation
+  show    Show a hidden slide in the slide show again
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents slides insert`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Insert a copy of a slide and its notes page.
+
+Insert a copy of a slide and its notes page, as PowerPoint's Duplicate Slide does, with their text in new content pages named by the operation ID (content/<ID>.yml, content/notes-<ID>.yml). Comments are not copied.
 
 Usage: arp4 documents slides insert [OPTIONS] --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -2256,7 +2317,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2268,16 +2329,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2310,13 +2371,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents slides add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a new slide made from a slide layout.
+
+Add a new slide made from a slide layout, as PowerPoint's New Slide does: one empty placeholder for each of the layout's placeholders (but date, footer and slide number), whose text is written in the new content page named by the operation ID (content/<ID>.yml).
 
 Usage: arp4 documents slides add [OPTIONS] --reason <REASON> --layout <LAYOUT> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -2326,7 +2389,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2338,16 +2401,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2380,13 +2443,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents slides delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete a slide of the original with its notes page and their content pages. Refused while another slide links to it
 
 Usage: arp4 documents slides delete [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
@@ -2396,7 +2459,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2408,16 +2471,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2450,7 +2513,9 @@ Options:
 ## `arp4 documents slides move`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Move a slide, with its notes page, next to another slide in the show order.
+
+In a presentation with sections it joins the other slide's section. Custom shows keep their own order.
 
 Usage: arp4 documents slides move [OPTIONS] --reason <REASON> --slide <SLIDE> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -2460,7 +2525,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2472,16 +2537,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2514,13 +2579,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents slides hide`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Hide a slide from the slide show; it stays in the presentation
 
 Usage: arp4 documents slides hide [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
@@ -2530,7 +2595,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2542,16 +2607,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2584,7 +2649,7 @@ Options:
 ## `arp4 documents slides show`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Show a hidden slide in the slide show again
 
 Usage: arp4 documents slides show [OPTIONS] --reason <REASON> --slide <SLIDE> <DOCUMENT>
 
@@ -2594,7 +2659,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2606,16 +2671,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted. An inserted slide is named by it. Give one so that repeating the command, e.g. after a timeout, is reported unchanged
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason <REASON>
           Why the slide is added or removed; recorded with the operation
@@ -2648,43 +2713,45 @@ Options:
 ## `arp4 documents shapes`
 
 ```text
-Change, add or delete shapes, pictures and connectors of a PowerPoint slide. Places and sizes are points on the slide, as the extraction's drawings give them; a shape is named by its drawing ID (<slide part>#<id>) or by the operation ID of the operation adding it
+Change, add or delete shapes, pictures and connectors of a PowerPoint slide.
+
+Places and sizes are points on the slide, as the extraction's drawings give them; a shape is named by its drawing ID (<slide part>#<id>) or by the operation ID of the operation adding it.
 
 Usage: arp4 documents shapes [OPTIONS] <COMMAND>
 
 Commands:
-  update           The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  add              The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete           The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  add-picture      The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  replace-picture  The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  add-connector    The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  update           Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table frame. Unset properties stay as they are
+  add              Add a rectangle, rounded rectangle, ellipse, text box or line, with PowerPoint's default shape style unless --fill and --line are given
+  delete           Delete a shape, picture, connector or group without text. A shape showing the slide's text or joined by a connector is refused
+  add-picture      Add a PNG picture from the document's assets folder
+  replace-picture  Show another PNG picture in a picture, keeping its place and size
+  add-connector    Add a connector joining two shapes at connection sites: a rectangle's are 0 top, 1 left, 2 bottom and 3 right; an ellipse's 0 top to 7, counterclockwise every 45 degrees
   help             Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents shapes update`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table frame. Unset properties stay as they are
 
 Usage: arp4 documents shapes update [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> <DOCUMENT>
 
@@ -2694,7 +2761,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2706,13 +2773,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -2778,7 +2845,7 @@ Options:
 ## `arp4 documents shapes add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a rectangle, rounded rectangle, ellipse, text box or line, with PowerPoint's default shape style unless --fill and --line are given
 
 Usage: arp4 documents shapes add [OPTIONS] --slide <SLIDE> --reason <REASON> --type <SHAPE_TYPE> --name <NAME> <DOCUMENT>
 
@@ -2788,7 +2855,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2800,13 +2867,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -2875,7 +2942,7 @@ Options:
 ## `arp4 documents shapes delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete a shape, picture, connector or group without text. A shape showing the slide's text or joined by a connector is refused
 
 Usage: arp4 documents shapes delete [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> <DOCUMENT>
 
@@ -2885,7 +2952,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2897,13 +2964,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -2942,7 +3009,7 @@ Options:
 ## `arp4 documents shapes add-picture`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a PNG picture from the document's assets folder
 
 Usage: arp4 documents shapes add-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --asset <ASSET> --name <NAME> <DOCUMENT>
 
@@ -2952,7 +3019,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -2964,13 +3031,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -3030,7 +3097,7 @@ Options:
 ## `arp4 documents shapes replace-picture`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Show another PNG picture in a picture, keeping its place and size
 
 Usage: arp4 documents shapes replace-picture [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> --asset <ASSET> <DOCUMENT>
 
@@ -3040,7 +3107,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3052,13 +3119,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -3100,7 +3167,7 @@ Options:
 ## `arp4 documents shapes add-connector`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a connector joining two shapes at connection sites: a rectangle's are 0 top, 1 left, 2 bottom and 3 right; an ellipse's 0 top to 7, counterclockwise every 45 degrees
 
 Usage: arp4 documents shapes add-connector [OPTIONS] --slide <SLIDE> --reason <REASON> --type <CONNECTOR_TYPE> --name <NAME> --from <FROM> --from-site <FROM_SITE> --to <TO> --to-site <TO_SITE> <DOCUMENT>
 
@@ -3110,7 +3177,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3122,13 +3189,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --slide <SLIDE>
           Slide: slide-N of the original, or the operation ID of a slide a slide operation inserted
@@ -3191,39 +3258,43 @@ Options:
 ## `arp4 documents images`
 
 ```text
-Add PNG pictures to an Excel worksheet over a cell range, or show another PNG picture in a picture of the original. The operation in mappings.yml is written after a trial write and the same validation as check
+Add PNG pictures to an Excel sheet, or replace a picture of the original.
+
+Add PNG pictures to an Excel worksheet over a cell range, or show another PNG picture in a picture of the original. The operation in mappings.yml is written after a trial write and the same validation as check.
 
 Usage: arp4 documents images [OPTIONS] <COMMAND>
 
 Commands:
-  add      The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  replace  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  add      Add a PNG picture from the document's assets folder, its corners at the top left of two cells
+  replace  Show another PNG picture in a picture of the original, keeping its place, size, crop and rotation
   help     Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents images add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a PNG picture from the document's assets folder, its corners at the top left of two cells.
+
+Like a picture Excel inserts, it moves with its top left cell and keeps its size.
 
 Usage: arp4 documents images add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --asset <ASSET> --reason <REASON> <DOCUMENT>
 
@@ -3233,7 +3304,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3245,13 +3316,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3293,13 +3364,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents images replace`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Show another PNG picture in a picture of the original, keeping its place, size, crop and rotation.
+
+The report tells the image replaced and, with stretched, that the new image has other proportions than it: resize the picture with documents drawings place. What was read of the old image leaves the content.
 
 Usage: arp4 documents images replace [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --asset <ASSET> --reason <REASON> <DOCUMENT>
 
@@ -3309,7 +3382,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3321,13 +3394,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3363,13 +3436,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents format`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Change the format of a range of Excel cells.
+
+Change the format of a range of Excel cells: copy a cell's whole format (--from), alignment (--wrap, --shrink, --horizontal, --vertical), bold, italic, strike and underline, fill, borders, number format, row heights, column widths, or merge and take apart merges. The range names cells as the row and column operations recorded before leave them, as export writes them and layout_warnings names them; operations recorded after move it with the cells. Values stay. The format_cells operation in mappings.yml is written after a trial write and the same validation as check.
 
 Usage: arp4 documents format [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -3379,7 +3454,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3391,13 +3466,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3494,46 +3569,50 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents drawings`
 
 ```text
-Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away. The place_drawing, add_drawing or delete_drawing operation in mappings.yml is written after a trial write and the same validation as check
+Move, resize or change the placement of Excel drawing objects, add a text box or shape, or take a picture away.
+
+The place_drawing, add_drawing or delete_drawing operation in mappings.yml is written after a trial write and the same validation as check.
 
 Usage: arp4 documents drawings [OPTIONS] <COMMAND>
 
 Commands:
-  place   The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  add     The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  delete  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  place   Move or resize a drawing of an Excel sheet, or change how it moves with cells
+  add     Add a text box or a shape with text to an Excel sheet
+  delete  Take a picture, shape, connector or group of the original away from an Excel sheet
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents drawings place`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Move or resize a drawing of an Excel sheet, or change how it moves with cells.
+
+Move or resize a shape, picture, group or chart of an Excel sheet by the cells of its corners (--from, --to) or by a size in points from its top left corner (--width, --height), or change how later row and column changes move it (--placement: twoCell moves and sizes it with the cells, oneCell moves it keeping its size, absolute keeps it in place). The cells are named as the operations recorded before leave them. Objects inside a group move with the group; connectors joined to what moves keep their places and are named in joined_connectors.
 
 Usage: arp4 documents drawings place [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> <DOCUMENT>
 
@@ -3543,7 +3622,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3555,13 +3634,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3611,13 +3690,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents drawings add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a text box or a shape with text to an Excel sheet.
+
+Add a text box or a shape with text to an Excel sheet, its corners at the top left of two cells named as the operations recorded before leave them. Like a picture added, it moves with its top left cell and keeps its size. A text box has no fill and no outline unless given; a shape has a black outline. The text is black unless --font-color is given. The drawings of the original it lies over are named in overlaps. Once the export is applied its text is edited like that of any shape; until then take the operation back and add it again.
 
 Usage: arp4 documents drawings add [OPTIONS] --sheet <SHEET> --from <FROM> --to <TO> --reason <REASON> <DOCUMENT>
 
@@ -3627,7 +3708,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3639,13 +3720,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3730,13 +3811,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents drawings delete`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Take a picture, shape, connector or group of the original away from an Excel sheet.
+
+It leaves the content with its text (deleted_text in the report) and what was read of it; documents operations remove brings it back. A group goes with what it holds. Connectors joined to it are deleted first (joined_connectors in the refusal); charts and form controls are deleted in Excel.
 
 Usage: arp4 documents drawings delete [OPTIONS] --sheet <SHEET> --drawing <DRAWING> --reason <REASON> <DOCUMENT>
 
@@ -3746,7 +3829,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3758,13 +3841,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3797,7 +3880,7 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents tables`
@@ -3808,26 +3891,26 @@ Lay a table of headings and values on an Excel sheet, with its lines, or make a 
 Usage: arp4 documents tables [OPTIONS] <COMMAND>
 
 Commands:
-  add      The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  append   The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  convert  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  add      Lay a new table on an Excel sheet from a YAML or JSON file
+  append   Add records under the last record of a table, named by its headings
+  convert  Make a range of an Excel sheet an Excel table
   help     Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -3836,7 +3919,9 @@ Options:
 ## `arp4 documents tables add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Lay a new table on an Excel sheet from a YAML or JSON file.
+
+Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are; below the sheet's last value, rows are added for it. A place holding values, merges or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all.
 
 Usage: arp4 documents tables add [OPTIONS] --sheet <SHEET> --at <AT> --values <VALUES> --reason <REASON> <DOCUMENT>
 
@@ -3846,7 +3931,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3858,13 +3943,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3906,13 +3991,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents tables append`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add records under the last record of a table, named by its headings.
+
+Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). A heading the table has not is refused with those it has (unknown_heading).
 
 Usage: arp4 documents tables append [OPTIONS] --sheet <SHEET> --header <HEADER> --values <VALUES> --reason <REASON> <DOCUMENT>
 
@@ -3922,7 +4009,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -3934,13 +4021,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -3976,13 +4063,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents tables convert`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Make a range of an Excel sheet an Excel table.
+
+Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after.
 
 Usage: arp4 documents tables convert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -3992,7 +4081,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4004,13 +4093,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4051,45 +4140,49 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents links`
 
 ```text
-Link Excel cells to places in the workbook or to URLs, or take their links off. The set_link or clear_links operation in mappings.yml names the cells as the row and column operations recorded before leave them; those recorded after move it with the cells. It is written last on export, after a trial write and the same validation as check
+Link Excel cells to places in the workbook or to URLs, or take their links off.
+
+The set_link or clear_links operation in mappings.yml names the cells as the row and column operations recorded before leave them; those recorded after move it with the cells. It is written last on export, after a trial write and the same validation as check.
 
 Usage: arp4 documents links [OPTIONS] <COMMAND>
 
 Commands:
-  set    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  clear  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  set    Link the cells of a range to a place in the workbook or to a URL
+  clear  Take the links off the cells of the range
   help   Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents links set`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Link the cells of a range to a place in the workbook or to a URL.
+
+Link the cells of the range to a place in the workbook (--location, Sheet!A1 or a defined name) or to a URL (--url), replacing the links there. The cells' values stay: give them a text with documents values.
 
 Usage: arp4 documents links set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4099,7 +4192,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4111,13 +4204,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4161,13 +4254,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents links clear`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Take the links off the cells of the range
 
 Usage: arp4 documents links clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4177,7 +4270,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4189,13 +4282,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4241,25 +4334,25 @@ Give Excel cells notes, change their text or delete them, as set_note and clear_
 Usage: arp4 documents notes [OPTIONS] <COMMAND>
 
 Commands:
-  set    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  clear  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  set    Give the top left cell of the range a note with this text, or change the text of its note. Threaded comments are edited in Excel
+  clear  Delete the notes of the cells of the range
   help   Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -4268,7 +4361,7 @@ Options:
 ## `arp4 documents notes set`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Give the top left cell of the range a note with this text, or change the text of its note. Threaded comments are edited in Excel
 
 Usage: arp4 documents notes set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> --text <TEXT> <DOCUMENT>
 
@@ -4278,7 +4371,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4290,13 +4383,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4343,7 +4436,7 @@ Options:
 ## `arp4 documents notes clear`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Delete the notes of the cells of the range
 
 Usage: arp4 documents notes clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4353,7 +4446,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4365,13 +4458,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4412,39 +4505,43 @@ Options:
 ## `arp4 documents validations`
 
 ```text
-Give Excel cells data validations (drop-down lists, allowed values) or take them out of theirs, as set_validation and clear_validations operations, placed and written like links; rows and columns inserted after the cells later take them too, as in Excel
+Give Excel cells data validations, or take them out of theirs.
+
+Give Excel cells data validations (drop-down lists, allowed values) or take them out of theirs, as set_validation and clear_validations operations, placed and written like links; rows and columns inserted after the cells later take them too, as in Excel.
 
 Usage: arp4 documents validations [OPTIONS] <COMMAND>
 
 Commands:
-  set    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  clear  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  set    Give the cells of a range a data validation
+  clear  Take the cells of the range out of their data validations
   help   Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents validations set`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Give the cells of a range a data validation.
+
+Give the cells of the range a data validation, taking the range out of the validations there: a list (--list a,b,c or --source of the cells listing the items), or values of a --type compared by --operator with --value1 (and --value2), or a --formula.
 
 Usage: arp4 documents validations set [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4454,7 +4551,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4466,13 +4563,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4553,13 +4650,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents validations clear`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Take the cells of the range out of their data validations
 
 Usage: arp4 documents validations clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4569,7 +4666,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4581,13 +4678,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4633,25 +4730,25 @@ Add conditional formats to Excel cells or take them out of theirs, as add_condit
 Usage: arp4 documents conditional-formats [OPTIONS] <COMMAND>
 
 Commands:
-  add    The options that export a document in the command that edited it, so that what is left is to open the images and apply
-  clear  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  add    Add a conditional format to the cells of a range
+  clear  Take the cells of the range out of their conditional formats
   help   Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -4660,7 +4757,9 @@ Options:
 ## `arp4 documents conditional-formats add`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Add a conditional format to the cells of a range.
+
+Add a conditional format to the cells of the range, ahead of the others: a --formula true for the cells formatted (relative to the top left cell, such as =$C5>100), or values compared by --cell-is with --value1 (and --value2); the format given by --fill, --font-color, --bold, --italic, --strike and --number-format.
 
 Usage: arp4 documents conditional-formats add [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4670,7 +4769,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4682,13 +4781,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4756,13 +4855,13 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents conditional-formats clear`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Take the cells of the range out of their conditional formats
 
 Usage: arp4 documents conditional-formats clear [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4772,7 +4871,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -4784,13 +4883,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Worksheet of the original
@@ -4844,7 +4943,7 @@ Options:
           Take every document that awaits this step
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -4853,13 +4952,13 @@ Options:
           List the documents this would take and those it skips, without writing
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
           With --dry-run, save the plan to this new file for --expect
@@ -4896,7 +4995,7 @@ Options:
           Take every document that awaits this step
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -4905,13 +5004,13 @@ Options:
           List the documents this would take and those it skips, without writing
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
           With --dry-run, save the plan to this new file for --expect
@@ -4926,7 +5025,9 @@ Options:
 ## `arp4 documents approve`
 
 ```text
-Approve, as a person, writing the reviewed edits of a document to its original. Needed by apply where apply_approval of .arp/config.yml is person. Run by the user at a terminal: it shows the document and asks for its ID to be typed, and is refused where there is no terminal, so an agent asks the user to run it and waits. An edit made after it leaves the document unapproved; the apply it allows uses it up
+Approve, as a person, writing the reviewed edits of a document to its original.
+
+Needed by apply where apply_approval of .arp/config.yml is person. Run by the user at a terminal: it shows the document and asks for its ID to be typed, and is refused where there is no terminal, so an agent asks the user to run it and waits. An edit made after it leaves the document unapproved; the apply it allows uses it up.
 
 Usage: arp4 documents approve [OPTIONS] --approved-by <APPROVED_BY> <DOCUMENT>
 
@@ -4939,22 +5040,22 @@ Options:
           The name of the person approving
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents review`
@@ -4973,7 +5074,7 @@ Options:
           Take every document that awaits this step
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
@@ -4982,13 +5083,13 @@ Options:
           List the documents this would take and those it skips, without writing
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
           With --dry-run, save the plan to this new file for --expect
@@ -5018,7 +5119,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Compare the proposal of the document with the adopted document. Without --proposal or --adopted, the proposal of a document not adopted yet is compared, and an adopted document with Git's HEAD
@@ -5030,10 +5131,10 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --format <FORMAT>
           Format of the --out file; standard output is JSON
@@ -5042,7 +5143,7 @@ Options:
           [possible values: json, markdown]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
           Save the complete differences to this new file
@@ -5054,7 +5155,9 @@ Options:
 ## `arp4 documents apply`
 
 ```text
-Write the latest export of a reviewed document to its original once its layout is confirmed, then extract the original again and adopt that, recorded as formed by apply. Open the images export rendered (or the exported file) first
+Write the latest export of a reviewed document to its original.
+
+Write the latest export of a reviewed document to its original once its layout is confirmed, then extract the original again and adopt that, recorded as formed by apply. Open the images export rendered (or the exported file) first.
 
 Usage: arp4 documents apply [OPTIONS] --reason <REASON> <DOCUMENT>
 
@@ -5064,7 +5167,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --reviewer <REVIEWER>
           Who looked at the export. Without it, the reviewer the export recorded (documents export --reviewer, or --export --reviewer of an edit)
@@ -5073,10 +5176,10 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reason <REASON>
           What was looked at, and what was found
@@ -5085,19 +5188,21 @@ Options:
           The changed places and the layout around them were checked on the images export rendered, or on the exported file
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --form-differences-accepted
           The user asked for the differences the export listed in form_differences (an inserted row made unlike the row it was inserted like, values moved by writing them over the next cells): without it, apply refuses an export that lists any
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents edit`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Run several edit commands on one document as the steps of a file.
+
+Run several edit commands on one document as the steps of a YAML or JSON file ({steps: [{command: rows insert, sheet: .., after: .., reason: ..}, ..]}): each step is a documents edit command (rows, columns, cells, sheets, format, drawings, images, tables, links, notes, validations, conditional-formats, slides, shapes) with its options as members, an underscore for a hyphen, a flag as true, and values takes edits and a reason in place of a request file (its base and hash are taken as the document stands). A value may name the result of an earlier step, such as $1.table.range. The steps are written together: when one is refused (step_failed, with the step and its refusal), none is recorded.
 
 Usage: arp4 documents edit [OPTIONS] --steps <STEPS> <DOCUMENT>
 
@@ -5107,7 +5212,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -5119,13 +5224,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --steps <STEPS>
           The steps, a YAML or JSON file, or - for stdin
@@ -5146,7 +5251,7 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents script`
@@ -5157,7 +5262,7 @@ Edit an Excel workbook with a script, and undo or redo a run of one
 Usage: arp4 documents script [OPTIONS] <COMMAND>
 
 Commands:
-  run      The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  run      Run a Python script that reads and edits an Excel workbook in one command
   undo     Take back the last run of a script not undone: the document returns to what it was before that run. Refused (document_changed) when the document changed after the run
   redo     Do again the run of a script undone last. Refused (document_changed) when the document changed after the undo
   history  List the runs of scripts kept for the document, the newest last: whether each is done or undone, and the file holding the script it ran, which script run takes again with --file
@@ -5165,19 +5270,19 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5186,7 +5291,9 @@ Options:
 ## `arp4 documents script run`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Run a Python script that reads and edits an Excel workbook in one command.
+
+Run a script on an Excel workbook: it reads the cells as every pending change leaves them, chooses among them, and writes values and runs edit commands, all in one command. The script is Python, run in a sandbox without files, network or the host's modules, with sheets(), cells(sheet), table(sheet, header=None), write(sheet, cell, value, formula=False), update(record, values), run(command, **options) and args. What it writes is recorded together: when the script fails or an edit is refused (script_failed, with the line and the refusal), nothing is recorded. A run that wrote is kept for script undo.
 
 Usage: arp4 documents script run [OPTIONS] --file <FILE> --reason <REASON> <DOCUMENT>
 
@@ -5196,7 +5303,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           The proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has
@@ -5208,16 +5315,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --file <FILE>
           The script, a file, or - for stdin
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --arg <KEY=VALUE>
           A value the script reads as args["<key>"], given as <key>=<value>; repeat for several
@@ -5249,7 +5356,7 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents script undo`
@@ -5265,7 +5372,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           The proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has
@@ -5277,13 +5384,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5302,7 +5409,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           The proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has
@@ -5314,13 +5421,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5339,7 +5446,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           The proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has
@@ -5351,13 +5458,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5366,7 +5473,9 @@ Options:
 ## `arp4 documents values`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Edit values, formulas, texts and fonts, as a value-edits request gives them.
+
+Edit values, formulas, table labels, shape texts and fonts of Office and PDF content, and give values to empty Excel cells, as the value-edits contract describes (documents schema value-edits). Targets are cells of the extraction or element IDs of elements-read, so the values of rows and slides operations insert are edited too. Every edit is checked, and written by the original's writer to a scratch file, before any is saved; the request is recorded with the content.
 
 Usage: arp4 documents values [OPTIONS] --input <INPUT> <DOCUMENT>
 
@@ -5376,7 +5485,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -5388,16 +5497,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --input <INPUT>
           The value-edits request, a JSON or YAML file, or - for stdin. Its base and source_sha256 are those import, extraction-read and elements-read return (value_edit is the request with them)
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --dry-run
           Validate and report the edits without writing
@@ -5415,13 +5524,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents export`
 
 ```text
-Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it, and render the places it changed to PNG images beside it (Windows and desktop Office; PDF pages by Windows), to look at before apply
+Plan the export of a reviewed document, or write and render it with --out.
+
+Without --out, plan the export of a reviewed document: what it writes to its original and what it leaves out. With --out, write the original with the edits to a new file and its report beside it, and render the places it changed to PNG images beside it (Windows and desktop Office; PDF pages by Windows), to look at before apply.
 
 Usage: arp4 documents export [OPTIONS] <DOCUMENT>
 
@@ -5431,7 +5542,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --reviewer <REVIEWER>
           Record the review of the document by this reviewer first, as review does
@@ -5440,10 +5551,10 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --out [<OUT>]
           New file inside .arp/cache/export, with the original's extension; given without a file, the original's name there
@@ -5452,19 +5563,21 @@ Options:
           Write the file without rendering it
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --calculate
           Excel: calculate the formulas with desktop Excel (Windows) and write their results into the file, which otherwise leaves them out for Excel to calculate on opening. Needs --out
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents render`
 
 ```text
-Render a page of an exported candidate to a PNG image, to look at a place export did not render before apply: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows
+Render a page of an exported candidate to a PNG image.
+
+Render a page of an exported candidate to a PNG image, to look at a place export did not render before apply: an Excel sheet or range, a Word or PDF page, or a PowerPoint slide. Needs Windows and desktop Office (Excel; Word or PowerPoint for their documents); PDF pages are rendered by Windows.
 
 Usage: arp4 documents render [OPTIONS] --candidate <CANDIDATE> --out <OUT> <DOCUMENT>
 
@@ -5477,22 +5590,22 @@ Options:
           The exported file, beside its .report.json
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --out <OUT>
           New PNG file to write
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Excel worksheet to render
@@ -5514,7 +5627,7 @@ Options:
           [default: 120]
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents operations`
@@ -5526,24 +5639,24 @@ Usage: arp4 documents operations [OPTIONS] <COMMAND>
 
 Commands:
   list    List the pending row, column, slide, shape and image operations of an adopted document or proposal, in the order apply writes them
-  remove  The options that export a document in the command that edited it, so that what is left is to open the images and apply
+  remove  Take back a pending operation with what it did to the content
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5562,7 +5675,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           List the operations of the proposal of the document. Without --proposal or --adopted, those of the one of the two it has
@@ -5574,13 +5687,13 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5589,7 +5702,9 @@ Options:
 ## `arp4 documents operations remove`
 
 ```text
-The options that export a document in the command that edited it, so that what is left is to open the images and apply
+Take back a pending operation with what it did to the content.
+
+Take back a pending operation with what it did to the content: the values of rows, columns and slides it inserted leave the content, and those it deleted come back as the original holds them. Refused while another operation depends on it (a later row, column or image operation of the same sheet, or one naming what it added); take those back first.
 
 Usage: arp4 documents operations remove [OPTIONS] <DOCUMENT> [OPERATION]
 
@@ -5602,7 +5717,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Edit the proposal of the document, before record. Without --proposal or --adopted, the one of the two the document has is edited
@@ -5614,16 +5729,16 @@ Options:
           The adopted document, when the document has a proposal too
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --id <ID>
           ID of the operation, as operations list gives it and as the reply of the edit that recorded it names it (operation.id)
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --base <BASE>
           The content hash from check --include-hashes; the removal is refused when the document changed since
@@ -5644,13 +5759,15 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents log`
 
 ```text
-List the commands that changed the project, newest first, as the operation log (.arp/log) records them: when each ended, the command line, the document it named, who it was run for (--reviewer, --actor, --approved-by, or the ARP4_ACTOR environment variable), the session it belongs to and how it ended (done, refused or failed). Every record has a session: the one the caller gave in ARP4_SESSION, or one the CLI issued and continues while commands follow each other within 30 minutes; --session keeps one session's records. The values of options that carry text (--text, --formula and the like) are recorded as a length and a digest. Reading commands and --dry-run are not recorded. The spec commands that change a structure interpretation, a workflow run (with the run they resumed) or the registry are recorded too. --outcome keeps the records that ended so, --since those from a time on, and --summary counts what is kept instead of listing it: `documents log --since 2026-12-10 --summary` is what a check for trouble reads. Changes nothing
+List the commands that changed the project, newest first.
+
+List the commands that changed the project, newest first, as the operation log (.arp/log) records them: when each ended, the command line, the document it named, who it was run for (--reviewer, --actor, --approved-by, or the ARP4_ACTOR environment variable), the session it belongs to and how it ended (done, refused or failed). Every record has a session: the one the caller gave in ARP4_SESSION, or one the CLI issued and continues while commands follow each other within 30 minutes; --session keeps one session's records. The values of options that carry text (--text, --formula and the like) are recorded as a length and a digest. Reading commands and --dry-run are not recorded. The spec commands that change a structure interpretation, a workflow run (with the run they resumed) or the registry are recorded too. --outcome keeps the records that ended so, --since those from a time on, and --summary counts what is kept instead of listing it: `documents log --since 2026-12-10 --summary` is what a check for trouble reads. Changes nothing.
 
 Usage: arp4 documents log [OPTIONS] [DOCUMENT]
 
@@ -5660,7 +5777,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --outcome <OUTCOME>
           Only the records that ended so; may be repeated
@@ -5671,16 +5788,16 @@ Options:
 
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --session <SESSION>
           Only the records of this session, as a record's `session` gives it
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --since <SINCE>
           Only the records that ended at this time or later: a UTC date (2026-12-10) or date and time (2026-12-10T06:19:44Z)
@@ -5689,13 +5806,15 @@ Options:
           Count the records kept, by outcome, by the code of each refusal, by actor and by session, instead of listing them
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents check`
 
 ```text
-Check documents and proposals as edits leave them: their state, and the blockers or error keeping each from the next step. --include-hashes adds the content hash and the original's SHA-256 that value edits are based on
+Check the state of documents and proposals, and what keeps each from its next step.
+
+Check documents and proposals as edits leave them: their state, and the blockers or error keeping each from the next step. --include-hashes adds the content hash and the original's SHA-256 that value edits are based on.
 
 Usage: arp4 documents check [OPTIONS] [DOCUMENT]
 
@@ -5705,7 +5824,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           Check the proposal of the document instead
@@ -5717,19 +5836,19 @@ Options:
           Only the adopted document, when it has a proposal too; both are listed without --proposal or --adopted
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --require-reviewed
           Fail unless the documents are reviewed
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents status`
@@ -5745,7 +5864,7 @@ Arguments:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --proposal
           The state of the proposal of the document instead
@@ -5757,13 +5876,13 @@ Options:
           Only the adopted document, when it has a proposal too; both are listed without --proposal or --adopted
 
       --include-hashes
-          Include verification hashes in output: the content hash and the original's SHA-256 in check and status, and those of edits, reviews and exports
+          Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5792,13 +5911,13 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5817,10 +5936,10 @@ Commands:
   next            Read the next pending task without advancing state or invoking a model
   handoff         Prepare a compact worker assignment without reading task evidence or claiming it
   receipt         Confirm the latest recorded submission, including tasks retired after advance
-  read            Read the complete task, automatically traversing nested data in bounded pages. Start without --pointer. Continue with page.next_command for your shell, keeping the same executable and workflow root/run-id prefix until page.complete
+  read            Read the complete task, automatically traversing nested data in bounded pages
   validate-reply  Check a complete reply or draft correction without saving artifacts or history
   history         Inspect provider calls and external intervention history
-  record-usage    Attach measured deltas to one external submission, including a retired task, or the cost of a provider run that recorded none. Existing measurements may be repeated identically, but never overwritten or added twice
+  record-usage    Attach measured usage or cost to an external submission or a provider run
   advance
   inspect
   submit          Submit a complete reply or a revision-bound draft correction; validate the whole result
@@ -5834,13 +5953,13 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5848,7 +5967,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5861,7 +5980,7 @@ Usage: arp4 spec workflow init [OPTIONS] --input <INPUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --review-plan <REVIEW_PLAN>
           JSON review plan with source IDs omitted from review and explicit reasons
@@ -5873,7 +5992,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5881,7 +6000,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reply <REPLY>...
 
@@ -5932,7 +6051,7 @@ Usage: arp4 spec workflow status [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -5941,7 +6060,7 @@ Options:
           Omit detailed diagnostics and accounting from the orchestration view
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5949,7 +6068,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5964,13 +6083,13 @@ Usage: arp4 spec workflow next [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -5978,7 +6097,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -5993,7 +6112,7 @@ Usage: arp4 spec workflow handoff [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6002,7 +6121,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6010,7 +6129,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6025,7 +6144,7 @@ Usage: arp4 spec workflow receipt [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6034,7 +6153,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6042,7 +6161,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6051,13 +6170,15 @@ Options:
 ## `arp4 spec workflow read`
 
 ```text
-Read the complete task, automatically traversing nested data in bounded pages. Start without --pointer. Continue with page.next_command for your shell, keeping the same executable and workflow root/run-id prefix until page.complete
+Read the complete task, automatically traversing nested data in bounded pages.
+
+Start without --pointer. Continue with page.next_command for your shell, keeping the same executable and workflow root/run-id prefix until page.complete.
 
 Usage: arp4 spec workflow read [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6093,7 +6214,7 @@ Options:
           A contract reference from the end of instructions you already read in full in this session; repeat for each. When one names this task's contract, its instructions and reply_schema become a short marker. Otherwise the task is read in full
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 spec workflow validate-reply`
@@ -6105,7 +6226,7 @@ Usage: arp4 spec workflow validate-reply [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6114,7 +6235,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reply <REPLY>
 
@@ -6128,7 +6249,7 @@ Options:
           Inline JSON; use --reply - for large UTF-8 replies
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6143,13 +6264,13 @@ Usage: arp4 spec workflow history [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6157,7 +6278,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6166,13 +6287,15 @@ Options:
 ## `arp4 spec workflow record-usage`
 
 ```text
-Attach measured deltas to one external submission, including a retired task, or the cost of a provider run that recorded none. Existing measurements may be repeated identically, but never overwritten or added twice
+Attach measured usage or cost to an external submission or a provider run.
+
+Attach measured deltas to one external submission, including a retired task, or the cost of a provider run that recorded none. Existing measurements may be repeated identically, but never overwritten or added twice.
 
 Usage: arp4 spec workflow record-usage [OPTIONS] --task <TASK> --usage-file <USAGE_FILE>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6181,7 +6304,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6192,7 +6315,7 @@ Options:
           One-based submission number within the task, as shown by history/receipt
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --run <RUN>
           One-based provider run number within the task, as shown by history. Only a run without a reported cost takes one; give --actor and --reason
@@ -6207,7 +6330,7 @@ Options:
           Where the declared cost comes from, such as the provider's billing record
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 spec workflow advance`
@@ -6217,13 +6340,13 @@ Usage: arp4 spec workflow advance [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6231,7 +6354,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6244,7 +6367,7 @@ Usage: arp4 spec workflow inspect [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6253,7 +6376,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6261,7 +6384,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6276,7 +6399,7 @@ Usage: arp4 spec workflow submit [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6285,7 +6408,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reply <REPLY>
 
@@ -6299,7 +6422,7 @@ Options:
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --actor <ACTOR>
           [default: external]
@@ -6331,7 +6454,7 @@ Usage: arp4 spec workflow update [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6340,7 +6463,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reply <REPLY>...
 
@@ -6351,7 +6474,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --regions <REGIONS>
 
@@ -6370,7 +6493,7 @@ Usage: arp4 spec workflow run [OPTIONS] --provider <PROVIDER> --executable <EXEC
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --provider <PROVIDER>
           [possible values: claude-code, command]
@@ -6382,7 +6505,7 @@ Options:
           Absolute or relative path to the provider executable; no shell evaluation
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6393,7 +6516,7 @@ Options:
           Arguments for the command provider, repeated as --arg=value
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --pass-env <PASS_ENV>
           Environment variables the provider is given besides those a program needs to start (PATH, the system and temporary folders, the user's folders, the locale), repeated as --pass-env NAME. The rest of this process's environment, such as keys and tokens, is not passed. Claude Code is also given its own settings (ANTHROPIC_*, CLAUDE_*) and the proxy and certificate settings it reaches its service with
@@ -6450,7 +6573,7 @@ Usage: arp4 spec workflow recover [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6459,7 +6582,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6467,7 +6590,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6480,7 +6603,7 @@ Usage: arp4 spec workflow retry [OPTIONS] --task <TASK>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
@@ -6489,7 +6612,7 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reason <REASON>
           Short inline reason; use --reason-file for quotes or multiline text
@@ -6500,7 +6623,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --reason-file <REASON_FILE>
           Read the reason verbatim from a UTF-8 text file (optional BOM)
@@ -6516,13 +6639,13 @@ Usage: arp4 spec workflow export [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6530,7 +6653,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6543,13 +6666,13 @@ Usage: arp4 spec workflow compact [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml within the Git boundary
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --run-id <RUN_ID>
           Local execution to resume (not a document version)
@@ -6557,7 +6680,7 @@ Options:
           [default: current]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6581,16 +6704,16 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6608,7 +6731,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Project configuration for agent reading material; otherwise use the current repository
@@ -6617,10 +6740,10 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
 
@@ -6636,7 +6759,7 @@ Usage: arp4 spec semantic packet [OPTIONS] --input <INPUT> --document <DOCUMENT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6648,10 +6771,10 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
 
@@ -6667,7 +6790,7 @@ Usage: arp4 spec semantic assemble [OPTIONS] --input <INPUT> --reply <REPLY>... 
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6676,7 +6799,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --reply <REPLY>...
 
@@ -6685,7 +6808,7 @@ Options:
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
 
@@ -6701,7 +6824,7 @@ Usage: arp4 spec semantic review-packet [OPTIONS] --input <INPUT> --model <MODEL
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Project configuration for agent reading material; otherwise use the current repository
@@ -6713,10 +6836,10 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Review all source text on one sheet, retaining document source aliases
@@ -6750,7 +6873,7 @@ Usage: arp4 spec semantic review-apply [OPTIONS] --input <INPUT> --model <MODEL>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --review-plan <REVIEW_PLAN>
           Explicit source IDs omitted from independent review, with reasons
@@ -6762,13 +6885,13 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --catalog <CATALOG>
 
@@ -6795,7 +6918,7 @@ Usage: arp4 spec semantic finalize [OPTIONS] --input <INPUT> --model <MODEL> --c
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6804,7 +6927,7 @@ Options:
           Project configuration for agent reading material; otherwise use the current repository
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
@@ -6813,7 +6936,7 @@ Options:
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --plan <PLAN>
 
@@ -6848,16 +6971,16 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6872,7 +6995,7 @@ Usage: arp4 spec registry init [OPTIONS] --input <INPUT> --model <MODEL> --catal
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6881,7 +7004,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
@@ -6890,7 +7013,7 @@ Options:
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --project <PROJECT>
 
@@ -6908,7 +7031,7 @@ Usage: arp4 spec registry preflight [OPTIONS] --input <INPUT> --model <MODEL> --
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -6917,7 +7040,7 @@ Options:
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
@@ -6926,7 +7049,7 @@ Options:
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --project <PROJECT>
 
@@ -6947,7 +7070,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml
@@ -6956,10 +7079,10 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6974,16 +7097,16 @@ Usage: arp4 spec registry check [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -6998,16 +7121,16 @@ Usage: arp4 spec registry render [OPTIONS]
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root; otherwise discover .arp/config.yml
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -7022,19 +7145,19 @@ Usage: arp4 spec assign-ids [OPTIONS] --input <INPUT> --model <MODEL> --plan <PL
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --plan <PLAN>
 
@@ -7058,7 +7181,7 @@ Usage: arp4 spec sources [OPTIONS] --input <INPUT> --out <OUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
@@ -7067,10 +7190,10 @@ Options:
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
 
@@ -7088,16 +7211,16 @@ Usage: arp4 spec schema [OPTIONS] --out <OUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -7115,16 +7238,16 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --document <DOCUMENT>...
           Reviewed documents whose canonical structure corrections should be captured
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --root <ROOT>
 
@@ -7145,16 +7268,16 @@ Usage: arp4 spec prompt [OPTIONS] --out <OUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -7169,19 +7292,19 @@ Usage: arp4 spec check [OPTIONS] --input <INPUT> --model <MODEL>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
           Save all diagnostics to a file instead of a page on stdout
@@ -7199,19 +7322,19 @@ Usage: arp4 spec render [OPTIONS] --input <INPUT> --model <MODEL> --out <OUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --input <INPUT>
 
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --model <MODEL>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --out <OUT>
 
@@ -7231,11 +7354,11 @@ Interpret original Excel structure without changing workbook contents or formatt
 Usage: arp4 spec structure [OPTIONS] <COMMAND>
 
 Commands:
-  render  Render an element or visual's Excel range to PNG and register it as evidence. Requires Windows and desktop Excel; does not save changes to the workbook
+  render  Render an element or visual's Excel range to PNG and register it as evidence
   init    Create a read-only interpretation YAML from Excel, DOCX, PPTX or PDF extraction
   check   Validate source/image versions, cell references and review freshness
-  read    Read the interpretation with the original: each sheet with its elements, whose cells hold the original's value and format beside their role and headers, its compact drawings and its visuals, and the verified image paths. A document too large for one response lists its sheets (sheets_listed) to read with --sheet; --full returns all of it
-  edit    Batch upsert/remove elements and visuals against the revision returned by read. Validate the whole interpretation and reset review only when content changes
+  read    Read a document's structure interpretation beside its original
+  edit    Batch upsert/remove elements and visuals against the revision returned by read
   region  Register an existing PNG region on an element or visual; does not render Excel
   review  Record an actual review of this exact interpretation, including image hashes
   schema  Save the authoritative interpretation schema
@@ -7243,7 +7366,7 @@ Commands:
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7251,10 +7374,10 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -7263,7 +7386,9 @@ Options:
 ## `arp4 spec structure render`
 
 ```text
-Render an element or visual's Excel range to PNG and register it as evidence. Requires Windows and desktop Excel; does not save changes to the workbook
+Render an element or visual's Excel range to PNG and register it as evidence.
+
+Requires Windows and desktop Excel; does not save changes to the workbook.
 
 Usage: arp4 spec structure render [OPTIONS] --element <ELEMENT> [DOCUMENT]
 
@@ -7276,7 +7401,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7284,7 +7409,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
@@ -7293,7 +7418,7 @@ Options:
           The ID of the element or visual to show, as read gives it
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --id <ID>
           The ID the new region takes; omitted, the element's ID with the first number no region has, as sheet-1-table-1-region-1
@@ -7314,7 +7439,7 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 spec structure init`
@@ -7329,7 +7454,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7337,13 +7462,13 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --out <OUT>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
@@ -7365,7 +7490,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7373,13 +7498,13 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --proposal
           The proposal of the document, when it has an adopted document too
@@ -7394,7 +7519,9 @@ Options:
 ## `arp4 spec structure read`
 
 ```text
-Read the interpretation with the original: each sheet with its elements, whose cells hold the original's value and format beside their role and headers, its compact drawings and its visuals, and the verified image paths. A document too large for one response lists its sheets (sheets_listed) to read with --sheet; --full returns all of it
+Read a document's structure interpretation beside its original.
+
+Read the interpretation with the original: each sheet with its elements, whose cells hold the original's value and format beside their role and headers, its compact drawings and its visuals, and the verified image paths. A document too large for one response lists its sheets (sheets_listed) to read with --sheet; --full returns all of it.
 
 Usage: arp4 spec structure read [OPTIONS] [DOCUMENT]
 
@@ -7407,7 +7534,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7415,13 +7542,13 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --sheet <SHEET>
           Return this sheet alone; repeat for several
@@ -7436,13 +7563,15 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 spec structure edit`
 
 ```text
-Batch upsert/remove elements and visuals against the revision returned by read. Validate the whole interpretation and reset review only when content changes
+Batch upsert/remove elements and visuals against the revision returned by read.
+
+Validate the whole interpretation and reset review only when content changes.
 
 Usage: arp4 spec structure edit [OPTIONS] --input <INPUT> [DOCUMENT]
 
@@ -7455,7 +7584,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7463,7 +7592,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
@@ -7472,7 +7601,7 @@ Options:
           JSON or YAML request matching structure schema --edit
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --dry-run
           Return validated before/after differences without writing
@@ -7484,7 +7613,7 @@ Options:
           The adopted document, when the document has a proposal too
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 spec structure region`
@@ -7503,7 +7632,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7511,7 +7640,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
@@ -7520,7 +7649,7 @@ Options:
           The ID of the element or visual the image shows, as read gives it
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --id <ID>
           The ID the new region takes; omitted, the element's ID with the first number no region has, as sheet-1-table-1-region-1
@@ -7562,7 +7691,7 @@ Options:
 
 
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --root <ROOT>
           Repository root used to verify original and image paths
@@ -7570,7 +7699,7 @@ Options:
           [default: .]
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --structure <STRUCTURE>
 
@@ -7579,7 +7708,7 @@ Options:
           [possible values: accepted, rejected]
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
       --actor <ACTOR>
 
@@ -7606,7 +7735,7 @@ Usage: arp4 spec structure schema [OPTIONS] --out <OUT>
 
 Options:
       --full
-          Return all details (not supported by spec workflow; use read pagination there)
+          Return every detail, unpaged (spec workflow pages instead)
 
       --out <OUT>
 
@@ -7620,10 +7749,10 @@ Options:
           Save the batch editing request schema instead of the interpretation schema
 
       --limit <LIMIT>
-          Maximum items per page (default: 20; a reading's page holds as many as fit in the reply); at most 100, which a larger limit reads as. page.next_offset tells where the next page starts
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --offset <OFFSET>
-          Zero-based item offset (default: 0); use page.next_offset for the next page
+          Zero-based offset of the page: page.next_offset of the page before
 
   -h, --help
           Print help
