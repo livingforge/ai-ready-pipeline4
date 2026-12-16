@@ -924,4 +924,295 @@ mod tests {
         assert_eq!(page_order("docx", &names), [1, 0, 2]);
         assert_eq!(page_label("docx", "document"), "本文");
     }
+
+    use std::io::Read as _;
+
+    /// A page holding a picture of everything read of one, and a diagram.
+    fn pictured(asset: &str) -> Document {
+        let read = picture(&json!({
+            "asset":asset,"kind":"diagram","description":"受注の流れ",
+            "text":"項目\t値\n数量\t5",
+            "lines":["読み取り → 線"],
+            "graph":{"edges":["検品 → 出荷",{"line":"受付 → 検品","text":["承認","後"]}],"nodes":["倉庫"]},
+            "contains":[{"in":"本社","shapes":["受付","検品"]}],
+            "marks":["○"],"struck":["旧版"],
+            "chart":{"type":"bar","categories":["4月","5月"],"series":[{"name":"売上","values":[10]}]},
+            "unread":"小さすぎる"}));
+        let shape = |key: &str, text: &str, inside: Option<&str>| Shape {
+            key: key.to_owned(),
+            kind: "rect".to_owned(),
+            at: None,
+            inside: inside.map(str::to_owned),
+            text: text.to_owned(),
+        };
+        let diagram = Diagram {
+            at: Some("B2".to_owned()),
+            shapes: vec![
+                shape("s1", "申請\n受付", Some("s3")),
+                shape("s2", "", Some("lost")),
+                shape("s3", "窓口", None),
+            ],
+            lines: vec![Line {
+                line: "申請受付 → s2".to_owned(),
+                text: None,
+            }],
+        };
+        Document {
+            id: "D-1".to_owned(),
+            source: "docs/流れ.xlsx".to_owned(),
+            pages: vec![Page {
+                label: "図".to_owned(),
+                hidden: false,
+                blocks: vec![Block::Picture(read), Block::Diagram(diagram)],
+            }],
+        }
+    }
+
+    /// A folder of records keeping the picture `a.png`, 200 by 100.
+    fn records() -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(200u32.to_be_bytes());
+        png.extend(100u32.to_be_bytes());
+        std::fs::write(folder.path().join("a.png"), png).unwrap();
+        folder
+    }
+
+    fn part(written: &Written, name: &str) -> String {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(written.bytes.as_slice())).unwrap();
+        let mut text = String::new();
+        zip.by_name(name)
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    fn codes(written: &Written) -> Vec<String> {
+        let losses = written.losses.to_value();
+        losses
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|loss| plain(&loss["code"]))
+            .collect()
+    }
+
+    fn named(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+        node.tag_name().name() == name
+    }
+
+    /// The text of the `t` elements under `node`.
+    fn text_under(node: roxmltree::Node<'_, '_>) -> String {
+        node.descendants()
+            .filter(|n| named(*n, "t"))
+            .filter_map(|n| n.text())
+            .collect()
+    }
+
+    /// The paragraphs of `xml` outside its tables, an empty one left out.
+    fn paragraphs_of(xml: &str) -> Vec<String> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        doc.descendants()
+            .filter(|n| named(*n, "p") && !n.ancestors().any(|a| named(a, "tbl")))
+            .map(text_under)
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    /// The cells of each table of `xml`, row by row.
+    fn tables_of(xml: &str) -> Vec<Vec<Vec<String>>> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let cells = |row: roxmltree::Node<'_, '_>| -> Vec<String> {
+            row.children()
+                .filter(|n| named(*n, "tc"))
+                .map(text_under)
+                .collect()
+        };
+        doc.descendants()
+            .filter(|n| named(*n, "tbl"))
+            .map(|table| {
+                table
+                    .children()
+                    .filter(|n| named(*n, "tr"))
+                    .map(cells)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What a deck and a Word document write of the picture and the diagram
+    /// beside their tables.
+    const LISTED: [&str; 17] = [
+        "受注の流れ",
+        "・検品 → 出荷",
+        "・受付 → 検品: 承認 後",
+        "・倉庫",
+        "・本社",
+        "・受付",
+        "・検品",
+        "印:",
+        "・○",
+        "取り消し線:",
+        "・旧版",
+        "図形のまとまり",
+        "・（rect s2）",
+        "・窓口（rect）",
+        "・申請 受付（rect）",
+        "つながり:",
+        "・申請受付 → s2",
+    ];
+
+    #[test]
+    fn a_word_document_holds_the_picture_and_what_is_read_of_it() {
+        let folder = records();
+        let written = write(&pictured("a.png"), "docx", folder.path()).unwrap();
+        let body = part(&written, "word/document.xml");
+        let mut expected = vec!["流れ.xlsx"];
+        expected.extend(LISTED);
+        assert_eq!(paragraphs_of(&body), expected);
+        assert_eq!(
+            tables_of(&body),
+            [
+                vec![vec!["項目", "値"], vec!["数量", "5"]],
+                vec![vec!["系列", "4月", "5月"], vec!["売上", "10", ""]],
+            ]
+        );
+        // 200 by 100 pixels of 9525 units.
+        assert!(body.contains(r#"<wp:extent cx="1905000" cy="952500"/>"#));
+        assert!(part(&written, "word/_rels/document.xml.rels").contains("media/image1.png"));
+        assert!(part(&written, "[Content_Types].xml").contains(r#"Extension="png""#));
+        assert_eq!(codes(&written), ["diagram_as_text"]);
+        // A picture not kept is told, with what is read of it still written.
+        let lost = write(&pictured("lost.png"), "docx", folder.path()).unwrap();
+        assert_eq!(codes(&lost), ["picture_left_out", "diagram_as_text"]);
+        assert_eq!(paragraphs_of(&part(&lost, "word/document.xml")), expected);
+    }
+
+    #[test]
+    fn a_deck_holds_the_picture_and_what_is_read_of_it() {
+        let folder = records();
+        let written = write(&pictured("a.png"), "pptx", folder.path()).unwrap();
+        let count = zip::ZipArchive::new(std::io::Cursor::new(written.bytes.as_slice()))
+            .unwrap()
+            .file_names()
+            .filter(|name| name.as_ref().unwrap().starts_with("ppt/slides/slide"))
+            .count();
+        // The first slide is the title of the deck, and each starts with
+        // the title of its page.
+        let slides: Vec<String> = (2..=count)
+            .map(|n| part(&written, &format!("ppt/slides/slide{n}.xml")))
+            .collect();
+        let texts: Vec<String> = slides
+            .iter()
+            .flat_map(|slide| paragraphs_of(slide).split_off(1))
+            .collect();
+        assert_eq!(texts, LISTED);
+        let tables: Vec<_> = slides.iter().flat_map(|slide| tables_of(slide)).collect();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0], [["項目", "値"], ["数量", "5"]]);
+        assert_eq!(tables[1], [["系列", "4月", "5月"], ["売上", "10", ""]]);
+        assert!(slides[0].contains(r#"descr="受注の流れ""#));
+        assert!(slides[0].contains(r#"<a:ext cx="1905000" cy="952500"/>"#));
+        assert!(part(&written, "ppt/slides/_rels/slide2.xml.rels").contains("image1.png"));
+        assert_eq!(codes(&written), ["diagram_as_text"]);
+        let lost = write(&pictured("lost.png"), "pptx", folder.path()).unwrap();
+        assert_eq!(codes(&lost), ["picture_left_out", "diagram_as_text"]);
+    }
+
+    /// The rows of a worksheet: a number as a number, in its own cell.
+    #[test]
+    fn a_worksheet_holds_what_is_read_of_a_picture_in_rows() {
+        let folder = records();
+        let written = write(&pictured("a.png"), "xlsx", folder.path()).unwrap();
+        let sheet = part(&written, "xl/worksheets/sheet1.xml");
+        let doc = roxmltree::Document::parse(&sheet).unwrap();
+        let content = |cell: roxmltree::Node<'_, '_>| -> String {
+            cell.descendants()
+                .filter(roxmltree::Node::is_text)
+                .filter_map(|n| n.text())
+                .collect()
+        };
+        let rows: Vec<Vec<String>> = doc
+            .descendants()
+            .filter(|n| named(*n, "row"))
+            .map(|row| row.children().map(content).collect())
+            .collect();
+        let expected: &[&[&str]] = &[
+            &["受注の流れ"],
+            &["項目", "値"],
+            &["数量", "5"],
+            &["系列", "4月", "5月"],
+            &["売上", "10", ""],
+            &["検品 → 出荷"],
+            &["受付 → 検品", "承認\n後"],
+            &["倉庫"],
+            &["本社", "受付"],
+            &["本社", "検品"],
+            &["印", "○"],
+            &["取り消し線", "旧版"],
+            &["図形", "種類", "囲む図形"],
+            &["申請\n受付", "rect", "窓口"],
+            &["s2", "rect", "lost"],
+            &["窓口", "rect", ""],
+            &["つながり"],
+            &["申請受付 → s2"],
+        ];
+        assert_eq!(rows, expected);
+        assert!(sheet.contains("<v>10</v>"));
+        assert_eq!(codes(&written), ["picture_left_out", "diagram_as_text"]);
+    }
+
+    #[test]
+    fn markdown_links_the_picture_and_writes_what_is_read_of_it() {
+        let document = pictured("a.png");
+        let options = Options {
+            records: Some("records/"),
+            changes: &[],
+        };
+        let linked = markdown(&document, Some(&options));
+        for expected in [
+            "# 流れ.xlsx\n\n![図](records/a.png)\n\n受注の流れ\n",
+            "| 系列 | 4月 | 5月 |\n|---|---|---|\n| 売上 | 10 |  |\n",
+            "- 本社\n  - 受付\n  - 検品\n",
+            "印:\n\n- ○\n",
+            "取り消し線:\n\n- 旧版\n",
+            "*（文字は読み取っていません: 小さすぎる）*\n",
+            "**図形のまとまり**（B2）\n",
+        ] {
+            assert!(
+                linked.contains(expected),
+                "{expected:?} is not in\n{linked}"
+            );
+        }
+        // Without the folder a picture is named and not linked.
+        let unlinked = markdown(&document, None);
+        assert!(unlinked.contains("*（図: a.png）*\n"), "{unlinked}");
+        assert!(!unlinked.contains("!["), "{unlinked}");
+    }
+
+    /// The lines read by machine stand only where no relation is recorded,
+    /// and the tables read are written as tables.
+    #[test]
+    fn a_picture_without_relations_keeps_the_lines_read() {
+        let read = picture(&json!({"lines":["A → B"],"tables":[[["a","b"],["c"]]]}));
+        assert_eq!(read.lines[0].line, "A → B");
+        assert_eq!(read.tables, [vec![vec!["a", "b"], vec!["c"]]]);
+        let mut document = pictured("a.png");
+        document.pages[0].blocks = vec![Block::Picture(read)];
+        let written = markdown(&document, None);
+        assert!(
+            written.contains("| a | b |\n|---|---|\n| c |  |\n"),
+            "{written}"
+        );
+        let folder = records();
+        for (format, name) in [
+            ("docx", "word/document.xml"),
+            ("pptx", "ppt/slides/slide2.xml"),
+        ] {
+            let body = part(&write(&document, format, folder.path()).unwrap(), name);
+            assert_eq!(tables_of(&body), [[["a", "b"], ["c", ""]]], "{format}");
+        }
+        assert!(write(&document, "csv", folder.path()).is_err());
+    }
 }

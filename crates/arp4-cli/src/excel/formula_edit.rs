@@ -677,4 +677,77 @@ mod tests {
             assert!(error.contains(message), "{address}: {error}");
         }
     }
+
+    use super::super::test_workbook::Package;
+
+    fn inserted(id: &str, at: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: id.to_owned(),
+            sheet: "S".to_owned(),
+            kind: OperationKind::InsertRows,
+            at,
+            count: 1,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    /// The formula of A3 once `framed` is written into a workbook whose
+    /// A3 holds `B1`, or why it is not.
+    fn framed(framed: Value) -> Result<String> {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.xlsx");
+        let package = Package::content(
+            r#"<sheetData><row r="3"><c r="A3"><f>B1</f><v>1</v></c></row></sheetData>"#,
+        );
+        fs::write(&path, package.bytes()).unwrap();
+        let result =
+            apply_framed_formulas(&path, &[inserted("o1", 1), inserted("o2", 2)], &[framed]);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        assert_eq!(result?, ["xl/worksheets/sheet1.xml"]);
+        let book = Workbook::open(&path)?;
+        Ok(book.cells[0][0].formula.as_deref().unwrap().to_owned())
+    }
+
+    /// A formula written after an operation is moved by those after it.
+    #[test]
+    fn a_framed_formula_is_moved_by_the_operations_after_its_own() {
+        let edit = |after_operation: &str| json!({"sheet":"S","cell":"A1","final_cell":"A3","written_after":after_operation,"after":"=B1+B2"});
+        assert_eq!(framed(edit("o1")).unwrap(), "B1+B3");
+        assert_eq!(framed(edit("o2")).unwrap(), "B1+B2");
+        let path = Path::new("missing.xlsx");
+        assert!(apply_framed_formulas(path, &[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn framed_formulas_that_cannot_be_written_are_refused() {
+        for (edit, message) in [
+            (
+                json!({"sheet":"S","cell":"A1","final_cell":null,"written_after":"o1","after":"=B1"}),
+                "is deleted",
+            ),
+            (
+                json!({"sheet":"S","cell":"A1","final_cell":"A3","written_after":"o9","after":"=B1"}),
+                "not recorded",
+            ),
+            (
+                json!({"sheet":"S","cell":"A1","final_cell":"A3","written_after":"o1","after":"B1"}),
+                "must start with =",
+            ),
+            (
+                json!({"sheet":"S","cell":"A1","final_cell":"A3","written_after":"o1","after":"=SUM(B1"}),
+                "not closed",
+            ),
+            (
+                json!({"sheet":"X","cell":"A1","final_cell":"A3","written_after":"o1","after":"=B1"}),
+                "sheet X is missing",
+            ),
+        ] {
+            let error = format!("{:#}", framed(edit).unwrap_err());
+            assert!(error.contains(message), "{message}: {error}");
+        }
+    }
 }

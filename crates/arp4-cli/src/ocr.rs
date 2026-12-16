@@ -3799,4 +3799,81 @@ line</text></g></svg>"#;
         flatten(&mut opaque);
         assert_eq!(opaque, [10, 20, 30, 255]);
     }
+
+    /// The middles of the cells of a table of 3 rows, 20 apart, and 2
+    /// columns, filling the box 0, 0, 200, 60.
+    fn table(ruled: bool) -> super::Tabled {
+        super::Tabled {
+            bounds: vec![([0.0, 0.0, 200.0, 60.0], ruled)],
+            held: [10.0, 30.0, 50.0]
+                .into_iter()
+                .flat_map(|y| [[50.0, y], [150.0, y]])
+                .collect(),
+            cells: 6,
+        }
+    }
+
+    fn told(mut picture: serde_json::Value, tables: &super::Tabled) -> serde_json::Value {
+        super::tabled(&mut picture, tables);
+        picture
+    }
+
+    /// The cells of a ruled table and a shaded row of any are no shapes; a
+    /// box beside the table is.
+    #[test]
+    fn the_cells_of_a_table_are_no_shapes() {
+        let cell = json!({"box":[2.0,2.0,90.0,12.0]});
+        let shade = json!({"box":[0.0,20.0,200.0,20.0]});
+        let beside = json!({"box":[300.0,0.0,50.0,20.0]});
+        let picture = json!({"kind":"other","shapes":[cell, shade, beside]});
+        assert_eq!(
+            told(picture.clone(), &table(true)),
+            json!({"kind":"table","shapes":[beside]})
+        );
+        // Without rulings, a box lower than a row may be a field.
+        assert_eq!(
+            told(picture.clone(), &table(false)),
+            json!({"kind":"table","shapes":[cell, beside]})
+        );
+        assert_eq!(told(picture.clone(), &super::Tabled::default()), picture);
+        // A diagram keeps what it draws.
+        for kind in ["diagram", "chart"] {
+            let mut drawn = picture.clone();
+            drawn["kind"] = json!(kind);
+            assert_eq!(told(drawn.clone(), &table(true)), drawn);
+        }
+    }
+
+    #[test]
+    fn a_screen_left_without_fields_is_none() {
+        let field = json!({"kind":"input","box":[300.0,0.0,50.0,12.0]});
+        let button = json!({"kind":"button","box":[300.0,40.0,50.0,12.0]});
+        let cell = json!({"kind":"input","box":[2.0,2.0,90.0,12.0]});
+        let screen = json!({"kind":"screen","controls":[field, button, cell]});
+        assert_eq!(
+            told(screen, &table(true)),
+            json!({"kind":"screen","controls":[field, button]})
+        );
+        let without = json!({"kind":"screen","controls":[button, cell]});
+        assert_eq!(told(without.clone(), &table(true)), json!({"kind":"table"}));
+        // Where the tables hold few of the words, it is a text.
+        let mut few = table(true);
+        few.cells = 40;
+        assert_eq!(told(without, &few), json!({"kind":"text"}));
+        assert_eq!(told(json!({"kind":"text"}), &few), json!({"kind":"text"}));
+    }
+
+    /// Choices beside boxes to tick stand in rows and columns, and are no
+    /// table.
+    #[test]
+    fn choices_beside_boxes_are_no_table() {
+        let marks: Vec<_> = [10.0, 30.0]
+            .into_iter()
+            .map(|y| json!({"box":[4.0, y - 4.0, 8.0, 8.0]}))
+            .collect();
+        let picture = json!({"kind":"text","marks":marks});
+        assert_eq!(told(picture.clone(), &table(false)), picture);
+        let one = json!({"kind":"text","marks":[marks[0]]});
+        assert_eq!(told(one, &table(false))["kind"], "table");
+    }
 }

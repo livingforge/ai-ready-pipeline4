@@ -646,4 +646,268 @@ mod overlay_tests {
             start.elapsed().as_micros()
         );
     }
+
+    const TABLE: &str = "xl/tables/table1.xml";
+
+    fn operation(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: "o".to_owned(),
+            sheet: "S".to_owned(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    fn related(kind: &str, target: &str) -> Vec<u8> {
+        format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="r1" Type="{REL}/{kind}" Target="{target}"/></Relationships>"#).into_bytes()
+    }
+
+    fn sheets() -> Vec<Value> {
+        vec![
+            json!({"name":"S","part":"xl/worksheets/sheet1.xml"}),
+            json!({"name":"T","part":"xl/worksheets/sheet2.xml"}),
+        ]
+    }
+
+    /// What moving the table `A1:C4` of the sheet S (品名, 数量, 金額 of a
+    /// calculated formula, filtered by 金額) leaves.
+    struct Moved {
+        table: String,
+        changes: Changes,
+        formulas: NewFormulas,
+    }
+
+    impl Moved {
+        fn attribute(&self, element: &str, name: &str) -> Vec<String> {
+            xml(self.table.as_bytes())
+                .unwrap()
+                .descendants()
+                .filter(|n| n.tag_name().name() == element)
+                .map(|n| n.attribute(name).unwrap_or("-").to_owned())
+                .collect()
+        }
+
+        fn calculated(&self) -> String {
+            let doc = xml(self.table.as_bytes()).unwrap();
+            doc.descendants()
+                .find(|n| n.tag_name().name() == "calculatedColumnFormula")
+                .and_then(|n| n.text())
+                .unwrap_or_default()
+                .to_owned()
+        }
+    }
+
+    fn moved(operations: &[StructuralOperation], written: &[(u32, u32, Value)]) -> Result<Moved> {
+        moved_with(operations, written, "")
+    }
+
+    fn moved_with(
+        operations: &[StructuralOperation],
+        written: &[(u32, u32, Value)],
+        attributes: &str,
+    ) -> Result<Moved> {
+        let table = format!(
+            r#"<table xmlns="{NS}" id="1" name="Data" displayName="Data" ref="A1:C4"{attributes}><autoFilter ref="A1:C4"><filterColumn colId="2"><filters><filter val="1"/></filters></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="品名"/><tableColumn id="2" name="数量"/><tableColumn id="7" name="金額"><calculatedColumnFormula>B2*10</calculatedColumnFormula></tableColumn></tableColumns></table>"#
+        );
+        let parts = BTreeMap::from([
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels".to_owned(),
+                related("table", "../tables/table1.xml"),
+            ),
+            (TABLE.to_owned(), table.clone().into_bytes()),
+        ]);
+        let sheets = sheets();
+        let moves = Moves::new(
+            operations,
+            removed_table_columns(&parts, &sheets, operations)?,
+        );
+        let mut changes: Changes = written
+            .iter()
+            .map(|(row, column, value)| (("S".to_owned(), *row, *column), value.clone()))
+            .collect();
+        let mut formulas = NewFormulas::new();
+        let mut patched = BTreeMap::new();
+        relocate_tables(
+            &parts,
+            &BTreeMap::new(),
+            &sheets,
+            &moves,
+            &mut changes,
+            &mut formulas,
+            &mut patched,
+        )?;
+        Ok(Moved {
+            table: patched
+                .remove(TABLE)
+                .map_or(table, |bytes| String::from_utf8(bytes).unwrap()),
+            changes,
+            formulas,
+        })
+    }
+
+    fn refusal(operations: &[StructuralOperation], written: &[(u32, u32, Value)]) -> String {
+        match moved(operations, written) {
+            Ok(moved) => panic!("the table was moved: {}", moved.table),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn rows_inserted_in_a_table_take_its_calculated_formulas() {
+        let moved = moved(&[operation(OperationKind::InsertRows, 3, 2)], &[]).unwrap();
+        assert_eq!(moved.attribute("table", "ref"), ["A1:C6"]);
+        assert_eq!(moved.attribute("autoFilter", "ref"), ["A1:C6"]);
+        assert_eq!(
+            moved.formulas,
+            NewFormulas::from([
+                (("S".to_owned(), 3, 3), "B3*10".to_owned()),
+                (("S".to_owned(), 4, 3), "B4*10".to_owned()),
+            ])
+        );
+        // Rows put above the table move it and fill nothing.
+        let below = self::moved(&[operation(OperationKind::InsertRows, 1, 2)], &[]).unwrap();
+        assert_eq!(below.attribute("table", "ref"), ["A3:C6"]);
+        assert_eq!(below.calculated(), "B4*10");
+        assert!(below.formulas.is_empty());
+    }
+
+    #[test]
+    fn a_column_inserted_in_a_table_is_one_of_it() {
+        let insert = [operation(OperationKind::InsertColumns, 2, 1)];
+        let unnamed = moved(&insert, &[]).unwrap();
+        assert_eq!(unnamed.attribute("table", "ref"), ["A1:D4"]);
+        assert_eq!(
+            unnamed.attribute("tableColumn", "name"),
+            ["品名", "Column1", "数量", "金額"]
+        );
+        assert_eq!(unnamed.attribute("tableColumn", "id"), ["1", "8", "2", "7"]);
+        assert_eq!(unnamed.attribute("tableColumns", "count"), ["4"]);
+        assert_eq!(unnamed.attribute("filterColumn", "colId"), ["3"]);
+        assert_eq!(unnamed.calculated(), "C2*10");
+        assert_eq!(unnamed.changes[&("S".to_owned(), 1, 2)], "Column1");
+        // The heading written over it names it.
+        let named = moved(&insert, &[(1, 2, json!("単価"))]).unwrap();
+        assert_eq!(
+            named.attribute("tableColumn", "name"),
+            ["品名", "単価", "数量", "金額"]
+        );
+        assert!(refusal(&insert, &[(1, 2, json!("数量"))]).contains("duplicate column name"));
+        assert!(refusal(&insert, &[(1, 2, json!(5))]).contains("must be text"));
+    }
+
+    #[test]
+    fn a_deleted_column_leaves_the_table_and_its_formulas() {
+        let moved = moved(&[operation(OperationKind::DeleteColumns, 2, 1)], &[]).unwrap();
+        assert_eq!(moved.attribute("table", "ref"), ["A1:B4"]);
+        assert_eq!(moved.attribute("tableColumn", "name"), ["品名", "金額"]);
+        assert_eq!(moved.attribute("filterColumn", "colId"), ["1"]);
+        assert_eq!(moved.calculated(), "#REF!*10");
+    }
+
+    /// The calculated formula is written for the first data row, also when
+    /// that row is one after the rows deleted.
+    #[test]
+    fn the_calculated_formula_stays_that_of_the_first_data_row() {
+        let moved = moved(&[operation(OperationKind::DeleteRows, 2, 2)], &[]).unwrap();
+        assert_eq!(moved.attribute("table", "ref"), ["A1:C2"]);
+        assert_eq!(moved.calculated(), "B2*10");
+    }
+
+    #[test]
+    fn changes_that_would_break_a_table_are_refused() {
+        let delete = |at, count| [operation(OperationKind::DeleteRows, at, count)];
+        assert!(refusal(&delete(1, 1), &[]).contains("header row of table Data"));
+        assert!(refusal(&delete(1, 4), &[]).contains("would delete table Data"));
+        assert!(refusal(&delete(2, 3), &[]).contains("without data rows"));
+        let totals = moved_with(&delete(4, 1), &[], r#" totalsRowCount="1""#)
+            .err()
+            .expect("the totals row is kept");
+        assert!(totals.to_string().contains("totals row"), "{totals}");
+        // A heading written over a column there needs the column renamed.
+        let heading = refusal(
+            &[operation(OperationKind::InsertRows, 1, 1)],
+            &[(2, 1, json!("別名"))],
+        );
+        assert!(
+            heading.contains("table definition was not updated"),
+            "{heading}"
+        );
+    }
+
+    /// The parts of a pivot table placed at D3:E6 of T reading S!A1:C4.
+    fn pivot() -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            (
+                "xl/pivotCache/pivotCacheDefinition1.xml".to_owned(),
+                format!(r#"<pivotCacheDefinition xmlns="{NS}"><cacheSource type="worksheet"><worksheetSource ref="A1:C4" sheet="S"/></cacheSource></pivotCacheDefinition>"#).into_bytes(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet2.xml.rels".to_owned(),
+                related("pivotTable", "../pivotTables/pivotTable1.xml"),
+            ),
+            (
+                "xl/pivotTables/pivotTable1.xml".to_owned(),
+                format!(r#"<pivotTableDefinition xmlns="{NS}" name="集計"><location ref="D3:E6" firstHeaderRow="1"/></pivotTableDefinition>"#).into_bytes(),
+            ),
+        ])
+    }
+
+    fn pivots(
+        sheet: &str,
+        kind: OperationKind,
+        at: u32,
+        count: u32,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut operation = operation(kind, at, count);
+        operation.sheet = sheet.to_owned();
+        let mut patched = BTreeMap::new();
+        relocate_pivots(&pivot(), &sheets(), &[operation], &mut patched)?;
+        Ok(patched)
+    }
+
+    #[test]
+    fn a_pivot_table_follows_its_source_and_its_place() {
+        let grown = pivots("S", OperationKind::InsertRows, 3, 2).unwrap();
+        assert_eq!(grown.len(), 1);
+        let cache = text_of(&grown["xl/pivotCache/pivotCacheDefinition1.xml"]).unwrap();
+        assert!(cache.contains(r#"ref="A1:C6""#), "{cache}");
+        let moved = pivots("T", OperationKind::InsertColumns, 1, 1).unwrap();
+        assert_eq!(moved.len(), 1);
+        let table = text_of(&moved["xl/pivotTables/pivotTable1.xml"]).unwrap();
+        assert!(table.contains(r#"ref="E3:F6""#), "{table}");
+        // Below both, nothing changes.
+        assert!(
+            pivots("S", OperationKind::InsertRows, 9, 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            pivots("T", OperationKind::InsertRows, 9, 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_pivot_table_is_not_cut_and_its_source_is_not_deleted() {
+        let source = pivots("S", OperationKind::DeleteRows, 1, 4).unwrap_err();
+        assert!(source.to_string().contains("delete the source"), "{source}");
+        for (kind, at) in [
+            (OperationKind::InsertRows, 4),
+            (OperationKind::DeleteRows, 4),
+            (OperationKind::DeleteColumns, 4),
+        ] {
+            let cut = pivots("T", kind, at, 1).unwrap_err();
+            assert!(
+                cut.to_string().contains("cut through pivot table 集計"),
+                "{cut}"
+            );
+        }
+    }
 }

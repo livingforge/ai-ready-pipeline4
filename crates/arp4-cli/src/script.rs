@@ -12,8 +12,8 @@ use anyhow::Result;
 use arp4_cli::data::{Rejection, rejection};
 use monty::{MontyRun, RunProgress};
 use monty_types::{
-    CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, ObjectRef,
-    PrintWriter, ResourceLimits, ResourceTracker,
+    CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, NameLookupResult,
+    ObjectRef, PrintWriter, ResourceLimits, ResourceTracker,
 };
 use serde_json::{Value as Json, json};
 
@@ -270,6 +270,15 @@ pub fn evaluate(
         let call = match progress {
             Ok(RunProgress::Complete(_)) => return Ok(printed),
             Ok(RunProgress::FunctionCall(call)) => call,
+            // The sandbox asks for a name the script does not define: there
+            // is none, which fails the script at its line as Python does.
+            Ok(RunProgress::NameLookup(lookup)) => {
+                progress = lookup.resume(
+                    NameLookupResult::Undefined,
+                    PrintWriter::CollectString(&mut printed, None),
+                );
+                continue;
+            }
             Ok(_) => {
                 return Err(Rejection(json!({"code":"script_failed","message":"the script waits for something a script of a document does not have: it imports no module of the host, opens no file and awaits nothing"})).into());
             }
@@ -319,5 +328,196 @@ pub fn evaluate(
             }
         };
         progress = call.resume(result, PrintWriter::CollectString(&mut printed, None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `source` prints and the calls it makes of the document, each
+    /// answered with `answer`.
+    fn run(source: &str, answer: Json) -> (Result<String>, Vec<(String, Json)>) {
+        let mut calls = vec![];
+        let result = evaluate(
+            "edit.py",
+            source,
+            &json!({"month":"4月","rows":[1, 2.5, null, true]}),
+            &mut |name, given| {
+                calls.push((name.to_owned(), given));
+                Ok(answer.clone())
+            },
+        );
+        (result, calls)
+    }
+
+    fn printed(source: &str, answer: Json) -> String {
+        run(source, answer).0.unwrap()
+    }
+
+    /// What the document is given by the one call `source` makes.
+    fn given(source: &str) -> Json {
+        let (result, mut calls) = run(source, Json::Null);
+        result.unwrap();
+        assert_eq!(calls.len(), 1, "{source}");
+        calls.remove(0).1
+    }
+
+    fn refusal(result: Result<String>) -> Json {
+        rejection(&result.unwrap_err()).unwrap().clone()
+    }
+
+    #[test]
+    fn a_script_reads_its_arguments_and_the_answers() {
+        assert_eq!(
+            printed("print(args['month'], args['rows'])", Json::Null),
+            "4月 [1, 2.5, None, True]\n"
+        );
+        let sheets = json!([{"name":"一覧","rows":3}]);
+        assert_eq!(
+            printed(
+                "for s in sheets():\n    print(s['name'], s['rows'])",
+                sheets
+            ),
+            "一覧 3\n"
+        );
+    }
+
+    #[test]
+    fn arguments_are_bound_by_place_and_by_name() {
+        assert_eq!(
+            given("write('S', 'A1', 5)"),
+            json!({"sheet":"S","cell":"A1","value":5,"formula":false})
+        );
+        assert_eq!(
+            given("write('S', value='=A1', cell='B1', formula=True)"),
+            json!({"sheet":"S","cell":"B1","value":"=A1","formula":true})
+        );
+        assert_eq!(given("table('S')"), json!({"sheet":"S","header":null}));
+        assert_eq!(
+            given("run('rows insert', sheet='S', count=2)"),
+            json!({"command":"rows insert","options":{"sheet":"S","count":2}})
+        );
+    }
+
+    #[test]
+    fn a_call_that_does_not_fit_says_how_it_is_called() {
+        for (source, told) in [
+            (
+                "write('S', 'A1')",
+                "write needs value; it is called as write(sheet, cell, value, formula=False)",
+            ),
+            ("sheets('S')", "sheets takes at most 0 positional arguments"),
+            ("cells('S', sheet='T')", "cells is given sheet twice"),
+            (
+                "table('S', rows=1)",
+                "table takes no rows; it is called as table(sheet, header=None)",
+            ),
+            (
+                "run()",
+                "run needs command; it is called as run(command, **options)",
+            ),
+        ] {
+            let (result, calls) = run(source, Json::Null);
+            assert!(calls.is_empty(), "{source}");
+            let refusal = refusal(result);
+            assert_eq!(refusal["code"], "script_failed", "{source}");
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.contains(told), "{told}: {message}");
+        }
+    }
+
+    /// Numbers are given as a cell holds them: fifteen digits, and a whole
+    /// number as an integer.
+    #[test]
+    fn values_are_given_as_a_cell_holds_them() {
+        let value = |written: &str| given(&format!("write('S', 'A1', {written})"))["value"].clone();
+        assert_eq!(value("530 * 1.1"), json!(583));
+        assert_eq!(value("0.1 + 0.2"), json!(0.3));
+        assert_eq!(value("3000 / 2").to_string(), "1500");
+        assert_eq!(value("1e20"), json!(1e20));
+        assert_eq!(value("None"), Json::Null);
+        assert_eq!(value("True"), json!(true));
+        assert_eq!(value("{'a': [1, '二']}"), json!({"a":[1,"二"]}));
+        for (written, told) in [
+            ("float('nan')", "no number a cell holds"),
+            ("{1: 2}", "a key of a dict"),
+            ("sheets", "is not given to the document"),
+        ] {
+            let (result, _) = run(&format!("write('S', 'A1', {written})"), Json::Null);
+            let refusal = refusal(result);
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.contains(told), "{told}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_failing_script_names_its_line() {
+        let (result, _) = run("x = 1\ny = x + missing\n", Json::Null);
+        let failed = refusal(result);
+        assert_eq!(failed["code"], "script_failed");
+        assert_eq!(failed["line"], 2);
+        let message = failed["message"].as_str().unwrap();
+        assert!(
+            message.contains("name 'missing' is not defined"),
+            "{message}"
+        );
+        assert!(failed.get("error").is_none());
+        // It is an exception as any other.
+        let handled = "try:\n    missing\nexcept NameError:\n    print('none')\n";
+        assert_eq!(printed(handled, Json::Null), "none\n");
+        let (result, _) = run("if:\n", Json::Null);
+        assert_eq!(refusal(result)["code"], "script_failed");
+    }
+
+    /// A refusal of the document fails the script with it, unless the script
+    /// handles it; one handled is not told of a later failure.
+    #[test]
+    fn a_refusal_of_the_document_is_told_with_the_failure() {
+        let evaluated = |source: &str| {
+            evaluate("edit.py", source, &json!({}), &mut |_, _| {
+                Err(Rejection(json!({"code":"sheet_not_found","message":"no sheet X"})).into())
+            })
+        };
+        let failed = refusal(evaluated("\ncells('X')"));
+        assert_eq!(failed["error"]["code"], "sheet_not_found");
+        assert_eq!(failed["line"], 2);
+        assert!(
+            failed["message"]
+                .as_str()
+                .unwrap()
+                .contains("cells: no sheet X")
+        );
+        let handled = "try:\n    cells('X')\nexcept ValueError as e:\n    print(e)\n";
+        assert_eq!(evaluated(handled).unwrap(), "cells: no sheet X\n");
+        let later = refusal(evaluated(&format!("{handled}raise ValueError('other')\n")));
+        assert!(later.get("error").is_none(), "{later}");
+        // An error that is no refusal is told by its message alone.
+        let plain = evaluate("edit.py", "sheets()", &json!({}), &mut |_, _| {
+            anyhow::bail!("disk full")
+        });
+        let plain = refusal(plain);
+        assert!(
+            plain["message"]
+                .as_str()
+                .unwrap()
+                .contains("sheets: disk full")
+        );
+        assert!(plain.get("error").is_none());
+    }
+
+    #[test]
+    fn a_script_reaches_neither_files_nor_modules_of_the_host() {
+        for source in [
+            "open('C:/Windows/win.ini').read()",
+            "import subprocess\nsubprocess.run(['cmd'])",
+            "import socket\nsocket.socket()",
+            "import os\nprint(os.environ['PATH'])",
+            "__import__('os').system('dir')",
+        ] {
+            let (result, calls) = run(source, Json::Null);
+            assert_eq!(refusal(result)["code"], "script_failed", "{source}");
+            assert!(calls.is_empty());
+        }
     }
 }

@@ -741,3 +741,241 @@ impl Store {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn error<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("not refused"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    fn page(text: &str) -> Vec<u8> {
+        format!("<p>{text}</p>").into_bytes()
+    }
+
+    fn held(root: &Path) -> Vec<String> {
+        crate::data::files(root).unwrap().into_keys().collect()
+    }
+
+    fn put(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_id_is_free_only_beside_ids_it_can_stand_with() {
+        check_beside("a/b.xlsx", "a/c.xlsx").unwrap();
+        check_beside("a/b.xlsx", "b/b.xlsx").unwrap();
+        for (new, existing, says) in [
+            ("a/b.xlsx", "a/b.xlsx", "already at a/b.xlsx"),
+            ("a/B.xlsx", "a/b.xlsx", "only in letter case"),
+            ("A/c.xlsx", "a/b.xlsx", "only in letter case"),
+            ("a", "a/b.xlsx", "a file and a folder"),
+            ("a/b.xlsx/c", "a/b.xlsx", "a file and a folder"),
+        ] {
+            let error = error(check_beside(new, existing));
+            assert!(error.contains(says), "{new} beside {existing}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_folder_of_an_id_is_what_stands_before_its_name() {
+        assert_eq!(parent_of("a/b/c.xlsx"), "a/b");
+        assert_eq!(parent_of("c.xlsx"), "");
+    }
+
+    #[test]
+    fn a_tree_moves_into_folders_there_and_comes_back_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        put(
+            root,
+            &[
+                ("from/x/1.txt", "1"),
+                ("from/2.txt", "2"),
+                ("to/x/3.txt", "3"),
+            ],
+        );
+        let before = held(root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        check_tree(&from, &to).unwrap();
+        let mut journal = Journal::default();
+        journal.move_tree(&from, &to).unwrap();
+        journal
+            .move_tree(&root.join("to/2.txt"), &root.join("new/deep/2.txt"))
+            .unwrap();
+        journal.write(&root.join("to/x/3.txt"), b"three").unwrap();
+        assert_eq!(held(root), ["new/deep/2.txt", "to/x/1.txt", "to/x/3.txt"]);
+        assert!(!from.exists());
+        assert!(journal.undo().is_empty());
+        assert_eq!(held(root), before);
+        assert_eq!(fs::read(root.join("to/x/3.txt")).unwrap(), b"3");
+        assert!(!root.join("new").exists(), "the folders made are gone");
+    }
+
+    #[test]
+    fn a_tree_meeting_a_file_of_its_name_is_not_moved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        put(root, &[("from/x/1.txt", "1"), ("to/x/1.txt", "1")]);
+        let from = root.join("from");
+        assert!(error(check_tree(&from, &root.join("to"))).contains("both"));
+        // A name apart is no meeting, and neither is the path itself.
+        check_tree(&from, &root.join("other")).unwrap();
+        check_tree(&from, &from).unwrap();
+    }
+
+    #[test]
+    fn a_document_moves_with_its_original_records_and_review() {
+        let project = Project::empty();
+        project.adopt("a/one.html", &page("一"));
+        let store = &project.store;
+        store.review("a/one.html", "確認者").unwrap();
+        let out = store
+            .relocate("a/one.html", "b/c/two.html", "test", "整理")
+            .unwrap();
+        assert_eq!(out["state"], "moved");
+        assert_eq!(out["moved"][0]["original"], "moved");
+        assert!(out.get("reimport").is_none());
+        assert!(!project.original("a/one.html").exists());
+        assert_eq!(
+            fs::read(project.original("b/c/two.html")).unwrap(),
+            page("一")
+        );
+        assert_eq!(store.ids("documents", None).unwrap(), ["b/c/two.html"]);
+        assert!(!store.arp.join("documents/a").exists(), "no empty folder");
+        let dir = store.document("b/c/two.html").unwrap();
+        let moved = store.inspect(&dir, true).unwrap();
+        assert!(moved.reviewed && moved.source_current);
+        assert_eq!(moved.meta["document_id"], "b/c/two.html");
+        let reviewer = store.reviewer("b/c/two.html").unwrap();
+        assert_eq!(reviewer.as_deref(), Some("確認者"));
+    }
+
+    #[test]
+    fn a_folder_moves_with_its_documents_and_proposals() {
+        let project = Project::empty();
+        project.adopt("old/one.html", &page("一"));
+        project.import("old/sub/two.html", &page("二"));
+        let store = &project.store;
+        store.relocate("old", "new", "test", "整理").unwrap();
+        assert_eq!(store.ids("documents", None).unwrap(), ["new/one.html"]);
+        assert_eq!(store.ids("changes", None).unwrap(), ["new/sub/two.html"]);
+        // The proposal is still one to adopt.
+        store
+            .adopt_import("new/sub/two.html")
+            .expect("adopt the proposal moved");
+        assert!(store.missing(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_original_moved_by_hand_is_found_at_the_new_place() {
+        let project = Project::empty();
+        project.adopt("one.html", &page("一"));
+        fs::rename(project.original("one.html"), project.original("two.html")).unwrap();
+        let store = &project.store;
+        assert_eq!(store.missing(None).unwrap(), ["one.html"]);
+        let out = store
+            .relocate("one.html", "two.html", "test", "改名")
+            .unwrap();
+        assert_eq!(out["moved"][0]["original"], "already_moved");
+        assert!(store.missing(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_changing_only_letter_case_is_made() {
+        let project = Project::empty();
+        project.adopt("one.html", &page("一"));
+        let store = &project.store;
+        store
+            .relocate("one.html", "One.html", "test", "改名")
+            .unwrap();
+        assert_eq!(store.ids("documents", None).unwrap(), ["One.html"]);
+        assert!(held(&store.sources().unwrap()).contains(&"One.html".to_owned()));
+    }
+
+    #[test]
+    fn pictures_read_by_relative_paths_ask_for_an_import_in_another_folder() {
+        let project = Project::empty();
+        let html = r#"<p>図</p><img src="fig.png" alt="図1">"#;
+        project.adopt("a/one.html", html.as_bytes());
+        let store = &project.store;
+        let out = store
+            .relocate("a/one.html", "a/two.html", "test", "改名")
+            .unwrap();
+        assert!(out.get("reimport").is_none(), "the folder is the same");
+        let out = store
+            .relocate("a/two.html", "b/two.html", "test", "移動")
+            .unwrap();
+        assert_eq!(out["reimport"], json!(["b/two.html"]));
+    }
+
+    #[test]
+    fn moves_that_cannot_be_made_change_nothing() {
+        let project = Project::empty();
+        project.adopt("a/one.html", &page("一"));
+        project.adopt("two.html", &page("二"));
+        fs::write(project.original("free.html"), "他").unwrap();
+        let store = &project.store;
+        let before = held(project.temp.path());
+        for (from, to, says) in [
+            ("a/one.html", "a/one.html", "already at"),
+            ("a", "a/b", "inside itself"),
+            ("a/one.html", "a", "into a folder holding it"),
+            ("none.html", "x.html", "no document at or below none.html"),
+            ("a/one.html", "two.html", "already at two.html"),
+            ("a/one.html", "free.html", "both"),
+        ] {
+            let error = error(store.relocate(from, to, "test", "r"));
+            assert!(error.contains(says), "{from} to {to}: {error}");
+        }
+        assert!(store.relocate("a/one.html", "b.html", " ", "r").is_err());
+        assert!(store.relocate("a/one.html", "b.html", "test", "").is_err());
+        fs::remove_file(project.original("a/one.html")).unwrap();
+        let error = error(store.relocate("a/one.html", "b.html", "test", "r"));
+        assert!(error.contains("is at neither"), "{error}");
+        fs::write(project.original("a/one.html"), page("一")).unwrap();
+        assert_eq!(held(project.temp.path()), before);
+    }
+
+    #[test]
+    fn documents_are_removed_once_their_originals_are_gone_or_with_them() {
+        let project = Project::empty();
+        project.adopt("a/one.html", &page("一"));
+        project.adopt("two.html", &page("二"));
+        let store = &project.store;
+        assert!(error(store.remove("a/one.html", false)).contains("originals still exist"));
+        fs::remove_file(project.original("a/one.html")).unwrap();
+        assert_eq!(
+            store.remove("a", false).unwrap(),
+            json!({"removed":["a/one.html"]})
+        );
+        assert!(!store.arp.join("documents/a").exists());
+        assert_eq!(
+            store.remove("two.html", true).unwrap(),
+            json!({"removed":["two.html"],"deleted_originals":["two.html"]})
+        );
+        assert!(!project.original("two.html").exists());
+        assert!(store.ids("documents", None).unwrap().is_empty());
+        assert!(error(store.remove("two.html", true)).contains("no document at or below"));
+    }
+
+    #[test]
+    fn an_original_changed_since_import_is_not_deleted() {
+        let project = Project::empty();
+        project.adopt("one.html", &page("一"));
+        fs::write(project.original("one.html"), page("変更")).unwrap();
+        let store = &project.store;
+        assert!(error(store.remove("one.html", true)).contains("holds changes not imported"));
+        assert!(project.original("one.html").exists());
+        assert_eq!(store.ids("documents", None).unwrap(), ["one.html"]);
+    }
+}

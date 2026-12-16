@@ -528,3 +528,283 @@ impl<'a> Reader<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    const FIRST: ObjectId = (901, 0);
+    const SECOND: ObjectId = (902, 0);
+
+    /// An element `role` of `kids` on the page it is put in.
+    fn element(role: &str, kids: Vec<Object>) -> Object {
+        dictionary! { "S" => role, "K" => kids }.into()
+    }
+
+    fn with(element: Object, key: &str, value: impl Into<Object>) -> Object {
+        let Object::Dictionary(mut dictionary) = element else {
+            panic!("no element")
+        };
+        dictionary.set(key, value);
+        dictionary.into()
+    }
+
+    /// A tagged document whose structure tree holds `kids`, on the first
+    /// page where they name none.
+    fn document(kids: Vec<Object>) -> Pdf {
+        let mut doc = Pdf::with_version("1.7");
+        let top = with(element("Document", kids), "Pg", FIRST);
+        let roles = dictionary! { "Heading9" => "Midashi", "Midashi" => "H1" };
+        let root = doc.add_object(dictionary! { "K" => top, "RoleMap" => roles });
+        let catalog = doc.add_object(dictionary! {
+            "MarkInfo" => dictionary! { "Marked" => true }, "StructTreeRoot" => root,
+        });
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    /// `doc` with `kids` as the whole of its structure tree.
+    fn rooted(mut doc: Pdf, kids: Vec<Object>) -> Pdf {
+        let root = doc.add_object(dictionary! { "K" => kids });
+        doc.catalog_mut().unwrap().set("StructTreeRoot", root);
+        doc
+    }
+
+    /// The unit of each MCID of the first page of a document of `kids`.
+    fn units(kids: Vec<Object>) -> Vec<(i64, usize)> {
+        let tags = read(&document(kids));
+        tags.page(FIRST)
+            .map(|page| page.units.iter().map(|(a, b)| (*a, *b)).collect())
+            .unwrap_or_default()
+    }
+
+    /// The tables of a page as text: the units of the cells of a row parted
+    /// by `|`, the rows by ` / `, `*` before a header row, and after `:` the
+    /// columns and rows of a cell that spans others.
+    fn shown(page: Option<&PageTags>) -> Vec<String> {
+        let cell = |cell: &MarkedCell| {
+            let units: Vec<String> = cell.units.iter().map(ToString::to_string).collect();
+            let span = match (cell.columns, cell.rows) {
+                (1, 1) => String::new(),
+                (columns, rows) => format!(":{columns}x{rows}"),
+            };
+            format!("{}{span}", units.join(","))
+        };
+        let table = |table: &Marked| {
+            let rows: Vec<String> = table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(n, row)| {
+                    let head = if n < table.header_rows { "*" } else { "" };
+                    let cells: Vec<String> = row.iter().map(cell).collect();
+                    format!("{head}{}", cells.join("|"))
+                })
+                .collect();
+            rows.join(" / ")
+        };
+        page.into_iter()
+            .flat_map(|page| &page.tables)
+            .map(table)
+            .collect()
+    }
+
+    fn tables(kids: Vec<Object>) -> Vec<String> {
+        shown(read(&document(kids)).page(FIRST))
+    }
+
+    fn cell(role: &str, mcid: i64) -> Object {
+        element(role, vec![element("P", vec![mcid.into()])])
+    }
+
+    /// A row of two cells marked `from` and the next.
+    fn row(from: i64) -> Object {
+        element("TR", vec![cell("TD", from), cell("TD", from + 1)])
+    }
+
+    #[test]
+    fn what_a_paragraph_marks_is_one_unit() {
+        let span = element("Span", vec![1.into()]);
+        let headings = vec![
+            element("H1", vec![3.into()]),
+            element("Heading9", vec![4.into()]),
+        ];
+        assert_eq!(
+            units(vec![
+                element("P", vec![0.into(), span, 2.into()]),
+                element("Sect", headings),
+            ]),
+            [(0, 0), (1, 0), (2, 0), (3, 1), (4, 2)]
+        );
+    }
+
+    /// Content in no paragraph is of no unit, and neither is that of a form
+    /// drawn on the page or an object such as an annotation.
+    #[test]
+    fn loose_content_and_content_of_forms_has_no_unit() {
+        let marked =
+            |mcid: i64| -> Object { dictionary! { "Type" => "MCR", "MCID" => mcid }.into() };
+        let object = dictionary! { "Type" => "OBJR", "MCID" => 9 };
+        let paragraph = vec![
+            marked(1),
+            with(marked(8), "Stm", Object::Reference((7, 0))),
+            object.into(),
+        ];
+        assert_eq!(
+            units(vec![
+                element("Span", vec![0.into()]),
+                element("P", paragraph),
+            ]),
+            [(1, 0)]
+        );
+    }
+
+    #[test]
+    fn the_paragraphs_of_a_list_item_are_its_text() {
+        let item = |from: i64| {
+            let body = vec![
+                element("P", vec![(from + 1).into()]),
+                element("P", vec![(from + 2).into()]),
+            ];
+            let label = element("Lbl", vec![from.into()]);
+            element("LI", vec![label, element("LBody", body)])
+        };
+        assert_eq!(
+            units(vec![element("L", vec![item(0), item(3)])]),
+            [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1)]
+        );
+    }
+
+    #[test]
+    fn a_table_is_read_with_its_head_and_spans() {
+        let attributes: Vec<Object> = vec![
+            dictionary! { "O" => "Layout", "Width" => 5 }.into(),
+            dictionary! { "O" => "Table", "ColSpan" => 2.0, "RowSpan" => 3 }.into(),
+        ];
+        let wide = with(cell("TD", 2), "A", attributes);
+        let body = vec![
+            element("TR", vec![wide]),
+            element("TR", vec![cell("TD", 3), element("TD", vec![])]),
+        ];
+        let parts = vec![element("THead", vec![row(0)]), element("TBody", body)];
+        assert_eq!(tables(vec![element("Table", parts)]), ["*0|1 / 2:2x3 / 3|"]);
+    }
+
+    /// Without a head, the leading rows of heading cells alone are it; a
+    /// table of nothing else has none.
+    #[test]
+    fn rows_of_heading_cells_head_a_table() {
+        let heads = element("TR", vec![cell("TH", 0), cell("TH", 1)]);
+        let mixed = element("TR", vec![cell("TH", 2), cell("TD", 3)]);
+        assert_eq!(
+            tables(vec![element("Table", vec![heads.clone(), mixed])]),
+            ["*0|1 / 2|3"]
+        );
+        assert_eq!(tables(vec![element("Table", vec![heads])]), ["0|1"]);
+        // One cell is no table.
+        let one = element("TR", vec![cell("TD", 0)]);
+        assert!(tables(vec![element("Table", vec![one])]).is_empty());
+    }
+
+    #[test]
+    fn a_table_is_taken_on_each_page_its_rows_are_on() {
+        let empty = element("TR", vec![element("TD", vec![]), element("TD", vec![])]);
+        let rows = vec![row(0), with(row(0), "Pg", SECOND), empty];
+        let tags = read(&document(vec![element("Table", rows)]));
+        assert_eq!(shown(tags.page(FIRST)), ["0|1"]);
+        assert_eq!(shown(tags.page(SECOND)), ["0|1 / |"]);
+    }
+
+    /// Nested tables and the sheets of a workbook are left to the rulings of
+    /// the page; the text of their cells is still known.
+    #[test]
+    fn nested_tables_and_worksheets_are_left_to_the_page() {
+        let holding = element("TD", vec![element("Table", vec![row(2)])]);
+        let nested = vec![element("Table", vec![row(0), element("TR", vec![holding])])];
+        assert!(tables(nested.clone()).is_empty());
+        assert_eq!(units(nested).len(), 4);
+        let sheet = vec![element(
+            "Worksheet",
+            vec![element("Table", vec![row(0), row(2)])],
+        )];
+        assert!(tables(sheet.clone()).is_empty());
+        assert_eq!(units(sheet).len(), 4);
+    }
+
+    /// A cell as Chromium writes one of a table without a heading cell: no
+    /// role, but the attributes of a cell.
+    fn unnamed_cell(mcid: i64) -> Object {
+        with(
+            element("NonStruct", vec![element("P", vec![mcid.into()])]),
+            "A",
+            dictionary! { "O" => "Table", "ColSpan" => 1 },
+        )
+    }
+
+    #[test]
+    fn a_table_of_elements_without_a_role_is_told_by_its_cells() {
+        let row = |from: i64| {
+            element(
+                "NonStruct",
+                vec![unnamed_cell(from), unnamed_cell(from + 1)],
+            )
+        };
+        assert_eq!(
+            tables(vec![element("NonStruct", vec![row(0), row(2)])]),
+            ["0|1 / 2|3"]
+        );
+        // Without the attributes it is text of the element around it.
+        let plain = element("NonStruct", vec![0.into()]);
+        assert_eq!(
+            units(vec![element("P", vec![plain, 1.into()])]),
+            [(0, 0), (1, 0)]
+        );
+    }
+
+    /// An element of one kid names it alone, not in a list, and may refer to
+    /// it.
+    #[test]
+    fn an_only_kid_is_told_as_one_of_a_list_is() {
+        let mut doc = document(vec![]);
+        let held = doc.add_object(unnamed_cell(0));
+        let only =
+            |kid: Object| -> Object { dictionary! { "S" => "NonStruct", "K" => kid }.into() };
+        let table = element("NonStruct", vec![only(held.into()), only(unnamed_cell(1))]);
+        let doc = rooted(doc, vec![with(table, "Pg", FIRST)]);
+        assert_eq!(shown(read(&doc).page(FIRST)), ["0 / 1"]);
+    }
+
+    #[test]
+    fn a_document_untagged_or_doubtful_has_no_tags() {
+        let paragraph = || vec![element("P", vec![0.into()])];
+        assert_eq!(units(paragraph()), [(0, 0)]);
+        for info in [
+            dictionary! {},
+            dictionary! { "Marked" => false },
+            dictionary! { "Marked" => true, "Suspects" => true },
+        ] {
+            let mut doc = document(paragraph());
+            doc.catalog_mut().unwrap().set("MarkInfo", info);
+            assert!(read(&doc).page(FIRST).is_none());
+        }
+        assert!(read(&Pdf::with_version("1.7")).page(FIRST).is_none());
+    }
+
+    /// A tree whose element holds itself, and one nested past the depth
+    /// read, end.
+    #[test]
+    fn a_tree_without_an_end_is_read_once() {
+        let mut doc = document(vec![]);
+        let id = doc.new_object_id();
+        let kids: Vec<Object> = vec![0.into(), id.into(), 1.into()];
+        doc.set_object(id, dictionary! { "S" => "P", "Pg" => FIRST, "K" => kids });
+        let tags = read(&rooted(doc, vec![id.into()]));
+        assert_eq!(tags.page(FIRST).unwrap().units.len(), 2);
+        let mut deep = element("P", vec![0.into()]);
+        for _ in 0..MAX_DEPTH {
+            deep = element("Sect", vec![deep]);
+        }
+        assert!(units(vec![deep]).is_empty());
+    }
+}

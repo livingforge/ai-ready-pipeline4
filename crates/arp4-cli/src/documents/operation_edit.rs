@@ -1150,3 +1150,233 @@ fn reapply(
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn after(row: &str) -> Position {
+        Position::After(row.into())
+    }
+
+    fn take_back(project: &Project, operation: &str) -> Result<Value> {
+        project
+            .store
+            .remove_operation(BOOK, false, operation, None, false)
+    }
+
+    #[test]
+    fn later_operations_by_position_on_the_same_sheet_depend_on_one_before() {
+        let recorded = [
+            json!({"id":"a","kind":"insert_rows","sheet":"S","reason":"r"}),
+            json!({"id":"b","kind":"format_cells","sheet":"S","reason":"r"}),
+            json!({"id":"c","kind":"insert_rows","sheet":"T","reason":"r"}),
+            json!({"id":"d","kind":"replace_image","sheet":"S","reason":"r"}),
+        ];
+        assert_eq!(dependents(&recorded, 0), ["b"]);
+        assert!(dependents(&recorded, 1).is_empty(), "those before do not");
+        assert!(dependents(&recorded, 2).is_empty());
+        assert!(dependents(&recorded, 3).is_empty());
+    }
+
+    #[test]
+    fn operations_naming_what_one_adds_depend_on_it() {
+        let recorded = [
+            json!({"id":"new","kind":"add_sheet","name":"追加","reason":"r"}),
+            json!({"id":"b","kind":"format_cells","sheet":"追加","reason":"r"}),
+            json!({"id":"c","kind":"add_sheet","name":"他","after":"追加","reason":"r"}),
+            // A reason naming it is no reference to it.
+            json!({"id":"d","kind":"add_sheet","name":"別","reason":"追加"}),
+        ];
+        assert_eq!(dependents(&recorded, 0), ["b", "c"]);
+        let slides = [
+            json!({"id":"s","kind":"insert_slide","from":"slide-1","reason":"r"}),
+            json!({"id":"n","kind":"insert_rows","sheet":"notes-s","reason":"r"}),
+        ];
+        assert_eq!(dependents(&slides, 0), ["n"]);
+    }
+
+    #[test]
+    fn an_insertion_taken_back_takes_its_values_with_it() {
+        let project = Project::orders();
+        let shown = project.shown("S");
+        project
+            .rows(
+                "new",
+                EditKind::Insert {
+                    position: after("2"),
+                    count: Some(2),
+                    style_from: None,
+                    no_merges: false,
+                    values: Some(json!([{"A":"なし","B":4},{"A":"もも"}])),
+                },
+            )
+            .unwrap();
+        project
+            .values(json!([{"sheet":"S","cell":"B4","before":null,"after":5}]))
+            .unwrap();
+        assert_ne!(project.shown("S"), shown);
+        let report = take_back(&project, "new").unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(project.shown("S"), shown);
+        assert!(project.operation_ids().is_empty());
+        assert_eq!(report["content"], project.content());
+    }
+
+    #[test]
+    fn a_deletion_taken_back_brings_its_values_and_formulas_back() {
+        let project = Project::orders();
+        let shown = (project.shown("S"), project.shown("T"));
+        project.delete_rows("gone", "2", 1).unwrap();
+        assert_eq!(project.shown("T"), ["A1==S!C2"]);
+        assert!(
+            !project
+                .shown("S")
+                .iter()
+                .any(|cell| cell.contains("りんご"))
+        );
+        take_back(&project, "gone").unwrap();
+        assert_eq!((project.shown("S"), project.shown("T")), shown);
+    }
+
+    #[test]
+    fn columns_are_taken_back_as_rows_are() {
+        let project = Project::orders();
+        let shown = project.shown("S");
+        let edit = |id: &str, kind| {
+            project
+                .store
+                .edit_sheet(BOOK, false, &sheet_edit(id, Axis::Columns, kind))
+                .unwrap()
+        };
+        edit(
+            "in",
+            EditKind::Insert {
+                position: after("A"),
+                count: Some(1),
+                style_from: None,
+                no_merges: false,
+                values: Some(json!([{"1":"産地","2":"青森"}])),
+            },
+        );
+        assert!(project.shown("S").contains(&"D2==C2*10".to_owned()));
+        assert!(project.shown("S").contains(&"B2=青森".to_owned()));
+        take_back(&project, "in").unwrap();
+        assert_eq!(project.shown("S"), shown);
+        edit(
+            "out",
+            EditKind::Delete {
+                from: "A".into(),
+                count: 1,
+            },
+        );
+        assert!(project.shown("S").contains(&"B2==A2*10".to_owned()));
+        take_back(&project, "out").unwrap();
+        assert_eq!(project.shown("S"), shown);
+    }
+
+    #[test]
+    fn cells_shifted_go_back_where_they_were() {
+        let project = Project::orders();
+        let shown = project.shown("S");
+        for (id, insertion, shift) in [("in", true, "down"), ("out", false, "up")] {
+            let edit = CellRequest {
+                sheet: "S".into(),
+                range: "A2".into(),
+                insertion,
+                shift: shift.into(),
+                id: Some(id.into()),
+                reason: "test".into(),
+                base: None,
+                dry_run: false,
+                vba_unchanged: false,
+            };
+            project.store.shift_cells(BOOK, false, &edit).unwrap();
+            assert_ne!(project.shown("S"), shown);
+            take_back(&project, id).unwrap();
+            assert_eq!(project.shown("S"), shown, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_sheet_added_is_taken_back_with_its_page() {
+        let project = Project::orders();
+        let names = |project: &Project| -> Vec<String> { project.files().into_keys().collect() };
+        let before = names(&project);
+        let edit = WorksheetEdit {
+            name: "写し".into(),
+            from: Some("S".into()),
+            next_to: None,
+            id: Some("copy".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        };
+        project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        assert_eq!(names(&project).len(), before.len() + 1);
+        let report = take_back(&project, "copy").unwrap();
+        assert_eq!(report["removed_pages"].as_array().map(Vec::len), Some(1));
+        assert_eq!(names(&project), before);
+        assert_eq!(project.store.page_names(BOOK).unwrap(), ["S", "T"]);
+    }
+
+    #[test]
+    fn a_deleted_sheet_comes_back_as_import_read_it() {
+        let project = Project::workbook(
+            &book(&cells(&[("A1", "残る")]))
+                .and_sheet("消す", worksheet(&cells(&[("A1", "戻る"), ("B2", "7")]))),
+        );
+        let edit = SheetChangeEdit {
+            sheet: "消す".into(),
+            name: None,
+            id: Some("drop".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        };
+        project.store.change_worksheet(BOOK, false, &edit).unwrap();
+        take_back(&project, "drop").unwrap();
+        assert_eq!(project.shown("消す"), ["A1=戻る", "B2=7"]);
+    }
+
+    #[test]
+    fn an_operation_others_depend_on_stays_until_they_go() {
+        let project = Project::orders();
+        project.insert_rows("first", after("2"), 1).unwrap();
+        project.insert_rows("second", after("last"), 1).unwrap();
+        let before = project.files();
+        let refusal = refused(take_back(&project, "first"));
+        assert_eq!(refusal["code"], "operation_has_dependents");
+        assert_eq!(refusal["dependents"], json!(["second"]));
+        assert!(project.files() == before);
+        take_back(&project, "second").unwrap();
+        take_back(&project, "first").unwrap();
+        assert!(project.operation_ids().is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_and_the_refusals_write_nothing() {
+        let project = Project::orders();
+        project.insert_rows("new", after("2"), 1).unwrap();
+        let before = project.files();
+        let remove = |base: &str, dry_run| {
+            project
+                .store
+                .remove_operation(BOOK, false, "new", Some(base), dry_run)
+        };
+        assert_eq!(
+            remove(&project.content(), true).unwrap()["state"],
+            "planned"
+        );
+        let stale = refused(remove(&"0".repeat(64), false));
+        assert_eq!(stale["code"], "base_changed");
+        assert_eq!(stale["current"]["base"], project.content());
+        let unknown = refused(take_back(&project, "none"));
+        assert_eq!(unknown["code"], "operation_not_found");
+        assert_eq!(unknown["operations"], json!(["new"]));
+        fs::write(project.original(BOOK), b"changed").unwrap();
+        assert_eq!(code(take_back(&project, "new")), "source_changed");
+        assert!(project.files() == before);
+    }
+}

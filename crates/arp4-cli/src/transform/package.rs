@@ -138,9 +138,10 @@ pub(super) fn image(bytes: &[u8]) -> Option<Image> {
 /// document's records, with what it is as an image; none for an asset not
 /// kept, outside the folder, or of a format a new file does not hold.
 pub(super) fn asset(records: &std::path::Path, asset: &str) -> Option<(Vec<u8>, Image)> {
+    // A step naming a drive (`C:`) would replace the folder it is joined to.
     let inside = asset
         .split('/')
-        .all(|step| !step.is_empty() && step != ".." && step != "." && !step.contains('\\'));
+        .all(|step| !step.is_empty() && step != ".." && step != "." && !step.contains(['\\', ':']));
     if !inside {
         return None;
     }
@@ -179,5 +180,40 @@ mod tests {
         assert_eq!((read.extension, read.width, read.height), ("jpeg", 3, 5));
         assert!(image(b"<svg/>").is_none());
         assert_eq!(escape("a<b&\"c\"\u{1}\n"), "a&lt;b&amp;&quot;c&quot;\n");
+    }
+
+    /// A PNG's signature and header, `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn an_asset_is_read_from_the_folder_of_the_records_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let records = folder.path().join("records");
+        std::fs::create_dir_all(records.join("pictures")).unwrap();
+        std::fs::write(records.join("pictures/a.png"), png(4, 3)).unwrap();
+        std::fs::write(records.join("pictures/a.svg"), "<svg/>").unwrap();
+        let outside = folder.path().join("outside.png");
+        std::fs::write(&outside, png(4, 3)).unwrap();
+        let (bytes, image) = asset(&records, "pictures/a.png").unwrap();
+        assert_eq!((image.width, image.height), (4, 3));
+        assert_eq!(bytes, png(4, 3));
+        let absolute = outside.to_str().unwrap().replace('\\', "/");
+        for name in [
+            "pictures/a.svg",
+            "pictures/lost.png",
+            "../outside.png",
+            "pictures/../../outside.png",
+            "pictures\\a.png",
+            "/pictures/a.png",
+            "",
+            &absolute,
+        ] {
+            assert!(asset(&records, name).is_none(), "{name}");
+        }
     }
 }

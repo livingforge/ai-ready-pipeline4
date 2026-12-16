@@ -1442,4 +1442,108 @@ mod tests {
         );
         assert!(svg.contains(r#"stroke-dasharray="3 2""#) && svg.contains("#000"));
     }
+
+    #[test]
+    fn parts_of_a_text_are_shown_in_fonts_of_their_own() {
+        let font = json!({"runs":[
+            {"start":1,"end":3,"bold":true,"underline":true,"strike":true},
+            {"start":3,"end":4,"italic":false,"strike":true}]});
+        assert_eq!(
+            runs(&font, &[], "a<bcd", true),
+            concat!(
+                r#"a<span style="font-weight:bold;text-decoration:underline line-through;">&lt;b</span>"#,
+                r#"<span style="font-style:normal;text-decoration:line-through;">c</span>d"#
+            )
+        );
+        // Characters are counted, not bytes, and a run past the end ends
+        // with the text.
+        assert_eq!(
+            runs(&Value::Null, &[(1, 2, true), (3, 9, false)], "面2積3", true),
+            concat!(
+                r#"面<span style="vertical-align:super;font-size:70%;">2</span>積"#,
+                r#"<span style="vertical-align:sub;font-size:70%;">3</span>"#
+            )
+        );
+        // A text other than the one they were read for is plain.
+        assert_eq!(runs(&font, &[(0, 1, true)], "a<b", false), "a&lt;b");
+        assert_eq!(runs(&Value::Null, &[], "a&b", true), "a&amp;b");
+    }
+
+    /// Columns 50 and rows 10 pixels wide and high.
+    fn lines() -> Lines {
+        Lines {
+            x: (0..12)
+                .map(|n| HEAD_W + 50.0 * f64::from((n - 1).max(0)))
+                .collect(),
+            y: (0..12)
+                .map(|n| HEAD_H + 10.0 * f64::from((n - 1).max(0)))
+                .collect(),
+        }
+    }
+
+    fn placed(drawings: &[Value], id: &str) -> Option<Rect> {
+        let by_id: HashMap<&str, &Value> = drawings
+            .iter()
+            .map(|drawing| (drawing["id"].as_str().unwrap(), drawing))
+            .collect();
+        drawing_rect(by_id[id], &by_id, &lines(), 0)
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Option<Rect> {
+        Some(Rect { x, y, w, h })
+    }
+
+    /// `pixels` as EMUs.
+    fn px(pixels: i64) -> i64 {
+        pixels * 9525
+    }
+
+    #[test]
+    fn a_drawing_stands_where_its_anchor_puts_it() {
+        let from = json!({"col":1,"row":2,"colOff":px(5),"rowOff":px(99)});
+        let drawings = [
+            json!({"id":"two","anchor":{"kind":"twoCellAnchor","from":from,"to":{"col":3,"row":6}}}),
+            json!({"id":"one","anchor":{"kind":"oneCellAnchor","from":from,"ext":{"cx":px(20),"cy":px(30).to_string()}}}),
+            json!({"id":"fixed","anchor":{"kind":"absoluteAnchor","pos":{"x":px(7),"y":px(8)},"ext":{"cx":px(20),"cy":px(30)}}}),
+            json!({"id":"none"}),
+        ];
+        // An offset past its row stops at the row's end.
+        assert_eq!(placed(&drawings, "two"), rect(95.0, 50.0, 95.0, 30.0));
+        assert_eq!(placed(&drawings, "one"), rect(95.0, 50.0, 20.0, 30.0));
+        assert_eq!(placed(&drawings, "fixed"), rect(47.0, 28.0, 20.0, 30.0));
+        assert_eq!(placed(&drawings, "none"), None);
+    }
+
+    /// Excel anchors a shape turned about a quarter by the box it covers.
+    #[test]
+    fn a_drawing_turned_a_quarter_is_set_about_its_centre() {
+        let turned = |degrees: i64| {
+            let drawing = json!({"id":"a","transform":{"rot":(degrees * 60_000).to_string()},
+                "anchor":{"kind":"absoluteAnchor","pos":{"x":0,"y":0},"ext":{"cx":px(40),"cy":px(20)}}});
+            placed(&[drawing], "a")
+        };
+        for level in [0, 44, 135, 180, -10, 350] {
+            assert_eq!(turned(level), rect(40.0, 20.0, 40.0, 20.0), "{level}");
+        }
+        for quarter in [45, 90, 134, 270, -90] {
+            assert_eq!(turned(quarter), rect(50.0, 10.0, 20.0, 40.0), "{quarter}");
+        }
+    }
+
+    /// A drawing of a group stands in the box of the group as the group's
+    /// own measure takes it.
+    #[test]
+    fn a_drawing_in_a_group_is_scaled_with_it() {
+        let drawings = [
+            json!({"id":"g","anchor":{"kind":"absoluteAnchor","pos":{"x":0,"y":0},"ext":{"cx":px(100),"cy":px(50)}},
+                "transform":{"chOff":{"x":px(10),"y":px(10)},"chExt":{"cx":px(50),"cy":px(50)}}}),
+            json!({"id":"a","group":"g","transform":{"off":{"x":px(20),"y":px(30)},"ext":{"cx":px(5),"cy":px(5)}}}),
+            json!({"id":"lost","group":"lost","transform":{"off":{"x":0,"y":0},"ext":{"cx":1,"cy":1}}}),
+            json!({"id":"self","group":"self","transform":{"off":{"x":0,"y":0},"ext":{"cx":1,"cy":1}}}),
+        ];
+        assert_eq!(placed(&drawings, "a"), rect(60.0, 40.0, 10.0, 5.0));
+        assert_eq!(placed(&drawings, "lost"), None);
+        // A group in itself ends.
+        assert_eq!(placed(&drawings, "self"), None);
+    }
 }

@@ -2384,4 +2384,143 @@ mod tests {
         assert!(!date_format("h:mm"));
         assert!(!date_format("General"));
     }
+
+    #[test]
+    fn a_date_is_the_serial_number_excel_gives_it() {
+        for (text, expected) in [
+            ("1900/3/1", Some(61)),
+            ("2000-02-29", Some(36_585)),
+            ("2024/1/1", Some(45_292)),
+            (" 2024/12/31 ", Some(45_657)),
+            ("9999/12/31", Some(2_958_465)),
+            // Excel counts a 29 February 1900 that never was.
+            ("1900/2/28", None),
+            ("2023/2/29", None),
+            ("1900/2/29", None),
+            ("2024/13/1", None),
+            ("2024/4/31", None),
+            ("2024/1/0", None),
+            ("24/1/1", None),
+            ("2024/1", None),
+            ("2024/1/1/1", None),
+            ("2024年1月1日", None),
+        ] {
+            assert_eq!(date_serial(text, false), expected, "{text}");
+        }
+        assert_eq!(date_serial("1904/1/1", true), Some(0));
+        assert_eq!(date_serial("2024/1/1", true), Some(45_292 - 1_462));
+        assert_eq!(date_serial("1903/12/31", true), None);
+    }
+
+    #[test]
+    fn a_number_format_is_a_date_by_its_own_codes() {
+        for format in [
+            "yyyy/m/d",
+            "YYYY-MM-DD",
+            "m/d",
+            r#"yyyy"年"m"月""#,
+            "[$-411]ggge\\.m\\.d",
+        ] {
+            assert!(date_format(format), "{format}");
+        }
+        for format in [
+            "General",
+            "#,##0",
+            "h:mm:ss",
+            "[Red]0",
+            r#"0"day""#,
+            "0\\d",
+            r#"0"open"#,
+            "",
+        ] {
+            assert!(!date_format(format), "{format}");
+        }
+    }
+
+    /// `value` converted to the type of a cell `held` of its column.
+    fn fitted(value: Value, held: Value) -> (Result<Value>, Vec<String>) {
+        let mut cell = held;
+        cell["address"] = json!("B3");
+        let extraction = crate::extraction::sample(json!({"sheets":[{"name":"S","cells":[cell]}]}));
+        let reference = extraction.sheets[0].cells.get(0).map(|cell| (cell, 3));
+        let mut warnings = vec![];
+        let result = converted(&value, reference, false, "行1", &mut warnings);
+        (result, warnings)
+    }
+
+    #[test]
+    fn a_value_takes_the_type_of_its_column() {
+        let text = json!({"value":"x"});
+        let number = json!({"value":1});
+        let date = json!({"value":45292,"number_format":"yyyy/m/d"});
+        let flag = json!({"value":true});
+        for (value, held, expected) in [
+            (json!(5), &text, json!("5")),
+            (json!("5"), &text, json!("5")),
+            (json!(" 5 "), &number, json!(5)),
+            (json!("1.5"), &number, json!(1.5)),
+            (json!("2024/1/2"), &date, json!(45293)),
+            (json!("45293"), &date, json!(45293)),
+            (json!("TRUE"), &flag, json!(true)),
+            (json!("false"), &flag, json!(false)),
+            (Value::Null, &number, Value::Null),
+        ] {
+            let (result, warnings) = fitted(value.clone(), held.clone());
+            assert_eq!(result.unwrap(), expected, "{value}");
+            assert!(warnings.is_empty());
+        }
+        for (value, held, expected) in [
+            (json!(true), &text, "the text values"),
+            (json!("五"), &number, "the number values of row 3"),
+            (json!("nan"), &number, "the number values"),
+            (json!(true), &number, "the number values"),
+            (json!("明日"), &date, "write YYYY/MM/DD"),
+            (json!("2023/2/29"), &date, "write YYYY/MM/DD"),
+            (json!("yes"), &flag, "true/false"),
+            (json!(1), &flag, "true/false"),
+        ] {
+            let refusal = fitted(value.clone(), held.clone()).0.unwrap_err();
+            let refusal = crate::data::rejection(&refusal).unwrap();
+            assert_eq!(refusal["code"], "value_type_mismatch", "{value}");
+            let message = refusal["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("行1") && message.contains(expected),
+                "{message}"
+            );
+        }
+        let (formula, warnings) = fitted(json!(5), json!({"formula":"A1","value":2}));
+        assert_eq!(formula.unwrap(), 5);
+        assert!(warnings[0].contains("holds a formula"), "{warnings:?}");
+        let listed = fitted(json!([1]), text).0.unwrap_err();
+        assert_eq!(
+            crate::data::rejection(&listed).unwrap()["code"],
+            "invalid_values"
+        );
+        // Without a cell to follow, the value is as given.
+        let mut warnings = vec![];
+        let free = converted(&json!("5"), None, false, "行1", &mut warnings).unwrap();
+        assert_eq!(free, "5");
+    }
+
+    #[test]
+    fn a_sheet_reaches_past_its_values_to_what_stands_on_it() {
+        let extent = |sheet: Value| used_extent(&sheet).unwrap();
+        assert_eq!(extent(json!({})), (0, 0));
+        assert_eq!(extent(json!({"merges":["B2:D4"]})), (4, 4));
+        assert_eq!(extent(json!({"bordered_blanks":["A7:B9","F1"]})), (9, 6));
+        assert_eq!(extent(json!({"comments":[{"address":"C5"}]})), (5, 3));
+        let drawing = |offset: i64| json!({"drawings":[{"anchor":{"from":{"row":1,"col":1},"to":{"row":4,"col":3,"rowOff":offset,"colOff":0}}}]});
+        // The last corner at the top of a row does not reach into it.
+        assert_eq!(extent(drawing(0)), (4, 3));
+        assert_eq!(extent(drawing(100)), (5, 3));
+        // A width set for every column reaches no further than the sheet.
+        assert_eq!(
+            extent(json!({"grid":{"rows":[[1,12,20]],"columns":[[3,99999,8]]}})),
+            (12, 16_384)
+        );
+        let merged = merges(&json!({"merges":["B2:D4","F6"]})).unwrap();
+        assert_eq!((merged[0].rows, merged[0].columns), ((2, 4), (2, 4)));
+        assert_eq!((merged[1].rows, merged[1].columns), ((6, 6), (6, 6)));
+        assert!(merges(&json!({"merges":["1B"]})).is_err());
+    }
 }

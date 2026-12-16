@@ -278,3 +278,159 @@ impl Store {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn set(project: &Project, before: i64, after: i64) {
+        project
+            .values(json!([{"sheet":"S","cell":"B2","before":before,"after":after}]))
+            .unwrap();
+    }
+
+    /// Changes B2 of the order table from `before` to `after` as a run of a
+    /// script, and keeps the run.
+    fn run(project: &Project, before: i64, after: i64) -> u64 {
+        let (files, content) = (project.files(), project.content());
+        set(project, before, after);
+        let run = ScriptRun {
+            source: &format!("# {after}"),
+            name: "edit.py",
+            reason: "test",
+            changes: 1,
+        };
+        project
+            .store
+            .keep_script_run(BOOK, false, &files, &content, &run)
+            .unwrap()
+    }
+
+    fn value(project: &Project) -> String {
+        project.shown("S")[4].clone()
+    }
+
+    #[test]
+    fn runs_are_undone_and_done_again_in_turn() {
+        let project = Project::orders();
+        let store = &project.store;
+        let undo = || store.step_script(BOOK, false, false);
+        let redo = || store.step_script(BOOK, false, true);
+        let history = || store.script_history(BOOK, false).unwrap();
+        assert_eq!(
+            history(),
+            json!({"runs":[],"can_undo":false,"can_redo":false})
+        );
+        assert_eq!(code(undo()), "nothing_to_undo");
+        let original = project.files();
+        assert_eq!(run(&project, 2, 20), 1);
+        assert_eq!(run(&project, 20, 200), 2);
+        assert_eq!(code(redo()), "nothing_to_redo");
+
+        let undone = undo().unwrap();
+        assert_eq!(undone["state"], "undone");
+        assert_eq!(undone["run"], 2);
+        assert_eq!(undone["content"], project.content());
+        assert_eq!(value(&project), "B2=20");
+        undo().unwrap();
+        assert!(project.files() == original);
+        assert_eq!(history()["can_undo"], false);
+        assert_eq!(history()["can_redo"], true);
+
+        redo().unwrap();
+        assert_eq!(value(&project), "B2=20");
+        let history = history();
+        assert_eq!(history["runs"][0]["state"], "done");
+        assert_eq!(history["runs"][1]["state"], "undone");
+        let script = history["runs"][0]["script"].as_str().unwrap();
+        assert_eq!(fs::read_to_string(store.root.join(script)).unwrap(), "# 20");
+    }
+
+    #[test]
+    fn a_new_run_drops_those_undone_before_it() {
+        let project = Project::orders();
+        run(&project, 2, 20);
+        run(&project, 20, 200);
+        project.store.step_script(BOOK, false, false).unwrap();
+        assert_eq!(run(&project, 20, 21), 2);
+        let history = project.store.script_history(BOOK, false).unwrap();
+        assert_eq!(history["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(history["can_redo"], false);
+        project.store.step_script(BOOK, false, false).unwrap();
+        project.store.step_script(BOOK, false, true).unwrap();
+        assert_eq!(value(&project), "B2=21", "the files are the new run's");
+    }
+
+    #[test]
+    fn an_edit_after_a_run_is_not_undone_with_it() {
+        let project = Project::orders();
+        run(&project, 2, 20);
+        set(&project, 20, 5);
+        let before = project.files();
+        let refusal = refused(project.store.step_script(BOOK, false, false));
+        assert_eq!(refusal["code"], "document_changed");
+        assert_eq!(refusal["run"], 1);
+        assert!(project.files() == before);
+    }
+
+    /// Files kept for a run that no longer give the content it recorded
+    /// leave the document as it is.
+    #[test]
+    fn a_run_whose_files_are_changed_or_gone_is_refused() {
+        let project = Project::orders();
+        run(&project, 2, 20);
+        let runs = project.store.script_runs(BOOK, false).unwrap();
+        let kept = runs.join("1/before");
+        let before = project.files();
+        for (name, bytes) in &before {
+            fs::write(kept.join(name), bytes).unwrap();
+        }
+        let undo = || code(project.store.step_script(BOOK, false, false));
+        assert_eq!(undo(), "script_run_missing");
+        assert!(project.files() == before);
+        fs::remove_dir_all(&kept).unwrap();
+        fs::create_dir(&kept).unwrap();
+        assert_eq!(undo(), "script_run_missing");
+        assert!(project.files() == before);
+        let history = project.store.script_history(BOOK, false).unwrap();
+        assert_eq!(history["can_undo"], true);
+    }
+
+    #[test]
+    fn the_oldest_run_is_dropped_past_the_most_kept() {
+        let project = Project::orders();
+        let store = &project.store;
+        let (files, content) = (project.files(), project.content());
+        let run = ScriptRun {
+            source: "pass",
+            name: "n.py",
+            reason: "test",
+            changes: 1,
+        };
+        for number in 1..=MOST_RUNS as u64 + 1 {
+            let kept = store
+                .keep_script_run(BOOK, false, &files, &content, &run)
+                .unwrap();
+            assert_eq!(kept, number);
+        }
+        let history = store.script_history(BOOK, false).unwrap();
+        let runs = history["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), MOST_RUNS);
+        assert_eq!(runs[0]["number"], 2);
+        let folder = store.script_runs(BOOK, false).unwrap();
+        assert!(!folder.join("1").exists() && folder.join("2").exists());
+    }
+
+    #[test]
+    fn scripts_read_workbooks_only() {
+        let project = Project::empty();
+        project.adopt("note.html", "<p>本文</p>".as_bytes());
+        let error = project.store.shown_sheets("note.html", false).unwrap_err();
+        assert_eq!(
+            crate::data::rejection(&error).unwrap()["code"],
+            "unsupported_format"
+        );
+        assert_eq!(project.store.page_names("note.html").unwrap().len(), 1);
+    }
+}

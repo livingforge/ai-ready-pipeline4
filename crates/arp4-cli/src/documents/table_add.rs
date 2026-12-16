@@ -878,3 +878,349 @@ impl Store {
 fn edits_len(request: &Value) -> usize {
     request["edits"].as_array().map_or(0, Vec::len)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn table(at: &str) -> TableRequest {
+        TableRequest {
+            sheet: "S".into(),
+            at: at.into(),
+            columns: vec!["名称".into(), "値".into()],
+            rows: vec![vec![json!("甲"), json!(1)], vec![json!("乙"), Value::Null]],
+            like: None,
+            make_room: false,
+            id: Some("t".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    fn records(values: Value) -> RecordsRequest {
+        RecordsRequest {
+            sheet: "S".into(),
+            header: "A1:C1".into(),
+            records: array(&values)
+                .unwrap()
+                .iter()
+                .map(|record| record.as_object().unwrap().clone())
+                .collect(),
+            id: Some("r".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn a_table_below_the_last_value_is_laid_in_rows_added_for_it() {
+        let project = Project::orders();
+        let report = project.store.add_table(BOOK, false, &table("A7")).unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(report["room"], "rows_added_below");
+        assert_eq!(
+            report["table"],
+            json!({"range":"A7:B9","header":"A7:B7","rows":2,"columns":["名称","値"]})
+        );
+        // The row between the note and the table is added too.
+        assert_eq!(report["inserted_rows"], json!({"first":6,"last":9}));
+        assert_eq!(report["values"], 5, "a null leaves its cell empty");
+        let operations = ["t-rows", "t-clear", "t-borders", "t-header"];
+        assert_eq!(report["operations"], json!(operations));
+        assert_eq!(project.operation_ids(), operations);
+        assert_eq!(
+            project.shown("S")[9..],
+            ["A5=備考", "A7=名称", "B7=値", "A8=甲", "B8=1", "A9=乙"]
+        );
+        assert_eq!(report["content"], project.content());
+    }
+
+    #[test]
+    fn a_table_in_free_cells_adds_no_rows() {
+        let project = Project::workbook(&book(&cells(&[("A1", "左"), ("D9", "右下")])));
+        let report = project.store.add_table(BOOK, false, &table("A3")).unwrap();
+        assert_eq!(report["room"], "free_cells");
+        assert_eq!(report["inserted_rows"], Value::Null);
+        assert_eq!(report["operations"], json!(["t-borders", "t-header"]));
+        assert_eq!(
+            project.shown("S"),
+            [
+                "A1=左",
+                "A3=名称",
+                "B3=値",
+                "A4=甲",
+                "B4=1",
+                "A5=乙",
+                "D9=右下"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_place_holding_values_is_refused_with_a_free_one() {
+        let project = Project::orders();
+        let before = project.files();
+        let refusal = refused(project.store.add_table(BOOK, false, &table("A2")));
+        assert_eq!(refusal["code"], "range_occupied");
+        assert_eq!(refusal["cells"], json!(["A2", "B2", "A3", "B3"]));
+        assert_eq!(refusal["free_at"], "A7");
+        assert!(project.files() == before);
+        // The place it names is free.
+        let free = refusal["free_at"].as_str().unwrap();
+        project.store.add_table(BOOK, false, &table(free)).unwrap();
+    }
+
+    #[test]
+    fn a_merge_across_the_place_holds_it() {
+        let content = format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="B3:B8"/></mergeCells>"#,
+            cells(&[("A1", "a"), ("A9", "z")])
+        );
+        let project = Project::workbook(&book(&content));
+        let refusal = refused(project.store.add_table(BOOK, false, &table("A4")));
+        assert_eq!(refusal["code"], "range_occupied");
+        assert_eq!(refusal["merges"], json!(["B3:B8"]));
+        assert_eq!(refusal["cells"], json!([]));
+    }
+
+    #[test]
+    fn room_made_for_a_table_moves_what_is_below_and_the_formulas_reading_it() {
+        let project = Project::orders();
+        let mut edit = table("A2");
+        edit.make_room = true;
+        let report = project.store.add_table(BOOK, false, &edit).unwrap();
+        assert_eq!(report["room"], "rows_inserted");
+        // Three rows of the table and the blank one under it.
+        assert_eq!(report["inserted_rows"], json!({"first":2,"last":5}));
+        assert_eq!(
+            project.shown("S")[3..],
+            [
+                "A2=名称",
+                "B2=値",
+                "A3=甲",
+                "B3=1",
+                "A4=乙",
+                "A6=りんご",
+                "B6=2",
+                "C6==B6*10",
+                "A7=みかん",
+                "B7=3",
+                "C7==B7*10",
+                "A9=備考"
+            ]
+        );
+        assert_eq!(project.shown("T"), ["A1==S!C7"]);
+    }
+
+    #[test]
+    fn formats_like_another_table_are_copied_row_by_row() {
+        let project = Project::orders();
+        let mut edit = table("A7");
+        edit.columns.push("単位".into());
+        for row in &mut edit.rows {
+            row.push(json!("個"));
+        }
+        // Two columns named for three: the last is taken for the third too.
+        edit.like = Some("A1:B2".into());
+        project.store.add_table(BOOK, false, &edit).unwrap();
+        let operations = project.store.operations(BOOK, false).unwrap();
+        let copies: Vec<(&str, &str)> = operations
+            .iter()
+            .filter(|operation| operation["kind"] == "copy_cells")
+            .map(|operation| {
+                (
+                    operation["range"].as_str().unwrap(),
+                    operation["to"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                ("A1:B1", "A7"),
+                ("B1", "C7"),
+                ("A2:B2", "A8"),
+                ("B2", "C8"),
+                ("A2:B2", "A9"),
+                ("B2", "C9"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_reports_the_table_and_writes_nothing() {
+        let project = Project::orders();
+        let before = project.files();
+        let mut edit = table("A7");
+        edit.dry_run = true;
+        let report = project.store.add_table(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "planned");
+        assert_eq!(report["table"]["range"], "A7:B9");
+        assert_eq!(report["content"], project.content());
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_table_given_again_under_its_id_changes_nothing() {
+        let project = Project::orders();
+        project.store.add_table(BOOK, false, &table("A7")).unwrap();
+        let before = project.files();
+        let report = project.store.add_table(BOOK, false, &table("A7")).unwrap();
+        assert_eq!(
+            report,
+            json!({"state":"unchanged","content":project.content()})
+        );
+        assert!(project.files() == before);
+        // Without an ID it is another table, under a fresh one.
+        let mut other = table("A12");
+        other.id = None;
+        let report = project.store.add_table(BOOK, false, &other).unwrap();
+        assert_eq!(report["operations"][0], "table-1-rows");
+    }
+
+    #[test]
+    fn requests_that_make_no_table_are_refused_before_anything_is_written() {
+        let project = Project::orders();
+        let before = project.files();
+        type Change = fn(&mut TableRequest);
+        let cases: [(&str, Change); 14] = [
+            ("sheet_not_found", |t| t.sheet = "無い".into()),
+            ("invalid_reason", |t| t.reason = " ".into()),
+            ("base_changed", |t| t.base = Some("0".repeat(64))),
+            ("invalid_values", |t| t.columns = vec![]),
+            ("invalid_values", |t| t.columns[1] = " ".into()),
+            ("invalid_values", |t| t.rows[1] = vec![json!("乙")]),
+            ("invalid_values", |t| t.rows[0][1] = json!([1])),
+            ("invalid_values", |t| {
+                t.rows = vec![vec![json!("x"), json!(1)]; MOST_ROWS + 1];
+            }),
+            ("invalid_range", |t| t.at = "七".into()),
+            ("invalid_range", |t| t.at = "XFD7".into()),
+            ("invalid_range", |t| t.at = "A1048575".into()),
+            ("invalid_range", |t| t.like = Some("A1:C1".into())),
+            ("invalid_range", |t| t.like = Some("A1:?".into())),
+            ("invalid_operation_id", |t| t.id = Some("a b".into())),
+        ];
+        for (number, (expected, change)) in cases.into_iter().enumerate() {
+            let mut edit = table("A7");
+            change(&mut edit);
+            let got = code(project.store.add_table(BOOK, false, &edit));
+            assert_eq!(got, expected, "case {number}");
+        }
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn records_go_under_the_last_one_with_its_formulas() {
+        let project = Project::orders();
+        let edit = records(json!([{"品名":"なし","数量":4},{" 品名 ":"もも","数量":null}]));
+        let report = project.store.add_records(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(report["rows"], json!({"first":4,"last":5}));
+        assert_eq!(report["range"], "A4:C5");
+        assert_eq!(report["headings"], json!(["品名", "数量", "金額"]));
+        assert_eq!(report["formulas_carried"], json!(["金額"]));
+        assert_eq!(
+            project.shown("S")[6..],
+            [
+                "A3=みかん",
+                "B3=3",
+                "C3==B3*10",
+                "A4=なし",
+                "B4=4",
+                "C4==B4*10",
+                "A5=もも",
+                "C5==B5*10",
+                "A7=備考"
+            ]
+        );
+        assert_eq!(project.shown("T"), ["A1==S!C3"]);
+    }
+
+    #[test]
+    fn a_column_the_records_give_takes_no_formula() {
+        let project = Project::orders();
+        let edit = records(json!([{"品名":"なし","金額":99}]));
+        let report = project.store.add_records(BOOK, false, &edit).unwrap();
+        assert_eq!(report["formulas_carried"], json!([]));
+        assert!(project.shown("S").contains(&"C4=99".to_owned()));
+    }
+
+    #[test]
+    fn a_table_of_headings_alone_takes_its_first_record() {
+        let project = Project::workbook(&book(&cells(&[("A1", "品名"), ("B1", "数量")])));
+        let mut edit = records(json!([{"品名":"なし","数量":4}]));
+        edit.header = "B1:A1".into();
+        let report = project.store.add_records(BOOK, false, &edit).unwrap();
+        assert_eq!(report["range"], "A2:B2");
+        assert_eq!(
+            project.shown("S"),
+            ["A1=品名", "B1=数量", "A2=なし", "B2=4"]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_of_records_writes_nothing_and_a_repeat_changes_nothing() {
+        let project = Project::orders();
+        let before = project.files();
+        let mut edit = records(json!([{"品名":"なし"}]));
+        edit.dry_run = true;
+        let report = project.store.add_records(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "planned");
+        assert!(project.files() == before);
+        edit.dry_run = false;
+        project.store.add_records(BOOK, false, &edit).unwrap();
+        let written = project.files();
+        let again = project.store.add_records(BOOK, false, &edit).unwrap();
+        assert_eq!(again["state"], "unchanged");
+        assert!(project.files() == written);
+    }
+
+    #[test]
+    fn records_that_fit_no_table_are_refused() {
+        let project = Project::orders();
+        let before = project.files();
+        let edit = records(json!([{"品名":"なし"},{"単価":1}]));
+        let unknown = refused(project.store.add_records(BOOK, false, &edit));
+        assert_eq!(unknown["code"], "unknown_heading");
+        assert_eq!(unknown["headings"], json!(["品名", "数量", "金額"]));
+        let message = unknown["message"].as_str().unwrap();
+        assert!(message.starts_with("record 2 names 単価"), "{message}");
+        type Change = fn(&mut RecordsRequest);
+        let cases: [(&str, Change); 9] = [
+            ("sheet_not_found", |r| r.sheet = "無い".into()),
+            ("invalid_reason", |r| r.reason = String::new()),
+            ("base_changed", |r| r.base = Some("0".repeat(64))),
+            ("invalid_values", |r| r.records = vec![]),
+            ("invalid_values", |r| {
+                r.records[0].insert("数量".into(), json!({"a":1}));
+            }),
+            ("invalid_range", |r| r.header = "見出し".into()),
+            ("invalid_range", |r| r.header = "A1:C2".into()),
+            // D1 holds no heading.
+            ("invalid_range", |r| r.header = "A1:D1".into()),
+            ("invalid_operation_id", |r| r.id = Some("-".into())),
+        ];
+        for (number, (expected, change)) in cases.into_iter().enumerate() {
+            let mut edit = records(json!([{"品名":"なし"}]));
+            change(&mut edit);
+            let got = code(project.store.add_records(BOOK, false, &edit));
+            assert_eq!(got, expected, "case {number}");
+        }
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_heading_given_to_two_columns_names_neither() {
+        let project = Project::workbook(&book(&cells(&[("A1", "値"), ("B1", "値")])));
+        let mut edit = records(json!([{"値":1}]));
+        edit.header = "A1:B1".into();
+        let refusal = refused(project.store.add_records(BOOK, false, &edit));
+        assert_eq!(refusal["code"], "invalid_range");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("the heading 値 is given to two columns"));
+    }
+}

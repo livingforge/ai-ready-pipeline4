@@ -494,15 +494,14 @@ fn icon(set: &str, level: usize, count: usize) -> (&'static str, &'static str) {
     let step = if count <= 1 {
         4
     } else {
-        level.min(count - 1) * 4 / (count - 1)
+        // The nearest, so the third of four is not the middle.
+        (level.min(count - 1) * 8 / (count - 1)).div_ceil(2)
     };
     let grey = set.contains("Gray");
     let color = match step {
         _ if grey => GREY,
         0 => RED,
-        1..=3 if count == 3 => YELLOW,
-        1 | 2 => YELLOW,
-        3 if count >= 5 => YELLOW,
+        1..=3 => YELLOW,
         _ => GREEN,
     };
     let shape = if set.contains("Arrows") {
@@ -1034,5 +1033,248 @@ mod tests {
         assert_eq!(laid[&(3, 3)].borders[0], None);
         assert_eq!(laid[&(3, 3)].borders[3], thin("222222"));
         assert_eq!(laid[&(3, 5)].borders[3], thin("111111"));
+    }
+
+    /// The places along row 1 of the values `row` that `test` gives its
+    /// format, from 1.
+    fn met(test: Test, row: &[Val]) -> Vec<u32> {
+        let cells: Vec<((u32, u32), Val)> = row
+            .iter()
+            .zip(1..)
+            .map(|(value, column)| ((column, 1), value.clone()))
+            .collect();
+        let conditional = ConditionalLook {
+            ranges: vec![(1, 1, u32::try_from(row.len()).unwrap(), 1)],
+            priority: 1,
+            rule: Rule::Format {
+                test,
+                format: Box::new(DifferentialLook {
+                    bold: Some(true),
+                    ..DifferentialLook::default()
+                }),
+                stop: false,
+            },
+        };
+        let mut laid = HashMap::default();
+        let mut stopped = foldhash::HashSet::default();
+        apply(&conditional, &values(&cells), &mut laid, &mut stopped);
+        assert!(stopped.is_empty());
+        let mut places: Vec<u32> = laid.keys().map(|(column, _)| *column).collect();
+        places.sort_unstable();
+        places
+    }
+
+    fn text(text: &str) -> Val {
+        Val::Text(text.into())
+    }
+
+    fn numbers(numbers: &[f64]) -> Vec<Val> {
+        numbers.iter().copied().map(Val::Number).collect()
+    }
+
+    #[test]
+    fn values_are_compared_with_their_operands() {
+        let row = numbers(&[10.0, 20.0, 30.0]);
+        let met = |operator: &str, operands: &[&str]| {
+            met(
+                Test::CellIs {
+                    operator: operator.into(),
+                    operands: operands.iter().map(|o| (*o).to_owned()).collect(),
+                },
+                &row,
+            )
+        };
+        assert_eq!(met("lessThan", &["20"]), [1]);
+        assert_eq!(met("lessThanOrEqual", &["20"]), [1, 2]);
+        assert_eq!(met("equal", &["20"]), [2]);
+        assert_eq!(met("notEqual", &["20"]), [1, 3]);
+        assert_eq!(met("greaterThanOrEqual", &["20"]), [2, 3]);
+        // Between the two, whichever is given first.
+        assert_eq!(met("between", &["15", "30"]), [2, 3]);
+        assert_eq!(met("between", &["30", "15"]), [2, 3]);
+        assert_eq!(met("notBetween", &["15", "30"]), [1]);
+        // An operand moves with the cell the rule is laid over.
+        assert_eq!(met("lessThan", &["B1"]), [1, 2]);
+        assert!(met("between", &["15"]).is_empty());
+        assert!(met("unknown", &["15"]).is_empty());
+    }
+
+    #[test]
+    fn texts_blanks_and_errors_are_told() {
+        let row = [
+            text("要確認"),
+            text("確認済"),
+            text("OK"),
+            Val::Empty,
+            text(" "),
+            Val::Error,
+        ];
+        let by_text = |kind: &str, text: &str| {
+            met(
+                Test::Text {
+                    kind: kind.into(),
+                    text: text.into(),
+                },
+                &row,
+            )
+        };
+        assert_eq!(by_text("containsText", "確認"), [1, 2]);
+        assert_eq!(by_text("notContainsText", "確認"), [3, 4, 5, 6]);
+        assert_eq!(by_text("beginsWith", "確認"), [2]);
+        assert_eq!(by_text("endsWith", "確認"), [1]);
+        assert_eq!(by_text("containsText", "ok"), [3]);
+        assert_eq!(met(Test::Errors(true), &row), [6]);
+        assert_eq!(met(Test::Errors(false), &row), [1, 2, 3, 4, 5]);
+        assert_eq!(met(Test::Blanks(false), &row[..5]), [1, 2, 3]);
+        assert_eq!(met(Test::Blanks(true), &row[..5]), [4, 5]);
+        assert!(met(Test::Other, &row).is_empty());
+    }
+
+    #[test]
+    fn the_first_the_last_and_the_average_are_of_the_numbers_alone() {
+        let mut row = numbers(&[10.0, 50.0, 30.0, 30.0, 20.0]);
+        row.push(text("計"));
+        let top = |rank: f64, percent: bool, bottom: bool| {
+            met(
+                Test::Top {
+                    rank,
+                    percent,
+                    bottom,
+                },
+                &row,
+            )
+        };
+        assert_eq!(top(1.0, false, false), [2]);
+        // Values equal to the last of them are among them.
+        assert_eq!(top(2.0, false, false), [2, 3, 4]);
+        assert_eq!(top(2.0, false, true), [1, 5]);
+        assert_eq!(top(40.0, true, true), [1, 5]);
+        // A share of less than one value is one.
+        assert_eq!(top(1.0, true, false), [2]);
+        assert_eq!(top(99.0, false, false), [1, 2, 3, 4, 5]);
+        // The average is 28.
+        let row = numbers(&[10.0, 50.0, 28.0, 32.0, 20.0]);
+        let average = |above: bool, equal: bool| met(Test::Average { above, equal }, &row);
+        assert_eq!(average(true, false), [2, 4]);
+        assert_eq!(average(true, true), [2, 3, 4]);
+        assert_eq!(average(false, false), [1, 5]);
+        assert_eq!(average(false, true), [1, 3, 5]);
+        assert!(
+            met(
+                Test::Average {
+                    above: true,
+                    equal: true
+                },
+                &[text("a")]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn duplicates_are_told_without_regard_to_case() {
+        let row = [text("a"), text("A"), text("b"), Val::Empty, Val::Empty];
+        assert_eq!(met(Test::Duplicates(true), &row), [1, 2]);
+        assert_eq!(met(Test::Duplicates(false), &row), [3]);
+    }
+
+    /// The fills, bars and icons `rule` gives the values 10, 20, 30, 40 and
+    /// 100 of row 1.
+    fn scale(rule: Rule) -> Vec<Laid> {
+        let cells: Vec<((u32, u32), Val)> = [10.0, 20.0, 30.0, 40.0, 100.0]
+            .into_iter()
+            .zip(1..)
+            .map(|(number, column)| ((column, 1), Val::Number(number)))
+            .collect();
+        let conditional = ConditionalLook {
+            ranges: vec![(1, 1, 5, 1)],
+            priority: 1,
+            rule,
+        };
+        let mut laid = HashMap::default();
+        let mut stopped = foldhash::HashSet::default();
+        apply(&conditional, &values(&cells), &mut laid, &mut stopped);
+        (1..=5)
+            .map(|column| laid.remove(&(column, 1)).unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn the_ends_of_a_bar_are_set_by_its_thresholds() {
+        let shares = |min: Threshold, max: Threshold| -> Vec<f64> {
+            scale(Rule::DataBar {
+                min,
+                max,
+                color: "638EC6".into(),
+                show_value: false,
+            })
+            .into_iter()
+            .filter_map(|cell| {
+                assert!(cell.hide_value || cell.bar.is_none());
+                cell.bar.map(|(share, _)| share)
+            })
+            .collect()
+        };
+        assert_eq!(
+            shares(Threshold::Number(0.0), Threshold::Max),
+            [0.1, 0.2, 0.3, 0.4, 1.0]
+        );
+        // Half of the values are under the middle one, 30; a value past an
+        // end fills none or all of its cell.
+        assert_eq!(
+            shares(Threshold::Percentile(50.0), Threshold::Formula("40".into())),
+            [0.0, 0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            shares(Threshold::Percentile(12.5), Threshold::Percent(50.0)),
+            [0.0, 5.0 / 40.0, 15.0 / 40.0, 25.0 / 40.0, 1.0]
+        );
+        // A bound not worked out gives no bars.
+        assert!(shares(Threshold::Min, Threshold::Formula("B1*2".into())).is_empty());
+        assert_eq!(shares(Threshold::Max, Threshold::Max), [1.0; 5]);
+    }
+
+    #[test]
+    fn icons_step_from_the_lowest_to_the_highest() {
+        let shown = |set: &str, count: usize| -> String {
+            (0..count).map(|level| icon(set, level, count).0).collect()
+        };
+        assert_eq!(shown("3Arrows", 3), "↓→↑");
+        // Excel's four arrows have none that points sideways.
+        assert_eq!(shown("4Arrows", 4), "↓↘↗↑");
+        assert_eq!(shown("5Arrows", 5), "↓↘→↗↑");
+        assert_eq!(shown("3Symbols", 3), "✖!✔");
+        assert_eq!(shown("3Signs", 3), "◆▲●");
+        assert_eq!(shown("5Quarters", 5), "○◔◑◕●");
+        assert_eq!(shown("3Flags", 3), "⚑⚑⚑");
+        let colors = |set: &str, count: usize| -> Vec<&str> {
+            (0..count).map(|level| icon(set, level, count).1).collect()
+        };
+        for count in [3, 4, 5] {
+            let colors = colors("Arrows", count);
+            let (first, last) = (colors[0], colors[count - 1]);
+            assert_ne!(first, last);
+            assert!(
+                colors[1..count - 1]
+                    .iter()
+                    .all(|c| *c != first && *c != last)
+            );
+        }
+        let grey = colors("4ArrowsGray", 4);
+        assert!(grey.iter().all(|c| *c == grey[0]));
+        // Turned about, the highest value has the lowest icon.
+        let reversed = scale(Rule::IconSet {
+            set: "3Arrows".into(),
+            thresholds: vec![
+                Threshold::Min,
+                Threshold::Number(20.0),
+                Threshold::Number(40.0),
+            ],
+            reverse: true,
+            show_value: false,
+        });
+        let icons: String = reversed.iter().map(|cell| cell.icon.unwrap().0).collect();
+        assert_eq!(icons, "↑→→↓↓");
+        assert!(reversed.iter().all(|cell| cell.hide_value));
     }
 }

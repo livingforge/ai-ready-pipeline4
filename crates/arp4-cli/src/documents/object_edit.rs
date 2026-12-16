@@ -99,3 +99,91 @@ pub fn list_formula(items: &str) -> Result<String> {
     }
     Ok(formula)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn object(kind: &str, range: &str, settings: Value) -> ObjectRequest {
+        ObjectRequest {
+            sheet: "S".into(),
+            range: range.into(),
+            kind: kind.into(),
+            settings,
+            id: None,
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn rule_formulas_lose_their_equals_sign() {
+        assert_eq!(rule_formula(" =B2>3 ", "--formula").unwrap(), "B2>3");
+        assert_eq!(rule_formula("10", "--value").unwrap(), "10");
+        for empty in ["", " ", "=", "= "] {
+            let error = rule_formula(empty, "--value").unwrap_err().to_string();
+            assert!(error.contains("--value takes a value or formula"));
+            assert!(error.contains("invalid_rule"));
+        }
+    }
+
+    #[test]
+    fn a_list_is_quoted_and_held_to_the_length_excel_takes() {
+        assert_eq!(list_formula("可,否").unwrap(), "\"可,否\"");
+        assert_eq!(list_formula("a\"b").unwrap(), "\"a\"\"b\"");
+        // 255 characters with the quotes around them, however many bytes.
+        assert!(list_formula(&"可".repeat(253)).is_ok());
+        assert!(list_formula(&"可".repeat(254)).is_err());
+    }
+
+    #[test]
+    fn objects_are_numbered_by_what_they_are() {
+        let project = Project::orders();
+        let content = project.shown("S");
+        for (kind, range, settings, id) in [
+            ("set_link", "A1", json!({"location":"T!A1"}), "link-1"),
+            ("clear_links", "A1", json!({}), "link-2"),
+            ("set_note", "B1", json!({"text":"注記"}), "note-1"),
+            (
+                "set_validation",
+                "B2:B3",
+                json!({"rule":{"type":"list","formula1":"\"1,2\""}}),
+                "validation-1",
+            ),
+        ] {
+            let edit = object(kind, range, settings.clone());
+            let report = project.store.edit_cell_objects(BOOK, false, &edit).unwrap();
+            assert_eq!(report["state"], "written");
+            assert_eq!(report["operation"]["id"], id);
+            assert_eq!(report["operation"]["range"], range);
+            for (key, value) in settings.as_object().unwrap() {
+                assert_eq!(&report["operation"][key], value);
+            }
+        }
+        let sheets = project.store.shown_sheets(BOOK, false).unwrap();
+        assert_eq!(sheets[0]["comments"][0]["text"], "注記");
+        assert_eq!(sheets[0]["validations"][0]["range"], "B2:B3");
+        assert!(sheets[0]["links"].as_array().is_none_or(Vec::is_empty));
+        assert_eq!(project.shown("S"), content);
+    }
+
+    #[test]
+    fn a_setting_the_operation_does_not_take_is_refused() {
+        let project = Project::orders();
+        let before = project.files();
+        for edit in [
+            object("set_note", "A1", json!({})),
+            object("set_note", "A1", json!({"text":"x","色":"赤"})),
+            object("set_link", "A1", json!({})),
+            object("set_note", "", json!({"text":"x"})),
+        ] {
+            assert_eq!(
+                code(project.store.edit_cell_objects(BOOK, false, &edit)),
+                "invalid_operation"
+            );
+        }
+        assert!(project.files() == before);
+    }
+}

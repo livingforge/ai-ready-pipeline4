@@ -1577,4 +1577,429 @@ mod tests {
             r#"<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="3"/></o:shapelayout><v:shape id="_x0000_s3073" o:spid="_x0000_s3074"/>"#
         );
     }
+
+    use super::super::test_workbook::Package;
+
+    const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+    /// A relationship part of `(Id, type, target)`.
+    fn related(items: &[(&str, &str, &str)]) -> String {
+        let items: String = items
+            .iter()
+            .map(|(id, kind, target)| {
+                format!(r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{target}"/>"#)
+            })
+            .collect();
+        format!(r#"<Relationships xmlns="{PKG_REL}">{items}</Relationships>"#)
+    }
+
+    fn worksheet(content: &str) -> String {
+        format!(r#"<worksheet xmlns="{NS}" xmlns:r="{REL}">{content}</worksheet>"#)
+    }
+
+    /// Sheets `S` and `T`, each naming the other; `S` holds a table, a note,
+    /// and a drawing with a chart (of its own style) and a picture.
+    fn package() -> Package {
+        Package::sheet(worksheet(
+            r#"<sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews><sheetData><row r="1"><c r="A1"><f>S!B1+T!A1+SUM(Data[x])</f></c></row></sheetData><drawing r:id="d"/><legacyDrawing r:id="v"/><tableParts count="1"><tablePart r:id="t"/></tableParts>"#,
+        ))
+        .and_sheet(
+            "T",
+            worksheet(r#"<sheetData><row r="1"><c r="A1"><f>S!A1*2+SUM(Data[x])</f></c><c r="B1"><f>A1+1</f></c></row></sheetData>"#),
+        )
+        .workbook_content(
+            r#"<bookViews><workbookView activeTab="1" firstSheet="0"/></bookViews><definedNames><definedName name="all">S!$A$1</definedName><definedName name="own" localSheetId="0">S!$B$1</definedName><definedName name="other" localSheetId="1">T!$A$1</definedName></definedNames>"#,
+        )
+        .part(
+            "[Content_Types].xml",
+            format!(r#"<Types xmlns="{CONTENT_TYPES}"><Default Extension="xml" ContentType="application/xml"/><Default Extension="vml" ContentType="application/vnd.vml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/tables/table1.xml" ContentType="application/table"/><Override PartName="/xl/charts/chart1.xml" ContentType="application/chart"/></Types>"#),
+        )
+        .part(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            related(&[
+                ("d", "drawing", "../drawings/drawing1.xml"),
+                ("v", "vmlDrawing", "../drawings/vmlDrawing1.vml"),
+                ("c", "comments", "../comments1.xml"),
+                ("t", "table", "../tables/table1.xml"),
+            ]),
+        )
+        .part(
+            "xl/tables/table1.xml",
+            format!(r#"<table xmlns="{NS}" id="4" name="Data" displayName="Data" ref="D1:D3"><tableColumns count="1"><tableColumn id="1" name="x"/></tableColumns></table>"#),
+        )
+        .part(
+            "xl/comments1.xml",
+            format!(r#"<comments xmlns="{NS}"><authors><author>a</author></authors><commentList/></comments>"#),
+        )
+        .part(
+            "xl/drawings/vmlDrawing1.vml",
+            r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><o:shapelayout><o:idmap v:ext="edit" data="1,5"/></o:shapelayout><v:shape id="_x0000_s1025"/></xml>"#,
+        )
+        .part(
+            "xl/drawings/drawing1.xml",
+            format!(r#"<xdr:wsDr xmlns:xdr="{XDR}"/>"#),
+        )
+        .part(
+            "xl/drawings/_rels/drawing1.xml.rels",
+            related(&[
+                ("c", "chart", "../charts/chart1.xml"),
+                ("i", "image", "../media/image1.png"),
+            ]),
+        )
+        .part("xl/media/image1.png", "png")
+        .part(
+            "xl/charts/chart1.xml",
+            format!(r#"<c:chartSpace xmlns:c="{CHART}"><c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef><c:f>S!$A$1:$A$3</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#),
+        )
+        .part(
+            "xl/charts/_rels/chart1.xml.rels",
+            related(&[("s", "chartStyle", "style1.xml")]),
+        )
+        .part("xl/charts/style1.xml", "<style/>")
+    }
+
+    fn copy_of(from: &str, name: &str, next_to: Option<(&str, bool)>) -> SheetOperation {
+        SheetOperation {
+            id: "op1".to_owned(),
+            name: name.to_owned(),
+            from: (!from.is_empty()).then(|| from.to_owned()),
+            next_to: next_to.map(|(sheet, after)| (sheet.to_owned(), after)),
+        }
+    }
+
+    fn text<'a>(parts: &'a BTreeMap<String, Vec<u8>>, part: &str) -> &'a str {
+        let bytes = parts
+            .get(part)
+            .unwrap_or_else(|| panic!("{part} is not among {:?}", parts.keys()));
+        std::str::from_utf8(bytes).unwrap()
+    }
+
+    /// The attribute `name` of each element `element` of `text`, in order.
+    fn attributes(text: &str, element: &str, name: &str) -> Vec<String> {
+        xml(text.as_bytes())
+            .unwrap()
+            .descendants()
+            .filter(|n| n.tag_name().name() == element)
+            .map(|n| n.attribute(name).unwrap_or("-").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_takes_the_parts_of_its_sheet_with_names_of_its_own() {
+        let book = package().workbook();
+        let (parts, removed) =
+            add_sheets(&book, &[copy_of("S", "S 2", Some(("S", true)))]).unwrap();
+        assert!(removed.is_empty());
+        let sheet = text(&parts, "xl/worksheets/sheet-op1.xml");
+        assert!(
+            sheet.contains("<f>'S 2'!B1+T!A1+SUM(Data3[x])</f>"),
+            "{sheet}"
+        );
+        assert!(!sheet.contains("tabSelected"), "{sheet}");
+        // The table, the note's shapes and the drawing are numbered past
+        // those there.
+        let table = text(&parts, "xl/tables/table2.xml");
+        assert_eq!(attributes(table, "table", "displayName"), ["Data3"]);
+        assert_eq!(attributes(table, "table", "name"), ["Data3"]);
+        assert_eq!(attributes(table, "table", "id"), ["5"]);
+        let vml = text(&parts, "xl/drawings/vmlDrawing2.vml");
+        assert!(
+            vml.contains(r#"data="6""#) && vml.contains("_x0000_s6145"),
+            "{vml}"
+        );
+        assert!(parts.contains_key("xl/comments2.xml"));
+        assert_eq!(
+            attributes(
+                text(&parts, "xl/worksheets/_rels/sheet-op1.xml.rels"),
+                "Relationship",
+                "Target"
+            ),
+            [
+                "../drawings/drawing-op1.xml",
+                "../drawings/vmlDrawing2.vml",
+                "../comments2.xml",
+                "../tables/table2.xml"
+            ]
+        );
+        let types = text(&parts, "[Content_Types].xml");
+        for (part, kind) in [
+            ("/xl/tables/table2.xml", "application/table"),
+            ("/xl/charts/chart1-op1.xml", "application/chart"),
+        ] {
+            assert!(
+                types.contains(&format!(r#"PartName="{part}" ContentType="{kind}""#)),
+                "{types}"
+            );
+        }
+    }
+
+    /// The copy's chart reads the copy's cells; its style is its own, and the
+    /// picture beside it is shared.
+    #[test]
+    fn a_copys_charts_read_the_copy_and_its_pictures_are_shared() {
+        let book = package().workbook();
+        let (parts, _) = add_sheets(&book, &[copy_of("S", "S 2", None)]).unwrap();
+        assert!(text(&parts, "xl/charts/chart1-op1.xml").contains("<c:f>'S 2'!$A$1:$A$3</c:f>"));
+        assert_eq!(text(&parts, "xl/charts/style1-op1.xml"), "<style/>");
+        assert_eq!(
+            attributes(
+                text(&parts, "xl/charts/_rels/chart1-op1.xml.rels"),
+                "Relationship",
+                "Target"
+            ),
+            ["style1-op1.xml"]
+        );
+        assert_eq!(
+            attributes(
+                text(&parts, "xl/drawings/_rels/drawing-op1.xml.rels"),
+                "Relationship",
+                "Target"
+            ),
+            ["../charts/chart1-op1.xml", "../media/image1.png"]
+        );
+    }
+
+    /// The sheets after the new one move one place, and so do their names
+    /// and the views; the copy takes the names of its sheet.
+    #[test]
+    fn the_workbook_counts_the_sheet_put_between_its_sheets() {
+        let book = package().workbook();
+        let (parts, _) = add_sheets(&book, &[copy_of("S", "S 2", Some(("T", false)))]).unwrap();
+        let workbook = text(&parts, "xl/workbook.xml");
+        assert_eq!(attributes(workbook, "sheet", "name"), ["S", "S 2", "T"]);
+        assert_eq!(attributes(workbook, "sheet", "sheetId"), ["1", "3", "2"]);
+        assert_eq!(attributes(workbook, "workbookView", "activeTab"), ["2"]);
+        assert_eq!(attributes(workbook, "workbookView", "firstSheet"), ["0"]);
+        let doc = xml(workbook.as_bytes()).unwrap();
+        let names: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "definedName")))
+            .map(|n| {
+                (
+                    n.attribute("name").unwrap(),
+                    n.attribute("localSheetId"),
+                    n.text().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("all", None, "S!$A$1"),
+                ("own", Some("0"), "S!$B$1"),
+                ("other", Some("2"), "T!$A$1"),
+                ("all", Some("1"), "'S 2'!$A$1"),
+                ("own", Some("1"), "'S 2'!$B$1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_sheet_is_added_last_with_the_row_height_of_the_first() {
+        let book =
+            Package::content(r#"<sheetFormatPr defaultRowHeight="18.75"/><sheetData/>"#).workbook();
+        let (parts, _) = add_sheets(&book, &[copy_of("", "新規 & 追加", None)]).unwrap();
+        let sheet = text(&parts, "xl/worksheets/sheet-op1.xml");
+        assert_eq!(
+            attributes(sheet, "sheetFormatPr", "defaultRowHeight"),
+            ["18.75"]
+        );
+        assert_eq!(
+            attributes(text(&parts, "xl/workbook.xml"), "sheet", "name"),
+            ["S", "新規 & 追加"]
+        );
+        let taken = add_sheets(&book, &[copy_of("", "s", None)]).unwrap_err();
+        assert!(taken.to_string().contains("already"), "{taken}");
+        let nowhere = add_sheets(&book, &[copy_of("", "x", Some(("無い", true)))]).unwrap_err();
+        assert!(nowhere.to_string().contains("no sheet"), "{nowhere}");
+    }
+
+    #[test]
+    fn a_sheet_with_parts_arp_does_not_copy_is_refused() {
+        for (rels, target, kind) in [
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                "xl/ctrlProps/p.xml",
+                "ctrlProp",
+            ),
+            (
+                "xl/drawings/_rels/drawing1.xml.rels",
+                "xl/diagrams/p.xml",
+                "diagramData",
+            ),
+            (
+                "xl/charts/_rels/chart1.xml.rels",
+                "xl/embeddings/p.xml",
+                "package",
+            ),
+        ] {
+            let book = package().workbook();
+            let one = related(&[("x", kind, &format!("/{target}"))]);
+            let start = one.find("<Relationship ").unwrap();
+            let with_one = text(&book.parts, rels).replace("</Relationships>", &one[start..]);
+            let book = package()
+                .part(target, "<x/>")
+                .part(rels, with_one)
+                .workbook();
+            let error = add_sheets(&book, &[copy_of("S", "S 2", None)])
+                .err()
+                .unwrap_or_else(|| panic!("{kind} was copied"));
+            assert!(error.to_string().contains(kind), "{error}");
+        }
+    }
+
+    /// Changes the sheets of `package` in a file and opens what it leaves.
+    fn changed(package: &Package, changes: &[(&str, Option<&str>)]) -> Result<Workbook> {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.xlsx");
+        fs::write(&path, package.bytes()).unwrap();
+        let changes: Vec<SheetChange> = changes
+            .iter()
+            .enumerate()
+            .map(|(index, (sheet, name))| SheetChange {
+                id: format!("c{index}"),
+                sheet: (*sheet).to_owned(),
+                name: name.map(str::to_owned),
+            })
+            .collect();
+        let result = change_sheets(&path, &changes);
+        let files = fs::read_dir(folder.path()).unwrap().count();
+        match result {
+            Ok(_) => {
+                assert_eq!(files, 1, "the staged file is left");
+                Workbook::open(&path)
+            }
+            Err(error) => {
+                assert_eq!(fs::read(&path).unwrap(), package.bytes());
+                Err(error)
+            }
+        }
+    }
+
+    #[test]
+    fn a_renamed_sheet_is_named_so_everywhere() {
+        let book = changed(&package(), &[("S", Some("売上 1"))]).unwrap();
+        let workbook = text(&book.parts, "xl/workbook.xml");
+        assert_eq!(attributes(workbook, "sheet", "name"), ["売上 1", "T"]);
+        assert!(workbook.contains("'売上 1'!$A$1"), "{workbook}");
+        assert!(
+            text(&book.parts, "xl/worksheets/sheet2.xml")
+                .contains("<f>'売上 1'!A1*2+SUM(Data[x])</f>")
+        );
+        assert!(text(&book.parts, "xl/charts/chart1.xml").contains("'売上 1'!$A$1:$A$3"));
+    }
+
+    /// A deleted sheet goes with the parts only it uses; formulas reading it
+    /// or its table read `#REF!`, and the sheets after it move one place.
+    #[test]
+    fn a_deleted_sheet_takes_its_parts_and_names_along() {
+        let book = changed(&package(), &[("S", None)]).unwrap();
+        let workbook = text(&book.parts, "xl/workbook.xml");
+        assert_eq!(attributes(workbook, "sheet", "name"), ["T"]);
+        assert_eq!(attributes(workbook, "workbookView", "activeTab"), ["0"]);
+        assert_eq!(
+            attributes(workbook, "definedName", "name"),
+            ["all", "other"]
+        );
+        assert_eq!(
+            attributes(workbook, "definedName", "localSheetId"),
+            ["-", "0"]
+        );
+        assert!(workbook.contains(">#REF!</definedName>"), "{workbook}");
+        let sheet = text(&book.parts, "xl/worksheets/sheet2.xml");
+        assert!(sheet.contains("<f>#REF!*2+SUM(#REF!)</f>"), "{sheet}");
+        assert!(sheet.contains("<f>A1+1</f>"), "{sheet}");
+        let left: Vec<&String> = book
+            .parts
+            .keys()
+            .filter(|part| {
+                [
+                    "tables", "charts", "drawings", "media", "comments", "sheet1",
+                ]
+                .iter()
+                .any(|name| part.contains(name))
+            })
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let types = text(&book.parts, "[Content_Types].xml");
+        assert!(
+            !types.contains("table1") && !types.contains("chart1"),
+            "{types}"
+        );
+    }
+
+    /// A part another sheet uses too stays when one of them is deleted.
+    #[test]
+    fn a_part_shared_with_another_sheet_stays() {
+        let shared = package().part(
+            "xl/worksheets/_rels/sheet2.xml.rels",
+            related(&[("i", "image", "../media/image1.png")]),
+        );
+        let book = changed(&shared, &[("S", None)]).unwrap();
+        assert!(book.parts.contains_key("xl/media/image1.png"));
+        assert!(!book.parts.contains_key("xl/charts/chart1.xml"));
+    }
+
+    #[test]
+    fn the_calculation_chain_goes_with_a_deleted_sheet() {
+        let mut rels = related(&[
+            ("r1", "worksheet", "worksheets/sheet1.xml"),
+            ("r2", "worksheet", "worksheets/sheet2.xml"),
+        ]);
+        rels = rels.replace(
+            "</Relationships>",
+            &format!(r#"<Relationship Id="r3" Type="{REL}/calcChain" Target="calcChain.xml"/></Relationships>"#),
+        );
+        let chained = package().part("xl/_rels/workbook.xml.rels", rels).part(
+            "xl/calcChain.xml",
+            format!(r#"<calcChain xmlns="{NS}"><c r="A1" i="1"/></calcChain>"#),
+        );
+        let book = changed(&chained, &[("S", None)]).unwrap();
+        assert!(!book.parts.contains_key("xl/calcChain.xml"));
+        assert!(!text(&book.parts, "xl/_rels/workbook.xml.rels").contains("calcChain"));
+    }
+
+    #[test]
+    fn a_sheet_a_pivot_table_reads_is_neither_renamed_nor_deleted() {
+        let pivot = package().part(
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            format!(r#"<pivotCacheDefinition xmlns="{NS}"><cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="S"/></cacheSource></pivotCacheDefinition>"#),
+        );
+        for change in [("S", None), ("S", Some("x"))] {
+            let error = changed(&pivot, &[change]).err().expect("refused");
+            assert!(
+                error.to_string().contains("pivot table reads from S"),
+                "{error}"
+            );
+        }
+        // Another sheet is.
+        assert!(changed(&pivot, &[("T", Some("x"))]).is_ok());
+        let unknown = changed(&package(), &[("無い", None)])
+            .err()
+            .expect("refused");
+        assert!(unknown.to_string().contains("no sheet"), "{unknown}");
+    }
+
+    #[test]
+    fn the_charts_of_a_copy_are_listed_naming_it() {
+        let sheets = [
+            json!({"name":"S","drawings":[{"chart_part":"xl/charts/chart1.xml"},{"chart_part":"xl/charts/lost.xml"},{}]}),
+        ];
+        let charts = [
+            json!({"part":"xl/charts/chart1.xml","formulas":["S!$A$1","T!$A$1"],"xml":"<c><f>S!$A$1</f><v>S!$A$1</v></c>"}),
+        ];
+        let copied = copied_charts(
+            &charts,
+            &sheets,
+            &[copy_of("S", "写し", None), copy_of("", "空", None)],
+        )
+        .unwrap();
+        assert_eq!(
+            copied,
+            [
+                json!({"part":"xl/charts/chart1-op1.xml","formulas":["写し!$A$1","T!$A$1"],"xml":"<c><f>写し!$A$1</f><v>S!$A$1</v></c>"})
+            ]
+        );
+    }
 }

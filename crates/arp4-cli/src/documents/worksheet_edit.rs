@@ -511,3 +511,202 @@ impl Store {
         Ok(report)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn add(name: &str, from: Option<&str>) -> WorksheetEdit {
+        WorksheetEdit {
+            name: name.into(),
+            from: from.map(str::to_owned),
+            next_to: None,
+            id: None,
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    fn change(sheet: &str, name: Option<&str>) -> SheetChangeEdit {
+        SheetChangeEdit {
+            sheet: sheet.into(),
+            name: name.map(str::to_owned),
+            id: None,
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_sheet_goes_where_it_is_told() {
+        let project = Project::orders();
+        let mut edit = add("間", None);
+        edit.next_to = Some(("T".into(), false));
+        let report = project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(report["operation"]["id"], "add-sheet-1");
+        assert_eq!(report["operation"]["before"], "T");
+        assert_eq!(report["sheets"], json!(["S", "間", "T"]));
+        let edit = add("末尾", None);
+        let report = project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        assert_eq!(report["sheets"], json!(["S", "間", "T", "末尾"]));
+        assert!(project.shown("間").is_empty());
+    }
+
+    /// The copy holds what the sheet holds now, with the edits made since
+    /// import, and reads itself where the sheet reads itself.
+    #[test]
+    fn a_copy_takes_the_current_values_and_its_own_formulas() {
+        let project = Project::workbook(&book(&cells(&[
+            ("A1", "元"),
+            ("B1", "2"),
+            ("C1", "=S!B1*2"),
+        ])));
+        project
+            .values(json!([{"sheet":"S","cell":"A1","before":"元","after":"改"}]))
+            .unwrap();
+        let mut edit = add("Copy", Some("S"));
+        edit.next_to = Some(("S".into(), true));
+        let report = project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        assert_eq!(report["operation"]["id"], "copy-sheet-1");
+        assert_eq!(project.shown("Copy"), ["A1=改", "B1=2", "C1==Copy!B1*2"]);
+        assert_eq!(project.shown("S"), ["A1=改", "B1=2", "C1==S!B1*2"]);
+    }
+
+    #[test]
+    fn names_excel_does_not_take_are_refused() {
+        let project = Project::orders();
+        let before = project.files();
+        let store = &project.store;
+        for name in ["t", "", "a/b", "[x]", &"長".repeat(32)] {
+            assert!(
+                store.add_worksheet(BOOK, false, &add(name, None)).is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                code(store.change_worksheet(BOOK, false, &change("S", Some(name)))),
+                "invalid_sheet",
+                "{name}"
+            );
+        }
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_deleted_sheet_takes_its_operations_and_edits_along() {
+        let project = Project::workbook(
+            &book(&cells(&[("A1", "残る")]))
+                .and_sheet("消す", worksheet(&cells(&[("A1", "値"), ("A2", "下")]))),
+        );
+        let after = || Position::After("1".into());
+        let mut insertion = sheet_edit(
+            "rows",
+            Axis::Rows,
+            EditKind::Insert {
+                position: after(),
+                count: Some(1),
+                style_from: None,
+                no_merges: false,
+                values: None,
+            },
+        );
+        insertion.sheet = "消す".into();
+        project.store.edit_sheet(BOOK, false, &insertion).unwrap();
+        project.insert_rows("kept", after(), 1).unwrap();
+        project
+            .values(json!([{"sheet":"消す","cell":"A1","before":"値","after":"新"}]))
+            .unwrap();
+        let report = project
+            .store
+            .change_worksheet(BOOK, false, &change("消す", None))
+            .unwrap();
+        assert_eq!(report["sheets"], json!(["S"]));
+        assert_eq!(report["dropped_operations"], json!(["rows"]));
+        assert_eq!(report["removed_pages"].as_array().unwrap().len(), 1);
+        assert_eq!(project.operation_ids(), ["kept", "delete-sheet-1"]);
+        let dir = project.store.document(BOOK).unwrap();
+        let mappings = read_mappings(&dir.join("mappings.yml")).unwrap();
+        let edits = mappings["value_edits"].as_array();
+        assert!(edits.is_none_or(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_sheet_renamed_is_listed_under_its_new_name() {
+        let project = Project::orders();
+        let report = project
+            .store
+            .change_worksheet(BOOK, false, &change("S", Some("注文")))
+            .unwrap();
+        assert_eq!(report["operation"]["kind"], "rename_sheet");
+        assert_eq!(report["sheets"], json!(["注文", "T"]));
+        assert!(report.get("removed_pages").is_none());
+    }
+
+    #[test]
+    fn the_last_sheet_and_unknown_sheets_are_not_deleted() {
+        let project = Project::workbook(&book(&cells(&[("A1", "a")])));
+        for sheet in ["S", "無い"] {
+            let edit = change(sheet, None);
+            assert_eq!(
+                code(project.store.change_worksheet(BOOK, false, &edit)),
+                "invalid_sheet"
+            );
+        }
+    }
+
+    #[test]
+    fn dry_runs_and_refused_requests_write_nothing() {
+        let project = Project::orders();
+        let before = project.files();
+        let store = &project.store;
+        let mut planned = add("新", None);
+        planned.dry_run = true;
+        let report = store.add_worksheet(BOOK, false, &planned).unwrap();
+        assert_eq!(report["state"], "planned");
+        assert_ne!(report["content"], project.content());
+        let mut planned = change("T", None);
+        planned.dry_run = true;
+        let report = store.change_worksheet(BOOK, false, &planned).unwrap();
+        assert_eq!(report["state"], "planned");
+
+        type Change = fn(&mut WorksheetEdit);
+        let cases: [(&str, Change); 3] = [
+            ("base_changed", |e| e.base = Some("0".repeat(64))),
+            ("invalid_reason", |e| e.reason = " ".into()),
+            ("invalid_operation_id", |e| e.id = Some("a b".into())),
+        ];
+        for (expected, alter) in cases {
+            let mut edit = add("新", None);
+            alter(&mut edit);
+            assert_eq!(code(store.add_worksheet(BOOK, false, &edit)), expected);
+            let edit = SheetChangeEdit {
+                sheet: "T".into(),
+                name: None,
+                id: edit.id,
+                reason: edit.reason,
+                base: edit.base,
+                dry_run: false,
+            };
+            assert_eq!(code(store.change_worksheet(BOOK, false, &edit)), expected);
+        }
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_sheet_operation_given_again_is_unchanged() {
+        let project = Project::orders();
+        let mut edit = add("新", None);
+        edit.id = Some("new".into());
+        project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        let again = project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        assert_eq!(again["state"], "unchanged");
+        edit.name = "別".into();
+        assert_eq!(
+            code(project.store.add_worksheet(BOOK, false, &edit)),
+            "operation_id_conflict"
+        );
+    }
+}

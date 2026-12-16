@@ -1823,3 +1823,230 @@ pub(super) fn font_changes(inspected: &Inspection) -> Result<Vec<Value>> {
     }
     Ok(changes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::{BOOK, Project, book, cells, code, refused, worksheet};
+    use super::*;
+
+    impl Project {
+        /// The request of `edits` on the content as it is now.
+        fn request(&self, edits: Value) -> Value {
+            let (base, sha) = self.store.edit_bases(BOOK, false).unwrap();
+            json!({"base":base,"source_sha256":sha,"actor":"test","reason":"test","edits":edits})
+        }
+
+        fn edit(&self, request: &Value) -> Result<Value> {
+            self.store.edit_values(BOOK, false, request, false)
+        }
+    }
+
+    #[test]
+    fn values_given_for_a_document_of_text_are_read_as_text() {
+        let request = json!({"edits":[{"before":5,"after":true},{"before":"a","after":null}]});
+        assert_eq!(
+            as_text(&request).unwrap()["edits"],
+            json!([{"before":"5","after":"true"},{"before":"a","after":null}])
+        );
+        assert_eq!(as_text(&json!({"edits":[{"after":"x"}]})), None);
+        assert!(same_value(&json!(5), &json!(5.0)));
+        assert!(!same_value(&json!(5), &json!("5")));
+        assert_eq!(read_as(&json!(5)), read_as(&json!("5")));
+        assert_eq!(read_as(&json!([5])), None);
+    }
+
+    #[test]
+    fn edited_values_are_shown_and_listed() {
+        let project = Project::orders();
+        let report = project
+            .values(json!([
+                {"sheet":"S","cell":"A2","before":"りんご","after":"もも"},
+                {"sheet":"S","cell":"B2","before":2,"after":7},
+                {"sheet":"S","cell":"B5","before":null,"after":"新規"}]))
+            .unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(report["new_cells"], 1);
+        assert_eq!(report["written"]["edits"].as_array().unwrap().len(), 3);
+        assert_eq!(report["written"]["edits"][1]["after"], 7);
+        let shown = project.shown("S");
+        for cell in ["A2=もも", "B2=7", "B5=新規", "C2==B2*10"] {
+            assert!(shown.iter().any(|s| s == cell), "{cell}: {shown:?}");
+        }
+    }
+
+    /// The sheet may be left out where the cell's value tells it.
+    #[test]
+    fn an_edit_without_a_sheet_is_placed_by_the_value_before() {
+        let project = Project::orders();
+        project
+            .values(json!([{"cell":"A2","before":"りんご","after":"もも"}]))
+            .unwrap();
+        assert!(project.shown("S").contains(&"A2=もも".to_owned()));
+        let refusal = refused(project.values(json!([{"cell":"B9","before":null,"after":1}])));
+        assert_eq!(refusal["code"], "invalid_request");
+        assert_eq!(refusal["edit"], 0);
+        assert!(
+            refusal["message"].as_str().unwrap().contains("S, T"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_request_not_filled_in_is_told_what_it_lacks() {
+        let project = Project::orders();
+        let edits = json!([{"sheet":"S","cell":"B2","before":2,"after":7}]);
+        let mut without = project.request(edits.clone());
+        without["base"] = json!("");
+        let refusal = refused(project.edit(&without));
+        assert_eq!(refusal["code"], "invalid_request");
+        assert!(
+            refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("gives no base")
+        );
+        let wrapped = json!({"value_edit":project.request(edits)});
+        let refusal = refused(project.edit(&wrapped));
+        assert!(
+            refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("without value_edit around it")
+        );
+        let files = project.files();
+        assert_eq!(
+            code(project.edit(&project.request(json!([])))),
+            "invalid_request"
+        );
+        assert_eq!(project.files(), files);
+    }
+
+    /// The same request sent again is told to be recorded; another on the
+    /// content it read is refused.
+    #[test]
+    fn a_request_sent_twice_is_recorded_once() {
+        let project = Project::orders();
+        let request = project.request(json!([{"sheet":"S","cell":"B2","before":2,"after":7}]));
+        project.edit(&request).unwrap();
+        let files = project.files();
+        let again = project.edit(&request).unwrap();
+        assert_eq!(again["state"], "unchanged");
+        assert_eq!(again["already_recorded"], true);
+        let mut other = request;
+        other["edits"][0]["after"] = json!(8);
+        let refusal = refused(project.edit(&other));
+        assert_eq!(refusal["code"], "base_changed");
+        assert_eq!(
+            refusal["current"]["base"],
+            project.request(json!([]))["base"]
+        );
+        assert_eq!(project.files(), files);
+    }
+
+    #[test]
+    fn a_dry_run_and_an_edit_of_nothing_write_nothing() {
+        let project = Project::orders();
+        let files = project.files();
+        let edit = |after: i64| json!([{"sheet":"S","cell":"B2","before":2,"after":after}]);
+        let request = project.request(edit(7));
+        let planned = project
+            .store
+            .edit_values(BOOK, false, &request, true)
+            .unwrap();
+        assert_eq!(planned["state"], "planned");
+        assert_eq!(project.values(edit(2)).unwrap()["state"], "unchanged");
+        assert_eq!(project.files(), files);
+    }
+
+    #[test]
+    fn targets_that_take_no_value_are_refused_by_name() {
+        let merged = book(&format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>"#,
+            cells(&[("A1", "題"), ("A2", "x"), ("B2", "y")])
+        ))
+        .and_sheet("T", worksheet(&cells(&[("A1", "z")])));
+        let project = Project::workbook(&merged);
+        let edit = |sheet: &str, cell: &str, before: Value| {
+            refused(
+                project.values(json!([{"sheet":"T","cell":"A1","before":"z","after":"w"},
+                    {"sheet":sheet,"cell":cell,"before":before,"after":"v"}])),
+            )
+        };
+        let hidden = edit("S", "B1", Value::Null);
+        assert_eq!(hidden["code"], "not_editable");
+        assert_eq!(hidden["target"], json!({"sheet":"S","cell":"B1"}));
+        assert_eq!(hidden["edit"], 1);
+        assert!(hidden["message"].as_str().unwrap().contains("A1:B1"));
+        let unknown = edit("無い", "A1", Value::Null);
+        assert_eq!(unknown["code"], "sheet_not_found");
+        assert_eq!(unknown["sheets"], json!(["S", "T"]));
+        assert_eq!(edit("S", "A2", json!("z"))["code"], "before_mismatch");
+        // No edit of a refused request is written.
+        assert_eq!(project.shown("T"), ["A1=z"]);
+    }
+
+    /// An address read before rows were inserted is told where its cell is
+    /// shown now.
+    #[test]
+    fn a_cell_moved_by_an_operation_is_told_where_it_is() {
+        let project = Project::orders();
+        project
+            .insert_rows("r1", super::super::Position::Before("2".to_owned()), 2)
+            .unwrap();
+        let refusal = refused(
+            project.values(json!([{"sheet":"S","cell":"A2","before":"りんご","after":"もも"}])),
+        );
+        assert_eq!(refusal["code"], "before_mismatch");
+        assert_eq!(refusal["target"], json!({"sheet":"S","cell":"A2"}));
+        assert_eq!(refusal["moved"]["shown_at"], "A4");
+        project
+            .values(json!([{"sheet":"S","cell":"A4","before":"りんご","after":"もも"}]))
+            .unwrap();
+        assert!(project.shown("S").contains(&"A4=もも".to_owned()));
+    }
+
+    const DATED: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>"#;
+
+    #[test]
+    fn a_date_typed_into_a_date_cell_is_its_serial_number() {
+        let project = Project::workbook(
+            &book(r#"<sheetData><row r="1"><c r="A1" s="1"><v>45292</v></c><c r="B1"><v>5</v></c></row></sheetData>"#)
+                .styles(DATED),
+        );
+        let report = project
+            .values(json!([{"sheet":"S","cell":"A1","before":"2024/1/1","after":"2024-02-01"}]))
+            .unwrap();
+        assert_eq!(report["converted"][0]["from"], "2024-02-01");
+        assert_eq!(report["converted"][0]["to"], 45_323);
+        assert_eq!(project.shown("S"), ["A1=45323", "B1=5"]);
+        // A cell that shows no date holds a number, which no text is.
+        let text = refused(
+            project.values(json!([{"sheet":"S","cell":"B1","before":5,"after":"2024/2/1"}])),
+        );
+        assert_eq!(text["code"], "value_type_mismatch");
+        assert_eq!(project.shown("S"), ["A1=45323", "B1=5"]);
+    }
+
+    #[test]
+    fn a_text_written_as_a_formula_is_told() {
+        let project = Project::orders();
+        let report = project
+            .values(json!([{"sheet":"S","cell":"B5","before":null,"after":"=B2+B3"}]))
+            .unwrap();
+        assert_eq!(
+            report["formula_texts"]["edits"],
+            json!([{"edit":0,"target":{"sheet":"S","cell":"B5"}}])
+        );
+        // One given to a cell holding a formula replaces it.
+        let formula = project
+            .values(json!([{"sheet":"S","cell":"C2","before":"=B2*10","after":"=B2*20"}]))
+            .unwrap();
+        assert!(formula.get("formula_texts").is_none(), "{formula}");
+        assert!(project.shown("S").contains(&"C2==B2*20".to_owned()));
+        let broken = refused(
+            project.values(json!([{"sheet":"S","cell":"C3","before":"=B3*10","after":"=SUM(B3"}])),
+        );
+        assert!(broken["message"].is_string(), "{broken}");
+        assert!(project.shown("S").contains(&"C3==B3*10".to_owned()));
+    }
+}

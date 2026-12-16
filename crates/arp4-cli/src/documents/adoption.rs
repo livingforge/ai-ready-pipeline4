@@ -595,3 +595,214 @@ impl Store {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn page(text: &str) -> Vec<u8> {
+        format!("<p>{text}</p>").into_bytes()
+    }
+
+    fn error(result: Result<Value>) -> String {
+        format!("{:#}", result.expect_err("not refused"))
+    }
+
+    /// A file holding a prompt, apart from the originals.
+    fn prompt(project: &Project) -> PathBuf {
+        let path = project.temp.path().join("prompt.txt");
+        fs::write(&path, "整理する").unwrap();
+        path
+    }
+
+    /// Changes the value A1 of the proposal of [`BOOK`] from `before`.
+    fn edit_proposal(project: &Project, before: &str, after: &str) {
+        let (base, sha) = project.store.edit_bases(BOOK, true).unwrap();
+        let request = json!({"base":base,"source_sha256":sha,"actor":"test","reason":"test",
+            "edits":[{"sheet":"S","cell":"A1","before":before,"after":after}]});
+        project
+            .store
+            .edit_values(BOOK, true, &request, false)
+            .unwrap();
+    }
+
+    fn one_cell(text: &str) -> Vec<u8> {
+        book(&cells(&[("A1", text)])).bytes()
+    }
+
+    #[test]
+    fn an_untouched_proposal_is_adopted_without_a_record() {
+        let project = Project::empty();
+        project.import("one.html", &page("一"));
+        let store = &project.store;
+        assert!(store.proposal_as_extracted("one.html").unwrap());
+        let adopted = store.adopt("one.html").unwrap();
+        assert_eq!(adopted["state"], "adopted_as_extracted");
+        assert!(store.ids("changes", None).unwrap().is_empty());
+        assert!(!store.arp.join("changes").exists(), "no empty folder");
+        assert_eq!(store.reviewer("one.html").unwrap(), None);
+        // Nothing is left to adopt.
+        assert!(store.adopt("one.html").is_err());
+    }
+
+    #[test]
+    fn an_edited_proposal_is_recorded_before_it_is_adopted() {
+        let project = Project::empty();
+        project.import(BOOK, &one_cell("前"));
+        edit_proposal(&project, "前", "後");
+        let store = &project.store;
+        assert!(!store.proposal_as_extracted(BOOK).unwrap());
+        assert!(error(store.adopt(BOOK)).contains("is not recorded and holds more than import"));
+        let prompt = prompt(&project);
+        assert!(error(store.record(BOOK, " ", "actor", &prompt)).contains("nonempty"));
+        let given = store.record(BOOK, "model", "actor", Path::new("整理する"));
+        assert!(error(given).contains("--prompt names the file"));
+        let formed = store.record(BOOK, "model", "actor", &prompt).unwrap();
+        assert_eq!(formed["prompt_sha256"], hash("整理する".as_bytes()));
+        // An edit after the record is not what was recorded.
+        edit_proposal(&project, "後", "再");
+        assert!(error(store.adopt(BOOK)).contains("proposal changed after record"));
+        store.record(BOOK, "model", "actor", &prompt).unwrap();
+        let adopted = store.adopt(BOOK).unwrap();
+        assert!(adopted.get("state").is_none());
+        assert_eq!(project.shown("S"), ["A1=再"]);
+        assert!(store.document(BOOK).unwrap().join("prompt.txt").is_file());
+    }
+
+    #[test]
+    fn edits_of_the_adopted_document_are_kept_from_a_new_import() {
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        let store = &project.store;
+        assert_eq!(store.kept_from_import("none.xlsx").unwrap(), None);
+        assert_eq!(store.kept_from_import(BOOK).unwrap(), None);
+        project
+            .values(json!([{"sheet":"S","cell":"A1","before":"一","after":"二"}]))
+            .unwrap();
+        assert_eq!(store.kept_from_import(BOOK).unwrap(), Some("edited"));
+        project.import(BOOK, &one_cell("三"));
+        assert_eq!(
+            store.adopt_import(BOOK).unwrap(),
+            json!({"document_id":BOOK,"state":"needs_record","not_adopted":"edited"})
+        );
+        assert_eq!(store.ids("changes", None).unwrap(), [BOOK]);
+    }
+
+    #[test]
+    fn a_review_is_kept_from_a_new_import_that_reads_otherwise() {
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        let store = &project.store;
+        store.review(BOOK, "確認者").unwrap();
+        project.import(BOOK, &one_cell("三"));
+        assert_eq!(store.kept_from_import(BOOK).unwrap(), Some("reviewed"));
+        let kept = store.adopt_import(BOOK).unwrap();
+        assert_eq!(kept["not_adopted"], "reviewed");
+    }
+
+    #[test]
+    fn a_proposal_is_adopted_only_on_the_original_it_was_made_from() {
+        let project = Project::empty();
+        project.import("one.html", &page("一"));
+        fs::write(project.original("one.html"), page("二")).unwrap();
+        assert!(error(project.store.adopt("one.html")).contains("source changed"));
+    }
+
+    #[test]
+    fn a_proposal_is_adopted_only_on_the_document_it_was_made_for() {
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        project.import(BOOK, &one_cell("二"));
+        let store = &project.store;
+        store
+            .record(BOOK, "model", "actor", &prompt(&project))
+            .unwrap();
+        // The adopted document is edited after the proposal was made.
+        let current = fs::read(project.original(BOOK)).unwrap();
+        fs::write(project.original(BOOK), one_cell("一")).unwrap();
+        project
+            .values(json!([{"sheet":"S","cell":"A1","before":"一","after":"別"}]))
+            .unwrap();
+        let shown = project.shown("S");
+        fs::write(project.original(BOOK), current).unwrap();
+        assert!(error(store.adopt(BOOK)).contains("authority changed since import"));
+        fs::write(project.original(BOOK), one_cell("一")).unwrap();
+        assert_eq!(project.shown("S"), shown);
+    }
+
+    #[test]
+    fn a_batch_takes_what_awaits_it_and_lists_the_rest() {
+        let project = Project::empty();
+        project.adopt("a/done.html", &page("済"));
+        project.import("a/new.html", &page("新"));
+        project.import("b/other.html", &page("他"));
+        let store = &project.store;
+        let adopt = |scope, dry_run| store.batch(&Batch::Adopt, Some(scope), None, dry_run);
+        let planned = adopt("a", true).unwrap();
+        assert_eq!(planned["planned"].as_array().unwrap().len(), 1);
+        assert_eq!(planned["planned"][0]["document_id"], "a/new.html");
+        assert_eq!(store.ids("changes", None).unwrap().len(), 2, "only planned");
+        let done = adopt("a", false).unwrap();
+        assert_eq!(done["adopted"], json!(["a/new.html"]));
+        assert_eq!(done["failed"], json!([]));
+        assert_eq!(store.ids("changes", None).unwrap(), ["b/other.html"]);
+        assert!(error(adopt("c", false)).contains("no document at or below c"));
+        let blank = Batch::Review { reviewer: " " };
+        assert!(store.batch(&blank, None, None, false).is_err());
+        let reviewed = store
+            .batch(&Batch::Review { reviewer: "者" }, None, None, false)
+            .unwrap();
+        // Documents adopted as extracted await no review.
+        assert_eq!(reviewed["reviewed"], json!([]));
+        assert_eq!(reviewed["skipped"].as_array().unwrap().len(), 2);
+    }
+
+    /// A plan saved by a dry run takes only what it lists, as it was.
+    #[test]
+    fn a_batch_by_plan_leaves_what_the_plan_did_not_see() {
+        let project = Project::empty();
+        project.import("one.html", &page("一"));
+        project.import("two.html", &page("二"));
+        let store = &project.store;
+        let planned = store.batch(&Batch::Adopt, None, None, true).unwrap();
+        let plan = json!({"action":"adopt","documents":planned["planned"]});
+        project.import("two.html", &page("二改"));
+        project.import("three.html", &page("三"));
+        let other = Batch::Review { reviewer: "者" };
+        assert!(error(store.batch(&other, None, Some(&plan), false)).contains("the plan is for"));
+        let done = store
+            .batch(&Batch::Adopt, None, Some(&plan), false)
+            .unwrap();
+        assert_eq!(done["adopted"], json!(["one.html"]));
+        let reasons: BTreeMap<&str, &str> = array(&done["skipped"])
+            .unwrap()
+            .iter()
+            .map(|skip| {
+                (
+                    skip["document_id"].as_str().unwrap(),
+                    skip["reason"].as_str().unwrap_or("none"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            BTreeMap::from([
+                ("three.html", "not_planned"),
+                ("two.html", "changed_since_plan")
+            ])
+        );
+    }
+
+    #[test]
+    fn an_id_is_a_folder_when_documents_are_below_it() {
+        let project = Project::empty();
+        project.import("a/one.html", &page("一"));
+        fs::create_dir(project.original("空")).unwrap();
+        for (id, folder) in [
+            ("a", true),
+            ("a/one.html", false),
+            ("空", true),
+            ("無", false),
+        ] {
+            assert_eq!(project.store.is_folder(id).unwrap(), folder, "{id}");
+        }
+    }
+}

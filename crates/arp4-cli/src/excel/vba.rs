@@ -333,4 +333,38 @@ mod tests {
             assert!(!names_cells(line), "{line}");
         }
     }
+
+    /// A module's text is read in the code page its project was saved in.
+    #[test]
+    fn text_is_decoded_by_the_code_page_of_the_project() {
+        use encoding_rs::*;
+        for (code_page, encoding, text) in [
+            (932, SHIFT_JIS, "課題一覧ｶﾅ"),
+            (936, GBK, "课题"),
+            (949, EUC_KR, "과제"),
+            (950, BIG5, "課題"),
+            (874, WINDOWS_874, "งาน"),
+            (866, IBM866, "Отчёт"),
+            (1250, WINDOWS_1250, "Příjem"),
+            (1251, WINDOWS_1251, "Отчёт"),
+            (1252, WINDOWS_1252, "Größe €"),
+            (1253, WINDOWS_1253, "Σύνολο"),
+            (1254, WINDOWS_1254, "Şube"),
+            (1255, WINDOWS_1255, "דוח"),
+            (1256, WINDOWS_1256, "تقرير"),
+            (1257, WINDOWS_1257, "Ąžuolas"),
+            (1258, WINDOWS_1258, "Đơn"),
+            (10000, MACINTOSH, "Größe"),
+            (51932, EUC_JP, "課題"),
+            (20932, EUC_JP, "課題"),
+            (54936, GB18030, "课题"),
+            (65001, UTF_8, "課題"),
+        ] {
+            let (bytes, _, unmappable) = encoding.encode(text);
+            assert!(!unmappable, "{code_page}");
+            assert_eq!(decode(&bytes, code_page), text, "{code_page}");
+        }
+        // One it does not know is read as Western European.
+        assert_eq!(decode(b"caf\xe9", 437), "café");
+    }
 }

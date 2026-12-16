@@ -418,3 +418,159 @@ pub(super) fn restore_cells(
     page.order();
     Ok(places)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn request(range: &str, shift: &str) -> CellRequest {
+        CellRequest {
+            sheet: "S".into(),
+            range: range.into(),
+            insertion: ["down", "right"].contains(&shift),
+            shift: shift.into(),
+            id: None,
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+            vba_unchanged: false,
+        }
+    }
+
+    /// A grid of three rows and columns, each cell holding its address.
+    fn grid() -> Project {
+        Project::workbook(&book(&cells(&[
+            ("A1", "a1"),
+            ("B1", "b1"),
+            ("C1", "c1"),
+            ("A2", "a2"),
+            ("B2", "b2"),
+            ("C2", "c2"),
+            ("A3", "a3"),
+            ("B3", "b3"),
+            ("C3", "c3"),
+        ])))
+    }
+
+    fn shift(project: &Project, range: &str, direction: &str) -> Value {
+        project
+            .store
+            .shift_cells(BOOK, false, &request(range, direction))
+            .unwrap()
+    }
+
+    #[test]
+    fn cells_inserted_move_those_below_or_beside_them_alone() {
+        let project = grid();
+        let report = shift(&project, "B1:B2", "down");
+        assert_eq!(report["operation"]["id"], "cells-in-1");
+        assert_eq!(report["operation"]["kind"], "insert_cells");
+        assert_eq!(report["moved_values"], 3);
+        assert_eq!(
+            project.shown("S"),
+            [
+                "A1=a1", "C1=c1", "A2=a2", "C2=c2", "A3=a3", "B3=b1", "C3=c3", "B4=b2", "B5=b3"
+            ]
+        );
+        let project = grid();
+        shift(&project, "A2", "right");
+        assert_eq!(
+            project.shown("S")[3..],
+            ["B2=a2", "C2=b2", "D2=c2", "A3=a3", "B3=b3", "C3=c3"]
+        );
+    }
+
+    #[test]
+    fn cells_deleted_are_reported_and_those_past_them_close_the_gap() {
+        let project = grid();
+        let report = shift(&project, "B1", "up");
+        assert_eq!(report["operation"]["id"], "cells-out-1");
+        assert!(report["deleted"].to_string().contains("b1"), "{report}");
+        assert_eq!(
+            project.shown("S"),
+            [
+                "A1=a1", "B1=b2", "C1=c1", "A2=a2", "B2=b3", "C2=c2", "A3=a3", "C3=c3"
+            ]
+        );
+        let project = grid();
+        shift(&project, "A2:B2", "left");
+        assert_eq!(
+            project.shown("S"),
+            [
+                "A1=a1", "B1=b1", "C1=c1", "A2=c2", "A3=a3", "B3=b3", "C3=c3"
+            ]
+        );
+    }
+
+    #[test]
+    fn formulas_follow_the_cells_shifted() {
+        let project = Project::orders();
+        shift(&project, "B3:C3", "down");
+        assert!(project.shown("S").contains(&"C4==B4*10".to_owned()));
+        assert_eq!(project.shown("T"), ["A1==S!C4"]);
+    }
+
+    #[test]
+    fn a_shift_taking_a_merge_apart_is_refused() {
+        let content = format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells>"#,
+            cells(&[("A1", "a"), ("A2", "結合"), ("A3", "c")])
+        );
+        let project = Project::workbook(&book(&content));
+        let before = project.files();
+        let edit = request("A1", "down");
+        let refusal = refused(project.store.shift_cells(BOOK, false, &edit));
+        assert!(
+            ["writeback_refused", "structural_edit_unsupported"]
+                .contains(&refusal["code"].as_str().unwrap()),
+            "{refusal}"
+        );
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_direction_the_edit_does_not_take_is_refused() {
+        let project = grid();
+        let mut edit = request("A1", "up");
+        edit.insertion = true;
+        assert_eq!(
+            code(project.store.shift_cells(BOOK, false, &edit)),
+            "invalid_operation"
+        );
+    }
+
+    #[test]
+    fn an_inverse_turns_only_what_adds_and_removes() {
+        use excel::OperationKind::*;
+        let of = |kind| StructuralOperation {
+            sheet: "S".into(),
+            id: "x".into(),
+            kind,
+            at: 2,
+            count: 3,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: Some((1, 2)),
+        };
+        for (kind, back) in [
+            (InsertRows, DeleteRows),
+            (DeleteRows, InsertRows),
+            (InsertColumns, DeleteColumns),
+            (DeleteColumns, InsertColumns),
+        ] {
+            let inverse = inverse(&of(kind));
+            assert!(inverse.kind == back);
+            assert_eq!(
+                (inverse.at, inverse.count, inverse.band),
+                (2, 3, Some((1, 2)))
+            );
+        }
+        assert!(matches!(
+            inverse(&of(MoveColumns { to: 5 })).kind,
+            MoveColumns { to: 5 }
+        ));
+    }
+}

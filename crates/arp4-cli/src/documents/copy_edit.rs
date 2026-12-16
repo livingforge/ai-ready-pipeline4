@@ -451,3 +451,166 @@ impl Store {
         Ok(report)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn copy(range: &str, to: &str) -> CopyRequest {
+        CopyRequest {
+            sheet: "S".into(),
+            range: range.into(),
+            to: to.into(),
+            formats: true,
+            values: true,
+            id: Some("c".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn cells_are_keyed_by_the_original_or_the_operation_that_added_them() {
+        let inserted = |kind, at| excel::StructuralOperation {
+            sheet: "S".into(),
+            id: "new".into(),
+            kind,
+            at,
+            count: 2,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        };
+        let key = |place, operations: &[_]| keys_at("S", place, operations).unwrap();
+        let rows = [inserted(excel::OperationKind::InsertRows, 3)];
+        let original = |row: &str, column: &str, address: &str| {
+            (row.to_owned(), column.to_owned(), Some(address.to_owned()))
+        };
+        assert_eq!(key((2, 2), &rows), original("r2", "B", "B2"));
+        assert_eq!(key((2, 4), &rows), ("new-2".into(), "B".into(), None));
+        assert_eq!(key((2, 5), &rows), original("r3", "B", "B3"));
+        let columns = [inserted(excel::OperationKind::InsertColumns, 1)];
+        assert_eq!(key((1, 4), &columns), ("r4".into(), "new-1".into(), None));
+        assert_eq!(key((3, 4), &columns), original("r4", "A", "A4"));
+    }
+
+    #[test]
+    fn values_and_formulas_are_pasted_with_relative_references_moved() {
+        let project = Project::orders();
+        let report = project
+            .store
+            .copy_cells(BOOK, false, &copy("A3:C3", "A4"))
+            .unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(report["values"], 3);
+        assert_eq!(report["operation"]["to"], "A4");
+        assert_eq!(
+            project.shown("S")[6..],
+            [
+                "A3=みかん",
+                "B3=3",
+                "C3==B3*10",
+                "A4=みかん",
+                "B4=3",
+                "C4==B4*10",
+                "A5=備考"
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_alone_leave_the_values_and_values_alone_record_no_operation() {
+        let project = Project::orders();
+        let shown = project.shown("S");
+        let mut edit = copy("A2:B2", "A4");
+        edit.values = false;
+        let report = project.store.copy_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(report["values"], 0);
+        assert_eq!(project.shown("S"), shown);
+        assert_eq!(project.operation_ids(), ["c"]);
+        let mut edit = copy("A2", "A4");
+        (edit.formats, edit.id) = (false, None);
+        project.store.copy_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(project.operation_ids(), ["c"]);
+        assert!(project.shown("S").contains(&"A4=りんご".to_owned()));
+        // The same values again are there already.
+        let again = project.store.copy_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(again["state"], "unchanged");
+    }
+
+    #[test]
+    fn a_range_cutting_a_merge_takes_the_whole_merge() {
+        let content = format!(
+            r#"{}<mergeCells count="2"><mergeCell ref="A1:B2"/><mergeCell ref="B3:C3"/></mergeCells>"#,
+            cells(&[("A1", "見出し"), ("A3", "左"), ("B3", "右"), ("H9", "終")])
+        );
+        let project = Project::workbook(&book(&content));
+        let report = project
+            .store
+            .copy_cells(BOOK, false, &copy("A2:A3", "E1"))
+            .unwrap();
+        // A1:B2 first, which then reaches the column of B3:C3.
+        assert_eq!(report["range_widened"]["given"], "A2:A3");
+        assert_eq!(report["range_widened"]["copied"], "A1:C3");
+        assert_eq!(report["operation"]["range"], "A1:C3");
+    }
+
+    #[test]
+    fn a_formula_and_a_value_do_not_replace_each_other() {
+        let project = Project::orders();
+        let before = project.files();
+        let edit = copy("B2", "C3");
+        let refusal = refused(project.store.copy_cells(BOOK, false, &edit));
+        assert_eq!(refusal["code"], "not_editable");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("C3 holds a formula"), "{message}");
+        let edit = copy("C2", "B3");
+        let refusal = refused(project.store.copy_cells(BOOK, false, &edit));
+        assert_eq!(refusal["code"], "not_editable");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("B3 holds a value"), "{message}");
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn a_copy_under_a_recorded_id_is_the_same_one_or_refused() {
+        let project = Project::orders();
+        let paste = |range| project.store.copy_cells(BOOK, false, &copy(range, "A4"));
+        paste("A2").unwrap();
+        assert_eq!(paste("A2").unwrap()["state"], "unchanged");
+        let refusal = refused(paste("A3"));
+        assert_eq!(refusal["code"], "operation_id_conflict");
+        assert_eq!(refusal["recorded"]["range"], "A2");
+    }
+
+    #[test]
+    fn copies_that_name_no_place_are_refused() {
+        let project = Project::orders();
+        let before = project.files();
+        type Change = fn(&mut CopyRequest);
+        let cases: [(&str, Change); 8] = [
+            ("invalid_arguments", |c| {
+                (c.formats, c.values) = (false, false);
+            }),
+            ("sheet_not_found", |c| c.sheet = "無い".into()),
+            ("base_changed", |c| c.base = Some("0".repeat(64))),
+            ("invalid_range", |c| c.range = "表".into()),
+            ("invalid_range", |c| c.to = "下".into()),
+            // The place named is of another size than the cells copied.
+            ("invalid_range", |c| c.to = "A7:B9".into()),
+            ("invalid_reason", |c| c.reason = "\t".into()),
+            ("invalid_operation_id", |c| c.id = Some("a/b".into())),
+        ];
+        for (number, (expected, change)) in cases.into_iter().enumerate() {
+            let mut edit = copy("A2:B2", "A4");
+            change(&mut edit);
+            let got = code(project.store.copy_cells(BOOK, false, &edit));
+            assert_eq!(got, expected, "case {number}");
+        }
+        assert!(project.files() == before);
+    }
+}

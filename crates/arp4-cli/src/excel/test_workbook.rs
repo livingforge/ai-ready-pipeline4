@@ -11,7 +11,7 @@ const CONTENT_TYPES: &str = "[Content_Types].xml";
 /// The parts of a workbook a test writes. Sheets are numbered from 1 in the
 /// order given (`xl/worksheets/sheet1.xml`, relationship `r1`); the styles
 /// and shared strings, when given, are related after them.
-pub(super) struct Package {
+pub(crate) struct Package {
     sheets: Vec<(String, String)>,
     workbook: String,
     styles: Option<String>,
@@ -21,7 +21,7 @@ pub(super) struct Package {
 
 impl Package {
     /// A workbook of one sheet `S` whose worksheet part is `worksheet`.
-    pub(super) fn sheet(worksheet: impl Into<String>) -> Self {
+    pub(crate) fn sheet(worksheet: impl Into<String>) -> Self {
         Self {
             sheets: vec![("S".to_owned(), worksheet.into())],
             workbook: String::new(),
@@ -33,34 +33,34 @@ impl Package {
 
     /// A workbook of one sheet `S` whose worksheet holds `content` (the
     /// members of `<worksheet>`, in the main namespace with `r` bound).
-    pub(super) fn content(content: &str) -> Self {
+    pub(crate) fn content(content: &str) -> Self {
         Self::sheet(format!(
             r#"<worksheet xmlns="{NS}" xmlns:r="{REL}">{content}</worksheet>"#
         ))
     }
 
     /// One more sheet, after those given.
-    pub(super) fn and_sheet(mut self, name: &str, worksheet: impl Into<String>) -> Self {
+    pub(crate) fn and_sheet(mut self, name: &str, worksheet: impl Into<String>) -> Self {
         self.sheets.push((name.to_owned(), worksheet.into()));
         self
     }
 
     /// Members of the workbook part after `<sheets>`, as `<definedNames>` or
     /// `<calcPr>`.
-    pub(super) fn workbook_content(mut self, content: &str) -> Self {
+    pub(crate) fn workbook_content(mut self, content: &str) -> Self {
         self.workbook.push_str(content);
         self
     }
 
     /// The styles part, `xl/styles.xml`.
-    pub(super) fn styles(mut self, styles: impl Into<String>) -> Self {
+    pub(crate) fn styles(mut self, styles: impl Into<String>) -> Self {
         self.styles = Some(styles.into());
         self
     }
 
     /// The shared strings part, `xl/sharedStrings.xml`, of the items given
     /// (the members of each `<si>`).
-    pub(super) fn shared_strings(mut self, items: &[&str]) -> Self {
+    pub(crate) fn shared_strings(mut self, items: &[&str]) -> Self {
         let items: String = items
             .iter()
             .map(|item| format!("<si>{item}</si>"))
@@ -71,13 +71,13 @@ impl Package {
 
     /// Another part, or one in place of a part the package writes itself
     /// (`[Content_Types].xml`, a worksheet's).
-    pub(super) fn part(mut self, name: &str, text: impl Into<String>) -> Self {
+    pub(crate) fn part(mut self, name: &str, text: impl Into<String>) -> Self {
         self.parts.push((name.to_owned(), text.into()));
         self
     }
 
     /// The package's bytes, as a file of the workbook holds them.
-    pub(super) fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         let mut files: Vec<(String, String)> = Vec::new();
         let sheets: String = self
             .sheets
@@ -149,7 +149,7 @@ impl Package {
     }
 
     /// The workbook the package opens as.
-    pub(super) fn workbook(&self) -> Workbook {
+    pub(crate) fn workbook(&self) -> Workbook {
         Workbook::from_bytes(self.bytes()).unwrap()
     }
 }

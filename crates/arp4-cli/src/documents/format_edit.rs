@@ -400,3 +400,201 @@ impl Store {
         Ok(report)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    fn format(range: &str) -> FormatRequest {
+        FormatRequest {
+            sheet: "S".into(),
+            range: range.into(),
+            from: None,
+            wrap: None,
+            shrink: None,
+            horizontal: None,
+            vertical: None,
+            bold: None,
+            italic: None,
+            strike: None,
+            underline: None,
+            fill: None,
+            number_format: None,
+            borders: vec![],
+            row_height: None,
+            column_width: None,
+            merge: None,
+            id: Some("f".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        }
+    }
+
+    fn message(result: Result<Value>) -> String {
+        let refusal = refused(result);
+        assert_eq!(refusal["code"], "invalid_format");
+        refusal["message"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn colors_are_six_hex_digits_in_capitals() {
+        assert_eq!(color("d9d9d9", "--fill").unwrap(), "D9D9D9");
+        assert_eq!(color("#00ffAA", "--fill").unwrap(), "00FFAA");
+        for wrong in ["", "FFF", "FF00FF00", "GGGGGG", "赤"] {
+            let error = color(wrong, "--fill").unwrap_err().to_string();
+            assert!(error.contains("--fill takes a color as RRGGBB"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_border_gives_edges_a_style_and_maybe_a_color() {
+        assert_eq!(
+            border_line("outline:thin").unwrap(),
+            json!({"edges":"outline","style":"thin"})
+        );
+        assert_eq!(
+            border_line("top:mediumDashed:ff0000").unwrap(),
+            json!({"edges":"top","style":"mediumDashed","color":"FF0000"})
+        );
+        for (wrong, says) in [
+            ("thin", "must be edges:style[:RRGGBB], such as"),
+            ("around:thin", "edges around must be one of"),
+            ("all:wavy", "style wavy must be one of"),
+            ("all:thin:red", "takes a color as RRGGBB"),
+            ("all:thin:FF0000:x", "must be edges:style[:RRGGBB]"),
+        ] {
+            assert!(message(border_line(wrong)).contains(says), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn only_the_settings_given_are_recorded() {
+        let project = Project::orders();
+        let mut edit = format("A1:C1");
+        edit.bold = Some(true);
+        edit.fill = Some("#d9d9d9".into());
+        edit.borders = vec!["all:thin".into(), "bottom:double:ff0000".into()];
+        edit.row_height = Some("24.5".into());
+        let shown = project.shown("S");
+        let report = project.store.format_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(
+            report["operation"],
+            json!({"id":"f","kind":"format_cells","sheet":"S","reason":"test","range":"A1:C1",
+                "bold":true,"fill":"D9D9D9","row_height":24.5,
+                "borders":[{"edges":"all","style":"thin"},
+                    {"edges":"bottom","style":"double","color":"FF0000"}]})
+        );
+        assert_eq!(
+            project.store.operations(BOOK, false).unwrap(),
+            [report["operation"].clone()]
+        );
+        assert_eq!(project.shown("S"), shown, "values stay as they are");
+    }
+
+    #[test]
+    fn no_fill_and_a_fitted_height_are_words() {
+        let project = Project::orders();
+        let mut edit = format("A1");
+        edit.fill = Some("none".into());
+        edit.row_height = Some("auto".into());
+        let report = project.store.format_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(report["operation"]["fill"], "none");
+        assert_eq!(report["operation"]["row_height"], "auto");
+        edit.id = None;
+        edit.row_height = Some("高い".into());
+        assert!(
+            message(project.store.format_cells(BOOK, false, &edit))
+                .contains("--row-height must be points or auto")
+        );
+    }
+
+    /// One cell's format given to a wider row is warned of; a merge the cell
+    /// heads counts with its whole width.
+    #[test]
+    fn a_format_taken_from_one_cell_for_more_columns_warns() {
+        let content = format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells>"#,
+            cells(&[("A1", "a"), ("A2", "b"), ("C3", "c")])
+        );
+        let project = Project::workbook(&book(&content));
+        let dir = project.store.document(BOOK).unwrap();
+        let inspected = project.store.inspect(&dir, false).unwrap();
+        let warned =
+            |from: &str, range: &str| wider_than(&inspected, "S", from, range).unwrap().is_some();
+        assert!(!warned("A1", "A3"));
+        assert!(!warned("A1", "A3:A5"), "one column as the cell is");
+        assert!(warned("A1", "A3:B3"));
+        assert!(!warned("A2", "A3:B3"), "the merge is two columns wide");
+        assert!(warned("A2", "A3:C3"));
+        assert!(!warned("A1:C1", "A3:C3"), "a range gives each its own");
+
+        let mut edit = format("A3:B3");
+        edit.from = Some("A1".into());
+        let report = project.store.format_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(report["warnings"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn an_operation_recorded_again_is_unchanged_and_another_under_its_id_refused() {
+        let project = Project::orders();
+        let mut edit = format("A1");
+        edit.bold = Some(true);
+        project.store.format_cells(BOOK, false, &edit).unwrap();
+        let before = project.files();
+        let again = project.store.format_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(again["state"], "unchanged");
+        edit.bold = Some(false);
+        let refusal = refused(project.store.format_cells(BOOK, false, &edit));
+        assert_eq!(refusal["code"], "operation_id_conflict");
+        assert_eq!(refusal["recorded"]["bold"], true);
+        assert!(project.files() == before);
+        edit.id = None;
+        let report = project.store.format_cells(BOOK, false, &edit).unwrap();
+        assert_eq!(report["operation"]["id"], "format-1");
+    }
+
+    #[test]
+    fn operations_refuse_what_they_cannot_record() {
+        let project = Project::orders();
+        let before = project.files();
+        type Change = fn(&mut FormatRequest);
+        let cases: [(&str, Change); 6] = [
+            ("sheet_not_found", |f| f.sheet = "無い".into()),
+            ("invalid_reason", |f| f.reason = " ".into()),
+            ("base_changed", |f| f.base = Some("0".repeat(64))),
+            ("invalid_operation_id", |f| f.id = Some("書式".into())),
+            ("invalid_operation", |f| f.range = "A1:".into()),
+            ("invalid_operation", |f| f.horizontal = Some("斜め".into())),
+        ];
+        let mut edit = format("A1");
+        edit.bold = Some(true);
+        for (number, (expected, change)) in cases.into_iter().enumerate() {
+            let mut edit = format("A1");
+            edit.bold = Some(true);
+            change(&mut edit);
+            let got = code(project.store.format_cells(BOOK, false, &edit));
+            assert_eq!(got, expected, "case {number}");
+        }
+        fs::write(project.original(BOOK), b"changed").unwrap();
+        assert_eq!(
+            code(project.store.format_cells(BOOK, false, &edit)),
+            "source_changed"
+        );
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn documents_of_other_formats_take_no_sheet_operation() {
+        let project = Project::empty();
+        project.adopt("note.html", "<p>本文</p>".as_bytes());
+        let mut edit = format("A1");
+        edit.bold = Some(true);
+        assert_eq!(
+            code(project.store.format_cells("note.html", false, &edit)),
+            "unsupported_format"
+        );
+    }
+}

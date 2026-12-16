@@ -303,7 +303,7 @@ fn custom_path(path: Node<'_, '_>) -> Option<String> {
             ("arcTo", _) => {
                 let value = |name: &str| step.attribute(name)?.parse::<f64>().ok();
                 let (rx, ry) = (value("wR")?, value("hR")?);
-                let (start, swing) = (value("stAng")? / 60_000.0, value("swAng")? / 60_000.0);
+                let (mut start, swing) = (value("stAng")? / 60_000.0, value("swAng")? / 60_000.0);
                 // An angle is that of the ray from the centre; the point of
                 // the ellipse on it is at another angle of its circle.
                 let on = |degrees: f64| {
@@ -311,16 +311,27 @@ fn custom_path(path: Node<'_, '_>) -> Option<String> {
                     let t = (rx * angle.sin()).atan2(ry * angle.cos());
                     (rx * t.cos(), ry * t.sin())
                 };
-                let (from, to) = (on(start), on(start + swing));
-                current = (current.0 - from.0 + to.0, current.1 - from.1 + to.1);
-                let _ = write!(
-                    d,
-                    "A{rx:.0},{ry:.0} 0 {} {} {:.0},{:.0}",
-                    u8::from(swing.abs() > 180.0),
-                    u8::from(swing > 0.0),
-                    current.0,
-                    current.1
-                );
+                // A full turn ends where it starts, and SVG draws nothing of
+                // an arc between one point and itself: it is drawn in halves.
+                let steps: &[f64] = if swing.abs() >= 360.0 {
+                    &[180.0, 180.0]
+                } else {
+                    &[swing.abs()]
+                };
+                for step in steps {
+                    let end = start + step.copysign(swing);
+                    let (from, to) = (on(start), on(end));
+                    current = (current.0 - from.0 + to.0, current.1 - from.1 + to.1);
+                    let _ = write!(
+                        d,
+                        "A{rx:.0},{ry:.0} 0 {} {} {:.0},{:.0}",
+                        u8::from(*step > 180.0),
+                        u8::from(swing > 0.0),
+                        current.0,
+                        current.1
+                    );
+                    start = end;
+                }
                 continue;
             }
             _ => return None,
@@ -1092,5 +1103,115 @@ mod tests {
         assert_eq!(look.height(1), 20.0);
         assert_eq!(look.height(2), 40.0);
         assert_eq!(look.height(3), 0.0);
+    }
+
+    fn shape(properties: &str, body: &str) -> String {
+        format!(
+            r#"<sp xmlns:a="{DRAWING}"><spPr>{properties}</spPr><txBody><a:bodyPr {body}/></txBody></sp>"#
+        )
+    }
+
+    /// The paths of a custom geometry of a shape 200 by 100.
+    fn paths(content: &str) -> Vec<CustomPath> {
+        let xml = shape(
+            &format!(
+                r#"<a:xfrm><a:ext cx="200" cy="100"/></a:xfrm><a:custGeom><a:pathLst>{content}</a:pathLst></a:custGeom>"#
+            ),
+            "",
+        );
+        shape_extras(Document::parse(&xml).unwrap().root_element()).paths
+    }
+
+    #[test]
+    fn a_custom_geometry_is_drawn_step_by_step() {
+        let step = |name: &str, points: &[(i32, i32)]| {
+            let points: String = points
+                .iter()
+                .map(|(x, y)| format!(r#"<a:pt x="{x}" y="{y}"/>"#))
+                .collect();
+            format!("<a:{name}>{points}</a:{name}>")
+        };
+        let sized = [
+            step("moveTo", &[(0, 5)]),
+            step("lnTo", &[(20, 5)]),
+            step("quadBezTo", &[(1, 2), (3, 4)]),
+            step("cubicBezTo", &[(5, 6), (7, 8), (9, 10)]),
+            step("close", &[]),
+        ]
+        .concat();
+        let unsized_one = step("moveTo", &[(0, 0)]) + &step("lnTo", &[(200, 100)]);
+        let paths = paths(&format!(
+            r#"<a:path w="20" h="10" fill="none" stroke="0">{sized}</a:path><a:path>{unsized_one}</a:path>"#
+        ));
+        assert_eq!(paths[0].d, "M0,5L20,5Q1,2 3,4C5,6 7,8 9,10Z");
+        assert_eq!((paths[0].width, paths[0].height), (20.0, 10.0));
+        assert!(!paths[0].filled && !paths[0].stroked);
+        // One without a size of its own is in the shape's.
+        assert_eq!((paths[1].width, paths[1].height), (200.0, 100.0));
+        assert!(paths[1].filled && paths[1].stroked);
+    }
+
+    #[test]
+    fn an_arc_runs_from_where_the_path_stands() {
+        let arc = |start: i32, swing: i32| {
+            let path = format!(
+                r#"<a:path w="20" h="10"><a:moveTo><a:pt x="20" y="5"/></a:moveTo><a:arcTo wR="10" hR="5" stAng="{}" swAng="{}"/></a:path>"#,
+                start * 60_000,
+                swing * 60_000
+            );
+            paths(&path).remove(0).d
+        };
+        assert_eq!(arc(0, 90), "M20,5A10,5 0 0 1 10,10");
+        assert_eq!(arc(0, -90), "M20,5A10,5 0 0 0 10,0");
+        assert_eq!(arc(0, 270), "M20,5A10,5 0 1 1 10,0");
+        // A full turn ends where it starts, which SVG draws nothing for in
+        // one arc.
+        assert_eq!(arc(0, 360), "M20,5A10,5 0 0 1 0,5A10,5 0 0 1 20,5");
+    }
+
+    #[test]
+    fn a_path_naming_a_guide_is_not_drawn() {
+        for path in [
+            r#"<a:moveTo><a:pt x="hc" y="0"/></a:moveTo>"#,
+            r#"<a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="wd2" hR="5" stAng="0" swAng="5400000"/>"#,
+            r#"<a:moveTo/>"#,
+            "",
+        ] {
+            let drawn = paths(&format!(r#"<a:path w="1" h="1">{path}</a:path>"#));
+            assert!(drawn.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_extras_of_a_shape_are_read_from_its_properties() {
+        let xml = shape(
+            r#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/><a:gd name="other" fmla="*/ w 1 2"/></a:avLst></a:prstGeom><a:ln><a:headEnd type="arrow" w="lg"/></a:ln>"#,
+            r#"vert="eaVert""#,
+        );
+        let extras = shape_extras(Document::parse(&xml).unwrap().root_element());
+        let adjust: Vec<_> = extras.adjust.iter().collect();
+        assert_eq!(format!("{adjust:?}"), r#"[("adj", 25000.0)]"#);
+        assert_eq!(extras.text_direction.as_deref(), Some("eaVert"));
+        assert_eq!(extras.head_size, Some(("lg".to_owned(), "med".to_owned())));
+        assert_eq!(extras.tail_size, None);
+        let level = shape("", r#"vert="horz""#);
+        let extras = shape_extras(Document::parse(&level).unwrap().root_element());
+        assert_eq!(extras.text_direction, None);
+    }
+
+    #[test]
+    fn raised_and_lowered_runs_of_shared_strings_are_found() {
+        let script = |kind: &str, text: &str| {
+            format!(r#"<r><rPr><vertAlign val="{kind}"/></rPr><t>{text}</t></r>"#)
+        };
+        let doc = format!(
+            r#"<sst xmlns="{NS}"><si><t>x2</t></si><si><r><t>面積m</t></r>{}<r><t> H</t></r>{}{}</si></sst>"#,
+            script("superscript", "2"),
+            script("subscript", "12"),
+            script("baseline", "O"),
+        );
+        let runs = script_runs(&Document::parse(&doc).unwrap());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(*runs[&1], [(3, 4, true), (6, 8, false)]);
     }
 }

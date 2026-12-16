@@ -88,7 +88,7 @@ pub use table_labels::{ensure_table_label_edit, ensure_unique_table_headers, tab
 mod table_labels;
 use table_labels::*;
 #[cfg(test)]
-mod test_workbook;
+pub(crate) mod test_workbook;
 
 use crate::data::*;
 use anyhow::{Context, Result, bail, ensure};

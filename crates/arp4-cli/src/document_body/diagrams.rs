@@ -565,3 +565,268 @@ pub(crate) fn expand(
     ensure!(written.next().is_none(), "element count changed");
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(key: &str, inside: Option<&str>, texts: &[usize]) -> DiagramShape {
+        DiagramShape {
+            key: key.to_owned(),
+            name: "rect".to_owned(),
+            at: None,
+            inside: inside.map(str::to_owned),
+            texts: texts.to_vec(),
+        }
+    }
+
+    fn end(key: &str, near: bool) -> LineEnd {
+        LineEnd::Shape {
+            key: key.to_owned(),
+            near,
+        }
+    }
+
+    fn line(start: LineEnd, finish: LineEnd, arrow: Arrow) -> DiagramLine {
+        DiagramLine {
+            start,
+            end: finish,
+            arrow,
+            dashed: false,
+            texts: vec![],
+        }
+    }
+
+    /// Shapes s1 (text at 1), s2 (2 and 3) in s3 (no text) and s4 (4), and a
+    /// line with the text at 5; the drawing itself is at 0.
+    fn flow(lines: Vec<DiagramLine>) -> Diagram {
+        Diagram {
+            at: Some("B2:D9".to_owned()),
+            shapes: vec![
+                shape("s1", None, &[1]),
+                shape("s2", Some("s3"), &[2, 3]),
+                shape("s3", None, &[]),
+                shape("s4", None, &[4]),
+            ],
+            lines,
+            check_box: None,
+            members: vec![0, 1, 2, 3, 4, 5],
+        }
+    }
+
+    fn texts() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!("受付"),
+            json!("検品\n担当"),
+            json!(3),
+            json!("受付"),
+            json!("はい"),
+        ]
+    }
+
+    fn body(diagram: &Diagram, texts: &[Value]) -> Value {
+        diagram.body(&|place| Ok(&texts[place])).unwrap().to_json()
+    }
+
+    #[test]
+    fn a_line_is_written_by_the_texts_of_what_it_joins() {
+        let mut dashed = line(end("s2", true), end("s3", false), Arrow::Backward);
+        dashed.dashed = true;
+        let mut labelled = line(end("s1", false), end("s2", false), Arrow::Forward);
+        labelled.texts = vec![5];
+        let cell = LineEnd::Other {
+            label: "セルA1".to_owned(),
+            near: true,
+        };
+        let diagram = flow(vec![
+            labelled,
+            dashed,
+            line(end("s4", true), end("s2", true), Arrow::Both),
+            line(end("s4", false), cell, Arrow::None),
+            line(end("lost", false), end("s3", false), Arrow::Forward),
+        ]);
+        assert_eq!(
+            body(&diagram, &texts()),
+            json!({
+                "at":"B2:D9",
+                "shapes":[
+                    {"id":"s1","shape":"rect","text":"受付"},
+                    {"id":"s2","shape":"rect","in":"s3","text":["検品\n担当",3]},
+                    {"id":"s3","shape":"rect"},
+                    {"id":"s4","shape":"rect","text":"受付"}],
+                "lines":[
+                    // Two shapes show 受付, and are told by their keys.
+                    {"line":"受付(s1) → 検品 担当 3","text":"はい"},
+                    "s3 → 検品 担当 3（破線・検品 担当 3側は近接で推定）",
+                    "受付(s4) ↔ 検品 担当 3（両端は近接で推定）",
+                    "受付(s4) — セルA1（セルA1側は近接で推定）",
+                    "lost → s3"]
+            })
+        );
+    }
+
+    /// The texts are what a page edits; a line may still name its shapes by
+    /// the texts they had.
+    #[test]
+    fn the_texts_of_an_edited_diagram_are_read_back() {
+        let mut labelled = line(end("s1", false), end("s2", false), Arrow::Forward);
+        labelled.texts = vec![5];
+        let diagram = flow(vec![
+            labelled,
+            line(end("s2", false), end("s4", false), Arrow::Forward),
+        ]);
+        let mut edited = body(&diagram, &texts());
+        edited["shapes"][0]["text"] = json!("申請");
+        edited["shapes"][1]["text"][1] = json!(false);
+        edited["lines"][0]["text"] = Value::Null;
+        assert_eq!(
+            diagram.values(edited).unwrap(),
+            [
+                (0, Value::Null),
+                (1, json!("申請")),
+                (2, json!("検品\n担当")),
+                (3, json!(false)),
+                (4, json!("受付")),
+                (5, Value::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_follows_the_drawings_is_not_edited() {
+        let diagram = flow(vec![line(
+            end("s1", false),
+            end("s2", false),
+            Arrow::Forward,
+        )]);
+        let written = body(&diagram, &texts());
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut edited = written.clone();
+            change(&mut edited);
+            format!("{:#}", diagram.values(edited).unwrap_err())
+        };
+        let follows = "its shapes and lines follow the original's drawings";
+        for (change, told) in [
+            (
+                &(|v: &mut Value| v["shapes"][0]["shape"] = json!("ellipse"))
+                    as &dyn Fn(&mut Value),
+                follows,
+            ),
+            (&|v| v["shapes"][0]["id"] = json!("s9"), follows),
+            (&|v| v["at"] = json!("A1"), follows),
+            (&|v| v["more"] = json!(1), follows),
+            (
+                &|v| drop(v["shapes"].as_array_mut().unwrap().pop()),
+                follows,
+            ),
+            (
+                &|v| v["lines"].as_array_mut().unwrap().push(json!("a → b")),
+                follows,
+            ),
+            (
+                &|v| v["shapes"][2]["text"] = json!("x"),
+                "shape s3 has no text",
+            ),
+            (
+                &|v| drop(v["shapes"][0].as_object_mut().unwrap().remove("text")),
+                "shape s1 lost its text",
+            ),
+            (&|v| v["shapes"][0]["text"] = json!(["x"]), "must be text"),
+            (
+                &|v| v["shapes"][1]["text"] = json!(["x"]),
+                "must keep its 2 paragraphs",
+            ),
+            (
+                &|v| v["shapes"][1]["text"] = json!([{}, 1]),
+                "the paragraphs of shape s2 must be text",
+            ),
+            (
+                &|v| *v = json!("図"),
+                "must be a map of its shapes and lines",
+            ),
+        ] {
+            let error = refused(change);
+            assert!(error.contains(told), "{told}: {error}");
+            assert!(
+                error.contains("diagram at B2:D9") || error.contains("shape s"),
+                "{error}"
+            );
+        }
+    }
+
+    fn check_box(texts: &[usize]) -> Diagram {
+        Diagram {
+            at: None,
+            shapes: vec![shape("c1", None, texts)],
+            lines: vec![],
+            check_box: Some(CheckBox {
+                checked: Some(true),
+                linked_cell: Some("B4".to_owned()),
+            }),
+            members: vec![0],
+        }
+    }
+
+    #[test]
+    fn of_a_check_box_the_label_alone_is_edited() {
+        let diagram = check_box(&[0]);
+        let written = body(&diagram, &[json!("確認済み")]);
+        assert_eq!(
+            written,
+            json!({"text":"確認済み","checked":true,"linked_cell":"B4"})
+        );
+        assert_eq!(diagram.kind(), CHECKBOX);
+        let mut edited = written.clone();
+        edited["text"] = json!("承認済み");
+        assert_eq!(diagram.values(edited).unwrap(), [(0, json!("承認済み"))]);
+        let mut turned = written;
+        turned["checked"] = json!(false);
+        let error = diagram.values(turned).unwrap_err().to_string();
+        assert!(error.contains("check box of c1: its state"), "{error}");
+        let mixed = Diagram {
+            check_box: Some(CheckBox {
+                checked: None,
+                linked_cell: None,
+            }),
+            ..check_box(&[])
+        };
+        assert_eq!(body(&mixed, &[]), json!({"checked":null}));
+    }
+
+    #[test]
+    fn an_element_is_of_one_diagram() {
+        let diagrams = Diagrams::new(vec![flow(vec![])]).unwrap();
+        assert!(diagrams.of(0).unwrap().1);
+        assert!(!diagrams.of(4).unwrap().1);
+        assert!(diagrams.of(6).is_none());
+        assert!(!diagrams.is_empty());
+        assert!(Diagrams::new(vec![check_box(&[0]), flow(vec![])]).is_err());
+        let mut empty = check_box(&[]);
+        empty.members.clear();
+        assert!(Diagrams::new(vec![empty]).is_err());
+    }
+
+    /// What is read of a picture is written and checked, and not taken as a
+    /// value of the document.
+    #[test]
+    fn the_readings_of_pictures_are_checked_and_left_out() {
+        let reading = Ordered::Map(vec![("text", Ordered::Text("図".to_owned()))]);
+        let diagrams = Diagrams::default().read(
+            HashMap::from_iter([(2, std::sync::Arc::new(reading.clone()))]),
+            &[std::sync::Arc::new(reading)],
+        );
+        assert_eq!(diagrams.held(1, "picture", json!("x")).unwrap(), "x");
+        for written in [json!({"text":"図"}), Value::Null] {
+            assert_eq!(diagrams.held(2, "picture", written).unwrap(), Value::Null);
+        }
+        assert!(diagrams.held(2, "picture", json!({"text":"別"})).is_err());
+        let mut page = json!({"visuals":[{"text":"図"}],"page":1});
+        let fields = page.as_object_mut().unwrap();
+        diagrams.take_visuals(fields).unwrap();
+        assert_eq!(fields.len(), 1);
+        diagrams.take_visuals(fields).unwrap();
+        fields.insert("visuals".to_owned(), json!([]));
+        assert!(diagrams.take_visuals(fields).is_err());
+    }
+}

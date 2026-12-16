@@ -1557,4 +1557,52 @@ mod tests {
         assert_eq!(map_format_span(3, 4, &insert, false).unwrap(), Some((4, 5)));
         assert_eq!(Area::parse("$B$2:$C$3").unwrap().render().unwrap(), "B2:C3");
     }
+
+    #[test]
+    fn tables_are_renamed_where_a_formula_names_them() {
+        let renamed = BTreeMap::from([
+            ("data".to_owned(), "Data3".to_owned()),
+            ("売上".to_owned(), "売上5".to_owned()),
+        ]);
+        for (formula, expected) in [
+            ("SUM(Data[x])+ROWS(data)", "SUM(Data3[x])+ROWS(Data3)"),
+            (
+                "SUM(売上[[#This Row],[数量]])",
+                "SUM(売上5[[#This Row],[数量]])",
+            ),
+            // A longer name, a function, a sheet and text are not the table.
+            ("Data2[x]+MyData+Data.x", "Data2[x]+MyData+Data.x"),
+            ("Data(1)+Data!A1", "Data(1)+Data!A1"),
+            (
+                r#""Data"&'Data'!A1&Data[x]"#,
+                r#""Data"&'Data'!A1&Data3[x]"#,
+            ),
+            (r#""a""Data"&Data[x]"#, r#""a""Data"&Data3[x]"#),
+            ("'It''s Data'!A1+Data[x]", "'It''s Data'!A1+Data3[x]"),
+            (r#""Data"#, r#""Data"#),
+        ] {
+            assert_eq!(rename_tables(formula, &renamed), expected);
+        }
+        assert_eq!(rename_tables("Data[x]", &BTreeMap::new()), "Data[x]");
+    }
+
+    #[test]
+    fn references_to_a_deleted_sheet_and_its_tables_read_ref() {
+        let tables = BTreeSet::from(["data".to_owned()]);
+        for (formula, expected) in [
+            ("S!A1+T!A1", "#REF!+T!A1"),
+            ("SUM('s'!A1:B2,A1)", "SUM(#REF!,A1)"),
+            ("SUM(Data[x])+Other[x]", "SUM(#REF!)+Other[x]"),
+            (r#"IF(S!A1="S!A1",1,0)"#, r##"IF(#REF!="S!A1",1,0)"##),
+        ] {
+            assert_eq!(
+                delete_sheet_references(formula, "S", &tables).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            delete_sheet_references("SUM(Data[x])", "S", &BTreeSet::new()).unwrap(),
+            "SUM(Data[x])"
+        );
+    }
 }

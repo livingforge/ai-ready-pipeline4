@@ -841,4 +841,339 @@ mod tests {
         assert!(round.contains(r#"rx="20.0""#), "{round}");
         assert!(outline("unknownShape", 10.0, 10.0, &Adjust(&none)).starts_with("<rect"));
     }
+
+    /// The outline of `name` in a box 100 by 40.
+    fn drawn(name: &str, adjust: Value) -> String {
+        outline(name, 100.0, 40.0, &Adjust(&adjust))
+    }
+
+    /// The points of the polygon `svg` starts with.
+    fn points(svg: &str) -> &str {
+        svg.strip_prefix(r#"<polygon points=""#)
+            .and_then(|rest| rest.split_once('"'))
+            .unwrap_or_else(|| panic!("no polygon: {svg}"))
+            .0
+    }
+
+    #[test]
+    fn polygons_have_their_corners_where_office_draws_them() {
+        for (name, adjust, expected) in [
+            (
+                "diamond",
+                json!({}),
+                "50.0,0.0 100.0,20.0 50.0,40.0 0.0,20.0",
+            ),
+            (
+                "triangle",
+                json!({"adj":25_000.0}),
+                "25.0,0.0 100.0,40.0 0.0,40.0",
+            ),
+            ("rtTriangle", json!({}), "0.0,0.0 100.0,40.0 0.0,40.0"),
+            (
+                "parallelogram",
+                json!({}),
+                "10.0,0.0 100.0,0.0 90.0,40.0 0.0,40.0",
+            ),
+            (
+                "trapezoid",
+                json!({}),
+                "10.0,0.0 90.0,0.0 100.0,40.0 0.0,40.0",
+            ),
+            (
+                "hexagon",
+                json!({}),
+                "10.0,0.0 90.0,0.0 100.0,20.0 90.0,40.0 10.0,40.0 0.0,20.0",
+            ),
+            (
+                "homePlate",
+                json!({}),
+                "0.0,0.0 80.0,0.0 100.0,20.0 80.0,40.0 0.0,40.0",
+            ),
+            (
+                "chevron",
+                json!({}),
+                "0.0,0.0 80.0,0.0 100.0,20.0 80.0,40.0 0.0,40.0 20.0,20.0",
+            ),
+            (
+                "plus",
+                json!({}),
+                "10.0,0.0 90.0,0.0 90.0,10.0 100.0,10.0 100.0,30.0 90.0,30.0 90.0,40.0 10.0,40.0 10.0,30.0 0.0,30.0 0.0,10.0 10.0,10.0",
+            ),
+            (
+                "octagon",
+                json!({"adj":25_000.0}),
+                "10.0,0.0 90.0,0.0 100.0,10.0 100.0,30.0 90.0,40.0 10.0,40.0 0.0,30.0 0.0,10.0",
+            ),
+            ("flowChartMerge", json!({}), "0.0,0.0 100.0,0.0 50.0,40.0"),
+            (
+                "flowChartInputOutput",
+                json!({}),
+                "20.0,0.0 100.0,0.0 80.0,40.0 0.0,40.0",
+            ),
+            (
+                "flowChartManualInput",
+                json!({}),
+                "0.0,8.0 100.0,0.0 100.0,40.0 0.0,40.0",
+            ),
+            (
+                "star4",
+                json!({}),
+                "50.0,0.0 58.8,16.5 100.0,20.0 58.8,23.5 50.0,40.0 41.2,23.5 0.0,20.0 41.2,16.5",
+            ),
+        ] {
+            assert_eq!(points(&drawn(name, adjust)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_arrow_points_the_way_of_its_name() {
+        for (name, expected) in [
+            (
+                "rightArrow",
+                "80.0,10.0 80.0,0.0 100.0,20.0 80.0,40.0 80.0,30.0 0.0,30.0 0.0,10.0",
+            ),
+            (
+                "leftArrow",
+                "20.0,10.0 20.0,0.0 0.0,20.0 20.0,40.0 20.0,30.0 100.0,30.0 100.0,10.0",
+            ),
+            (
+                "downArrow",
+                "25.0,20.0 0.0,20.0 50.0,40.0 100.0,20.0 75.0,20.0 75.0,0.0 25.0,0.0",
+            ),
+            (
+                "upArrow",
+                "25.0,20.0 0.0,20.0 50.0,0.0 100.0,20.0 75.0,20.0 75.0,40.0 25.0,40.0",
+            ),
+        ] {
+            assert_eq!(points(&drawn(name, json!({}))), expected, "{name}");
+        }
+        // The head is no longer than the arrow.
+        let head = drawn("rightArrow", json!({"adj2":900_000.0}));
+        assert!(
+            points(&head).starts_with("0.0,10.0 0.0,0.0 100.0,20.0"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn corners_are_rounded_or_cut_each_by_itself() {
+        let quarter = json!({"adj":25_000.0});
+        assert_eq!(
+            drawn("round1Rect", quarter.clone()),
+            r#"<path d="M0.0,0L90.0,0A10.0,10.0 0 0 1 100.0,10.0L100.0,40.0L100.0,40.0L0.0,40.0L0.0,40.0L0,0.0L0.0,0.0Z"/>"#
+        );
+        assert!(drawn("snip1Rect", quarter).contains("L90.0,0L100.0,10.0L"));
+        let each = json!({"adj1":25_000.0,"adj2":50_000.0});
+        let arcs = |svg: &str| -> Vec<String> {
+            svg.split('A')
+                .skip(1)
+                .map(|arc| arc.split(',').next().unwrap().to_owned())
+                .collect()
+        };
+        // Clockwise from the top right, the top left corner last.
+        assert_eq!(
+            arcs(&drawn("round2SameRect", each.clone())),
+            ["10.0", "20.0", "20.0", "10.0"]
+        );
+        assert_eq!(
+            arcs(&drawn("round2DiagRect", each.clone())),
+            ["20.0", "10.0", "20.0", "10.0"]
+        );
+        assert!(arcs(&drawn("snip2SameRect", each.clone())).is_empty());
+        assert!(arcs(&drawn("snip2DiagRect", each.clone())).is_empty());
+        assert_eq!(arcs(&drawn("snipRoundRect", each)), ["10.0"]);
+    }
+
+    #[test]
+    fn a_callout_points_from_the_side_nearest_its_tip() {
+        let tip = |x: f64, y: f64| json!({"adj1":x * 1000.0,"adj2":y * 1000.0});
+        for (adjust, wedge) in [
+            (json!({}), "L41.7,40.0L29.2,45.0L16.7,40.0"),
+            (tip(80.0, 0.0), "L100.0,6.7L130.0,20.0L100.0,16.7"),
+            (tip(-80.0, 0.0), "L0.0,33.3L-30.0,20.0L0.0,23.3"),
+            (tip(10.0, -100.0), "L58.3,0.0L60.0,-20.0L83.3,0.0"),
+        ] {
+            let svg = drawn("wedgeRectCallout", adjust);
+            assert!(svg.contains(wedge), "{wedge}: {svg}");
+        }
+        // A tip within the box leaves the body alone.
+        assert_eq!(
+            drawn("wedgeRectCallout", tip(0.0, 0.0)),
+            r#"<path d="M0.0,0L100.0,0.0L100.0,40.0L0.0,40.0L0.0,0.0Z"/>"#
+        );
+        let round = drawn("wedgeRoundRectCallout", json!({"adj3":25_000.0}));
+        assert_eq!(round.matches("A10.0,10.0").count(), 4, "{round}");
+        assert!(round.contains("L29.2,45.0"), "{round}");
+        let ellipse = drawn("wedgeEllipseCallout", json!({}));
+        assert!(ellipse.ends_with(r#"L29.2,45.0Z"/>"#), "{ellipse}");
+    }
+
+    #[test]
+    fn right_brackets_are_the_left_ones_mirrored() {
+        for kind in ["Bracket", "Brace"] {
+            let left = drawn(&format!("left{kind}"), json!({}));
+            let right = drawn(&format!("right{kind}"), json!({}));
+            assert!(left.ends_with(r#"fill="none"/>"#), "{left}");
+            assert_eq!(
+                right,
+                format!(r#"<g transform="translate(100.0,0) scale(-1,1)">{left}</g>"#)
+            );
+        }
+    }
+
+    /// Every geometry drawn here has a shape of its own in any box, also one
+    /// of no size, and a polygon stays within its box.
+    #[test]
+    fn every_geometry_is_drawn_in_boxes_of_any_size() {
+        const NAMES: &[&str] = &[
+            "ellipse",
+            "flowChartConnector",
+            "flowChartOr",
+            "flowChartSummingJunction",
+            "roundRect",
+            "flowChartAlternateProcess",
+            "flowChartTerminator",
+            "round1Rect",
+            "round2SameRect",
+            "round2DiagRect",
+            "snip1Rect",
+            "snip2SameRect",
+            "snip2DiagRect",
+            "snipRoundRect",
+            "diamond",
+            "flowChartDecision",
+            "triangle",
+            "flowChartExtract",
+            "flowChartMerge",
+            "rtTriangle",
+            "parallelogram",
+            "flowChartInputOutput",
+            "trapezoid",
+            "flowChartManualOperation",
+            "hexagon",
+            "flowChartPreparation",
+            "octagon",
+            "pentagon",
+            "heptagon",
+            "decagon",
+            "dodecagon",
+            "flowChartOffpageConnector",
+            "homePlate",
+            "chevron",
+            "flowChartManualInput",
+            "flowChartPunchedCard",
+            "rightArrow",
+            "leftArrow",
+            "upArrow",
+            "downArrow",
+            "leftRightArrow",
+            "upDownArrow",
+            "plus",
+            "flowChartCollate",
+            "flowChartSort",
+            "star4",
+            "star5",
+            "star6",
+            "star7",
+            "star8",
+            "star10",
+            "star12",
+            "star16",
+            "star24",
+            "star32",
+            "wedgeRectCallout",
+            "wedgeRoundRectCallout",
+            "wedgeEllipseCallout",
+            "cloud",
+            "cloudCallout",
+            "flowChartDocument",
+            "can",
+            "flowChartMagneticDisk",
+            "cube",
+            "donut",
+            "frame",
+            "foldedCorner",
+            "heart",
+            "flowChartPredefinedProcess",
+            "flowChartInternalStorage",
+            "flowChartDelay",
+            "flowChartDisplay",
+            "flowChartMultidocument",
+            "flowChartMagneticDrum",
+            "leftBracket",
+            "rightBracket",
+            "leftBrace",
+            "rightBrace",
+            "bracketPair",
+            "bracePair",
+            "arc",
+            "line",
+            "straightConnector1",
+        ];
+        let none = json!({});
+        for name in NAMES {
+            for (w, h) in [(100.0, 40.0), (40.0, 100.0), (0.0, 0.0), (300.0, 1.0)] {
+                let svg = outline(name, w, h, &Adjust(&none));
+                assert!(
+                    !svg.contains("NaN") && !svg.contains("inf"),
+                    "{name}: {svg}"
+                );
+                let plain = format!(
+                    r#"<rect width="{:.1}" height="{:.1}"/>"#,
+                    w.max(1.0),
+                    h.max(1.0)
+                );
+                assert_ne!(svg, plain, "{name}");
+                roxmltree::Document::parse(&format!("<svg>{svg}</svg>"))
+                    .unwrap_or_else(|error| panic!("{name}: {error}: {svg}"));
+                if svg.starts_with("<polygon") {
+                    for point in points(&svg).split(' ') {
+                        let (x, y) = point.split_once(',').unwrap();
+                        let (x, y): (f64, f64) = (x.parse().unwrap(), y.parse().unwrap());
+                        assert!(
+                            (0.0..=w.max(1.0)).contains(&x) && (0.0..=h.max(1.0)).contains(&y),
+                            "{name}: {point} is out of {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connectors_run_from_corner_to_corner_by_their_bends() {
+        let adjust = json!({"adj1":20_000.0,"adj2":25_000.0,"adj3":80_000.0});
+        let path = |name: &str| route(name, 100.0, 40.0, &Adjust(&adjust));
+        assert_eq!(path("bentConnector2").path, "M0.0,0.0L100.0,0.0L100.0,40.0");
+        assert_eq!(path("bentConnector2").before_end, (100.0, 0.0));
+        assert_eq!(
+            path("bentConnector4").path,
+            "M0.0,0.0L20.0,0.0L20.0,10.0L100.0,10.0L100.0,40.0"
+        );
+        assert_eq!(
+            path("bentConnector5").path,
+            "M0.0,0.0L20.0,0.0L20.0,10.0L80.0,10.0L80.0,40.0L100.0,40.0"
+        );
+        assert_eq!(path("straightConnector1").path, "M0.0,0.0L100.0,40.0");
+        for (name, curves, through) in [
+            ("curvedConnector2", 1, "100.0,20.0 100.0,40.0"),
+            ("curvedConnector3", 2, "20.0,20.0C"),
+            ("curvedConnector4", 3, "20.0,5.0C"),
+            ("curvedConnector5", 4, "50.0,10.0C"),
+        ] {
+            let route = path(name);
+            assert!(
+                route.path.starts_with("M0.0,0.0C"),
+                "{name}: {}",
+                route.path
+            );
+            assert!(
+                route.path.ends_with(" 100.0,40.0"),
+                "{name}: {}",
+                route.path
+            );
+            assert_eq!(route.path.matches('C').count(), curves, "{name}");
+            assert!(route.path.contains(through), "{name}: {}", route.path);
+        }
+    }
 }

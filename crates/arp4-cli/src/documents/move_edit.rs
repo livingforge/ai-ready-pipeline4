@@ -970,3 +970,249 @@ impl Store {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    fn request(from: u32, count: u32, position: Position) -> MoveRequest {
+        MoveRequest {
+            sheet: "S".into(),
+            from,
+            count,
+            position,
+            id: Some("m".into()),
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+            vba_unchanged: false,
+        }
+    }
+
+    fn after(row: &str) -> Position {
+        Position::After(row.into())
+    }
+
+    /// What the rows 3 and 4 of `package` carry to row `at`.
+    fn carried(package: &Package, at: u32) -> Result<(Vec<Carried>, Vec<Placed>)> {
+        carried_with(&package.workbook(), "S", (3, 4), at)
+    }
+
+    fn refusal(package: &Package, at: u32) -> String {
+        let error = carried(package, at)
+            .err()
+            .expect("the move was not refused");
+        let value = crate::data::rejection(&error).unwrap();
+        assert_eq!(value["code"], "structural_edit_unsupported");
+        value["message"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn ranges_name_their_rows_in_order() {
+        assert_eq!(rows_of("B3"), Some((3, 3)));
+        assert_eq!(rows_of("B3:C9"), Some((3, 9)));
+        assert_eq!(rows_of("C9:B3"), Some((3, 9)));
+        assert_eq!(rows_of("A:B"), None);
+        assert_eq!(rows_of(""), None);
+    }
+
+    #[test]
+    fn a_range_moves_with_its_rows_up_and_down() {
+        assert_eq!(moved_range("B5:C6", 5, 10).unwrap(), "B10:C11");
+        assert_eq!(moved_range("B6", 5, 2).unwrap(), "B3");
+        assert!(moved_range("B", 5, 2).is_err());
+    }
+
+    #[test]
+    fn restoring_a_folder_removes_what_was_added_and_brings_back_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::create_dir(dir.join("content")).unwrap();
+        fs::write(dir.join("a.yml"), "a").unwrap();
+        fs::write(dir.join("content/p.yml"), "p").unwrap();
+        let files = snapshot(dir).unwrap();
+        fs::write(dir.join("a.yml"), "changed").unwrap();
+        fs::write(dir.join("content/new.yml"), "new").unwrap();
+        fs::remove_file(dir.join("content/p.yml")).unwrap();
+        restore(dir, &files).unwrap();
+        assert!(snapshot(dir).unwrap() == files);
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn rows_go_nowhere_among_themselves() {
+        let package = book("<sheetData/>");
+        for at in [3, 4, 5] {
+            let error = carried(&package, at).err().unwrap();
+            let value = crate::data::rejection(&error).unwrap();
+            assert_eq!(value["code"], "invalid_position", "row {at}");
+        }
+        for at in [2, 6] {
+            let (objects, drawings) = carried(&package, at).unwrap();
+            assert!(objects.is_empty() && drawings.is_empty());
+        }
+    }
+
+    /// A name whose range keeps its ends stays right; Excel would move the
+    /// ends of the others with their cells.
+    #[test]
+    fn names_reading_the_rows_moved_are_refused_unless_their_ends_stay() {
+        let named = |name: &str, text: &str| {
+            book("<sheetData/>").workbook_content(&format!(
+                r#"<definedNames><definedName name="{name}" localSheetId="0">{text}</definedName></definedNames>"#
+            ))
+        };
+        assert!(
+            refusal(&named("範囲", "S!$A$3"), 8).contains("the name 範囲 refers to the rows moved")
+        );
+        assert!(refusal(&named("範囲", "S!$A$2:$A$4"), 8).contains("範囲"));
+        // The rows and their place both lie inside, or its ends stay.
+        carried(&named("範囲", "S!$A$1:$A$9"), 8).unwrap();
+        carried(&named("範囲", "S!$A$2:$A$6"), 9).unwrap();
+        carried(&named("範囲", "S!$A$6:$A$9"), 12).unwrap();
+        carried(&named("範囲", "T!$A$3"), 8).unwrap();
+        carried(&named("_xlnm.Print_Area", "S!$A$3:$B$4"), 8).unwrap();
+    }
+
+    #[test]
+    fn validations_go_with_their_rows_unless_they_read_cells_or_reach_out() {
+        let validated = |range: &str, formula: &str| {
+            book(&format!(
+                r#"<sheetData/><dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="{range}"><formula1>{formula}</formula1></dataValidation></dataValidations>"#
+            ))
+        };
+        let list = "\"可,否\"";
+        let (objects, _) = carried(&validated("B3:B4", list), 8).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].kind, "set_validation");
+        assert_eq!(objects[0].range, "B3:B4");
+        assert_eq!(objects[0].settings["rule"]["formula1"], list);
+        assert_eq!(objects[0].settings["rule"].get("range"), None);
+        assert!(refusal(&validated("B3:B4", "$F$1:$F$3"), 8).contains("reads cells"));
+        assert!(refusal(&validated("B2:B3", list), 8).contains("but not both"));
+        // The place is inside the validated rows, the rows moved are not.
+        assert!(refusal(&validated("B7:B9", list), 8).contains("but not both"));
+        // Both inside: the insertion and deletion leave it as it is.
+        let (objects, _) = carried(&validated("B1:B9", list), 8).unwrap();
+        assert!(objects.is_empty());
+    }
+
+    #[test]
+    fn a_conditional_format_split_by_the_move_is_refused() {
+        let formatted = |range: &str| {
+            book(&format!(
+                r#"<sheetData/><conditionalFormatting sqref="{range}"><cfRule type="expression" priority="1"><formula>A1=1</formula></cfRule></conditionalFormatting>"#
+            ))
+        };
+        assert!(refusal(&formatted("A3:A4"), 8).contains("the conditional format on A3:A4"));
+        carried(&formatted("A1:A9"), 8).unwrap();
+        carried(&formatted("A6"), 8).unwrap();
+    }
+
+    #[test]
+    fn links_inside_the_document_go_with_their_rows() {
+        let linked = |range: &str| {
+            book(&format!(
+                r#"<sheetData/><hyperlinks><hyperlink ref="{range}" location="T!A1" tooltip="表へ"/></hyperlinks>"#
+            ))
+        };
+        let (objects, _) = carried(&linked("A3"), 8).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].kind, "set_link");
+        assert_eq!(
+            objects[0].settings,
+            json!({"keep_format":true,"location":"T!A1","tooltip":"表へ"})
+        );
+        assert!(refusal(&linked("A4:A5"), 8).contains("reaches out of the rows moved"));
+        assert!(carried(&linked("A6"), 9).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_row_moved_down_takes_its_values_and_the_formulas_reading_it() {
+        let project = Project::orders();
+        let report = project
+            .store
+            .move_rows(BOOK, false, &request(3, 1, after("5")))
+            .unwrap();
+        assert_eq!(report["state"], "written");
+        assert_eq!(
+            project.shown("S")[3..],
+            [
+                "A2=りんご",
+                "B2=2",
+                "C2==B2*10",
+                "A4=備考",
+                "A5=みかん",
+                "B5=3",
+                "C5==B5*10"
+            ]
+        );
+        assert_eq!(project.shown("T"), ["A1==S!C5"]);
+    }
+
+    #[test]
+    fn a_row_moved_up_goes_before_the_row_named() {
+        let project = Project::orders();
+        project
+            .store
+            .move_rows(BOOK, false, &request(3, 1, Position::Before("2".into())))
+            .unwrap();
+        assert_eq!(
+            project.shown("S")[3..],
+            [
+                "A2=みかん",
+                "B2=3",
+                "C2==B2*10",
+                "A3=りんご",
+                "B3=2",
+                "C3==B3*10",
+                "A5=備考"
+            ]
+        );
+        assert_eq!(project.shown("T"), ["A1==S!C2"]);
+    }
+
+    #[test]
+    fn a_planned_move_writes_nothing() {
+        let project = Project::orders();
+        let before = project.files();
+        let mut edit = request(2, 2, after("5"));
+        edit.dry_run = true;
+        let report = project.store.move_rows(BOOK, false, &edit).unwrap();
+        assert_eq!(report["state"], "planned");
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn moves_that_name_no_rows_to_move_are_refused() {
+        let project = Project::orders();
+        let before = project.files();
+        let refuse = |edit: MoveRequest| code(project.store.move_rows(BOOK, false, &edit));
+        assert_eq!(refuse(request(2, 0, after("5"))), "invalid_count");
+        assert_eq!(refuse(request(2, 1, after("2"))), "invalid_position");
+        assert_eq!(refuse(request(2, 2, after("1"))), "invalid_position");
+        let mut edit = request(2, 1, after("5"));
+        edit.sheet = "無い".into();
+        assert_eq!(refuse(edit), "sheet_not_found");
+        let mut edit = request(2, 1, after("5"));
+        edit.base = Some("0".repeat(64));
+        assert_eq!(refuse(edit), "base_changed");
+        assert!(project.files() == before);
+    }
+
+    #[test]
+    fn rows_a_pending_operation_inserted_are_not_moved() {
+        let project = Project::orders();
+        project.insert_rows("new", after("2"), 1).unwrap();
+        // Row 3 is the new row; rows 2 to 4 hold it between two originals.
+        for (from, count) in [(3, 1), (2, 3)] {
+            let edit = request(from, count, after("6"));
+            assert_eq!(
+                code(project.store.move_rows(BOOK, false, &edit)),
+                "structural_edit_unsupported"
+            );
+        }
+    }
+}

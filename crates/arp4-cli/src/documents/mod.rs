@@ -19,6 +19,8 @@ pub mod search;
 mod sheet_edit;
 mod status_cache;
 mod table_add;
+#[cfg(test)]
+mod test_project;
 pub use sheet_edit::{Axis, EditKind, Position, SheetEdit};
 mod elements;
 pub(crate) use elements::{CONTENT_VERSION, Description};

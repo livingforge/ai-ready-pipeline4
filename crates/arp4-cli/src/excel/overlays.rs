@@ -782,4 +782,127 @@ mod tests {
         assert_eq!(black.row_stripe[0].fill.as_deref(), Some("D9D9D9"));
         assert_eq!(black.whole.color, None);
     }
+
+    /// The look Excel's own style `name` gives, with accent 1 red, accent 2
+    /// green and accent 5 blue.
+    fn preset(name: &str) -> TableLook {
+        let accent = |number: u32, rgb: &str| {
+            format!(r#"<a:accent{number}><a:srgbClr val="{rgb}"/></a:accent{number}>"#)
+        };
+        let theme = crate::fonts::Theme::parse(&format!(
+            r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="x">{}{}{}</a:clrScheme></a:themeElements></a:theme>"#,
+            accent(1, "FF0000"),
+            accent(2, "00FF00"),
+            accent(5, "0000FF")
+        ))
+        .unwrap();
+        let mut look = TableLook {
+            range: (1, 1, 2, 2),
+            header_rows: 1,
+            totals_rows: 0,
+            row_stripes: true,
+            column_stripes: false,
+            first_column: false,
+            last_column: false,
+            whole: DifferentialLook::default(),
+            header: DifferentialLook::default(),
+            total: DifferentialLook::default(),
+            row_stripe: Default::default(),
+            column_stripe: Default::default(),
+            first: DifferentialLook::default(),
+            last: DifferentialLook::default(),
+        };
+        preset_style(&mut look, name, &Palette::new(Some(theme), None));
+        look
+    }
+
+    /// The style and colour of a border, empty for none.
+    fn side(side: &Option<BorderSide>) -> (&str, &str) {
+        side.as_ref().map_or(("", ""), |side| {
+            (&side.style, side.color.as_deref().unwrap_or_default())
+        })
+    }
+
+    /// The styles of a family come in sevens, the first black and the others
+    /// in the accents of the theme.
+    #[test]
+    fn excels_own_styles_take_the_accent_of_their_place() {
+        for (name, fill) in [
+            ("TableStyleLight8", "000000"),
+            ("TableStyleLight9", "FF0000"),
+            ("TableStyleMedium3", "00FF00"),
+            ("TableStyleMedium6", "0000FF"),
+            ("TableStyleMedium9", "FF0000"),
+            ("TableStyleMedium16", "FF0000"),
+            ("TableStyleDark2", "000000"),
+            ("TableStyleDark9", "00FF00"),
+        ] {
+            let look = preset(name);
+            assert_eq!(look.header.fill.as_deref(), Some(fill), "{name}");
+            assert_eq!(look.header.color.as_deref(), Some("FFFFFF"), "{name}");
+            assert_eq!(look.header.bold, Some(true), "{name}");
+        }
+        // An accent the theme lacks is the default's.
+        let lacking = preset("TableStyleMedium4");
+        assert_eq!(lacking.header.fill.as_deref(), Some("4472C4"));
+    }
+
+    #[test]
+    fn each_group_of_excels_styles_has_its_own_lines_and_stripes() {
+        let light = preset("TableStyleLight2");
+        assert_eq!(light.header.fill, None);
+        assert_eq!(side(&light.header.borders[3]), ("thin", "FF0000"));
+        assert_eq!(side(&light.whole.borders[0]), ("", ""));
+        assert_eq!(light.row_stripe[0].fill.as_deref(), Some("FFCCCC"));
+        assert_eq!(light.whole.color.as_deref(), Some("BF0000"));
+        let boxed = preset("TableStyleLight9");
+        assert_eq!(side(&boxed.whole.borders[0]), ("thin", "FF0000"));
+        assert_eq!(side(&boxed.total.borders[2]), ("double", "FF0000"));
+        assert_eq!(boxed.row_stripe[0].fill, None);
+        let ruled = preset("TableStyleLight16");
+        assert_eq!(side(&ruled.whole.inner[1]), ("thin", "FF0000"));
+        assert_eq!(side(&ruled.header.borders[3]), ("medium", "FF0000"));
+        let striped = preset("TableStyleMedium9");
+        assert_eq!(striped.whole.fill.as_deref(), Some("FFCCCC"));
+        assert_eq!(striped.row_stripe[0].fill.as_deref(), Some("FF9999"));
+        assert_eq!(side(&striped.header.borders[3]), ("thick", "FFFFFF"));
+        assert_eq!(side(&striped.total.borders[2]), ("medium", "FFFFFF"));
+        assert_eq!(striped.first.fill.as_deref(), Some("FF0000"));
+        let heavy = preset("TableStyleMedium16");
+        assert_eq!(side(&heavy.whole.borders[2]), ("medium", "000000"));
+        assert_eq!(heavy.row_stripe[0].fill.as_deref(), Some("D9D9D9"));
+        assert!(heavy.first.borders.iter().all(Option::is_none));
+        let soft = preset("TableStyleMedium23");
+        assert_eq!(soft.header.fill, None);
+        assert_eq!(side(&soft.whole.inner[0]), ("thin", "FF6666"));
+        assert_eq!(soft.column_stripe[0].fill.as_deref(), Some("FF9999"));
+    }
+
+    #[test]
+    fn excels_dark_styles_write_on_the_accent() {
+        let dark = preset("TableStyleDark2");
+        assert_eq!(dark.whole.fill.as_deref(), Some("FF0000"));
+        assert_eq!(dark.whole.color.as_deref(), Some("FFFFFF"));
+        assert_eq!(dark.row_stripe[0].fill.as_deref(), Some("BF0000"));
+        assert_eq!(side(&dark.total.borders[2]), ("medium", "FFFFFF"));
+        let black = preset("TableStyleDark1");
+        assert_eq!(black.whole.fill.as_deref(), Some("737373"));
+        assert_eq!(black.first.fill.as_deref(), Some("404040"));
+        let grey = preset("TableStyleDark8");
+        assert_eq!(grey.header.fill.as_deref(), Some("000000"));
+        assert_eq!(grey.whole.fill.as_deref(), Some("D9D9D9"));
+        assert_eq!(grey.row_stripe[0].fill.as_deref(), Some("A6A6A6"));
+        let paired = preset("TableStyleDark9");
+        assert_eq!(paired.whole.fill.as_deref(), Some("FFCCCC"));
+    }
+
+    #[test]
+    fn a_name_that_is_no_style_of_excel_gives_nothing() {
+        for name in ["Mine", "TableStyle", "TableStyleLight", "TableStyleLight0"] {
+            let look = preset(name);
+            assert_eq!(look.header, DifferentialLook::default(), "{name}");
+            assert_eq!(look.whole, DifferentialLook::default(), "{name}");
+            assert_eq!(look.first, DifferentialLook::default(), "{name}");
+        }
+    }
 }
