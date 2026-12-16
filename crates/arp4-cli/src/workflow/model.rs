@@ -259,3 +259,239 @@ impl WorkflowState {
         serde_json::from_value(serde_json::json!({"version":1,"engine":"arp4-rust","status":"new","tasks":[],"round":0,"max_rounds":8,"review_granularity":"adaptive","extract_max_chars":0,"extract_max_sources":0,"extract_max_bytes":98304,"binary_hash":"test","input":"test","regions":"test","replies":{},"packets":{},"reviews":{},"runs":[],"repair_rounds":{},"modules":{},"submissions":[],"extraction_cache":{},"transport_refs":{},"transport_namespace":"0000000000000000000000000","transport_scanned":[],"reply_modules":{},"blocked":[],"bundle":{},"exports":{},"deferred":[],"notices":[],"references":{}})).unwrap()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The persisted test state with `edit` applied to its JSON.
+    fn state_with(edit: impl FnOnce(&mut Value)) -> Value {
+        let mut value = serde_json::to_value(WorkflowState::test_state()).unwrap();
+        edit(&mut value);
+        value
+    }
+
+    fn refusal(edit: impl FnOnce(&mut Value)) -> String {
+        format!("{:#}", WorkflowState::decode(state_with(edit)).unwrap_err())
+    }
+
+    fn task() -> Value {
+        json!({"id":"a".repeat(64),"stage":"global-review","state":"pending","task":"b".repeat(64)})
+    }
+
+    #[test]
+    fn enumerations_are_stored_by_their_contract_names() {
+        assert_eq!(json!(Stage::GlobalReview), json!("global-review"));
+        assert_eq!(json!(Stage::Extract), json!("extract"));
+        assert_eq!(json!(TaskState::Running), json!("running"));
+        assert_eq!(
+            json!(WorkflowStatus::AwaitingReplies),
+            json!("awaiting_replies")
+        );
+        assert_eq!(
+            json!(WorkflowStatus::NeedsDecision),
+            json!("needs_decision")
+        );
+        assert_eq!(json!(ReviewGranularity::Sheet), json!("sheet"));
+        assert!(serde_json::from_value::<Stage>(json!("global_review")).is_err());
+        assert!(serde_json::from_value::<WorkflowStatus>(json!("needs-decision")).is_err());
+    }
+
+    #[test]
+    fn only_the_two_review_stages_are_reviews() {
+        for (stage, review) in [
+            (Stage::Extract, false),
+            (Stage::Link, false),
+            (Stage::Repair, false),
+            (Stage::Restructure, false),
+            (Stage::Review, true),
+            (Stage::GlobalReview, true),
+        ] {
+            assert_eq!(stage.is_review(), review, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_stores_only_the_fields_it_has() {
+        let task: Task = serde_json::from_value(task()).unwrap();
+        assert!(task.bases.is_null() && task.diagnostics.is_null());
+        assert_eq!(serde_json::to_value(&task).unwrap(), self::task());
+        let mut full = self::task();
+        full["partition"] = json!(2);
+        full["incremental"] = json!(true);
+        full["bases"] = json!({"doc":"c".repeat(64)});
+        full["diagnostics"] = json!({"code":"reply_validation_failed"});
+        full["effort_hint"] = json!("high");
+        let task: Task = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(task.partition, Some(2));
+        assert_eq!(serde_json::to_value(&task).unwrap(), full);
+    }
+
+    #[test]
+    fn a_task_with_an_unknown_field_is_refused() {
+        let mut value = task();
+        value["owner"] = json!("someone");
+        assert!(serde_json::from_value::<Task>(value).is_err());
+        let mut value = task();
+        value["stage"] = json!("summary");
+        assert!(serde_json::from_value::<Task>(value).is_err());
+    }
+
+    #[test]
+    fn a_saved_state_decodes_to_what_was_saved() {
+        let mut state = WorkflowState::test_state();
+        state.tasks.push(serde_json::from_value(task()).unwrap());
+        state.round = 3;
+        state.repair_rounds.insert("doc".into(), 2);
+        state
+            .transport_refs
+            .insert(format!("r{}.1", state.transport_namespace), "d".repeat(64));
+        state.transport_scanned.insert("e".repeat(64));
+        state
+            .reply_modules
+            .borrow_mut()
+            .insert("f".repeat(64), json!({"app":"Application"}));
+        state.findings = json!([{"action":"improvement","items":[]}]);
+        state.unresolved = json!("0".repeat(64));
+        let saved = serde_json::to_value(&state).unwrap();
+        let decoded = WorkflowState::decode(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), saved);
+        assert_eq!(decoded.tasks[0].stage, Stage::GlobalReview);
+        assert_eq!(decoded.repair_rounds["doc"], 2);
+    }
+
+    #[test]
+    fn absent_optional_records_are_not_stored() {
+        let saved = serde_json::to_value(WorkflowState::test_state()).unwrap();
+        for key in [
+            "review_plan",
+            "unresolved",
+            "quality",
+            "incremental",
+            "findings",
+            "escalation",
+            "drafts",
+            "reviewed_replies",
+            "review_findings",
+        ] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
+        assert!(WorkflowState::decode(saved).is_ok());
+    }
+
+    #[test]
+    fn a_state_with_an_unknown_or_missing_field_is_refused() {
+        assert!(refusal(|v| v["previous"] = json!({})).contains("invalid workflow state"));
+        assert!(
+            refusal(|v| {
+                v.as_object_mut().unwrap().remove("submissions");
+            })
+            .contains("invalid workflow state")
+        );
+    }
+
+    #[test]
+    fn zero_limits_are_refused() {
+        assert!(refusal(|v| v["max_rounds"] = json!(0)).contains("invalid workflow limits"));
+        assert!(refusal(|v| v["extract_max_bytes"] = json!(0)).contains("invalid workflow limits"));
+    }
+
+    #[test]
+    fn transport_references_must_be_valid_and_numbered_from_one() {
+        let namespace = "0".repeat(25);
+        assert_eq!(
+            refusal(|v| v["transport_namespace"] = json!("UPPER0000000000000000000")),
+            "invalid transport namespace"
+        );
+        assert_eq!(
+            refusal(|v| v["transport_refs"] = json!({"r1.1":"a".repeat(64)})),
+            "invalid transport reference table"
+        );
+        assert_eq!(
+            refusal(|v| v["transport_refs"] = json!({format!("r{namespace}.1"):"A".repeat(64)})),
+            "invalid transport reference table"
+        );
+        assert_eq!(
+            refusal(|v| v["transport_refs"] = json!({format!("r{namespace}.2"):"a".repeat(64)})),
+            "invalid transport reference sequence"
+        );
+        assert_eq!(
+            refusal(|v| {
+                v["transport_refs"] = json!({format!("r{namespace}.1"):"a".repeat(64),
+                    format!("r{namespace}.2"):"a".repeat(64)})
+            }),
+            "invalid transport reference sequence"
+        );
+        let sequence = state_with(|v| {
+            v["transport_refs"] = json!({format!("r{namespace}.1"):"a".repeat(64),
+                format!("r{namespace}.2"):"b".repeat(64)})
+        });
+        assert!(WorkflowState::decode(sequence).is_ok());
+    }
+
+    #[test]
+    fn artifact_tables_must_map_names_to_digests() {
+        for name in [
+            "replies",
+            "packets",
+            "reviews",
+            "extraction_cache",
+            "bundle",
+            "exports",
+            "references",
+            "modules",
+        ] {
+            assert_eq!(
+                refusal(|v| v[name] = json!([])),
+                format!("workflow {name} must be an object")
+            );
+            assert_eq!(
+                refusal(|v| v[name] = json!({"doc":1})),
+                format!("workflow {name} values must be strings")
+            );
+        }
+    }
+
+    #[test]
+    fn lists_and_references_of_the_wrong_shape_are_refused() {
+        for name in ["blocked", "deferred", "notices"] {
+            assert_eq!(
+                refusal(|v| v[name] = json!({})),
+                format!("workflow {name} must be an array")
+            );
+        }
+        assert_eq!(
+            refusal(|v| v["unresolved"] = json!([])),
+            "workflow unresolved must be an object reference when present"
+        );
+        assert_eq!(
+            refusal(|v| v["quality"] = json!({"diagnostics":[]})),
+            "workflow quality diagnostics must be an object reference"
+        );
+        for name in ["findings", "review_findings"] {
+            assert_eq!(
+                refusal(|v| v[name] = json!({})),
+                format!("workflow {name} must be an array when present")
+            );
+        }
+        for name in [
+            "quality",
+            "incremental",
+            "escalation",
+            "drafts",
+            "reviewed_replies",
+        ] {
+            assert_eq!(
+                refusal(|v| v[name] = json!("text")),
+                format!("workflow {name} must be an object when present")
+            );
+        }
+        assert_eq!(
+            refusal(|v| v["reply_modules"] = json!({"a":[]})),
+            "workflow reply_modules values must be objects or null"
+        );
+        let null_modules = state_with(|v| v["reply_modules"] = json!({"a":null}));
+        assert!(WorkflowState::decode(null_modules).is_ok());
+    }
+}

@@ -211,3 +211,242 @@ pub fn apply_reviews(
     spec::assess(input, &model)?;
     Ok(model)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document of two sources, each stated whole by one item.
+    fn fixture() -> (Input, Model, Catalog) {
+        let mut sources = Vec::new();
+        for (i, text) in ["enabled", "visible"].iter().enumerate() {
+            let location = format!("/sheets/0/cells/{i}/value");
+            sources.push(json!({"id":hash(&encoded(&json!(["doc", location]))),
+                "document":"doc","location":location,"text":text,
+                "context":{"sheet":"表","cell":format!("A{}", i + 1),"row":i + 1,"column":1,"number_format":"General"}}));
+        }
+        let input: Input = serde_json::from_value(json!({"schema_version":1,
+            "structure_requirements":{"doc":[]},"revisions":{"doc":"a".repeat(64)},
+            "warnings":[],"sources":sources}))
+        .unwrap();
+        let item = |key: &str, alias: &str, text: &str| {
+            json!({"key":key,"name":key,"section":"process","subject":"画面","property":key,
+                "condition":{"basis":"unspecified"},"value":{"kind":"text","text":text},
+                "statement":text,"evidence":[alias],
+                "classification":{"category":"specification","module":"app","requirements":[],"related":[]}})
+        };
+        let reply = json!({"packet":packet(&input, "doc").unwrap()["packet"],"document":"doc",
+            "modules":{"app":"Application"},"exclusions":[],"open_issues":[],
+            "items":[item("x", "s1", "enabled"), item("y", "s2", "visible")]});
+        let (model, catalog, _) = assemble(
+            &input,
+            vec![serde_json::from_value(reply).unwrap()],
+            "author",
+        )
+        .unwrap();
+        (input, model, catalog)
+    }
+
+    fn review(
+        (input, model, catalog): &(Input, Model, Catalog),
+        document: Option<&str>,
+        audits: Value,
+        findings: Value,
+    ) -> Review {
+        serde_json::from_value(json!({
+            "packet":review_packet(input, model, catalog, document).unwrap()["packet"],
+            "document":document,"audits":audits,"findings":findings}))
+        .unwrap()
+    }
+
+    fn whole(fixture: &(Input, Model, Catalog)) -> Vec<Review> {
+        vec![
+            review(
+                fixture,
+                Some("doc"),
+                json!([{"sources":["s1","s2"],"rationale":"Checked against the original"}]),
+                json!([]),
+            ),
+            review(fixture, None, json!([]), json!([])),
+        ]
+    }
+
+    fn apply(
+        fixture: &(Input, Model, Catalog),
+        reviews: Vec<Review>,
+        reviewer: &str,
+    ) -> Result<Model> {
+        let (input, model, catalog) = fixture;
+        let model = serde_json::from_value(serde_json::to_value(model).unwrap()).unwrap();
+        apply_reviews(input, model, catalog, reviews, reviewer)
+    }
+
+    fn error(fixture: &(Input, Model, Catalog), reviews: Vec<Review>) -> String {
+        format!("{:#}", apply(fixture, reviews, "reviewer").unwrap_err())
+    }
+
+    #[test]
+    fn audits_name_the_source_ids_and_the_reviewer() {
+        let fixture = fixture();
+        let model = apply(&fixture, whole(&fixture), "reviewer").unwrap();
+        let sources: Vec<&str> = model.audits.iter().map(|a| a.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            [&fixture.0.sources[0].id, &fixture.0.sources[1].id]
+        );
+        assert!(model.audits.iter().all(|a| a.reviewer == "reviewer"));
+        let record = model.review.as_ref().unwrap();
+        assert!(record.global);
+        assert_eq!(record.replies.len(), 2);
+        assert!(spec::assess(&fixture.0, &model).unwrap().ready);
+    }
+
+    #[test]
+    fn a_blank_reviewer_is_refused() {
+        let fixture = fixture();
+        assert!(apply(&fixture, whole(&fixture), "  ").is_err());
+    }
+
+    /// Source review belongs to document reviews; the global review compares claims.
+    #[test]
+    fn a_global_review_may_not_audit_sources() {
+        let fixture = fixture();
+        let global = review(
+            &fixture,
+            None,
+            json!([{"sources":["s1"],"rationale":"Checked"}]),
+            json!([]),
+        );
+        assert!(error(&fixture, vec![global]).contains("global review must occur once"));
+    }
+
+    #[test]
+    fn two_global_reviews_at_once_are_refused() {
+        let fixture = fixture();
+        let global = || review(&fixture, None, json!([]), json!([]));
+        assert!(
+            error(&fixture, vec![global(), global()]).contains("global review must occur once")
+        );
+    }
+
+    #[test]
+    fn a_source_audited_twice_is_refused() {
+        let fixture = fixture();
+        let twice = review(
+            &fixture,
+            Some("doc"),
+            json!([{"sources":["s1"],"rationale":"First look"},{"sources":["s1","s2"],"rationale":"Second look"}]),
+            json!([]),
+        );
+        assert!(error(&fixture, vec![twice]).contains("source reviewed twice"));
+    }
+
+    #[test]
+    fn an_audit_group_needs_sources_and_a_rationale() {
+        let fixture = fixture();
+        for group in [
+            json!({"sources":[],"rationale":"Checked"}),
+            json!({"sources":["s1"],"rationale":" "}),
+        ] {
+            let reply = review(&fixture, Some("doc"), json!([group]), json!([]));
+            assert!(error(&fixture, vec![reply]).contains("empty review group"));
+        }
+    }
+
+    #[test]
+    fn an_audit_of_an_unknown_alias_is_refused() {
+        let fixture = fixture();
+        let reply = review(
+            &fixture,
+            Some("doc"),
+            json!([{"sources":["s9"],"rationale":"Checked"}]),
+            json!([]),
+        );
+        assert!(apply(&fixture, vec![reply], "reviewer").is_err());
+    }
+
+    /// A source shown as context in a scoped review was not reviewed there.
+    #[test]
+    fn a_scoped_review_may_audit_only_its_own_sources() {
+        let fixture = fixture();
+        let (input, model, catalog) = &fixture;
+        let scope = ReviewScope {
+            sources: vec!["s1".into()],
+            context: vec!["s2".into()],
+        };
+        let packet =
+            review_packet_selected(input, model, catalog, Some("doc"), None, Some(&scope)).unwrap();
+        let scoped = |alias: &str| -> Review {
+            serde_json::from_value(json!({"packet":packet["packet"],"document":"doc",
+                "scope":{"sources":["s1"],"context":["s2"]},
+                "audits":[{"sources":[alias],"rationale":"Checked"}],"findings":[]}))
+            .unwrap()
+        };
+        assert!(error(&fixture, vec![scoped("s2")]).contains("audit source outside review scope"));
+        let model = apply(&fixture, vec![scoped("s1")], "reviewer").unwrap();
+        assert_eq!(model.audits.len(), 1);
+        assert_eq!(model.audits[0].source, input.sources[0].id);
+    }
+
+    #[test]
+    fn a_review_of_a_packet_the_model_no_longer_gives_is_refused() {
+        let fixture = fixture();
+        let mut stale = whole(&fixture).remove(0);
+        stale.packet = "0".repeat(64);
+        assert!(error(&fixture, vec![stale]).contains("stale review"));
+    }
+
+    #[test]
+    fn findings_of_every_review_are_kept_in_the_record() {
+        let fixture = fixture();
+        let mut reviews = whole(&fixture);
+        reviews[0].findings.push(
+            serde_json::from_value(json!({"message":"Split the claim","items":["doc/x"],"action":"scoped_restructure"}))
+                .unwrap(),
+        );
+        reviews[1].findings.push(
+            serde_json::from_value(
+                json!({"message":"Terms differ","items":[],"action":"manual_triage"}),
+            )
+            .unwrap(),
+        );
+        let model = apply(&fixture, reviews, "reviewer").unwrap();
+        let findings = &model.review.as_ref().unwrap().findings;
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0]["action"], "scoped_restructure");
+        assert_eq!(findings[1]["action"], "manual_triage");
+        assert!(!spec::assess(&fixture.0, &model).unwrap().ready);
+    }
+
+    /// Applying a new global review of an unchanged model replaces the saved
+    /// one and its findings rather than counting as a second global review;
+    /// saved document audits stay with their reviewer.
+    #[test]
+    fn a_new_global_review_replaces_the_saved_one() {
+        let fixture = fixture();
+        let mut reviews = whole(&fixture);
+        reviews[1].findings.push(
+            serde_json::from_value(
+                json!({"message":"First concern","items":[],"action":"manual_triage"}),
+            )
+            .unwrap(),
+        );
+        let reviewed = apply(&fixture, reviews, "first").unwrap();
+        let again = review(
+            &fixture,
+            None,
+            json!([]),
+            json!([{"message":"Second concern","items":[],"action":"review"}]),
+        );
+        let (input, _, catalog) = &fixture;
+        let model = apply_reviews(input, reviewed, catalog, vec![again], "second").unwrap();
+        let record = model.review.as_ref().unwrap();
+        assert!(record.global);
+        assert_eq!(record.findings.len(), 1);
+        assert_eq!(record.findings[0]["message"], "Second concern");
+        assert_eq!(model.audits.len(), 2);
+        assert!(model.audits.iter().all(|a| a.reviewer == "first"));
+        assert_eq!(record.replies[0]["reviewer"], "first");
+        assert_eq!(record.replies[1]["reviewer"], "second");
+    }
+}

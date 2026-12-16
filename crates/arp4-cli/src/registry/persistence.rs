@@ -201,3 +201,280 @@ fn write(r: &Registry, out: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::tests::{authored, capture, change, fixture, message, with_authored};
+
+    /// Every file under `root` by its path relative to it, with its bytes.
+    fn contents(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        crate::data::files(root)
+            .unwrap()
+            .into_iter()
+            .map(|(name, path)| (name, fs::read(path).unwrap()))
+            .collect()
+    }
+
+    /// The names of the entries directly in `dir`.
+    fn names(dir: &Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_registry_loads_as_the_same_records_from_one_file_each() {
+        let r = with_authored();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        save(&r, &root).unwrap();
+        let snapshot = r.inputs.keys().next().unwrap();
+        assert_eq!(
+            crate::data::files(&root)
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [
+                "archive/judgments.json".to_owned(),
+                format!("evidence/{snapshot}.json"),
+                "records/REQ-000001.json".into(),
+                "records/SPEC-000001.json".into(),
+                "records/SPEC-000002.json".into(),
+                "registry.json".into(),
+            ]
+        );
+        let loaded = load(&root).unwrap();
+        assert_eq!(fingerprint(&loaded).unwrap(), fingerprint(&r).unwrap());
+        assert_eq!(loaded.entries.len(), r.entries.len());
+        for (id, e) in &r.entries {
+            assert_eq!(
+                bytes(&loaded.entries[id]).unwrap(),
+                bytes(e).unwrap(),
+                "{id}"
+            );
+        }
+        assert_eq!(loaded.inputs, r.inputs);
+        assert_eq!(loaded.archives, r.archives);
+        // Each file holds the canonical encoding the manifest fingerprints.
+        let record = fs::read(root.join("records/REQ-000001.json")).unwrap();
+        assert_eq!(hash(&record), r.manifest.records["REQ-000001"]);
+        // Neither the lock nor the staging folder is left beside it.
+        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+    }
+
+    #[test]
+    fn saving_an_invalid_registry_writes_nothing() {
+        let mut r = fixture();
+        r.entries.get_mut("SPEC-000001").unwrap().name = "別名".into();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(message(save(&r, &dir.path().join("registry"))).contains("fingerprint"));
+        assert!(names(dir.path()).is_empty());
+    }
+
+    /// A save replaces only the registry its own was changed from, so two
+    /// changes made from one revision cannot both be saved.
+    #[test]
+    fn saving_over_a_registry_it_was_not_changed_from_leaves_that_registry_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        save(&with_authored(), &root).unwrap();
+        let before = contents(&root);
+        let error = message(save(&fixture(), &root));
+        assert!(
+            error.contains("registry changed or already initialized"),
+            "{error}"
+        );
+        let sibling = crate::registry::tests::applied(
+            fixture(),
+            json!({"entries":[authored("new:other","observation")]}),
+        );
+        let error = message(save(&sibling, &root));
+        assert!(
+            error.contains("registry changed or already initialized"),
+            "{error}"
+        );
+        assert_eq!(contents(&root), before);
+        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+    }
+
+    #[test]
+    fn a_save_while_another_holds_the_lock_is_refused_and_leaves_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("registry.lock");
+        fs::write(&lock, b"").unwrap();
+        let error = message(save(&fixture(), &dir.path().join("registry")));
+        assert!(error.contains("registry update already running"), "{error}");
+        assert!(lock.exists());
+        assert!(!dir.path().join("registry").exists());
+    }
+
+    #[test]
+    fn an_update_saves_the_changed_registry_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        let r = fixture();
+        save(&r, &root).unwrap();
+        let c = change(&r, json!({"entries":[authored("new:req","requirement")]}));
+        let updated = update(&root, c, vec![]).unwrap();
+        assert_eq!(updated.manifest.revision, 2);
+        assert_eq!(updated.manifest.parent, Some(fingerprint(&r).unwrap()));
+        let loaded = load(&root).unwrap();
+        assert_eq!(
+            fingerprint(&loaded).unwrap(),
+            fingerprint(&updated).unwrap()
+        );
+        assert!(loaded.entries.contains_key("REQ-000001"));
+        // The unchanged record keeps its bytes.
+        assert_eq!(
+            fs::read(root.join("records/SPEC-000001.json")).unwrap(),
+            bytes(&r.entries["SPEC-000001"]).unwrap()
+        );
+        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+    }
+
+    #[test]
+    fn a_refused_update_changes_nothing_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        let r = fixture();
+        save(&r, &root).unwrap();
+        let before = contents(&root);
+        let mut stale = change(&r, json!({"entries":[authored("new:req","requirement")]}));
+        stale.base_hash = "0".repeat(64);
+        assert!(message(update(&root, stale, vec![])).contains("stale base revision"));
+        let mut dangling = authored("new:req", "requirement");
+        dangling["related"] = json!(["REQ-999999"]);
+        let c = change(&r, json!({"entries":[dangling]}));
+        assert!(message(update(&root, c, vec![])).contains("dangling relationship"));
+        assert_eq!(contents(&root), before);
+        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+    }
+
+    /// The manifest names the files to read: a name that is no record ID,
+    /// digest or slug could reach outside the registry.
+    #[test]
+    fn loading_refuses_a_manifest_naming_files_outside_the_registry() {
+        for (member, name) in [
+            ("records", "../REQ-000001"),
+            ("evidence", "../escape"),
+            ("archives", "../judgments"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("registry");
+            save(&fixture(), &root).unwrap();
+            let path = root.join("registry.json");
+            let mut manifest = read(&path, None).unwrap();
+            match &mut manifest[member] {
+                Value::Object(map) => {
+                    map.insert(name.into(), json!("0".repeat(64)));
+                }
+                Value::Array(items) => items.push(json!(name)),
+                _ => unreachable!(),
+            }
+            fs::write(&path, encoded(&manifest)).unwrap();
+            assert!(
+                message(load(&root)).contains("unsafe manifest paths"),
+                "{member}"
+            );
+        }
+    }
+
+    #[test]
+    fn loading_refuses_an_archive_changed_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        save(&fixture(), &root).unwrap();
+        let path = root.join("archive/judgments.json");
+        let mut judgments = read(&path, None).unwrap();
+        judgments["audits"] = json!([]);
+        fs::write(&path, encoded(&judgments)).unwrap();
+        assert!(message(load(&root)).contains("archive mismatch"));
+    }
+
+    #[test]
+    fn loading_validates_the_records_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        save(&with_authored(), &root).unwrap();
+        let path = root.join("records/REQ-000001.json");
+        let mut record = read(&path, None).unwrap();
+        record["module"] = json!("other");
+        fs::write(&path, encoded(&record)).unwrap();
+        assert!(message(load(&root)).contains("record fingerprint mismatch: REQ-000001"));
+    }
+
+    /// A snapshot stays while a record cites it or an archive names it as
+    /// the capture its judgments were made on.
+    #[test]
+    fn refreshing_keeps_the_snapshots_records_cite_or_archives_name() {
+        let mut r = fixture();
+        let initial = r.inputs.keys().next().unwrap().clone();
+        let other = capture("other");
+        let key = hash(&encoded(&other));
+        r.inputs.insert(key.clone(), other);
+        r.manifest.evidence.insert(key.clone());
+        refresh(&mut r).unwrap();
+        assert!(!r.inputs.contains_key(&key));
+        assert_eq!(r.manifest.evidence, BTreeSet::from([initial.clone()]));
+
+        r.entries.get_mut("SPEC-000001").unwrap().evidence.clear();
+        refresh(&mut r).unwrap();
+        assert_eq!(r.manifest.evidence, BTreeSet::from([initial.clone()]));
+        assert!(r.inputs.contains_key(&initial));
+
+        r.archives.clear();
+        refresh(&mut r).unwrap();
+        assert!(r.inputs.is_empty());
+        assert!(r.manifest.evidence.is_empty());
+    }
+
+    #[test]
+    fn refreshing_fingerprints_each_record_as_it_now_is() {
+        let mut r = with_authored();
+        r.entries.get_mut("REQ-000001").unwrap().statement = "改めた記述".into();
+        r.entries.remove("SPEC-000002");
+        refresh(&mut r).unwrap();
+        assert_eq!(
+            r.manifest.records.keys().collect::<Vec<_>>(),
+            ["REQ-000001", "SPEC-000001"]
+        );
+        assert_eq!(
+            r.manifest.records["REQ-000001"],
+            hash(&bytes(&r.entries["REQ-000001"]).unwrap())
+        );
+        validate(&r).unwrap();
+    }
+
+    #[test]
+    fn staging_a_file_writes_its_bytes_and_leaves_the_current_registry_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        let out = dir.path().join("out");
+        for folder in [&current, &out] {
+            fs::create_dir_all(folder.join("records")).unwrap();
+        }
+        fs::write(current.join("records/same.json"), b"same").unwrap();
+        fs::write(current.join("records/changed.json"), b"before").unwrap();
+        stage_file(Some(&current), &out, "records/same.json", b"same").unwrap();
+        stage_file(Some(&current), &out, "records/changed.json", b"after").unwrap();
+        stage_file(Some(&current), &out, "records/new.json", b"new").unwrap();
+        stage_file(None, &out, "records/alone.json", b"alone").unwrap();
+        assert_eq!(fs::read(out.join("records/same.json")).unwrap(), b"same");
+        assert_eq!(
+            fs::read(out.join("records/changed.json")).unwrap(),
+            b"after"
+        );
+        assert_eq!(fs::read(out.join("records/new.json")).unwrap(), b"new");
+        assert_eq!(fs::read(out.join("records/alone.json")).unwrap(), b"alone");
+        assert_eq!(
+            fs::read(current.join("records/changed.json")).unwrap(),
+            b"before"
+        );
+        assert_eq!(
+            names(&current.join("records")),
+            BTreeSet::from(["changed.json".to_owned(), "same.json".into()])
+        );
+    }
+}

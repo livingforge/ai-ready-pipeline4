@@ -688,3 +688,852 @@ pub(crate) fn warning_document<'a>(input: &'a Input, warning: &str) -> Option<&'
         .find_map(|(end, _)| input.revisions.get_key_value(&warning[..end]))
         .map(|(document, _)| document)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::specifications::tests::{
+        cell, id, input, item, model, parsed, refusal, source, span,
+    };
+
+    fn codes(report: &Report) -> Vec<&str> {
+        report
+            .issues
+            .iter()
+            .map(|issue| issue["code"].as_str().unwrap())
+            .collect()
+    }
+
+    /// The issue of `report` with `code`.
+    fn issue<'r>(report: &'r Report, code: &str) -> &'r Value {
+        report
+            .issues
+            .iter()
+            .find(|issue| issue["code"] == code)
+            .unwrap_or_else(|| panic!("{code} in {:?}", report.issues))
+    }
+
+    fn audits(sources: &[&Value]) -> Value {
+        sources
+            .iter()
+            .map(|s| json!({"source":s["id"],"reviewer":"審査者","rationale":"原文と照合"}))
+            .collect()
+    }
+
+    /// The span of `source` from `start` to `end` quoting `quote`, which
+    /// need not be what the offsets cite.
+    fn at(source: &Value, start: usize, end: usize, quote: &str) -> Value {
+        json!({"source":source["id"],"start":start,"end":end,"quote":quote})
+    }
+
+    #[test]
+    fn a_model_citing_every_character_with_audits_is_ready() {
+        let source = source("doc", "/text", "利用者は ログインできる");
+        let input = input(std::slice::from_ref(&source));
+        let mut value = model(
+            &input,
+            vec![item(
+                "S1",
+                "specification",
+                "利用者",
+                "ログイン",
+                "可能",
+                vec![span(&source, "利用者は ログインできる")],
+            )],
+        );
+        value["audits"] = audits(&[&source]);
+        let report = assess(&input, &parsed(&value)).unwrap();
+        assert!(report.ready, "{:?}", report.issues);
+        assert!(report.summary.is_empty());
+        // Whitespace is not counted among the characters to cover.
+        assert_eq!(report.coverage["characters"], 11);
+        assert_eq!(report.coverage["covered_characters"], 11);
+        assert_eq!(report.coverage["fully_covered_sources"], 1);
+        assert_eq!(
+            report.coverage["matrix"][0]["status"],
+            "covered_and_audited"
+        );
+    }
+
+    #[test]
+    fn a_span_may_end_at_the_last_character_but_not_past_it() {
+        // Three characters, the last outside the basic plane: offsets count
+        // characters, not bytes or UTF-16 units.
+        let source = source("doc", "/text", "上限😀");
+        let input = input(std::slice::from_ref(&source));
+        let with = |evidence: Value| {
+            model(
+                &input,
+                vec![item(
+                    "S1",
+                    "specification",
+                    "対象",
+                    "属性",
+                    "値",
+                    vec![evidence],
+                )],
+            )
+        };
+        assess(&input, &parsed(&with(at(&source, 0, 3, "上限😀")))).unwrap();
+        assess(&input, &parsed(&with(at(&source, 2, 3, "😀")))).unwrap();
+        for evidence in [
+            at(&source, 0, 4, "上限😀"),
+            at(&source, 3, 4, "😀"),
+            at(&source, 1, 1, "限"),
+            at(&source, 2, 1, "限"),
+        ] {
+            assert_eq!(
+                refusal(&input, &with(evidence.clone())),
+                "invalid Unicode character span",
+                "{evidence}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_must_be_the_characters_its_offsets_cite() {
+        let source = source("doc", "/text", "😀確認する予定です");
+        let input = input(std::slice::from_ref(&source));
+        let with = |evidence: Value| {
+            model(
+                &input,
+                vec![item(
+                    "S1",
+                    "specification",
+                    "対象",
+                    "属性",
+                    "値",
+                    vec![evidence],
+                )],
+            )
+        };
+        assess(&input, &parsed(&with(at(&source, 1, 3, "確認")))).unwrap();
+        // Off by one character, and the UTF-8 byte offset of the quote: the
+        // emoji takes four bytes, so it would start at 4.
+        for evidence in [at(&source, 0, 2, "確認"), at(&source, 4, 6, "確認")] {
+            assert_eq!(
+                refusal(&input, &with(evidence.clone())),
+                "evidence quote mismatch",
+                "{evidence}"
+            );
+        }
+        let unknown = json!({"source":id("doc", "/other"),"start":0,"end":1,"quote":"😀"});
+        assert_eq!(refusal(&input, &with(unknown)), "unknown evidence source");
+    }
+
+    #[test]
+    fn a_model_breaking_the_contract_is_refused_with_the_path_of_the_field() {
+        let source = source("doc", "/text", "本文");
+        let input = input(std::slice::from_ref(&source));
+        let mut value = model(
+            &input,
+            vec![item(
+                "S1",
+                "specification",
+                "対象",
+                "属性",
+                "値",
+                vec![span(&source, "本文")],
+            )],
+        );
+        value["items"][0]["subject"] = json!(" 対象");
+        let refused = refusal(&input, &value);
+        assert!(refused.starts_with("model /items/0/subject: "), "{refused}");
+        value["items"][0]["subject"] = json!("対象");
+        value["items"][0]["evidence"] = json!([]);
+        let refused = refusal(&input, &value);
+        assert!(
+            refused.starts_with("model /items/0/evidence: "),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_model_of_another_input_is_refused() {
+        let source = source("doc", "/text", "本文");
+        let input = input(std::slice::from_ref(&source));
+        let mut value = model(
+            &input,
+            vec![item(
+                "S1",
+                "specification",
+                "対象",
+                "属性",
+                "値",
+                vec![span(&source, "本文")],
+            )],
+        );
+        value["input_hash"] = json!("0".repeat(64));
+        assert_eq!(
+            refusal(&input, &value),
+            "input hash mismatch; rebuild/review against current input"
+        );
+    }
+
+    #[test]
+    fn item_ids_must_be_unique() {
+        let source = source("doc", "/text", "本文と付記");
+        let input = input(std::slice::from_ref(&source));
+        let value = model(
+            &input,
+            vec![
+                item(
+                    "S1",
+                    "specification",
+                    "対象",
+                    "属性",
+                    "値",
+                    vec![span(&source, "本文")],
+                ),
+                item(
+                    "S1",
+                    "specification",
+                    "別対象",
+                    "属性",
+                    "値",
+                    vec![span(&source, "付記")],
+                ),
+            ],
+        );
+        assert_eq!(refusal(&input, &value), "duplicate item ID");
+    }
+
+    #[test]
+    fn requirement_references_must_name_another_requirement() {
+        let source = source("doc", "/text", "要求と仕様");
+        let input = input(std::slice::from_ref(&source));
+        let evidence = || vec![span(&source, "要求と仕様")];
+        let with = |kind: &str, requirements: Value| {
+            let mut citing = item("S1", kind, "対象", "実装", "値", evidence());
+            citing["requirements"] = requirements;
+            model(
+                &input,
+                vec![
+                    item("R1", "requirement", "対象", "要求", "値", evidence()),
+                    item("S2", "specification", "対象", "別仕様", "値", evidence()),
+                    citing,
+                ],
+            )
+        };
+        assess(&input, &parsed(&with("specification", json!(["R1"])))).unwrap();
+        for target in ["S2", "S1", "R9"] {
+            assert_eq!(
+                refusal(&input, &with("specification", json!([target]))),
+                "invalid requirement reference",
+                "{target}"
+            );
+        }
+        for kind in ["requirement", "observation", "estimate", "reference"] {
+            assert_eq!(
+                refusal(&input, &with(kind, json!(["R1"]))),
+                "only specifications can implement requirements",
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stated_condition_must_quote_its_text_apart_from_whitespace() {
+        let source = source("doc", "/text", "夜間に限り停止する");
+        let input = input(std::slice::from_ref(&source));
+        let with = |text: &str, quote: &str| {
+            let mut stated = item(
+                "S1",
+                "specification",
+                "対象",
+                "停止",
+                "停止",
+                vec![span(&source, "夜間に限り停止する")],
+            );
+            stated["condition"] =
+                json!({"basis":"stated","text":text,"evidence":[span(&source, quote)]});
+            model(&input, vec![stated])
+        };
+        assess(&input, &parsed(&with("夜間 に限り", "夜間に限り"))).unwrap();
+        // The bare source quotes all of it, not the condition.
+        let refused = refusal(&input, &with("夜間に限り", "夜間に限り停止する"));
+        assert!(
+            refused.starts_with("condition must match an exact source quote (whitespace may differ): S1. Its evidence quotes \"夜間に限り停止する\", not the condition text"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_composed_condition_needs_fragments_inside_the_item_evidence() {
+        let weekday = source("doc", "/1", "平日");
+        let daytime = source("doc", "/2", "日中");
+        let input = input(&[weekday.clone(), daytime.clone()]);
+        let with = |evidence: Vec<Value>| {
+            let mut composed = item("S1", "specification", "対象", "稼働", "稼働", evidence);
+            composed["condition"] = json!({"basis":"composed","text":"平日の日中","operator":"all",
+                "reason":"両条件を併記","evidence":[span(&weekday, "平日"), span(&daytime, "日中")]});
+            model(&input, vec![composed])
+        };
+        assess(
+            &input,
+            &parsed(&with(vec![span(&weekday, "平日"), span(&daytime, "日中")])),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&input, &with(vec![span(&weekday, "平日")])),
+            "composed condition fragment must be contained in item evidence: S1"
+        );
+    }
+
+    /// A model of one quantity item citing `evidence` of `source`, holding
+    /// `extra` beside its amount, unit and comparison.
+    fn quantity(input: &Input, source: &Value, evidence: &str, unit: &str, extra: Value) -> Value {
+        let mut value = json!({"kind":"quantity","amount":3,"unit":unit,"comparison":"lte",
+            "interpretation":{"kind":"canonical"}});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut claim = item(
+            "S1",
+            "specification",
+            "端末",
+            "上限",
+            "値",
+            vec![span(source, evidence)],
+        );
+        claim["value"] = value;
+        model(input, vec![claim])
+    }
+
+    #[test]
+    fn quantity_bases_must_lie_within_the_item_evidence() {
+        let source = source("doc", "/text", "端末は3台以内とする");
+        let input = input(std::slice::from_ref(&source));
+        let basis = json!({"basis":span(&source, "3台以内")});
+        assess(
+            &input,
+            &parsed(&quantity(
+                &input,
+                &source,
+                "端末は3台以内",
+                "台",
+                basis.clone(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&input, &quantity(&input, &source, "端末は3台", "台", basis)),
+            "quantity basis must be contained in item evidence: S1"
+        );
+        let pending = |evidence: &str| {
+            let mut value = quantity(&input, &source, evidence, "台", json!({}));
+            value["items"][0]["value"] =
+                json!({"kind":"quantity_expression","basis":span(&source, "3台以内")});
+            value
+        };
+        assess(&input, &parsed(&pending("端末は3台以内とする"))).unwrap();
+        assert_eq!(
+            refusal(&input, &pending("端末は3台")),
+            "quantity expression basis must be contained in item evidence: S1"
+        );
+        let semantics = json!({"semantics":"mean","semantics_basis":span(&source, "とする")});
+        assert_eq!(
+            refusal(
+                &input,
+                &quantity(&input, &source, "端末は3台以内", "台", semantics)
+            ),
+            "semantics basis must be contained in item evidence: S1"
+        );
+    }
+
+    #[test]
+    fn a_unit_basis_must_quote_the_unit_alone_and_an_opaque_unit_needs_one() {
+        let source = source("doc", "/text", "筐体は3架まで");
+        let input = input(std::slice::from_ref(&source));
+        let opaque = |extra: Value| {
+            let mut extra = extra;
+            extra["interpretation"] = json!({"kind":"opaque_unit"});
+            quantity(&input, &source, "筐体は3架まで", "架", extra)
+        };
+        assess(
+            &input,
+            &parsed(&opaque(json!({"unit_basis":span(&source, "架")}))),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&input, &opaque(json!({"unit_basis":span(&source, "3架")}))),
+            "unit basis must quote the unit and be contained in item evidence: S1"
+        );
+        let refused = refusal(&input, &opaque(json!({})));
+        assert!(
+            refused.starts_with("opaque quantity needs unit_basis: S1. "),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn table_values_must_cite_whole_cells_of_one_sheet_within_the_evidence() {
+        let head = cell("doc", "表", 1, 1, "項目");
+        let body = cell("doc", "表", 2, 1, "値A");
+        let other = cell("doc", "別表", 1, 1, "注");
+        let plain = source("doc", "/text", "表題");
+        let input = input(&[head.clone(), body.clone(), other.clone(), plain.clone()]);
+        let with = |title: Vec<Value>, cells: Vec<Value>, evidence: Vec<Value>| {
+            let mut table = item("T1", "observation", "表", "内容", "値", evidence);
+            table["value"] =
+                json!({"kind":"table","title":title,"description":[],"cells":cells,"notes":[]});
+            model(&input, vec![table])
+        };
+        let whole = |s: &Value| span(s, s["text"].as_str().unwrap());
+        let both = vec![whole(&head), whole(&body)];
+        let report = assess(&input, &parsed(&with(vec![], both.clone(), both.clone()))).unwrap();
+        assert!(!codes(&report).contains(&"no_items"));
+        for (title, cells, evidence, expected) in [
+            (
+                vec![],
+                vec![whole(&head), whole(&other)],
+                vec![whole(&head), whole(&other)],
+                "table cells must belong to one document/sheet",
+            ),
+            (
+                vec![whole(&plain)],
+                both.clone(),
+                vec![whole(&head), whole(&body), whole(&plain)],
+                "table cell needs original grid context",
+            ),
+            (
+                vec![],
+                vec![whole(&head), span(&body, "値")],
+                both.clone(),
+                "table cells must preserve the complete original text",
+            ),
+            (
+                vec![],
+                both.clone(),
+                vec![whole(&head)],
+                "table cell must be contained in item evidence",
+            ),
+            (
+                vec![whole(&head)],
+                both.clone(),
+                both.clone(),
+                "duplicate table cell across or within parts",
+            ),
+        ] {
+            assert_eq!(refusal(&input, &with(title, cells, evidence)), expected);
+        }
+        // Tables are observations, estimates or references, never stated claims.
+        let mut claimed = with(vec![], both.clone(), both);
+        claimed["items"][0]["kind"] = json!("specification");
+        let refused = refusal(&input, &claimed);
+        assert!(refused.starts_with("model /items/0"), "{refused}");
+    }
+
+    #[test]
+    fn an_exclusion_may_not_overlap_cited_or_excluded_text() {
+        let source = source("doc", "/text", "注記：本書は参考");
+        let input = input(std::slice::from_ref(&source));
+        let with = |exclusions: &[&str]| {
+            let mut value = model(
+                &input,
+                vec![item(
+                    "S1",
+                    "reference",
+                    "本書",
+                    "位置付け",
+                    "参考",
+                    vec![span(&source, "本書は参考")],
+                )],
+            );
+            value["exclusions"] = exclusions
+                .iter()
+                .map(|q| json!({"evidence":span(&source, q),"reason":"見出し"}))
+                .collect();
+            value["audits"] = audits(&[&source]);
+            value
+        };
+        let report = assess(&input, &parsed(&with(&["注記："]))).unwrap();
+        assert!(report.ready, "{:?}", report.issues);
+        for exclusions in [&["注記：本"][..], &["注記", "記："]] {
+            let refused = refusal(&input, &with(exclusions));
+            assert!(
+                refused.starts_with("excluded span overlaps another disposition: document=doc"),
+                "{exclusions:?}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncovered_characters_are_reported_as_ranges_routed_to_their_source() {
+        let source = source("doc", "/text", "あい うえ おか");
+        let input = input(std::slice::from_ref(&source));
+        let mut value = model(
+            &input,
+            vec![item(
+                "S1",
+                "specification",
+                "対象",
+                "属性",
+                "値",
+                vec![span(&source, "あい")],
+            )],
+        );
+        value["audits"] = audits(&[&source]);
+        let report = assess(&input, &parsed(&value)).unwrap();
+        assert!(!report.ready);
+        let uncovered = issue(&report, "uncovered_text");
+        // The spaces at 2 and 5 are not counted; the one at 5 ends a range.
+        assert_eq!(uncovered["ranges"], json!([[3, 5], [6, 8]]));
+        assert_eq!(uncovered["count"], 4);
+        assert_eq!(
+            uncovered["repair"],
+            json!({"action":"scoped_restructure","fields":[],"items":[],
+                "sources":[source["id"]],"documents":["doc"]})
+        );
+        assert_eq!(report.coverage["characters"], 6);
+        assert_eq!(report.coverage["covered_characters"], 2);
+        assert_eq!(
+            report.coverage["matrix"][0]["status"],
+            "partially_covered_and_audited"
+        );
+        assert_eq!(
+            report.summary,
+            BTreeMap::from([("uncovered_text".to_owned(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_model_without_items_or_audits_is_not_ready() {
+        let source = source("doc", "/text", "本文");
+        let input = input(std::slice::from_ref(&source));
+        let report = assess(&input, &parsed(&model(&input, vec![]))).unwrap();
+        let mut found = codes(&report);
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            ["missing_semantic_audit", "no_items", "uncovered_text"]
+        );
+        assert_eq!(
+            issue(&report, "missing_semantic_audit")["repair"]["action"],
+            "review"
+        );
+        assert_eq!(
+            report.coverage["matrix"][0]["status"],
+            "partially_covered_not_audited"
+        );
+    }
+
+    #[test]
+    fn claims_of_one_point_with_equal_values_duplicate_and_with_other_values_conflict() {
+        let source = source("doc", "/text", "画面の表示形式");
+        let input = input(std::slice::from_ref(&source));
+        let with = |second: &str| {
+            let evidence = || vec![span(&source, "画面の表示形式")];
+            let mut value = model(
+                &input,
+                vec![
+                    item(
+                        "A",
+                        "specification",
+                        "Login  画面",
+                        "Mode",
+                        "一覧",
+                        evidence(),
+                    ),
+                    item(
+                        "B",
+                        "specification",
+                        "login 画面",
+                        "mode",
+                        second,
+                        evidence(),
+                    ),
+                ],
+            );
+            value["audits"] = audits(&[&source]);
+            value
+        };
+        let duplicate = assess(&input, &parsed(&with("一覧"))).unwrap();
+        assert_eq!(codes(&duplicate), ["duplicate_claim"]);
+        assert_eq!(duplicate.issues[0]["items"], json!(["A", "B"]));
+        let conflict = assess(&input, &parsed(&with("詳細"))).unwrap();
+        assert_eq!(codes(&conflict), ["conflict"]);
+        assert_eq!(
+            conflict.issues[0]["repair"],
+            json!({"action":"scoped_restructure","fields":[],"items":["A","B"],
+                "sources":[source["id"]],"documents":["doc"]})
+        );
+    }
+
+    #[test]
+    fn a_decision_resolves_a_conflict_and_flags_what_implements_the_rejected_candidate() {
+        let source = source("doc", "/text", "保存期間の要求");
+        let input = input(std::slice::from_ref(&source));
+        let evidence = || vec![span(&source, "保存期間の要求")];
+        let mut implementing = item(
+            "S1",
+            "specification",
+            "記録",
+            "保存方式",
+            "暗号化",
+            evidence(),
+        );
+        implementing["requirements"] = json!(["R2"]);
+        let mut value = model(
+            &input,
+            vec![
+                item("R1", "requirement", "記録", "保存期間", "一年", evidence()),
+                item("R2", "requirement", "記録", "保存期間", "二年", evidence()),
+                implementing,
+            ],
+        );
+        value["audits"] = audits(&[&source]);
+        value["decisions"] = json!([{"candidates":["R1","R2"],"selected":"R1",
+            "reviewer":"審査者","rationale":"最新版を採用"}]);
+        let report = assess(&input, &parsed(&value)).unwrap();
+        assert_eq!(codes(&report), ["rejected_requirement"]);
+        assert_eq!(report.issues[0]["item"], "S1");
+        assert_eq!(report.issues[0]["requirement"], "R2");
+        assert_eq!(report.issues[0]["repair"]["action"], "field_repair");
+        assert_eq!(
+            report.issues[0]["repair"]["fields"],
+            json!(["classification"])
+        );
+    }
+
+    #[test]
+    fn a_decision_must_cover_one_whole_group_of_conflicting_values() {
+        let source = source("doc", "/text", "保存期間");
+        let input = input(std::slice::from_ref(&source));
+        let evidence = || vec![span(&source, "保存期間")];
+        let with = |values: [&str; 3], candidates: Value| {
+            let mut value = model(
+                &input,
+                vec![
+                    item(
+                        "A",
+                        "requirement",
+                        "記録",
+                        "保存期間",
+                        values[0],
+                        evidence(),
+                    ),
+                    item(
+                        "B",
+                        "requirement",
+                        "記録",
+                        "保存期間",
+                        values[1],
+                        evidence(),
+                    ),
+                    item(
+                        "C",
+                        "requirement",
+                        "記録",
+                        "保存期間",
+                        values[2],
+                        evidence(),
+                    ),
+                ],
+            );
+            value["decisions"] = json!([{"candidates":candidates,"selected":"A",
+                "reviewer":"審査者","rationale":"採用"}]);
+            value
+        };
+        assess(
+            &input,
+            &parsed(&with(["一年", "二年", "二年"], json!(["A", "B", "C"]))),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&input, &with(["一年", "二年", "二年"], json!(["A", "B"]))),
+            "decision must cover exactly one complete conflict group"
+        );
+        assert_eq!(
+            refusal(
+                &input,
+                &with(["一年", "一年", "一年"], json!(["A", "B", "C"]))
+            ),
+            "decision does not describe conflicting values"
+        );
+        assert_eq!(
+            refusal(&input, &with(["一年", "二年", "二年"], json!(["B", "C"]))),
+            "invalid conflict decision"
+        );
+    }
+
+    #[test]
+    fn audits_must_name_known_sources_once() {
+        let source = source("doc", "/text", "本文");
+        let input = input(std::slice::from_ref(&source));
+        let mut value = model(
+            &input,
+            vec![item(
+                "S1",
+                "specification",
+                "対象",
+                "属性",
+                "値",
+                vec![span(&source, "本文")],
+            )],
+        );
+        value["audits"] = audits(&[&source, &source]);
+        assert_eq!(refusal(&input, &value), "invalid or duplicate source audit");
+        let unknown = super::super::tests::source("doc", "/other", "x");
+        value["audits"] = audits(&[&unknown]);
+        assert_eq!(refusal(&input, &value), "invalid or duplicate source audit");
+    }
+
+    #[test]
+    fn a_review_plan_excuses_sources_from_audit_and_a_changed_model_makes_the_review_stale() {
+        let cover = source("doc", "/1", "表紙");
+        let body = source("doc", "/2", "本文");
+        let input = input(&[cover.clone(), body.clone()]);
+        let mut value = model(
+            &input,
+            vec![
+                item(
+                    "S1",
+                    "reference",
+                    "表紙",
+                    "題",
+                    "題",
+                    vec![span(&cover, "表紙")],
+                ),
+                item(
+                    "S2",
+                    "specification",
+                    "本文",
+                    "内容",
+                    "内容",
+                    vec![span(&body, "本文")],
+                ),
+            ],
+        );
+        value["audits"] = audits(&[&body]);
+        let reviewed = |value: &Value, global: bool, findings: Value| {
+            let mut value = value.clone();
+            value["review"] = json!({"content_hash":review_content_hash(&parsed(&value)),
+                "plan":{"omitted_sources":{cover["id"].as_str().unwrap():"表紙のみ"}},
+                "global":global,"findings":findings,"replies":[]});
+            value
+        };
+        let improvement = json!([{"message":"言い換え可","items":["S1"],"action":"improvement"}]);
+        let report = assess(&input, &parsed(&reviewed(&value, true, improvement))).unwrap();
+        assert!(report.ready, "{:?}", report.issues);
+        assert_eq!(report.coverage["omitted_review_sources"], 1);
+        assert_eq!(report.coverage["required_review_sources"], 1);
+        assert_eq!(report.coverage["matrix"][0]["review_required"], false);
+        assert_eq!(
+            report.coverage["matrix"][0]["review_omission_reason"],
+            "表紙のみ"
+        );
+
+        let finding = json!([{"message":"値が違う","items":["S2"],"action":"field_repair"}]);
+        let report = assess(&input, &parsed(&reviewed(&value, false, finding))).unwrap();
+        assert_eq!(
+            codes(&report),
+            ["missing_global_review", "semantic_review_finding"]
+        );
+
+        let mut stale = reviewed(&value, true, json!([]));
+        stale["items"][1]["value"]["text"] = json!("別内容");
+        let report = assess(&input, &parsed(&stale)).unwrap();
+        assert_eq!(codes(&report), ["stale_semantic_review"]);
+    }
+
+    #[test]
+    fn an_assumed_condition_is_routed_to_its_condition() {
+        let source = source("doc", "/text", "本文");
+        let input = input(std::slice::from_ref(&source));
+        let mut assumed = item(
+            "S1",
+            "specification",
+            "対象",
+            "属性",
+            "値",
+            vec![span(&source, "本文")],
+        );
+        assumed["condition"] = json!({"basis":"assumed","text":"通常時","reason":"原文に条件なし"});
+        let mut value = model(&input, vec![assumed]);
+        value["audits"] = audits(&[&source]);
+        let report = assess(&input, &parsed(&value)).unwrap();
+        assert_eq!(codes(&report), ["assumed_condition"]);
+        assert_eq!(
+            report.issues[0]["repair"],
+            json!({"action":"field_repair","fields":["condition"],"items":["S1"],
+                "sources":[source["id"]],"documents":["doc"]})
+        );
+    }
+
+    #[test]
+    fn the_sources_of_a_document_are_listed_in_packet_order_whatever_the_input_order() {
+        let sources = [
+            cell("doc", "B", 1, 1, "b1"),
+            cell("doc", "A", 2, 1, "a21"),
+            cell("other", "A", 1, 1, "x"),
+            cell("doc", "A", 1, 2, "a12"),
+            source("doc", "/text", "本文"),
+        ];
+        let texts = |input: &Input| -> Vec<String> {
+            let index = InputIndex::new(input).unwrap();
+            let indexed = index.of(input);
+            let rows = indexed.rows("doc").unwrap();
+            let row_at = indexed.row_at("doc").unwrap();
+            assert!(
+                (0..=rows.len()).all(|i| row_at(i).map(|s| &s.id) == rows.get(i).map(|s| &s.id))
+            );
+            rows.iter().map(|s| s.text.clone()).collect()
+        };
+        let forward = input(&sources);
+        let mut reversed = sources.clone();
+        reversed.reverse();
+        // Sources outside a grid come first, then sheets by name, rows, columns.
+        assert_eq!(texts(&forward), ["本文", "a12", "a21", "b1"]);
+        assert_eq!(texts(&input(&reversed)), texts(&forward));
+        let index = InputIndex::new(&forward).unwrap();
+        assert_eq!(
+            format!("{:#}", index.of(&forward).rows("missing").unwrap_err()),
+            "unknown document or empty input"
+        );
+        assert_eq!(
+            index
+                .of(&forward)
+                .source(&id("doc", "/text"))
+                .map(|s| s.text.as_str()),
+            Some("本文")
+        );
+        assert_eq!(
+            index.of(&forward).hash(),
+            hash(&encoded(&serde_json::to_value(&forward).unwrap()))
+        );
+    }
+
+    #[test]
+    fn a_documents_warnings_are_its_own_and_those_naming_no_document_in_input_order() {
+        let mut input = input(&[source("a", "/t", "本文"), source("b", "/t", "本文")]);
+        input.warnings = ["a: one", "general", "b: two", "a: three", "c: four"]
+            .map(str::to_owned)
+            .to_vec();
+        let index = InputIndex::new(&input).unwrap();
+        let indexed = index.of(&input);
+        assert_eq!(
+            indexed.warnings("a"),
+            ["a: one", "general", "a: three", "c: four"]
+        );
+        assert_eq!(indexed.warnings("b"), ["general", "b: two", "c: four"]);
+        assert_eq!(indexed.warnings("c"), ["general", "c: four"]);
+    }
+
+    #[test]
+    fn a_warning_names_the_shortest_document_it_starts_with() {
+        let mut input = input(&[source("a: b", "/t", "本文"), source("a", "/t", "本文")]);
+        assert_eq!(
+            warning_document(&input, "a: b: 図形未抽出").map(String::as_str),
+            Some("a")
+        );
+        input.revisions.remove("a");
+        assert_eq!(
+            warning_document(&input, "a: b: 図形未抽出").map(String::as_str),
+            Some("a: b")
+        );
+        assert_eq!(warning_document(&input, "図形未抽出"), None);
+        assert_eq!(warning_document(&input, "a:b: 図形未抽出"), None);
+    }
+}

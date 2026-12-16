@@ -122,7 +122,7 @@ pub const KINDS: [&str; 9] = [
     "clear_conditional_formats",
 ];
 
-const TABLE_NAME: &str = "a table name starts with a letter or an underscore, holds letters, digits, underscores and periods, and is no cell address";
+const TABLE_NAME: &str = "a table name starts with a letter or an underscore, holds letters, digits, underscores and periods, and is no cell address (A1 or R1C1)";
 
 /// Whether `name` is a name Excel takes for a table.
 fn table_name(name: &str) -> bool {
@@ -133,6 +133,21 @@ fn table_name(name: &str) -> bool {
         && characters.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
         && name.chars().count() <= 255
         && coordinate(&name.to_ascii_uppercase()).is_err()
+        && !r1c1(name)
+}
+
+/// Whether `name` reads as a reference in R1C1 notation (`R`, `C`, `RC`,
+/// `R2C`, `R1C1`), which Excel refuses as a name.
+fn r1c1(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    match upper.strip_prefix('R') {
+        Some(rest) => match rest.split_once('C') {
+            Some((row, column)) => digits(row) && digits(column),
+            None => rest.is_empty(),
+        },
+        None => upper == "C",
+    }
 }
 
 /// The operations of `values` this module writes, in the order recorded.
@@ -963,7 +978,7 @@ fn make_table(
             format!(
                 r#"<tableColumn id="{}" name="{}"/>"#,
                 at + 1,
-                xml_attr(&xml_text(heading))
+                xml_attr(heading)
             )
         })
         .collect();
@@ -2076,4 +2091,902 @@ fn same_family(a: &CellObjectKind, b: &CellObjectKind) -> bool {
         Table { .. } => 5,
     };
     family(a) == family(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    const SHEET_RELS: &str = "xl/worksheets/_rels/sheet1.xml.rels";
+    const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><cellXfs count="1"><xf numFmtId="0" fontId="0"/></cellXfs></styleSheet>"#;
+
+    fn area(text: &str) -> Area {
+        Area::parse(text).unwrap()
+    }
+
+    fn rendered(areas: &[Area]) -> Vec<String> {
+        areas.iter().map(|area| area.render().unwrap()).collect()
+    }
+
+    /// A worksheet holding `content`, as `Package::content` writes it.
+    fn worksheet(content: &str) -> String {
+        format!(r#"<worksheet xmlns="{NS}" xmlns:r="{REL}">{content}</worksheet>"#)
+    }
+
+    /// The sheet data of rows of texts from A1, an empty text no cell.
+    fn texts(rows: &[&[&str]]) -> String {
+        let mut data = String::from("<sheetData>");
+        for (index, row) in rows.iter().enumerate() {
+            let number = index + 1;
+            data.push_str(&format!(r#"<row r="{number}">"#));
+            for (column, text) in row.iter().enumerate() {
+                if !text.is_empty() {
+                    let column = column_name(u32::try_from(column).unwrap() + 1).unwrap();
+                    data.push_str(&format!(
+                        r#"<c r="{column}{number}" t="inlineStr"><is><t>{text}</t></is></c>"#
+                    ));
+                }
+            }
+            data.push_str("</row>");
+        }
+        data.push_str("</sheetData>");
+        data
+    }
+
+    fn relationships(members: &str) -> String {
+        format!(r#"<Relationships xmlns="{PKG_REL}">{members}</Relationships>"#)
+    }
+
+    fn writing(book: &Workbook) -> Writing<'_> {
+        Writing {
+            book,
+            patched: BTreeMap::new(),
+            removed: BTreeSet::new(),
+        }
+    }
+
+    fn read(writing: &Writing<'_>, part: &str) -> String {
+        writing.text(part).unwrap().unwrap()
+    }
+
+    /// The parts of the workbook as `writing` leaves them.
+    fn parts(writing: &Writing<'_>) -> BTreeMap<String, Vec<u8>> {
+        let mut parts = writing.book.parts.clone();
+        parts.extend(writing.patched.clone());
+        parts
+    }
+
+    /// The local names of the members of the worksheet `text`, in order.
+    fn members(text: &str) -> Vec<String> {
+        let doc = xml(text.as_bytes()).unwrap();
+        doc.root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|node| node.tag_name().name().to_owned())
+            .collect()
+    }
+
+    fn operation(id: &str, range: &str, kind: CellObjectKind) -> CellObjectOperation {
+        CellObjectOperation {
+            id: id.into(),
+            sheet: "S".into(),
+            range: range.into(),
+            kind,
+            preceding: 0,
+        }
+    }
+
+    fn parse(values: &[Value]) -> Result<Vec<CellObjectOperation>> {
+        parse_cell_object_operations(values, &[json!({"name":"S"})])
+    }
+
+    fn refusal(value: Value) -> String {
+        parse(&[value]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_table_name_reads_as_no_cell_and_keeps_to_its_characters() {
+        let longest = format!("T{}", "a".repeat(254));
+        for name in [
+            "Sales", "_x", "a.b_1", "売上", "Table1", // TABLE is past the last column.
+            "XFE1",   // XFE is past the last column too.
+            &longest,
+        ] {
+            assert!(table_name(name), "{name} should be taken");
+        }
+        let too_long = format!("T{}", "a".repeat(255));
+        for name in [
+            "",
+            "1st",
+            ".a",
+            "A1",
+            "b3",
+            "xfd1048576",
+            "Sales 2026",
+            "a-b",
+            &too_long,
+            // Excel reads these as R1C1 references and refuses them.
+            "R",
+            "c",
+            "RC",
+            "rc",
+            "R1C1",
+            "R2C",
+            "RC3",
+            "r10c20",
+        ] {
+            assert!(!table_name(name), "{name} should be refused");
+        }
+        for name in ["Rate", "Col", "RC_1", "R1C1x", "CR"] {
+            assert!(table_name(name), "{name} should be taken");
+        }
+    }
+
+    /// An operation keeps how many row and column operations were recorded
+    /// before it, so it is moved only by those after it; operations of other
+    /// modules that move no cells are not counted.
+    #[test]
+    fn operations_count_the_row_and_column_operations_recorded_before_them() {
+        let operations = parse(&[
+            json!({"kind":"insert_rows","sheet":"S","at":1,"count":1}),
+            json!({"id":"a","kind":"set_link","sheet":"S","range":"A1","url":"https://example.com","reason":"r"}),
+            json!({"kind":"format_cells","sheet":"S","range":"A1"}),
+            json!({"kind":"delete_columns","sheet":"S","at":2,"count":1}),
+            json!({"id":"b","kind":"set_note","sheet":"S","range":"B2:C3","text":"see","reason":"r"}),
+            json!({"id":"c","kind":"copy_cells","sheet":"S","range":"A1:B2","to":"D4","reason":"r"}),
+        ])
+        .unwrap();
+        let seen: Vec<(&str, usize)> = operations
+            .iter()
+            .map(|operation| (operation.id.as_str(), operation.preceding))
+            .collect();
+        assert_eq!(seen, [("a", 1), ("b", 2), ("c", 2)]);
+        assert_eq!(
+            operations[1].kind,
+            CellObjectKind::Note {
+                text: "see".into(),
+                author: String::new()
+            }
+        );
+        assert_eq!(operations[2].kind, CellObjectKind::Copy { to: "D4".into() });
+    }
+
+    #[test]
+    fn a_link_goes_to_one_place_and_a_table_takes_only_excel_styles() {
+        let link = |extra: Value| {
+            let mut value =
+                json!({"id":"a","kind":"set_link","sheet":"S","range":"A1","reason":"r"});
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            value
+        };
+        for extra in [
+            json!({}),
+            json!({"location":"S!B2","url":"https://example.com"}),
+        ] {
+            assert!(
+                refusal(link(extra.clone())).contains("a location or a URL"),
+                "{extra}"
+            );
+        }
+        assert!(parse(&[link(json!({"location":"S!B2"}))]).is_ok());
+
+        let table = |extra: Value| {
+            let mut value =
+                json!({"id":"t","kind":"make_table","sheet":"S","range":"A1:B3","reason":"r"});
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            value
+        };
+        for style in [
+            "TableStyleLight1",
+            "TableStyleMedium28",
+            "TableStyleDark11",
+            "none",
+        ] {
+            assert!(parse(&[table(json!({"style":style}))]).is_ok(), "{style}");
+        }
+        for style in [
+            "TableStyleMedium",
+            "TableStyleMediumX",
+            "TableStyleMedium2 ",
+            "PivotStyleLight1",
+            "Fancy2",
+        ] {
+            assert!(
+                refusal(table(json!({"style":style}))).contains("a table style"),
+                "{style}"
+            );
+        }
+        assert!(refusal(table(json!({"name":"B3"}))).contains("no cell address"));
+        assert!(refusal(table(json!({"range":"A1:"}))).contains("invalid Excel range"));
+    }
+
+    #[test]
+    fn a_cut_area_leaves_the_bands_around_it() {
+        for (range, cut, left) in [
+            // Missing the range.
+            ("B2:C3", "E5", vec!["B2:C3"]),
+            // Covering it.
+            ("B2:C3", "A1:D4", vec![]),
+            ("B2:C3", "B:C", vec![]),
+            // Inside it: the rows above and below, then the sides.
+            ("A1:C3", "B2", vec!["A1:C1", "A3:C3", "A2", "C2"]),
+            // Over a corner.
+            ("A1:C3", "C3:D4", vec!["A1:C2", "A3:B3"]),
+            // Through it, whole rows or columns.
+            ("A1:C3", "2:2", vec!["A1:C1", "A3:C3"]),
+            ("A1:C3", "B:B", vec!["A1:A3", "C1:C3"]),
+            // A whole column or row less one cell.
+            ("B:B", "B5", vec!["B1:B4", "B6:B1048576"]),
+            ("2:2", "C2", vec!["A2:B2", "D2:XFD2"]),
+        ] {
+            assert_eq!(
+                rendered(&subtract(area(range), area(cut))),
+                left,
+                "{range} without {cut}"
+            );
+        }
+    }
+
+    /// The parts left of an area cover each of its cells outside the cut
+    /// once, and none inside it.
+    #[test]
+    fn the_parts_left_of_an_area_cover_its_cells_outside_the_cut_once() {
+        let range = area("B2:F7");
+        for cut in ["A1", "B2", "D4", "C3:E5", "A4:Z4", "F7:H9", "D:D", "1:3"] {
+            let left = subtract(range, area(cut));
+            for column in 2..=6 {
+                for row in 2..=7 {
+                    let cell = Area {
+                        columns: Some((column, column)),
+                        rows: Some((row, row)),
+                    };
+                    let covering = left.iter().filter(|part| meets(**part, cell)).count();
+                    let expected = usize::from(!meets(area(cut), cell));
+                    assert_eq!(covering, expected, "{cut}: {column},{row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sqref_without_a_cut_keeps_its_other_ranges_and_none_when_all_go() {
+        assert_eq!(
+            sqref_without("A1:A3 C1:C3", area("A1:A3"))
+                .unwrap()
+                .as_deref(),
+            Some("C1:C3")
+        );
+        assert_eq!(
+            sqref_without("A1:A3 C1:C3", area("B2")).unwrap().as_deref(),
+            Some("A1:A3 C1:C3")
+        );
+        assert_eq!(
+            sqref_without("A1:A3  C1:C3", area("A2"))
+                .unwrap()
+                .as_deref(),
+            Some("A1 A3 C1:C3")
+        );
+        assert_eq!(sqref_without("A1:A3 C1:C3", area("A:C")).unwrap(), None);
+        assert!(!sqref_meets("A1 C1", area("B1")).unwrap());
+        assert!(sqref_meets("A1 C1", area("C:C")).unwrap());
+        assert!(sqref_meets("A1 C1", area("1:1")).unwrap());
+        assert!(sqref_meets("A1 nonsense", area("B1")).is_err());
+    }
+
+    /// A member goes after the last one its schema puts before it, whatever
+    /// the prefix, and first when none of those is there.
+    #[test]
+    fn a_member_is_put_in_the_order_of_the_worksheet_schema() {
+        let text = worksheet(
+            "<sheetData/><conditionalFormatting/><pageMargins/><legacyDrawing/><extLst/>",
+        );
+        let at = |name: &str| members(&insert_member(&text, name, &format!("<{name}/>")).unwrap());
+        assert_eq!(
+            at("hyperlinks"),
+            [
+                "sheetData",
+                "conditionalFormatting",
+                "hyperlinks",
+                "pageMargins",
+                "legacyDrawing",
+                "extLst"
+            ]
+        );
+        // A second conditional format goes after the first.
+        assert_eq!(
+            at("conditionalFormatting")[..3],
+            [
+                "sheetData",
+                "conditionalFormatting",
+                "conditionalFormatting"
+            ]
+        );
+        assert_eq!(at("tableParts")[4..], ["tableParts", "extLst"]);
+        assert_eq!(at("sheetPr")[..2], ["sheetPr", "sheetData"]);
+        assert!(insert_member(&text, "rows", "<rows/>").is_err());
+
+        let prefixed =
+            format!(r#"<x:worksheet xmlns:x="{NS}"><x:sheetData/><x:pageMargins/></x:worksheet>"#);
+        assert_eq!(prefix_of(&prefixed).unwrap(), "x:");
+        assert_eq!(prefix_of(&text).unwrap(), "");
+        assert_eq!(
+            members(&insert_member(&prefixed, "dataValidations", "<x:dataValidations/>").unwrap()),
+            ["sheetData", "dataValidations", "pageMargins"]
+        );
+    }
+
+    #[test]
+    fn a_list_is_recounted_by_its_members_and_a_missing_list_is_left() {
+        let text = worksheet(
+            r#"<sheetData/><dataValidations count="5"><dataValidation sqref="A1"/><dataValidation sqref="B1"/></dataValidations>"#,
+        );
+        let counted = recount(&text, "dataValidations", "dataValidation").unwrap();
+        assert!(
+            counted.contains(r#"<dataValidations count="2">"#),
+            "{counted}"
+        );
+        let none = worksheet("<sheetData/>");
+        assert_eq!(recount(&none, "tableParts", "tablePart").unwrap(), none);
+    }
+
+    /// A part set after it was removed is there again; a removed part reads
+    /// as none though the workbook holds it.
+    #[test]
+    fn a_part_reads_as_set_or_removed_over_the_workbook() {
+        let book = Package::content("<sheetData/>").workbook();
+        let mut writing = writing(&book);
+        assert!(read(&writing, SHEET).contains("<sheetData/>"));
+        assert!(!writing.exists("xl/comments1.xml"));
+        writing.set("xl/comments1.xml", "<comments/>".into());
+        assert!(writing.exists("xl/comments1.xml"));
+        writing.removed.insert(SHEET.into());
+        assert!(!writing.exists(SHEET));
+        assert_eq!(writing.text(SHEET).unwrap(), None);
+        writing.set(SHEET, worksheet("<sheetData><row r=\"1\"/></sheetData>"));
+        assert!(writing.exists(SHEET));
+        assert!(read(&writing, SHEET).contains("<row r=\"1\"/>"));
+    }
+
+    /// A new relationship takes the first free ID, and only an external one
+    /// is marked so; taking it away leaves the others. (The kinds given are
+    /// ones the extraction does not follow, so their parts need not exist.)
+    #[test]
+    fn a_relationship_takes_a_free_id_and_goes_alone() {
+        const FIRST: &str = "urn:arp:first";
+        const SECOND: &str = "urn:arp:second";
+        let book = Package::content("<sheetData/>")
+            .part(
+                SHEET_RELS,
+                relationships(&format!(
+                    r#"<Relationship Id="rId1" Type="{FIRST}" Target="../first.xml"/><Relationship Id="rId3" Type="{SECOND}" Target="../drawings/second.xml"/>"#
+                )),
+            )
+            .workbook();
+        let mut writing = writing(&book);
+        let link = writing
+            .relate(SHEET, HYPERLINK, "https://example.com/?a=1&b=2", true)
+            .unwrap();
+        assert_eq!(link, "rId2");
+        let table = writing
+            .relate(SHEET, TABLE, "../tables/table1.xml", false)
+            .unwrap();
+        assert_eq!(table, "rId4");
+        let rels = read(&writing, SHEET_RELS);
+        let doc = xml(rels.as_bytes()).unwrap();
+        let modes: Vec<(&str, Option<&str>)> = doc
+            .root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|n| (n.attribute("Id").unwrap(), n.attribute("TargetMode")))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("rId1", None),
+                ("rId3", None),
+                ("rId2", Some("External")),
+                ("rId4", None)
+            ]
+        );
+        assert_eq!(
+            relationship(&rels, "rId2").unwrap().unwrap().1,
+            "https://example.com/?a=1&b=2"
+        );
+        assert_eq!(
+            writing.related(SHEET, SECOND).unwrap(),
+            Some(("rId3".into(), "xl/drawings/second.xml".into()))
+        );
+        writing.unrelate(SHEET, "rId3").unwrap();
+        writing.unrelate(SHEET, "rId9").unwrap();
+        assert_eq!(writing.related(SHEET, SECOND).unwrap(), None);
+        assert_eq!(
+            relationship_ids(&read(&writing, SHEET_RELS)).unwrap(),
+            BTreeSet::from(["rId1".into(), "rId2".into(), "rId4".into()])
+        );
+    }
+
+    /// Links read back as written; clearing some cells takes away the links
+    /// meeting them with their relationships, and the list with its last.
+    #[test]
+    fn links_read_back_and_go_with_their_relationships() {
+        let book = Package::content("<sheetData/><pageMargins/>").workbook();
+        let mut writing = writing(&book);
+        add_link(
+            &mut writing,
+            SHEET,
+            "A1",
+            None,
+            Some("https://example.com"),
+            Some("Go & see"),
+        )
+        .unwrap();
+        add_link(&mut writing, SHEET, "B2:B3", Some("S!D1"), None, None).unwrap();
+        let text = read(&writing, SHEET);
+        assert_eq!(members(&text), ["sheetData", "hyperlinks", "pageMargins"]);
+        let doc = xml(text.as_bytes()).unwrap();
+        let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
+        assert_eq!(
+            links,
+            [
+                json!({"range":"A1","url":"https://example.com","tooltip":"Go & see"}),
+                json!({"range":"B2:B3","location":"S!D1"})
+            ]
+        );
+
+        clear_links(&mut writing, SHEET, area("A1:A5")).unwrap();
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
+        assert_eq!(links, [json!({"range":"B2:B3","location":"S!D1"})]);
+        assert_eq!(writing.related(SHEET, HYPERLINK).unwrap(), None);
+
+        clear_links(&mut writing, SHEET, area("3:3")).unwrap();
+        assert_eq!(
+            members(&read(&writing, SHEET)),
+            ["sheetData", "pageMargins"]
+        );
+    }
+
+    /// Clearing cells from validations keeps each rule's other cells, drops a
+    /// rule left with none, and the list with its last rule; the extension
+    /// list's rules give up their cells too.
+    #[test]
+    fn cleared_cells_leave_the_rest_of_each_validation() {
+        let book = Package::content(&format!(
+            r#"<sheetData/><dataValidations count="2"><dataValidation type="whole" sqref="A1:C3"><formula1>1</formula1></dataValidation><dataValidation type="list" sqref="E1"><formula1>"a,b"</formula1></dataValidation></dataValidations><pageMargins/><extLst><ext uri="x"><x14:dataValidations xmlns:x14="{X14}" xmlns:xm="{XM}" count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>T!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>F1:F4</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#
+        ))
+        .workbook();
+        let mut writing = writing(&book);
+        let ranges = |writing: &Writing<'_>| -> Vec<String> {
+            let text = read(writing, SHEET);
+            let doc = xml(text.as_bytes()).unwrap();
+            extract_validations(doc.root_element())
+                .iter()
+                .map(|v| v["range"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        clear_rules(&mut writing, SHEET, area("B2"), "dataValidation").unwrap();
+        assert_eq!(ranges(&writing), ["A1:C1 A3:C3 A2 C2", "E1", "F1:F4"]);
+        clear_rules(&mut writing, SHEET, area("E1:F2"), "dataValidation").unwrap();
+        assert_eq!(ranges(&writing), ["A1:C1 A3:C3 A2 C2", "F3:F4"]);
+        assert!(read(&writing, SHEET).contains(r#"<dataValidations count="1">"#));
+        clear_rules(&mut writing, SHEET, area("A:C"), "dataValidation").unwrap();
+        assert_eq!(ranges(&writing), ["F3:F4"]);
+        assert_eq!(
+            members(&read(&writing, SHEET)),
+            ["sheetData", "pageMargins", "extLst"]
+        );
+    }
+
+    #[test]
+    fn a_cleared_conditional_format_goes_and_the_others_stay() {
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="A1:A2"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B1:B4"><cfRule type="expression" priority="2"><formula>B1&gt;0</formula></cfRule></conditionalFormatting>"#,
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        clear_rules(&mut writing, SHEET, area("A:A"), "conditionalFormatting").unwrap();
+        clear_rules(&mut writing, SHEET, area("B2"), "conditionalFormatting").unwrap();
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let formats = extract_conditional_formats(doc.root_element(), &[]);
+        assert_eq!(
+            formats,
+            [
+                json!({"range":"B1 B3:B4","rules":[{"type":"expression","priority":2,"formulas":["B1>0"]}]})
+            ]
+        );
+    }
+
+    /// A validation goes into an empty list, or into a new list before the
+    /// links when there is none, and reads back with what it was given.
+    #[test]
+    fn a_validation_added_reads_back_with_its_rule() {
+        let rule = json!({"type":"list","operator":"between","formula1":"\"a,<b>\"","allow_blank":false,"prompt":"Pick one","error_style":"warning"});
+        for content in [
+            r#"<sheetData/><dataValidations count="0"/><hyperlinks><hyperlink ref="Z1" location="S!A1"/></hyperlinks>"#,
+            r#"<sheetData/><hyperlinks><hyperlink ref="Z1" location="S!A1"/></hyperlinks>"#,
+        ] {
+            let book = Package::content(content).workbook();
+            let mut writing = writing(&book);
+            add_validation(&mut writing, SHEET, "C1:C3", &rule).unwrap();
+            let text = read(&writing, SHEET);
+            assert_eq!(
+                members(&text),
+                ["sheetData", "dataValidations", "hyperlinks"]
+            );
+            assert!(text.contains(r#"<dataValidations count="1">"#), "{text}");
+            let doc = xml(text.as_bytes()).unwrap();
+            assert_eq!(
+                extract_validations(doc.root_element()),
+                [
+                    json!({"range":"C1:C3","type":"list","allow_blank":false,"operator":"between","error_style":"warning","prompt":"Pick one","formula1":"\"a,<b>\""})
+                ]
+            );
+        }
+    }
+
+    /// A conditional format added goes ahead of the others: it takes
+    /// priority 1 and theirs move down; its format is a new differential
+    /// format after those of the styles part.
+    #[test]
+    fn a_conditional_format_added_goes_ahead_with_its_own_format() {
+        let styles = STYLES.replace(
+            "</cellXfs>",
+            r#"</cellXfs><dxfs count="1"><dxf><font><b val="0"/><i/></font><fill><patternFill><fgColor rgb="FF00FF00"/></patternFill></fill></dxf></dxfs>"#,
+        );
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="A1"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>"#,
+        )
+        .styles(styles)
+        .workbook();
+        let mut writing = writing(&book);
+        let rule = json!({"type":"expression","stop":true,"formulas":["B1<0"],"format":{"bold":true,"font_color":"FF0000","fill":"FFFF00","number_format":"0.0%"}});
+        add_conditional_format(&mut writing, SHEET, "B1:B5", &rule).unwrap();
+        let formats =
+            differential_formats(Some(read(&writing, "xl/styles.xml").as_bytes())).unwrap();
+        assert_eq!(
+            formats,
+            [
+                json!({"bold":false,"italic":true,"fill":"00FF00"}),
+                json!({"bold":true,"font_color":"FF0000","fill":"FFFF00","number_format":"0.0%"})
+            ]
+        );
+        assert!(read(&writing, "xl/styles.xml").contains(r#"<dxfs count="2">"#));
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        assert_eq!(
+            extract_conditional_formats(doc.root_element(), &formats),
+            [
+                json!({"range":"A1","rules":[{"type":"cellIs","priority":2,"formulas":["5"],"operator":"greaterThan","format":formats[0]}]}),
+                json!({"range":"B1:B5","rules":[{"type":"expression","priority":1,"formulas":["B1<0"],"stop":true,"format":formats[1]}]})
+            ]
+        );
+    }
+
+    #[test]
+    fn a_differential_format_prefers_its_background_and_reads_flags_by_value() {
+        assert_eq!(differential_formats(None).unwrap(), Vec::<Value>::new());
+        let styles = format!(
+            r#"<styleSheet xmlns="{NS}"><dxfs count="3"><dxf><font><strike val="true"/><color rgb="FF112233"/></font><fill><patternFill><fgColor rgb="FFAAAAAA"/><bgColor rgb="FFBBBBBB"/></patternFill></fill></dxf><dxf><numFmt numFmtId="200" formatCode="0.00"/></dxf><dxf/></dxfs></styleSheet>"#
+        );
+        assert_eq!(
+            differential_formats(Some(styles.as_bytes())).unwrap(),
+            [
+                json!({"strike":true,"font_color":"112233","fill":"BBBBBB"}),
+                json!({"number_format":"0.00"}),
+                json!({})
+            ]
+        );
+    }
+
+    /// A table takes its headings from its first row, the first `Table<n>`
+    /// name and part no table of the workbook has, an ID past theirs, a
+    /// relationship ID of its own, and a content type; its part goes in the
+    /// worksheet's place for table parts.
+    #[test]
+    fn a_table_made_takes_free_names_and_lists_its_part() {
+        let book = Package::content(&format!(
+            "{}<pageMargins/><extLst/>",
+            texts(&[&["Name", "Qty"], &["a", "1"], &["b", "2"]])
+        ))
+        .part(
+            SHEET_RELS,
+            relationships(&format!(
+                r#"<Relationship Id="rId1" Type="{HYPERLINK}" Target="https://example.com" TargetMode="External"/>"#
+            )),
+        )
+        .part(
+            "xl/tables/table1.xml",
+            format!(r#"<table xmlns="{NS}" id="7" name="Other" displayName="TABLE1" ref="A1:A2"/>"#),
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        make_table(&mut writing, SHEET, "A1:B3", None, None).unwrap();
+
+        let table = read(&writing, "xl/tables/table2.xml");
+        let doc = xml(table.as_bytes()).unwrap();
+        let root = doc.root_element();
+        assert_eq!(root.attribute("id"), Some("8"));
+        assert_eq!(root.attribute("name"), Some("Table2"));
+        assert_eq!(root.attribute("ref"), Some("A1:B3"));
+        assert_eq!(
+            child(root, "autoFilter").unwrap().attribute("ref"),
+            Some("A1:B3")
+        );
+        let columns: Vec<&str> = root
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "tableColumn")))
+            .map(|n| n.attribute("name").unwrap())
+            .collect();
+        assert_eq!(columns, ["Name", "Qty"]);
+        assert_eq!(
+            child(root, "tableStyleInfo").unwrap().attribute("name"),
+            Some("TableStyleMedium2")
+        );
+
+        assert_eq!(
+            writing.related(SHEET, TABLE).unwrap(),
+            Some(("rId2".into(), "xl/tables/table2.xml".into()))
+        );
+        let types = read(&writing, "[Content_Types].xml");
+        assert!(
+            types.contains(r#"PartName="/xl/tables/table2.xml""#),
+            "{types}"
+        );
+        let text = read(&writing, SHEET);
+        assert_eq!(
+            members(&text),
+            ["sheetData", "pageMargins", "tableParts", "extLst"]
+        );
+        assert!(
+            text.contains(r#"<tableParts count="1"><tablePart"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"r:id="rId2""#), "{text}");
+    }
+
+    /// A column of a table is named as its heading reads: the text is
+    /// escaped once for the attribute, not once as text and again.
+    #[test]
+    fn a_table_column_is_named_as_its_heading_reads() {
+        let book = Package::content(&texts(&[&["Q&amp;A", "a&lt;b", "\"x\""], &["1", "2", "3"]]))
+            .workbook();
+        let mut writing = writing(&book);
+        make_table(&mut writing, SHEET, "A1:C2", None, None).unwrap();
+        let table = read(&writing, "xl/tables/table1.xml");
+        let doc = xml(table.as_bytes()).unwrap();
+        let columns: Vec<&str> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "tableColumn")))
+            .map(|n| n.attribute("name").unwrap())
+            .collect();
+        assert_eq!(columns, ["Q&A", "a<b", "\"x\""]);
+    }
+
+    /// A second table of a sheet joins its list of table parts, which is
+    /// counted again; without a style it has no style information.
+    #[test]
+    fn a_table_made_beside_another_joins_the_list_of_table_parts() {
+        let book = Package::content(&format!(
+            r#"{}<tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#,
+            texts(&[&["A", "B", "", "D", "E"], &["1", "2", "", "3", "4"]])
+        ))
+        .part(
+            SHEET_RELS,
+            relationships(&format!(
+                r#"<Relationship Id="rId1" Type="{TABLE}" Target="../tables/table1.xml"/>"#
+            )),
+        )
+        .part(
+            "xl/tables/table1.xml",
+            format!(
+                r#"<table xmlns="{NS}" id="1" name="Table1" displayName="Table1" ref="A1:B2"/>"#
+            ),
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        make_table(&mut writing, SHEET, "D1:E2", Some("Prices"), Some("none")).unwrap();
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let list = child(doc.root_element(), "tableParts").unwrap();
+        assert_eq!(list.attribute("count"), Some("2"));
+        let ids: Vec<&str> = list
+            .children()
+            .filter_map(|n| n.attribute((REL, "id")))
+            .collect();
+        assert_eq!(ids, ["rId1", "rId2"]);
+        let table = read(&writing, "xl/tables/table2.xml");
+        assert!(table.contains(r#"name="Prices""#), "{table}");
+        assert!(!table.contains("tableStyleInfo"), "{table}");
+    }
+
+    #[test]
+    fn a_table_is_refused_over_cells_it_cannot_hold() {
+        let book = Package::content(&format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="G1:G2"/></mergeCells>"#,
+            texts(&[
+                &["Name", "name", "", "Qty", "Qty", "Note", "M", "One"],
+                &["a", "1", "", "2", "3", "x", "", ""],
+                &["b", "2", "", "4", "5", "y", "", ""],
+            ])
+            // A heading by a formula.
+            .replace(
+                r#"<c r="F1" t="inlineStr"><is><t>Note</t></is></c>"#,
+                r#"<c r="F1" t="str"><f>"Note"</f><v>Note</v></c>"#,
+            )
+        ))
+        .part(
+            SHEET_RELS,
+            relationships(&format!(
+                r#"<Relationship Id="rId1" Type="{TABLE}" Target="../tables/table1.xml"/>"#
+            )),
+        )
+        .part(
+            "xl/tables/table1.xml",
+            format!(r#"<table xmlns="{NS}" id="1" name="Sales" displayName="Sales" ref="H1:H3"/>"#),
+        )
+        .workbook();
+        for (range, name, problem) in [
+            ("A1:B1", None, "is one row"),
+            ("A:B", None, "one range of cells"),
+            ("A1:B3", None, "given to two columns"),
+            ("C1:D3", None, "C1 is in the heading row"),
+            ("F1:F3", None, "F1 is in the heading row"),
+            ("D1:E3", None, "given to two columns"),
+            ("G1:G3", None, "merged cells G1:G2"),
+            ("H1:H3", None, "meets the table Sales"),
+            ("A1:A3", Some("SALES"), "has a table named SALES"),
+        ] {
+            let mut writing = writing(&book);
+            let error = make_table(&mut writing, SHEET, range, name, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(problem), "{range}: {error}");
+            assert!(writing.patched.is_empty(), "{range}");
+        }
+    }
+
+    /// A copy carries the links, validations and conditional formats of the
+    /// cells: a validation reading the same cells from the copy grows over
+    /// it, a rule whose relative references move is written as its own and
+    /// evaluated after the rule it copies.
+    #[test]
+    fn copied_cells_carry_their_links_and_rules() {
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="A1:A2"><formula1>$D$1:$D$3</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A1" location="S!D1" tooltip="t"/><hyperlink ref="E9" location="S!D2"/></hyperlinks>"#,
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        let copy = operation("c", "A1:A2", CellObjectKind::Copy { to: "C1".into() });
+        copy_objects(&mut writing, SHEET, &copy, "C1", &[]).unwrap();
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let root = doc.root_element();
+        let links: Vec<String> = extract_links(&parts(&writing), SHEET, root)
+            .unwrap()
+            .iter()
+            .map(|link| link["range"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(links, ["A1", "E9", "C1"]);
+        assert!(
+            text.contains(r#"<hyperlink ref="C1" location="S!D1" tooltip="t"/>"#),
+            "{text}"
+        );
+        assert_eq!(
+            extract_validations(root)
+                .iter()
+                .map(|v| v["range"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["A1:A2 C1:C2"]
+        );
+        assert_eq!(
+            extract_conditional_formats(root, &[]),
+            [
+                json!({"range":"A1","rules":[{"type":"expression","priority":1,"formulas":["A1>0"]}]}),
+                json!({"range":"C1","rules":[{"type":"expression","priority":2,"formulas":["C1>0"]}]})
+            ]
+        );
+    }
+
+    /// Operations written to a file move with the row operations recorded
+    /// after them, and the workbook reads back with the link, note and
+    /// validation where they went.
+    #[test]
+    fn operations_applied_to_a_file_land_where_the_later_rows_move_their_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let bytes = Package::content(&texts(&[&["x"], &["y"], &["z"]]))
+            .styles(STYLES)
+            .bytes();
+        fs::write(&path, bytes).unwrap();
+        let inserted = StructuralOperation {
+            id: "rows".into(),
+            sheet: "S".into(),
+            kind: OperationKind::InsertRows,
+            at: 1,
+            count: 1,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        };
+        let operations = [
+            operation(
+                "link",
+                "A1",
+                CellObjectKind::Link {
+                    location: None,
+                    url: Some("https://example.com".into()),
+                    tooltip: None,
+                    keep_format: false,
+                },
+            ),
+            operation(
+                "note",
+                "B1:B2",
+                CellObjectKind::Note {
+                    text: "Check <this>".into(),
+                    author: String::new(),
+                },
+            ),
+            operation(
+                "rule",
+                "C1:C2",
+                CellObjectKind::Validation(
+                    json!({"type":"whole","operator":"greaterThan","formula1":"0"}),
+                ),
+            ),
+        ];
+        let changed = apply_cell_objects(&path, &[inserted], &operations).unwrap();
+        for part in [SHEET, SHEET_RELS, "xl/styles.xml", "[Content_Types].xml"] {
+            assert!(
+                changed.iter().any(|name| name == part),
+                "{part}: {changed:?}"
+            );
+        }
+        assert!(
+            changed.iter().any(|name| name.ends_with(".vml")),
+            "{changed:?}"
+        );
+        let book = Workbook::open(&path).unwrap();
+        let sheet = &book.sheets[0];
+        assert_eq!(
+            sheet["links"],
+            json!([{"range":"A2","url":"https://example.com"}])
+        );
+        assert_eq!(sheet["comments"][0]["address"], "B2");
+        assert_eq!(sheet["comments"][0]["text"], "Check <this>");
+        assert_eq!(sheet["validations"][0]["range"], "C2:C3");
+        // No staged file is left beside the workbook.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Clearing what no cell carries changes no part, and the file is left
+    /// as it was.
+    #[test]
+    fn clearing_what_is_not_there_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let bytes = Package::content(&texts(&[&["x"]])).styles(STYLES).bytes();
+        fs::write(&path, &bytes).unwrap();
+        let operations = [
+            operation("a", "A1:C3", CellObjectKind::ClearValidations),
+            operation("b", "A:A", CellObjectKind::ClearConditionalFormats),
+            operation("c", "1:1", CellObjectKind::ClearNotes),
+        ];
+        assert_eq!(
+            apply_cell_objects(&path, &[], &operations).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

@@ -335,3 +335,199 @@ impl Workbook {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    /// A workbook of one sheet `S` whose worksheet holds `content`, with the
+    /// workbook part's own `content` and other `parts`.
+    fn workbook_with(content: &str, workbook: &str, parts: &[(&str, &str)]) -> Workbook {
+        parts
+            .iter()
+            .fold(
+                Package::sheet(format!(r#"<worksheet xmlns="{NS}">{content}</worksheet>"#))
+                    .workbook_content(workbook),
+                |package, (name, text)| package.part(name, *text),
+            )
+            .workbook()
+    }
+
+    fn workbook(content: &str) -> Workbook {
+        workbook_with(content, "", &[])
+    }
+
+    fn operation(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: "op".into(),
+            sheet: "S".into(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    /// Column A moved after column B.
+    fn swap() -> StructuralOperation {
+        operation(OperationKind::MoveColumns { to: 2 }, 1, 1)
+    }
+
+    const DATA: &str = r#"<dimension ref="A1:C1"/><cols><col min="1" max="1" width="5" customWidth="1"/><col min="2" max="2" width="20" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><f>A1*10+B1</f><v>12</v></c></row></sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#;
+
+    fn refusal(book: &Workbook, operations: &[StructuralOperation]) -> String {
+        book.ensure_column_moves_supported(operations)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_plain_sheet_with_ordinary_formulas_may_move_columns() {
+        workbook(DATA)
+            .ensure_column_moves_supported(&[swap()])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_column_move_is_recorded_apart_from_other_operations() {
+        let error = refusal(
+            &workbook(DATA),
+            &[swap(), operation(OperationKind::InsertRows, 2, 1)],
+        );
+        assert!(
+            error.contains("apply other structural operations before moving columns"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn worksheet_features_without_a_permutation_writer_are_refused() {
+        for (feature, xml) in [
+            (
+                "mergeCells",
+                r#"<mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells>"#,
+            ),
+            (
+                "conditionalFormatting",
+                r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>"#,
+            ),
+            ("autoFilter", r#"<autoFilter ref="A1:C1"/>"#),
+        ] {
+            let sheet = DATA.replace("<pageMargins", &format!("{xml}<pageMargins"));
+            let error = refusal(&workbook(&sheet), &[swap()]);
+            assert!(
+                error.contains(&format!("worksheet feature {feature}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn formulas_whose_references_cannot_be_proved_are_refused() {
+        for (formula, problem) in [
+            (
+                r#"<f t="shared" ref="C1:C2" si="0">A1</f>"#,
+                "not shared/array formulas",
+            ),
+            (
+                r#"<f t="array" ref="C1">A1:B1</f>"#,
+                "not shared/array formulas",
+            ),
+            ("<f>indirect(\"A1\")</f>", "dynamic references"),
+            ("<f>SUM(Offset(A1,0,1))</f>", "dynamic references"),
+        ] {
+            let sheet = DATA.replace("<f>A1*10+B1</f>", formula);
+            let error = refusal(&workbook(&sheet), &[swap()]);
+            assert!(error.contains(problem), "{formula}: {error}");
+        }
+    }
+
+    #[test]
+    fn positional_parts_and_defined_names_are_refused() {
+        for part in [
+            "xl/calcChain.xml",
+            "xl/tables/table1.xml",
+            "xl/drawings/drawing1.xml",
+            "xl/comments1.xml",
+            "xl/pivotTables/pivotTable1.xml",
+        ] {
+            let book = workbook_with(DATA, "", &[(part, "<x/>")]);
+            let error = refusal(&book, &[swap()]);
+            assert!(
+                error.contains("positional objects or calculation chain"),
+                "{part}: {error}"
+            );
+        }
+        let book = workbook_with(
+            DATA,
+            r#"<definedNames><definedName name="Rate">S!$A$1</definedName></definedNames>"#,
+            &[],
+        );
+        assert!(refusal(&book, &[swap()]).contains("defined names"));
+    }
+
+    /// The cells, their formulas, the column widths and the dimension move
+    /// with the columns; values written land where the cells end.
+    #[test]
+    fn moved_columns_carry_their_cells_formulas_and_widths() {
+        let book = workbook(DATA);
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("moved.xlsx");
+        let report = book
+            .patch_column_moves(
+                &destination,
+                &[swap()],
+                &[json!({"sheet":"S","cell":"A1","after":5})],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(report["identity_writeback_verified"], true);
+        let written = Workbook::open(&destination).unwrap();
+        let sheet = std::str::from_utf8(&written.parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(
+            sheet.contains(r#"<cols><col min="1" max="1" width="20" customWidth="1"/><col min="2" max="2" width="5" customWidth="1"/></cols>"#),
+            "{sheet}"
+        );
+        assert!(sheet.contains(r#"<f>B1*10+A1</f>"#), "{sheet}");
+        let values: Vec<(String, Value)> = written.sheet_values()[0]["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cell| {
+                (
+                    string(&cell["address"]).unwrap().to_owned(),
+                    cell["value"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(values[0], ("A1".to_owned(), json!(5)));
+        assert_eq!(values[1], ("B1".to_owned(), json!(1)));
+        assert_eq!(values[2].0, "C1");
+        // Excel calculates the moved formulas again on opening.
+        let book_part = std::str::from_utf8(&written.parts["xl/workbook.xml"]).unwrap();
+        assert!(book_part.contains("fullCalcOnLoad=\"1\""), "{book_part}");
+    }
+
+    #[test]
+    fn a_column_move_with_shapes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = workbook(DATA)
+            .patch_column_moves(
+                &dir.path().join("moved.xlsx"),
+                &[swap()],
+                &[],
+                &[],
+                &[json!({"shape":"x"})],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shapes"), "{error}");
+        assert!(!dir.path().join("moved.xlsx").exists());
+    }
+}

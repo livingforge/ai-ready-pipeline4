@@ -178,3 +178,279 @@ pub fn command_line(
     }
     Ok((name, arguments))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document() -> Vec<String> {
+        vec!["order.xlsx".into(), "--adopted".into()]
+    }
+
+    /// The JSON a refusal carries.
+    fn refused(result: Result<(String, Vec<String>)>) -> Value {
+        let error = result.expect_err("the step is refused");
+        arp4_cli::data::rejection(&error)
+            .unwrap_or_else(|| panic!("not a rejection: {error:#}"))
+            .clone()
+    }
+
+    #[test]
+    fn a_step_becomes_its_command_with_the_document_first_and_its_members_as_options() {
+        let step = json!({"command":"arp4 documents  rows insert ","sheet":"受注","after":"5",
+            "count":2,"style_from":"9:10","no_merges":true,"reason":"行を追加"});
+        let (name, arguments) = command_line(&step, &document(), &[]).unwrap();
+        assert_eq!(name, "rows insert");
+        assert_eq!(
+            arguments[..6],
+            [
+                "arp4",
+                "documents",
+                "rows",
+                "insert",
+                "order.xlsx",
+                "--adopted"
+            ]
+        );
+        let options = arguments[6..].join(" ");
+        for expected in [
+            "--sheet 受注",
+            "--after 5",
+            "--count 2",
+            "--style-from 9:10",
+            "--no-merges",
+            "--reason 行を追加",
+        ] {
+            assert!(options.contains(expected), "{expected} in {options}");
+        }
+        // The command line is one clap reads as the step means it.
+        crate::cli::command()
+            .try_get_matches_from(&arguments)
+            .unwrap();
+    }
+
+    /// A text is one argument however it reads: spaces, quotes and a leading
+    /// hyphen are not split or interpreted here.
+    #[test]
+    fn a_text_value_is_passed_as_one_argument_as_it_is() {
+        let reason = "say \"no\" -- or --dry-run";
+        let step = json!({"command":"rows insert","sheet":"S","reason":reason});
+        let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+        let at = arguments.iter().position(|a| a == "--reason").unwrap();
+        assert_eq!(arguments[at + 1], reason);
+        assert!(!arguments.iter().any(|a| a == "--dry-run"));
+    }
+
+    #[test]
+    fn flags_are_given_when_true_and_left_out_when_false_or_null() {
+        let line = |no_merges: Value| {
+            let step = json!({"command":"rows insert","sheet":"S","reason":"r","no_merges":no_merges,"count":null});
+            command_line(&step, &document(), &[]).unwrap().1
+        };
+        assert!(line(json!(true)).contains(&"--no-merges".to_owned()));
+        for absent in [json!(false), Value::Null] {
+            let arguments = line(absent);
+            assert!(!arguments.contains(&"--no-merges".to_owned()));
+            assert!(!arguments.contains(&"--count".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_flag_given_anything_but_true_or_false_is_refused() {
+        for value in [json!("yes"), json!(1), json!({"a":1})] {
+            let step = json!({"command":"rows insert","no_merges":value});
+            let error = refused(command_line(&step, &document(), &[]));
+            assert_eq!(error["code"], "invalid_steps");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no_merges of documents rows insert is true or false"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A list repeats the option for each item; a mapping is no value.
+    #[test]
+    fn a_list_repeats_its_option_and_a_mapping_is_refused() {
+        let step = json!({"command":"rows insert","after":["3", 4]});
+        let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+        assert_eq!(arguments[6..], ["--after", "3", "--after", "4"]);
+        let step = json!({"command":"rows insert","after":{"row":3}});
+        let error = refused(command_line(&step, &document(), &[]));
+        assert_eq!(error["code"], "invalid_steps");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("takes a text, a number or a list of them"),
+            "{error}"
+        );
+        // A list inside a list is not flattened.
+        let step = json!({"command":"rows insert","after":[["3"]]});
+        assert_eq!(
+            refused(command_line(&step, &document(), &[]))["code"],
+            "invalid_steps"
+        );
+    }
+
+    #[test]
+    fn a_step_that_is_no_mapping_or_names_no_command_is_refused() {
+        for step in [
+            json!("rows insert"),
+            json!(["rows", "insert"]),
+            json!({"sheet":"S"}),
+            json!({"command":""}),
+            json!({"command":"arp4 documents"}),
+            json!({"command":7}),
+        ] {
+            let error = refused(command_line(&step, &document(), &[]));
+            assert_eq!(error["code"], "invalid_steps", "{step}: {error}");
+        }
+    }
+
+    /// The refusal of a command that does not exist lists what may come in
+    /// the place of the word that is wrong.
+    #[test]
+    fn an_unknown_command_is_refused_with_the_subcommands_in_its_place() {
+        let error = refused(command_line(
+            &json!({"command":"rows append"}),
+            &document(),
+            &[],
+        ));
+        assert_eq!(error["code"], "invalid_steps");
+        let known: Vec<&str> = error["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert!(
+            known.contains(&"insert") && known.contains(&"delete"),
+            "{error}"
+        );
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("documents rows append is no command"),
+            "{error}"
+        );
+    }
+
+    /// The document and whether the steps write belong to the plan, under
+    /// either spelling of the option.
+    #[test]
+    fn the_options_of_the_plan_are_refused_in_a_step() {
+        for key in ["document", "proposal", "dry_run", "dry-run", "base"] {
+            let step = json!({"command":"rows insert","sheet":"S",(key):true});
+            let error = refused(command_line(&step, &document(), &[]));
+            assert_eq!(error["code"], "invalid_steps");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{key} is given to documents edit, not to a step")),
+                "{key}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_option_the_command_does_not_take_is_refused_with_those_it_takes() {
+        let error = refused(command_line(
+            &json!({"command":"rows insert","colour":"red"}),
+            &document(),
+            &[],
+        ));
+        assert_eq!(error["message"], "documents rows insert takes no colour");
+        let accepted: Vec<&str> = error["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        // Spelled as a step spells them, and without those of the plan.
+        assert!(accepted.contains(&"style_from"), "{accepted:?}");
+        assert!(accepted.contains(&"no_merges"), "{accepted:?}");
+        for plan in ["dry_run", "proposal", "base", "dry-run", "style-from"] {
+            assert!(!accepted.contains(&plan), "{plan} in {accepted:?}");
+        }
+    }
+
+    #[test]
+    fn a_reference_takes_a_member_of_the_result_of_an_earlier_step() {
+        let results = [
+            json!({"table":{"range":"A1:C4","rows":[{"id":"t-1"}]},"count":3,"written":true}),
+            json!({"table":{"range":"E1:F2"}}),
+        ];
+        let step = json!({"command":"rows insert","after":"$1.table.range","before":"$2.table.range",
+            "count":"$1.count","style_from":"$1.table.rows.0.id","no_merges":"$1.written"});
+        let (_, arguments) = command_line(&step, &document(), &results).unwrap();
+        let options = arguments[6..].join(" ");
+        for expected in [
+            "--after A1:C4",
+            "--before E1:F2",
+            "--count 3",
+            "--style-from t-1",
+            "--no-merges",
+        ] {
+            assert!(options.contains(expected), "{expected} in {options}");
+        }
+    }
+
+    /// A reference to the step itself, a later one, step 0, a member that is
+    /// missing or one that is no text or number is refused, and tells the
+    /// steps that may be named.
+    #[test]
+    fn a_reference_to_no_text_or_number_of_an_earlier_step_is_refused() {
+        let results = [json!({"table":{"range":"A1:C4"},"none":null,"list":[1]})];
+        for reference in [
+            "$0.table.range",
+            "$2.table.range",
+            "$1.table.missing",
+            "$1.table",
+            "$1.none",
+            "$1.list",
+            "$1",
+        ] {
+            let step = json!({"command":"rows insert","after":reference});
+            let error = refused(command_line(&step, &document(), &results));
+            assert_eq!(error["code"], "invalid_reference", "{reference}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(reference) && message.ends_with("are 1 to 1"),
+                "{reference}: {message}"
+            );
+        }
+    }
+
+    /// Only a dollar sign followed by a step number is a reference: other
+    /// texts beginning with one are values.
+    #[test]
+    fn a_text_starting_with_a_dollar_that_names_no_step_is_taken_as_it_is() {
+        for text in [
+            "$",
+            "$x.table",
+            "$ 1.table",
+            "$1a.table",
+            "$-1.table",
+            "US$5",
+        ] {
+            let step = json!({"command":"rows insert","after":text});
+            let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+            assert_eq!(arguments[6..], ["--after", text]);
+        }
+    }
+
+    #[test]
+    fn takes_tells_the_options_of_a_documents_command() {
+        assert!(takes("rows insert", "renumber"));
+        assert!(takes("arp4 documents rows insert", "reason"));
+        assert!(!takes("rows insert", "colour"));
+        // A command that is not there takes nothing.
+        assert!(!takes("rows append", "reason"));
+        assert!(!takes("spec check", "out"));
+    }
+}

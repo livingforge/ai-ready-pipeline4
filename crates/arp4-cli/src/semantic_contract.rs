@@ -354,3 +354,371 @@ pub fn workflow_reply_schema(mut value: Value) -> Value {
     rewrite(&mut value, &reference);
     value
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{encoded, hash};
+    use std::collections::BTreeSet;
+
+    /// Every `$ref` of `value`, wherever it is nested.
+    fn references(value: &Value, found: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    if key == "$ref" {
+                        found.insert(child.as_str().unwrap().to_owned());
+                    }
+                    references(child, found);
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|child| references(child, found)),
+            _ => {}
+        }
+    }
+
+    /// Each schema compiles, and the definitions it drops or leaves out are
+    /// not ones it still refers to.
+    #[test]
+    fn the_agent_schemas_refer_only_to_definitions_they_keep() {
+        for (name, schema) in [("reply", reply_schema()), ("review", review_schema())] {
+            jsonschema::validator_for(&schema).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut found = BTreeSet::new();
+            references(&schema, &mut found);
+            assert!(!found.is_empty(), "{name}");
+            for reference in found {
+                let definition = reference
+                    .strip_prefix("#/$defs/")
+                    .unwrap_or_else(|| panic!("{name}: non-local {reference}"));
+                assert!(
+                    schema["$defs"].get(definition).is_some(),
+                    "{name}: {reference}"
+                );
+            }
+        }
+        let review = review_schema();
+        let definitions: Vec<_> = review["$defs"].as_object().unwrap().keys().collect();
+        assert_eq!(definitions, ["review_finding", "text"]);
+        assert_eq!(
+            review["type"],
+            spec::schema()["$defs"]["review_reply"]["type"]
+        );
+    }
+
+    #[test]
+    fn a_reply_item_has_a_key_and_classification_instead_of_an_id_and_kind() {
+        let schema = reply_schema();
+        let item = &schema["$defs"]["item"];
+        let required: BTreeSet<_> = item["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for field in ["key", "classification", "evidence", "value"] {
+            assert!(required.contains(field), "{field}");
+        }
+        for model_only in ["id", "kind", "requirements"] {
+            assert!(!required.contains(model_only), "{model_only}");
+            assert!(item["properties"].get(model_only).is_none(), "{model_only}");
+        }
+        // Evidence may be empty: the CLI merges the value's own selectors into it.
+        assert_eq!(item["properties"]["evidence"]["minItems"], 0);
+        for unused in [
+            "audit",
+            "decision",
+            "review_plan",
+            "review_record",
+            "review_reply",
+        ] {
+            assert!(schema["$defs"].get(unused).is_none(), "{unused}");
+        }
+        let empty = json!({"packet":"p","document":"doc","modules":{},"items":[],
+            "exclusions":[],"open_issues":[]});
+        assert_eq!(errors(&schema, &empty).unwrap(), Vec::<Value>::new());
+        for (pointer, invalid) in [
+            ("/modules", json!({"Login":"ログイン"})),
+            ("/document", json!("")),
+            ("/items", json!([{"key":"a b"}])),
+        ] {
+            let mut reply = empty.clone();
+            *reply.pointer_mut(pointer).unwrap() = invalid.clone();
+            assert!(!errors(&schema, &reply).unwrap().is_empty(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_span_selector_names_a_source_by_its_one_based_alias() {
+        let mut schema = reply_schema();
+        schema["$ref"] = json!("#/$defs/span");
+        for key in ["type", "required", "properties", "additionalProperties"] {
+            schema.as_object_mut().unwrap().remove(key);
+        }
+        for (selector, valid) in [
+            (json!("s1"), true),
+            (json!("s10"), true),
+            (json!("s0"), false),
+            (json!("s01"), false),
+            (json!("S1"), false),
+            (json!("s1 "), false),
+            (json!({"source":"s2","quote":"上限"}), true),
+            (json!({"source":"other.md/s2","quote":"上限"}), true),
+            (json!({"source":"a/b/s2","quote":"上限"}), false),
+            (json!({"source":"s2","quote":""}), false),
+            (json!({"source":"s2","quote":"上限","occurrence":1}), true),
+            (json!({"source":"s2","quote":"上限","occurrence":0}), false),
+            (json!({"source":"s2"}), false),
+            (json!({"source":"s2","quote":"上限","start":0}), false),
+        ] {
+            assert_eq!(
+                errors(&schema, &selector).unwrap().is_empty(),
+                valid,
+                "{selector}"
+            );
+        }
+    }
+
+    /// A diagnostic names the rule and the path; only a short scalar is
+    /// echoed back, and never inside the message.
+    #[test]
+    fn a_violation_echoes_only_short_scalars_beside_its_message() {
+        let schema = json!({"type":"object","properties":{
+            "n":{"type":"integer"},"o":{"type":"integer"},"s":{"type":"integer"},
+            "at_limit":{"type":"integer"},"past_limit":{"type":"integer"}}});
+        let value = json!({"n":"abc","o":{"k":1},"s":"x".repeat(200),
+            // 118 characters and two quotes make 120 bytes of JSON.
+            "at_limit":"y".repeat(118),"past_limit":"z".repeat(119)});
+        let diagnostics = errors(&schema, &value).unwrap();
+        let at = |path: &str| {
+            diagnostics
+                .iter()
+                .find(|d| d["path"] == path)
+                .unwrap_or_else(|| panic!("{path} in {diagnostics:?}"))
+        };
+        for diagnostic in &diagnostics {
+            assert_eq!(diagnostic["code"], "schema_violation");
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(
+                !message.contains("abc") && !message.contains("yyy"),
+                "{message}"
+            );
+        }
+        assert_eq!(at("/n")["value"], "abc");
+        assert_eq!(at("/at_limit")["value"], json!("y".repeat(118)));
+        for left_out in ["/o", "/s", "/past_limit"] {
+            assert!(at(left_out).get("value").is_none(), "{left_out}");
+        }
+        assert_eq!(diagnostics.len(), 5);
+    }
+
+    #[test]
+    fn an_invalid_schema_is_an_error_not_a_list_of_violations() {
+        assert!(errors(&json!({"type":"no-such-type"}), &json!(1)).is_err());
+    }
+
+    #[test]
+    fn workflow_replies_take_the_transport_reference_for_packets_and_bases() {
+        let reference = workflow_reference_schema()["$defs"]["reference"].clone();
+        assert!(reference.is_object());
+        let rewritten = workflow_reply_schema(json!({
+            "type":"object",
+            "properties":{"packet":{"type":"string"},"base":{"type":"string"},
+                "bases":{"type":"object"},"answer":{"type":"string"}},
+            "$defs":{"reply":{"properties":{"packet":{"type":"string"}}},
+                "other":{"properties":{"packet":{"type":"string"}}}},
+            "oneOf":[{"properties":{"base":{"type":"string"}}},{"required":["answer"]}]}));
+        assert_eq!(rewritten["properties"]["packet"], reference);
+        assert_eq!(rewritten["properties"]["base"], reference);
+        assert_eq!(
+            rewritten["properties"]["bases"],
+            json!({"type":"object","additionalProperties":reference})
+        );
+        assert_eq!(rewritten["properties"]["answer"], json!({"type":"string"}));
+        assert_eq!(
+            rewritten["$defs"]["reply"]["properties"]["packet"],
+            reference
+        );
+        assert_eq!(rewritten["oneOf"][0]["properties"]["base"], reference);
+        // Only the reply definition and the branches are rewritten, and no
+        // property is added where there was none.
+        assert_eq!(
+            rewritten["$defs"]["other"]["properties"]["packet"],
+            json!({"type":"string"})
+        );
+        assert_eq!(rewritten["oneOf"][1], json!({"required":["answer"]}));
+        // A packet is then a reference, not any string.
+        let schema = workflow_reply_schema(
+            json!({"type":"object","properties":{"packet":{"type":"string"}}}),
+        );
+        let packet = |packet: String| errors(&schema, &json!({"packet":packet})).unwrap();
+        assert!(packet(format!("r{}.1", "0".repeat(25))).is_empty());
+        assert!(!packet("a".repeat(64)).is_empty());
+        assert!(!packet(format!("r{}.0", "0".repeat(25))).is_empty());
+    }
+
+    #[test]
+    fn spans_are_collected_where_they_lie_without_descending_into_them() {
+        let item = json!({
+            "value":{"basis":{"source":"x","start":0,"end":2,"quote":"ab"},
+                "cells":[{"source":"y","start":1,"end":3}]},
+            "evidence":[{"source":"x","start":0,"end":2,"quote":"ab",
+                "nested":{"source":"z","start":0,"end":1}}],
+            "partial":{"source":"x","start":0}});
+        let mut spans = vec![];
+        collect_spans(&item, "/items/3", Some(&json!("doc/a")), &mut spans);
+        let mut paths: Vec<_> = spans.iter().map(|(_, path, _)| path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/items/3/evidence/0",
+                "/items/3/value/basis",
+                "/items/3/value/cells/0"
+            ]
+        );
+        assert!(
+            spans
+                .iter()
+                .all(|(_, _, item)| item == &Some(json!("doc/a")))
+        );
+    }
+
+    fn input(text: &str) -> spec::Input {
+        serde_json::from_value(json!({"schema_version":1,"structure_requirements":{"doc":[]},
+            "revisions":{"doc":"a".repeat(64)},"warnings":[],
+            "sources":[{"id":hash(&encoded(&json!(["doc","/sheets/0/cells/0/value"]))),"document":"doc",
+                "location":"/sheets/0/cells/0/value","text":text,
+                "context":{"sheet":"表","cell":"A1","row":1,"column":1,"number_format":"General"}}]}))
+        .unwrap()
+    }
+
+    fn reply(input: &spec::Input) -> Value {
+        json!({"packet":crate::semantic::packet(input,"doc").unwrap()["packet"],"document":"doc",
+            "modules":{"login":"ログイン"},"open_issues":[],"exclusions":[],"items":[{
+            "key":"lock","name":"失敗上限","section":"process","subject":"ログイン","property":"失敗上限",
+            "condition":{"basis":"unspecified"},
+            "value":{"kind":"quantity","amount":5,"unit":"回","comparison":"lte",
+                "interpretation":{"kind":"canonical"},"semantics":"scalar","basis":"s1"},
+            "statement":"失敗上限は5回","evidence":["s1"],
+            "classification":{"category":"specification","module":"login","reason":"具体的な境界"}}]})
+    }
+
+    #[test]
+    fn schema_violations_are_reported_before_the_packet_is_looked_up() {
+        let input = input("上限5回");
+        let mut response = reply(&input);
+        assert_eq!(diagnostics(&input, &response).unwrap(), Vec::<Value>::new());
+        // A document the input lacks is not reached while the reply is malformed.
+        response["document"] = json!("absent");
+        response.as_object_mut().unwrap().remove("open_issues");
+        let found = diagnostics(&input, &response).unwrap();
+        assert!(!found.is_empty());
+        assert!(
+            found.iter().all(|d| d["code"] == "schema_violation"),
+            "{found:?}"
+        );
+        let mut stale = reply(&input);
+        stale["packet"] = json!("stale");
+        assert_eq!(
+            diagnostics(&input, &stale).unwrap(),
+            [
+                json!({"code":"stale_packet","path":"/packet","message":"Use the current extraction packet"})
+            ]
+        );
+    }
+
+    #[test]
+    fn relationships_must_name_items_of_the_reply_with_the_right_categories() {
+        let input = input("上限5回");
+        let mut response = reply(&input);
+        let base = response["items"][0].clone();
+        let item = |key: &str, category: &str, field: &str, targets: Value| {
+            let mut item = base.clone();
+            item["key"] = json!(key);
+            item["classification"]["category"] = json!(category);
+            item["classification"][field] = targets;
+            item
+        };
+        response["items"] = json!([
+            item("goal", "requirement", "related", json!([])),
+            item("impl", "specification", "requirements", json!(["goal"])),
+            item(
+                "qualified",
+                "specification",
+                "requirements",
+                json!(["doc/goal"])
+            ),
+            // Another document's items are checked when the documents are assembled.
+            item(
+                "cross",
+                "specification",
+                "requirements",
+                json!(["other/goal"])
+            ),
+            item("wrong", "specification", "requirements", json!(["impl"])),
+            item("observed", "observation", "requirements", json!(["goal"])),
+            item("self", "specification", "related", json!(["self"])),
+            item("absent", "specification", "related", json!(["missing"])),
+            item("goal", "requirement", "related", json!([])),
+        ]);
+        let found = diagnostics(&input, &response).unwrap();
+        let messages = |index: usize| -> Vec<&str> {
+            found
+                .iter()
+                .filter(|d| d["path"] == format!("/items/{index}"))
+                .map(|d| d["message"].as_str().unwrap())
+                .collect()
+        };
+        for index in 0..4 {
+            assert_eq!(messages(index), Vec::<&str>::new(), "{index}: {found:?}");
+        }
+        assert_eq!(messages(4), ["requirement target has wrong category"]);
+        assert_eq!(messages(5), ["only specifications implement requirements"]);
+        assert_eq!(messages(6), ["unknown or self relationship: self"]);
+        assert_eq!(messages(7), ["unknown or self relationship: missing"]);
+        assert_eq!(messages(8), ["duplicate item key"]);
+        assert!(
+            found
+                .iter()
+                .all(|d| d["code"] == "invalid_item"
+                    && d["item"].as_str().unwrap().starts_with("doc/")),
+            "{found:?}"
+        );
+        // An unknown module is reported without hiding the relationship error.
+        response["modules"] = json!({});
+        let found = diagnostics(&input, &response).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|d| d["path"] == "/items/4" && d["message"] == "unknown module")
+        );
+        assert!(
+            found.iter().any(|d| d["path"] == "/items/4"
+                && d["message"] == "requirement target has wrong category")
+        );
+    }
+
+    #[test]
+    fn quantity_findings_keep_only_the_quantity_issues_of_a_report() {
+        let input = input("上限5回");
+        let mut response = reply(&input);
+        assert!(quantity_findings(&input, &response).unwrap().is_empty());
+        response["items"][0]["value"]["comparison"] = json!("eq");
+        let findings = quantity_findings(&input, &response).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["code"] == "quantity_source_mismatch" && f["item"] == "doc/lock"),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|f| f["code"].as_str().unwrap().contains("quantity"))
+        );
+        // The report itself carries more than quantity issues.
+        let report = reply_report(&input, &response).unwrap();
+        assert!(report.issues.len() >= findings.len());
+        assert!(!report.ready);
+    }
+}

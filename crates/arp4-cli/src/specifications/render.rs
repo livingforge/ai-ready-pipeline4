@@ -344,3 +344,264 @@ pub fn render(input: &Input, model: &Model, draft: bool) -> Result<String> {
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::specifications::tests::{input, item, model, parsed, source, span};
+
+    /// The source of `text` in the cell at `row` and `column` of the first
+    /// sheet, named `sheet`, of `document`; with `formula`, of its formula.
+    fn grid(
+        document: &str,
+        sheet: &str,
+        row: u32,
+        column: u32,
+        text: &str,
+        formula: bool,
+    ) -> Value {
+        let location = format!(
+            "/sheets/0/cells/{row}{column}/{}",
+            if formula { "formula" } else { "value" }
+        );
+        let mut cell = source(document, &location, text);
+        cell["context"] = json!({"sheet":sheet,"cell":format!("C{column}R{row}"),"row":row,
+            "column":column,"number_format":"General"});
+        cell
+    }
+
+    fn table(cells: &[&Value]) -> AtomicValue {
+        let spans: Vec<_> = cells
+            .iter()
+            .map(|c| span(c, c["text"].as_str().unwrap()))
+            .collect();
+        serde_json::from_value(
+            json!({"kind":"table","title":[],"description":[],"cells":spans,"notes":[]}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn markdown_characters_are_escaped_and_line_breaks_become_spaces() {
+        assert_eq!(escaped("a*b_c|d"), "a\\*b\\_c\\|d");
+        assert_eq!(escaped("[x](y) #1 <br>"), "\\[x\\]\\(y\\) \\#1 \\<br\\>");
+        assert_eq!(escaped("1.5-2!"), "1\\.5\\-2\\!");
+        assert_eq!(escaped("一行目\r\n二行目\n三"), "一行目  二行目 三");
+        assert_eq!(escaped("日本語"), "日本語");
+    }
+
+    #[test]
+    fn the_source_view_lists_documents_sheets_and_cells_in_order_whatever_the_input_order() {
+        let sources = [
+            source("b", "/pages/0/rows/1", "後の文書"),
+            source("a", "/pages/0/rows/10", "十行目"),
+            source("a", "/pages/0/rows/2", "二行目"),
+            grid("c", "表", 2, 1, "下", false),
+            grid("c", "表", 1, 3, "右", false),
+            grid("c", "表", 1, 1, "左*", false),
+        ];
+        let mut input = input(&sources);
+        input.merges = BTreeMap::from([(
+            "c".to_owned(),
+            BTreeMap::from([("表".to_owned(), vec!["A1:B1".to_owned()])]),
+        )]);
+        let view = source_view(&input, None).unwrap();
+        let order: Vec<_> = [
+            "## a /",
+            "二行目",
+            "十行目",
+            "## b /",
+            "後の文書",
+            "## c / 表",
+            "結合範囲: A1:B1",
+            "左",
+            "右",
+            "下",
+        ]
+        .iter()
+        .map(|needle| {
+            view.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {view}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{view}");
+        // One heading for each document and sheet.
+        assert_eq!(view.matches("\n## ").count(), 3);
+        // The text is quoted as JSON and escaped as Markdown.
+        assert!(view.contains("  text: \"左\\*\"\n"), "{view}");
+        assert!(
+            view.contains("- C1R1 | /sheets/0/cells/11/value | "),
+            "{view}"
+        );
+        assert!(view.contains("  number_format: General\n"));
+
+        let mut reversed = input;
+        reversed.sources.reverse();
+        assert_eq!(source_view(&reversed, None).unwrap(), view);
+    }
+
+    #[test]
+    fn the_source_view_of_one_document_leaves_the_others_out() {
+        let input = input(&[source("a", "/t", "甲の本文"), source("b", "/t", "乙の本文")]);
+        let view = source_view(&input, Some("b")).unwrap();
+        assert!(
+            view.contains("乙の本文") && !view.contains("甲の本文"),
+            "{view}"
+        );
+        assert_eq!(
+            format!("{:#}", source_view(&input, Some("c")).unwrap_err()),
+            "unknown document: c"
+        );
+    }
+
+    #[test]
+    fn a_table_is_drawn_on_its_original_grid_without_filling_missing_cells() {
+        let corner = grid("doc", "表", 1, 1, "項目", false);
+        let far = grid("doc", "表", 1, 3, "備考", false);
+        let lines = grid("doc", "表", 2, 2, "一行\r\n二行", false);
+        let formula = grid("doc", "表", 2, 2, "SUM(A1)", true);
+        let mut input = input(&[corner.clone(), far.clone(), lines.clone(), formula.clone()]);
+        input.merges = BTreeMap::from([(
+            "doc".to_owned(),
+            BTreeMap::from([(
+                "表".to_owned(),
+                vec!["C1:D1".to_owned(), "A1:A2".to_owned()],
+            )]),
+        )]);
+        let lookup = |id: &str| {
+            input
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s, &input))
+        };
+        let drawn = render_table(&table(&[&lines, &far, &formula, &corner]), lookup).unwrap();
+        assert_eq!(
+            drawn,
+            "\n原表: doc / 表（行・列番号は原本位置。空欄は未収録または原本の空セル）\n\n\
+             | 行 | 列1 | 列2 | 列3 |\n\
+             | --- | --- | --- | --- |\n\
+             | 1 | 項目 |  | 備考 |\n\
+             | 2 |  | 一行<br>二行<br>数式: SUM\\(A1\\) |  |\n\
+             \n原本の結合セル: A1:A2, C1:D1\n\n"
+        );
+    }
+
+    #[test]
+    fn a_table_keeps_its_title_description_and_notes_as_prose() {
+        let title = grid("doc", "表", 1, 1, "一覧表", false);
+        let body = grid("doc", "表", 2, 1, "値", false);
+        let note = grid("doc", "表", 3, 1, "注1\n注2", false);
+        let input = input(&[title.clone(), body.clone(), note.clone()]);
+        let value: AtomicValue = serde_json::from_value(json!({"kind":"table",
+            "title":[span(&title, "一覧表")],"description":[],
+            "cells":[span(&body, "値")],"notes":[span(&note, "注1\n注2")]}))
+        .unwrap();
+        let lookup = |id: &str| {
+            input
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s, &input))
+        };
+        let drawn = render_table(&value, lookup).unwrap();
+        assert!(drawn.starts_with("一覧表\n\n\n原表: doc / 表"), "{drawn}");
+        assert!(drawn.ends_with("| 2 | 値 |\n\n注1<br>注2\n\n"), "{drawn}");
+    }
+
+    #[test]
+    fn only_a_table_with_known_cells_is_drawn() {
+        let cell = grid("doc", "表", 1, 1, "項目", false);
+        let input = input(std::slice::from_ref(&cell));
+        let text: AtomicValue = serde_json::from_value(json!({"kind":"text","text":"x"})).unwrap();
+        let lookup = |id: &str| {
+            input
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s, &input))
+        };
+        assert_eq!(
+            format!("{:#}", render_table(&text, lookup).unwrap_err()),
+            "original table value required"
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                render_table(&table(&[&cell]), |_| None).unwrap_err()
+            ),
+            "missing original table source"
+        );
+    }
+
+    /// A ready model of three items, in `order`, over one source.
+    fn ready(order: [usize; 3]) -> (Input, Model) {
+        let source = source("doc", "/text", "画面と帳票とAPI");
+        let input = input(std::slice::from_ref(&source));
+        let all = vec![span(&source, "画面と帳票とAPI")];
+        let mut items = [
+            item("S1", "specification", "帳票", "形式", "一覧", all.clone()),
+            item("S2", "specification", "画面", "形式", "詳細", all.clone()),
+            item("S3", "specification", "連携", "形式", "JSON", all),
+        ];
+        items[1]["section"] = json!("screen");
+        items[2]["section"] = json!("api");
+        let mut value = model(&input, order.iter().map(|&i| items[i].clone()).collect());
+        value["audits"] = json!([{"source":source["id"],"reviewer":"審査者","rationale":"照合"}]);
+        (input, parsed(&value))
+    }
+
+    #[test]
+    fn the_design_orders_items_by_section_and_subject_whatever_their_order_in_the_model() {
+        let (input, model) = ready([0, 1, 2]);
+        let design = render(&input, &model, false).unwrap();
+        let order: Vec<_> = [
+            "## API・外部連携",
+            "### S3",
+            "## 共通・未分類",
+            "### S1",
+            "## 画面",
+            "### S2",
+            "## 矛盾解決記録",
+        ]
+        .iter()
+        .map(|needle| {
+            design
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {design}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{design}");
+        assert!(design.starts_with("# 設計書\n\n入力ハッシュ: "));
+        assert!(!design.contains("未解決事項"));
+        let (input, reordered) = ready([2, 0, 1]);
+        assert_eq!(render(&input, &reordered, false).unwrap(), design);
+    }
+
+    #[test]
+    fn a_blocked_specification_renders_only_as_a_draft_with_its_open_issues() {
+        let (input, mut model) = ready([0, 1, 2]);
+        model.audits.clear();
+        assert_eq!(
+            format!("{:#}", render(&input, &model, false).unwrap_err()),
+            "specification is blocked; run spec check or render --draft"
+        );
+        let draft = render(&input, &model, true).unwrap();
+        assert!(draft.starts_with("# 設計書（草稿）\n\n"), "{draft}");
+        assert!(draft.contains("## 未解決事項の集計\n\n詳細は"), "{draft}");
+        assert!(
+            draft.contains("- missing\\_semantic\\_audit: 1件\n"),
+            "{draft}"
+        );
+    }
+
+    #[test]
+    fn rendering_refuses_an_input_missing_the_structure_requirements_of_a_document() {
+        let (mut input, model) = ready([0, 1, 2]);
+        input.structure_requirements.clear();
+        assert!(
+            format!("{:#}", render(&input, &model, true).unwrap_err())
+                .starts_with("structure requirements must account for every captured document")
+        );
+    }
+}

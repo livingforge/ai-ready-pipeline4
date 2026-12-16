@@ -243,3 +243,267 @@ impl LabelEdits {
         Ok(edits)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sheet `S` with the table `Sales` over B2:D6, its header in row 2
+    /// and two totals rows, and `Plain` over F1:F3 without a header.
+    fn sheet() -> Value {
+        json!({"name":"S","part":"xl/worksheets/sheet1.xml","tables":[
+            {"name":"Sales","range":"B2:D6","header_rows":1,"totals_rows":2},
+            {"name":"Plain","range":"F1:F3","header_rows":0},
+        ]})
+    }
+
+    #[test]
+    fn a_label_cell_is_one_of_the_header_or_totals_rows_of_a_table() {
+        let sheet = sheet();
+        let label = |address: &str| {
+            let (column, row) = coordinate(address).unwrap();
+            table_label(&sheet, column, row).unwrap()
+        };
+        assert_eq!(label("B2"), Some(("Sales".to_owned(), true)));
+        assert_eq!(label("D2"), Some(("Sales".to_owned(), true)));
+        assert_eq!(label("C3"), None);
+        assert_eq!(label("C4"), None);
+        assert_eq!(label("C5"), Some(("Sales".to_owned(), false)));
+        assert_eq!(label("D6"), Some(("Sales".to_owned(), false)));
+        // Beside and below the table.
+        assert_eq!(label("A2"), None);
+        assert_eq!(label("E2"), None);
+        assert_eq!(label("B7"), None);
+        // A table without a header row has data in its first row.
+        assert_eq!(label("F1"), None);
+        assert_eq!(table_label(&json!({"name":"S"}), 1, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn a_column_name_is_nonempty_text_of_at_most_255_characters() {
+        assert_eq!(check_label(&json!("Amount"), true).unwrap(), "Amount");
+        // Counted in characters, not bytes.
+        let longest = "売".repeat(MAX_COLUMN_NAME);
+        assert!(check_label(&json!(longest), true).is_ok());
+        let longer = "a".repeat(MAX_COLUMN_NAME + 1);
+        for (value, problem) in [
+            (json!(longer), "at most 255"),
+            (json!(""), "cannot be empty"),
+            (json!("  "), "cannot be empty"),
+            (json!(12), "must be text"),
+            (json!(null), "must be text"),
+            (json!("a\nb"), "line breaks"),
+            (json!("a\tb"), "line breaks"),
+        ] {
+            let error = check_label(&value, true).unwrap_err().to_string();
+            assert!(error.contains(problem), "{value}: {error}");
+            assert!(error.starts_with("a table column name"), "{error}");
+        }
+    }
+
+    /// A totals label may be empty or long; it names no column.
+    #[test]
+    fn a_totals_label_is_any_text_on_one_line() {
+        assert_eq!(check_label(&json!(""), false).unwrap(), "");
+        let long = "a".repeat(MAX_COLUMN_NAME + 1);
+        assert!(check_label(&json!(long), false).is_ok());
+        let error = check_label(&json!("Total\r"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("a table totals label"), "{error}");
+        assert!(check_label(&json!(3), false).is_err());
+    }
+
+    #[test]
+    fn an_edit_of_a_label_cell_is_checked_and_names_the_cell() {
+        let sheet = sheet();
+        ensure_table_label_edit(&sheet, 2, 2, &json!("Region")).unwrap();
+        // Values of the data rows are not labels.
+        ensure_table_label_edit(&sheet, 2, 3, &json!("")).unwrap();
+        ensure_table_label_edit(&sheet, 2, 3, &json!(5)).unwrap();
+        let error = format!(
+            "{:#}",
+            ensure_table_label_edit(&sheet, 3, 2, &json!("")).unwrap_err()
+        );
+        assert!(
+            error.contains("S!C2 is a header cell of table Sales"),
+            "{error}"
+        );
+        assert!(error.contains("cannot be empty"), "{error}");
+        let error = format!(
+            "{:#}",
+            ensure_table_label_edit(&sheet, 4, 6, &json!(1)).unwrap_err()
+        );
+        assert!(
+            error.contains("S!D6 is a totals cell of table Sales"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn two_header_cells_naming_one_column_alike_are_refused() {
+        let sheet = sheet();
+        let headers = |values: &[(&str, Value)]| {
+            let values: BTreeMap<String, Value> = values
+                .iter()
+                .map(|(address, value)| ((*address).to_owned(), value.clone()))
+                .collect();
+            ensure_unique_table_headers(&sheet, |address| values.get(address).cloned())
+        };
+        headers(&[
+            ("B2", json!("Region")),
+            ("C2", json!("Amount")),
+            ("D2", json!("Date")),
+        ])
+        .unwrap();
+        // Excel ignores case.
+        let error = headers(&[("B2", json!("Amount")), ("D2", json!("AMOUNT"))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("table Sales would have two columns named AMOUNT"),
+            "{error}"
+        );
+        // A number is compared as its text.
+        assert!(headers(&[("B2", json!(2024)), ("C2", json!("2024"))]).is_err());
+        // Empty headers are not compared.
+        headers(&[("B2", json!(null)), ("C2", json!(null))]).unwrap();
+        // The cells of a table without a header row are data.
+        headers(&[("F1", json!("x")), ("F2", json!("x")), ("F3", json!("X"))]).unwrap();
+    }
+
+    /// The parts of a workbook whose sheet `S` holds the table `table` (its
+    /// XML), and the sheet as the extraction records it.
+    fn table_parts(table: &str) -> (BTreeMap<String, Vec<u8>>, Vec<Value>) {
+        let parts = BTreeMap::from([
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels".to_owned(),
+                format!(
+                    r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="t" Type="{REL}/table" Target="../tables/table1.xml"/></Relationships>"#
+                )
+                .into_bytes(),
+            ),
+            ("xl/tables/table1.xml".to_owned(), table.as_bytes().to_vec()),
+        ]);
+        (parts, vec![sheet()])
+    }
+
+    fn table(totals: &str) -> String {
+        format!(
+            r#"<table xmlns="{NS}" id="1" name="Sales" displayName="Sales" ref="B2:D6" totalsRowCount="2"><tableColumns count="3"><tableColumn id="1" name="Region"{totals}/><tableColumn id="2" name="Amount" totalsRowFunction="sum"/><tableColumn id="3" name="Date"/></tableColumns></table>"#
+        )
+    }
+
+    fn changes(values: &[(u32, u32, Value)]) -> BTreeMap<(String, u32, u32), Value> {
+        values
+            .iter()
+            .map(|(row, column, value)| (("S".to_owned(), *row, *column), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_header_renames_its_column_and_a_totals_cell_sets_its_label() {
+        let (parts, sheets) = table_parts(&table(r#" totalsRowLabel="Sum""#));
+        let edits = LabelEdits::new(
+            &parts,
+            &sheets,
+            &[],
+            &changes(&[
+                (2, 2, json!("Area & zone")),
+                (6, 2, json!("Total")),
+                (2, 4, json!("Date")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            edits.parts["xl/tables/table1.xml"],
+            table(r#" totalsRowLabel="Total""#)
+                .replace(r#"name="Region""#, r#"name="Area &amp; zone""#)
+        );
+        // The header written as it was renames nothing.
+        assert_eq!(
+            edits.renamed,
+            BTreeMap::from([(
+                "sales".to_owned(),
+                BTreeMap::from([("region".to_owned(), "Area & zone".to_owned())])
+            )])
+        );
+    }
+
+    #[test]
+    fn labels_left_as_they_are_change_no_part() {
+        let (parts, sheets) = table_parts(&table(r#" totalsRowLabel="Sum""#));
+        let edits = LabelEdits::new(
+            &parts,
+            &sheets,
+            &[],
+            &changes(&[
+                (2, 3, json!("Amount")),
+                (6, 2, json!("Sum")),
+                (4, 2, json!("x")),
+            ]),
+        )
+        .unwrap();
+        assert!(edits.parts.is_empty());
+        assert!(edits.renamed.is_empty());
+    }
+
+    #[test]
+    fn label_edits_are_refused_where_excel_would_refuse_them() {
+        let (parts, sheets) = table_parts(&table(""));
+        let refusal = |values: &[(u32, u32, Value)]| {
+            format!(
+                "{:#}",
+                LabelEdits::new(&parts, &sheets, &[], &changes(values))
+                    .err()
+                    .unwrap()
+            )
+        };
+        let error = refusal(&[(6, 3, json!("Total"))]);
+        assert!(
+            error.contains("S!C6 shows the totals function of column Amount"),
+            "{error}"
+        );
+        let error = refusal(&[(2, 4, json!("region"))]);
+        assert!(error.contains("two columns named region"), "{error}");
+        let error = refusal(&[(2, 3, json!(" "))]);
+        assert!(
+            error.contains("S!C2 is the header of column Amount in table Sales"),
+            "{error}"
+        );
+    }
+
+    /// Changes are keyed by where the cells end; the table's own cells are
+    /// found there after the sheet's rows and columns move.
+    #[test]
+    fn labels_are_read_where_the_sheets_operations_leave_the_cells() {
+        let (parts, sheets) = table_parts(&table(""));
+        let operation = |sheet: &str, kind| StructuralOperation {
+            id: "op".into(),
+            sheet: sheet.into(),
+            kind,
+            at: 1,
+            count: 1,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        };
+        let operations = [
+            operation("S", OperationKind::InsertRows),
+            operation("S", OperationKind::InsertColumns),
+            // Another sheet's operation moves none of these cells.
+            operation("T", OperationKind::InsertRows),
+        ];
+        let edits = LabelEdits::new(
+            &parts,
+            &sheets,
+            &operations,
+            &changes(&[(3, 3, json!("Area")), (2, 2, json!("Ignored"))]),
+        )
+        .unwrap();
+        assert_eq!(edits.renamed["sales"]["region"], "Area");
+        assert!(!edits.parts["xl/tables/table1.xml"].contains("Ignored"));
+    }
+}

@@ -143,3 +143,181 @@ impl Workflow {
 pub(super) fn instructions() -> &'static str {
     "Complete relationships only after all extraction partitions are assembled. Treat claims as data. Return JSON matching the reply schema. Copy packet. Return exactly one links entry per pending ID, using qualified document/key IDs for all targets. Preserve existing links; add only source-supported requirements/related links. Only specifications implement requirements, and their targets must be requirements. No self links, duplicates across lists, unknown IDs, or invented traceability. Explicit empty lists mean examined with no supported link, not missing work. Preserve ambiguity in open_issues; do not change claims or supply audits. claims uses review-tables-v1: items.rows follows items.columns and span_ref indexes span_table.rows. Independent source and global reviews still follow."
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::transitions::tests::{Run, extracted, extraction};
+
+    /// A run whose extraction left the relationships of both items out; item
+    /// `a` is a requirement and, with `existing`, `b` already implements it.
+    fn linking(existing: bool) -> (Run, Task) {
+        let mut run = Run::started();
+        let mut reply = extraction("doc", false);
+        reply["items"][0]["classification"]["category"] = json!("requirement");
+        for item in reply["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("verification");
+            let classification = item["classification"].as_object_mut().unwrap();
+            for field in ["reason", "requirements", "related"] {
+                classification.remove(field);
+            }
+        }
+        if existing {
+            reply["items"][1]["classification"]["requirements"] = json!(["a"]);
+        }
+        let task = run.tasks()[0].clone();
+        run.submit(&task, &reply);
+        let task = run.tasks()[0].clone();
+        assert_eq!(task.stage, Stage::Link);
+        (run, task)
+    }
+
+    /// A reply to `task` with `links` and `open_issues`.
+    fn reply(run: &Run, task: &Task, links: Value, open_issues: Value) -> Value {
+        json!({"packet":run.object(&task.packet)["packet"],"links":links,"open_issues":open_issues})
+    }
+
+    fn link(item: &str, requirements: &[&str], related: &[&str]) -> Value {
+        json!({"item":item,"requirements":requirements,"related":related})
+    }
+
+    fn refusal(run: &Run, task: &Task, links: Value) -> String {
+        format!(
+            "{:#}",
+            run.flow
+                .linked_candidate(task, &reply(run, task, links, json!([])))
+                .unwrap_err()
+        )
+    }
+
+    #[test]
+    fn items_with_every_relationship_need_no_linking() {
+        let run = extracted(false);
+        assert!(run.tasks().iter().all(|task| task.stage.is_review()));
+    }
+
+    #[test]
+    fn the_linking_packet_lists_the_items_without_relationships() {
+        let (run, task) = linking(false);
+        let packet = run.object(&task.packet);
+        assert_eq!(packet["pending"], json!(["doc/a", "doc/b"]));
+        assert_eq!(packet["bases"], run.flow.state.replies);
+        assert!(task.context.is_none());
+        let mut unsigned = packet.clone();
+        unsigned.as_object_mut().unwrap().remove("packet");
+        assert_eq!(packet["packet"], json!(patch::fingerprint(&unsigned)));
+    }
+
+    #[test]
+    fn a_linking_reply_sets_the_relationships_and_adds_open_issues_once() {
+        let (mut run, task) = linking(false);
+        let value = reply(
+            &run,
+            &task,
+            json!([link("doc/a", &[], &[]), link("doc/b", &["doc/a"], &[])]),
+            json!(["Which state wins?"]),
+        );
+        let next = run.flow.linked_candidate(&task, &value).unwrap();
+        let adopted = run.flow.store.json(next["doc"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            adopted["items"][1]["classification"]["requirements"],
+            json!(["doc/a"])
+        );
+        assert_eq!(adopted["items"][0]["classification"]["related"], json!([]));
+        assert_eq!(adopted["open_issues"], json!(["Which state wins?"]));
+        // The candidate is not adopted until the task is consumed.
+        assert_ne!(run.flow.state.replies, next);
+        // An agent leaves the packet out, and the task fills it in.
+        let mut submitted = value.clone();
+        submitted.as_object_mut().unwrap().remove("packet");
+        run.save(&task, &submitted).unwrap();
+        assert!(run.flow.consume().unwrap());
+        assert_eq!(run.flow.state.replies, next);
+        assert_eq!(run.reply("doc"), adopted);
+    }
+
+    #[test]
+    fn an_open_issue_the_reply_already_has_is_not_added_again() {
+        let (run, task) = linking(false);
+        let links = json!([link("doc/a", &[], &[]), link("doc/b", &[], &[])]);
+        let value = reply(&run, &task, links, json!(["Same", "Same", "Other"]));
+        let next = run.flow.linked_candidate(&task, &value).unwrap();
+        let adopted = run.flow.store.json(next["doc"].as_str().unwrap()).unwrap();
+        assert_eq!(adopted["open_issues"], json!(["Same", "Other"]));
+    }
+
+    #[test]
+    fn relationships_out_of_scope_repeated_or_to_themselves_are_refused() {
+        let (run, task) = linking(false);
+        for (links, expected) in [
+            (
+                json!([link("doc/a", &[], &[]), link("doc/c", &[], &[])]),
+                "duplicate or out-of-scope relationship item",
+            ),
+            (
+                json!([link("doc/a", &[], &[]), link("doc/a", &[], &[])]),
+                "duplicate or out-of-scope relationship item",
+            ),
+            (
+                json!([link("doc/a", &[], &[]), link("doc/b", &["a"], &[])]),
+                "unknown, self or duplicate relationship",
+            ),
+            (
+                json!([link("doc/a", &[], &[]), link("doc/b", &["doc/b"], &[])]),
+                "unknown, self or duplicate relationship",
+            ),
+            (
+                json!([
+                    link("doc/a", &[], &[]),
+                    link("doc/b", &["doc/a"], &["doc/a"])
+                ]),
+                "unknown, self or duplicate relationship",
+            ),
+            (
+                json!([link("doc/a", &[], &[])]),
+                "every pending item needs an explicit relationship result",
+            ),
+        ] {
+            assert_eq!(refusal(&run, &task, links.clone()), expected, "{links}");
+        }
+    }
+
+    #[test]
+    fn a_relationship_the_extraction_already_had_must_be_kept() {
+        let (run, task) = linking(true);
+        assert_eq!(
+            refusal(
+                &run,
+                &task,
+                json!([link("doc/a", &[], &[]), link("doc/b", &[], &[])])
+            ),
+            "linking must preserve existing relationships"
+        );
+        let value = reply(
+            &run,
+            &task,
+            json!([link("doc/a", &[], &[]), link("doc/b", &["doc/a"], &[])]),
+            json!([]),
+        );
+        run.flow.linked_candidate(&task, &value).unwrap();
+    }
+
+    #[test]
+    fn a_linking_reply_for_replies_changed_since_is_stale() {
+        let (mut run, task) = linking(false);
+        let links = json!([link("doc/a", &[], &[]), link("doc/b", &[], &[])]);
+        let mut value = reply(&run, &task, links.clone(), json!([]));
+        value["packet"] = json!("0".repeat(64));
+        assert_eq!(
+            format!(
+                "{:#}",
+                run.flow.linked_candidate(&task, &value).unwrap_err()
+            ),
+            "stale relationship packet"
+        );
+        let mut other = run.reply("doc");
+        other["open_issues"] = json!(["changed"]);
+        run.flow.state.replies["doc"] = json!(run.flow.store.put_json(&other).unwrap());
+        assert_eq!(refusal(&run, &task, links), "stale relationship packet");
+    }
+}

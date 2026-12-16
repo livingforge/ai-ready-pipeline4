@@ -188,32 +188,12 @@ fn withdraw_full_calculation(workbook: &str, original: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::excel::test_workbook::Package;
 
     fn workbook(sheet: &str) -> Workbook {
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, content) in [
-            (
-                "xl/workbook.xml",
-                format!(
-                    r#"<workbook xmlns="{NS}" xmlns:r="{REL}"><sheets><sheet name="S" sheetId="1" r:id="r1"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>"#
-                ),
-            ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                format!(
-                    r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="r1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
-                ),
-            ),
-            ("xl/worksheets/sheet1.xml", sheet.to_owned()),
-            (
-                "[Content_Types].xml",
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#.to_owned(),
-            ),
-        ] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(content.as_bytes()).unwrap();
-        }
-        Workbook::from_bytes(zip.finish().unwrap().into_inner()).unwrap()
+        Package::sheet(sheet)
+            .workbook_content(r#"<calcPr fullCalcOnLoad="1"/>"#)
+            .workbook()
     }
 
     /// Results go into the formula cells that hold none, an empty one or a

@@ -607,3 +607,451 @@ fn root_argument(args: &[OsString]) -> Option<std::path::PathBuf> {
             .find_map(|arg| arg.to_str()?.strip_prefix("--root=").map(Into::into)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn line(words: &[&str]) -> Vec<OsString> {
+        std::iter::once("arp4")
+            .chain(words.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    /// The error clap gives the command line `words`, read as parse reads it
+    /// but without counting it anywhere.
+    fn error_of(words: &[&str]) -> clap::Error {
+        match command().try_get_matches_from(line(words)) {
+            Ok(_) => panic!("{words:?} parsed"),
+            Err(error) => error,
+        }
+    }
+
+    fn details(words: &[&str]) -> (String, Value) {
+        invalid(&error_of(words), &line(words))
+    }
+
+    fn hint(words: &[&str]) -> String {
+        let (_, details) = details(words);
+        details["hint"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no hint for {words:?}: {details}"))
+            .to_owned()
+    }
+
+    /// A folder outside any project, which parse's count of mistakes stays
+    /// out of: its .git ends the search for one.
+    fn outside() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
+        temp
+    }
+
+    /// A project as far as the count of mistakes needs one.
+    fn project() -> tempfile::TempDir {
+        let temp = outside();
+        std::fs::create_dir_all(temp.path().join(".arp/cache")).unwrap();
+        std::fs::write(temp.path().join(".arp/config.yml"), "sources: sources\n").unwrap();
+        temp
+    }
+
+    fn counts(root: &Path) -> Value {
+        let bytes = std::fs::read(root.join(".arp/cache/argument-errors.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn rooted(words: &[&str], root: &Path) -> Vec<OsString> {
+        let mut args = line(words);
+        args.extend(["--root".into(), root.as_os_str().to_owned()]);
+        args
+    }
+
+    #[test]
+    fn an_option_without_effect_is_dropped_and_reported_with_its_reason() {
+        let temp = outside();
+        let args = rooted(&["doctor", "--format", "json"], temp.path());
+        let (_, _, notes) = parse(&args).unwrap();
+        assert_eq!(
+            notes,
+            [
+                json!({"option":"--format","reason":"standard output is always JSON"}),
+                json!({"option":"--root","reason":"doctor describes this executable, not a project"}),
+            ]
+        );
+        // Given with `=`, the value goes with the option.
+        let args = rooted(&["doctor", "--format=json", "html"], temp.path());
+        let (cli, _, notes) = parse(&args).unwrap();
+        assert_eq!(notes.len(), 2);
+        let Command::Doctor { names } = cli.command else {
+            panic!("not doctor");
+        };
+        assert_eq!(names, ["html"]);
+    }
+
+    /// --format is ignored only as json: another format would be asked for
+    /// in vain, and a command that takes --format reads it itself.
+    #[test]
+    fn a_format_other_than_json_is_rejected() {
+        let temp = outside();
+        for format in [&["--format", "yaml"][..], &["--format=md"], &["--format"]] {
+            let mut words = vec!["doctor"];
+            words.extend(format);
+            let error = parse(&rooted(&words, temp.path())).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{format:?}");
+        }
+    }
+
+    /// --root has an effect on every command but doctor; --include-hashes
+    /// is ignored where it is no option.
+    #[test]
+    fn root_is_ignored_by_doctor_alone() {
+        let temp = outside();
+        let words = [
+            "spec",
+            "assign-ids",
+            "--input",
+            "i.json",
+            "--model",
+            "m.json",
+            "--plan",
+            "p.json",
+            "--out",
+            "o.json",
+        ];
+        let error = parse(&rooted(&words, temp.path())).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        assert_eq!(unexpected(&error).as_deref(), Some("--root"));
+        let args = rooted(&["doctor", "--include-hashes"], temp.path());
+        let (_, _, notes) = parse(&args).unwrap();
+        assert_eq!(notes[0]["option"], "--include-hashes");
+        // A flag given a value is not the flag ignored.
+        let args = rooted(&["doctor", "--include-hashes=yes"], temp.path());
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn a_page_size_on_a_command_without_pages_is_dropped_and_an_offset_rejected() {
+        let temp = outside();
+        let (cli, _, notes) = parse(&rooted(&["doctor", "--limit", "5"], temp.path())).unwrap();
+        assert_eq!(cli.output.limit, None);
+        assert_eq!(notes.last().unwrap()["option"], "--limit");
+        let error = parse(&rooted(&["doctor", "--offset", "5"], temp.path()))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        // A paged response keeps its page.
+        let (cli, _, notes) = parse(&rooted(
+            &["documents", "status", "--limit", "5", "--offset", "10"],
+            temp.path(),
+        ))
+        .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!((cli.output.limit, cli.output.offset), (Some(5), Some(10)));
+    }
+
+    /// The paged form of a command is the one without --out: written to a
+    /// file, the response has no pages.
+    #[test]
+    fn a_reading_written_to_a_file_is_not_paged() {
+        let temp = outside();
+        let (_, _, notes) = parse(&rooted(
+            &["documents", "extraction-read", "a.xlsx", "--limit", "5"],
+            temp.path(),
+        ))
+        .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let (_, _, notes) = parse(&rooted(
+            &[
+                "documents",
+                "extraction-read",
+                "a.xlsx",
+                "--out",
+                "r.json",
+                "--limit",
+                "5",
+            ],
+            temp.path(),
+        ))
+        .unwrap();
+        assert_eq!(notes[0]["option"], "--limit");
+    }
+
+    /// What parse ignored and rejected is counted in the project the line
+    /// names, by command and option.
+    #[test]
+    fn options_ignored_and_rejected_are_counted_in_the_project() {
+        let temp = project();
+        for _ in 0..2 {
+            parse(&rooted(&["doctor", "--limit", "5"], temp.path())).unwrap();
+        }
+        parse(&rooted(&["documents", "init", "--bogus"], temp.path()))
+            .err()
+            .unwrap();
+        parse(&rooted(
+            &["documents", "init", "--offset", "1"],
+            temp.path(),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(
+            counts(temp.path()),
+            json!({"ignored":{"doctor --root":2,"doctor --limit":2},
+                "rejected":{"documents init --bogus":1,"documents init ArgumentConflict":1}})
+        );
+        // A line taken whole is not counted.
+        parse(&rooted(&["documents", "init"], temp.path())).unwrap();
+        assert_eq!(counts(temp.path())["ignored"]["doctor --limit"], 2);
+    }
+
+    #[test]
+    fn the_command_path_follows_subcommands_and_skips_the_values_of_options() {
+        let path = |words: &[&str]| command_path(&line(words));
+        assert_eq!(
+            path(&["documents", "rows", "insert", "a.xlsx", "--sheet", "S"]),
+            "documents rows insert"
+        );
+        // The value of --root is not taken for a subcommand of that name.
+        assert_eq!(
+            path(&["documents", "--root", "rows", "status"]),
+            "documents status"
+        );
+        // Given with `=`, the value is in the option's own argument.
+        assert_eq!(
+            path(&["documents", "--root=x", "rows", "insert"]),
+            "documents rows insert"
+        );
+        // After `--` everything is a value.
+        assert_eq!(path(&["documents", "--", "rows"]), "documents");
+        assert_eq!(path(&["documents", "list"]), "documents");
+        assert_eq!(path(&[]), "");
+    }
+
+    #[test]
+    fn the_document_argument_is_found_with_its_place_and_root() {
+        let args = line(&["documents", "status", "a.xlsx"]);
+        assert_eq!(document_argument(&args), Some((3, "a.xlsx".into(), None)));
+        let args = line(&[
+            "documents",
+            "--root",
+            "proj",
+            "rows",
+            "insert",
+            "b.xlsx",
+            "--sheet",
+            "S",
+            "--after",
+            "3",
+            "--reason",
+            "r",
+        ]);
+        assert_eq!(
+            document_argument(&args),
+            Some((6, "b.xlsx".into(), Some(PathBuf::from("proj"))))
+        );
+        // Options before the document do not move its place.
+        let args = line(&[
+            "documents",
+            "rows",
+            "insert",
+            "--sheet",
+            "S",
+            "--after",
+            "3",
+            "--reason",
+            "r",
+            "c.xlsx",
+        ]);
+        assert_eq!(document_argument(&args).map(|found| found.0), Some(10));
+        // No documents command, no document, or no line clap reads.
+        for words in [
+            &["doctor"][..],
+            &["documents", "status"],
+            &["documents", "status", "a.xlsx", "--bogus"],
+        ] {
+            assert_eq!(document_argument(&line(words)), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_leaves_out_the_hint_for_a_terminal_and_lists_what_the_command_takes() {
+        let (message, view) = details(&["documents", "view", "a.xlsx", "--colour", "red"]);
+        assert!(!message.contains("For more information"), "{message}");
+        assert_eq!(view["command"], "documents view");
+        assert_eq!(view["argument"], "--colour");
+        let accepted: Vec<&str> = view["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option.as_str().unwrap())
+            .collect();
+        assert!(accepted.contains(&"--all"), "{accepted:?}");
+        assert!(
+            accepted
+                .iter()
+                .any(|option| option.starts_with("--format <"))
+        );
+        assert!(!accepted.contains(&"--help"), "{accepted:?}");
+        assert!(view.get("subcommands").is_none());
+        let (_, rows) = details(&["documents", "rows"]);
+        assert!(
+            rows["subcommands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("insert"))
+        );
+        assert!(
+            !rows["subcommands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("help"))
+        );
+    }
+
+    #[test]
+    fn a_subcommand_typed_without_its_parent_is_pointed_to_it() {
+        assert_eq!(
+            hint(&["rows", "insert"]),
+            "rows is a subcommand of `documents`: run `documents rows`"
+        );
+        assert!(hint(&["documents", "list"]).starts_with("`documents status` lists the documents"));
+        assert!(hint(&["documents", "cat"]).contains("documents extraction-read <ID>"));
+    }
+
+    /// A document ID given where a subcommand goes is told to come after it.
+    #[test]
+    fn a_document_given_before_the_subcommand_is_told_to_go_after_it() {
+        let given = hint(&["documents", "sheets", "order.xlsx"]);
+        assert!(
+            given.starts_with("`documents sheets` takes one of its subcommands (")
+                && given.ends_with("; order.xlsx goes after the subcommand"),
+            "{given}"
+        );
+        // A name of no file is not taken for a document.
+        let (_, plain) = details(&["documents", "sheets", "order"]);
+        assert!(plain.get("hint").is_none(), "{plain}");
+        // Nor is a name too long to be repeated in the reply.
+        let long = format!("{}.xlsx", "x".repeat(300));
+        let (_, long) = details(&["documents", "sheets", &long]);
+        assert!(long.get("hint").is_none(), "{long}");
+    }
+
+    #[test]
+    fn options_agents_take_from_other_commands_are_given_their_place() {
+        assert!(
+            hint(&["documents", "view", "a.xlsx", "--out", "v.html"])
+                .starts_with("documents view takes no --out: it writes .arp/view/<document>.html")
+        );
+        assert!(
+            hint(&["documents", "view", "a.xlsx", "--out=v.html"])
+                .starts_with("documents view takes no --out")
+        );
+        assert_eq!(
+            hint(&["documents", "export", "a.xlsx", "--adopted"]),
+            "`documents export` names the document by its ID alone and takes no --adopted: leave it out"
+        );
+        assert!(
+            hint(&["documents", "extraction-read", "a.xlsx", "--slide", "2"])
+                .contains("give --sheet in place of --slide")
+        );
+        assert!(
+            hint(&["documents", "view", "a.xlsx", "--sheet", "S"])
+                .starts_with("`documents view` writes the whole document to one file")
+        );
+        assert!(
+            hint(&["documents", "search", "word", "--page", "1"])
+                .starts_with("`documents search` looks in every sheet and page")
+        );
+        assert!(
+            hint(&["documents", "structure-read", "a.xlsx", "--sheet", "S"])
+                .starts_with("`documents structure-read` writes the view of the whole document")
+        );
+        assert!(
+            hint(&["documents", "import", "a.xlsx", "b.xlsx"])
+                .starts_with("`documents import` takes one original or one folder")
+        );
+        assert!(
+            hint(&["documents", "status", "--summary"])
+                .starts_with("`documents status` always gives summary")
+        );
+        assert!(
+            hint(&[
+                "documents",
+                "review",
+                "a.xlsx",
+                "--reviewer",
+                "x",
+                "--reason",
+                "r"
+            ])
+            .starts_with("`documents review` records who reviewed the document")
+        );
+        assert!(
+            hint(&["documents", "export", "a.xlsx", "--reason", "r"])
+                .starts_with("`documents export` takes no --reason")
+        );
+        assert!(
+            hint(&["documents", "search", "--query", "word"])
+                .starts_with("`documents search` takes the words it looks for as its arguments")
+        );
+        assert!(
+            hint(&["documents", "diff", "--document", "a.xlsx"])
+                .starts_with("diff names the document by its ID alone")
+        );
+    }
+
+    /// The hints of one command are not given for another.
+    #[test]
+    fn a_hint_is_given_only_where_it_applies() {
+        for words in [
+            &["documents", "status", "--reason", "r"][..],
+            &["documents", "search", "word", "--summary"],
+            &["documents", "status", "--slide", "1"],
+        ] {
+            let (_, found) = details(words);
+            assert!(found.get("hint").is_none(), "{words:?}: {found}");
+        }
+    }
+
+    #[test]
+    fn a_proposal_given_a_value_is_told_it_takes_none() {
+        assert!(
+            hint(&["documents", "status", "a.xlsx", "--proposal", "b.xlsx"])
+                .starts_with("--proposal takes no value")
+        );
+    }
+
+    #[test]
+    fn a_structure_document_is_found_with_the_places_of_its_flags() {
+        let args = line(&[
+            "spec",
+            "structure",
+            "check",
+            "a.xlsx",
+            "--proposal",
+            "--root",
+            "proj",
+        ]);
+        let found = structure_document(&args).unwrap();
+        assert_eq!(found.places, [4, 5]);
+        assert_eq!(found.id, "a.xlsx");
+        assert!(found.proposal && !found.adopted);
+        assert_eq!(found.root, PathBuf::from("proj"));
+        // Without --root the project is the current folder.
+        let found = structure_document(&line(&["spec", "structure", "check", "a.xlsx"])).unwrap();
+        assert_eq!((found.places, found.root), (vec![4], PathBuf::from(".")));
+        // Named by its files, the document has no ID.
+        let args = line(&[
+            "spec",
+            "structure",
+            "check",
+            "--extraction",
+            "e.json",
+            "--structure",
+            "s.yml",
+        ]);
+        assert!(structure_document(&args).is_none());
+        assert!(structure_document(&line(&["documents", "status", "a.xlsx"])).is_none());
+    }
+}

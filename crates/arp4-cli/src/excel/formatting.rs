@@ -893,6 +893,9 @@ fn set_row_heights(text: &str, rows: (u32, u32), height: Option<f64>) -> Result<
             edits.push((at..at, row));
         }
     }
+    // A row added before a row whose height changes goes in where that
+    // row's opening tag starts: the insertion comes first.
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
     splice(text, edits, "row height")
 }
 
@@ -1843,4 +1846,1005 @@ pub(super) fn restriped(
         }
     }
     Ok(restriped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    /// Cell formats by index: 0 plain, 1 bold, 2 red fill, 3 blue fill,
+    /// 4 thin bottom line, 5 medium bottom line, 6 thin right line, 7 thin
+    /// top line.
+    fn styles() -> String {
+        let side = |name: &str, style: &str| {
+            format!(r#"<{name} style="{style}"><color indexed="64"/></{name}>"#)
+        };
+        let border = |left: &str, right: &str, top: &str, bottom: &str| {
+            format!(
+                "<border>{}{}{}{}<diagonal/></border>",
+                if left.is_empty() {
+                    "<left/>".into()
+                } else {
+                    side("left", left)
+                },
+                if right.is_empty() {
+                    "<right/>".into()
+                } else {
+                    side("right", right)
+                },
+                if top.is_empty() {
+                    "<top/>".into()
+                } else {
+                    side("top", top)
+                },
+                if bottom.is_empty() {
+                    "<bottom/>".into()
+                } else {
+                    side("bottom", bottom)
+                },
+            )
+        };
+        let borders = [
+            border("", "", "", ""),
+            border("", "", "", "thin"),
+            border("", "", "", "medium"),
+            border("", "thin", "", ""),
+            border("", "", "thin", ""),
+        ]
+        .concat();
+        format!(
+            concat!(
+                r#"<styleSheet xmlns="{NS}">"#,
+                r#"<fonts count="2"><font><sz val="11"/></font><font><b/><sz val="11"/></font></fonts>"#,
+                r#"<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#,
+                r#"<fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill>"#,
+                r#"<fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill></fills>"#,
+                r#"<borders count="5">{borders}</borders>"#,
+                r#"<cellXfs count="8">"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>"#,
+                r#"<xf numFmtId="0" fontId="1" fillId="0" borderId="0" applyFont="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="2" borderId="0" applyFill="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="3" borderId="0" applyFill="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="1" applyBorder="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="2" applyBorder="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="3" applyBorder="1"/>"#,
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="4" applyBorder="1"/>"#,
+                r#"</cellXfs></styleSheet>"#
+            ),
+            NS = NS,
+            borders = borders
+        )
+    }
+
+    fn worksheet(content: &str) -> String {
+        format!(r#"<worksheet xmlns="{NS}">{content}</worksheet>"#)
+    }
+
+    /// The format index (`s`) of each cell of a worksheet, by address.
+    fn cell_styles(text: &str) -> BTreeMap<String, String> {
+        let doc = Document::parse(text).unwrap();
+        doc.descendants()
+            .filter(|n| n.has_tag_name((NS, "c")))
+            .map(|c| {
+                (
+                    c.attribute("r").unwrap().to_owned(),
+                    c.attribute("s").unwrap_or("0").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// The `ref` of each merge of a worksheet, in order.
+    fn merge_refs(text: &str) -> Vec<String> {
+        let doc = Document::parse(text).unwrap();
+        doc.descendants()
+            .filter(|n| n.has_tag_name((NS, "mergeCell")))
+            .map(|n| n.attribute("ref").unwrap().to_owned())
+            .collect()
+    }
+
+    fn structural(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: "ins".into(),
+            sheet: "S".into(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    /// Whole rows inserted at `at`, formatted like the row `style_from`.
+    fn rows_like(at: u32, count: u32, style_from: u32) -> StructuralOperation {
+        StructuralOperation {
+            style_from: Some(style_from),
+            ..structural(OperationKind::InsertRows, at, count)
+        }
+    }
+
+    fn format_operation(range: &str) -> FormatOperation {
+        FormatOperation {
+            id: "fmt".into(),
+            sheet: "S".into(),
+            range: range.into(),
+            from: None,
+            alignment: Alignment::default(),
+            look: CellLook::default(),
+            borders: vec![],
+            row_height: None,
+            column_width: None,
+            merge: None,
+            copy_to: None,
+            preceding: 0,
+        }
+    }
+
+    fn line(style: &str) -> Option<Option<Line>> {
+        Some(Some((style.into(), None)))
+    }
+
+    #[test]
+    fn column_runs_join_neighbouring_and_repeated_columns() {
+        assert_eq!(column_runs(&[1, 2, 3, 6, 6, 8]).unwrap(), "A:C, F, H");
+        assert_eq!(column_runs(&[26, 27]).unwrap(), "Z:AA");
+        assert_eq!(column_runs(&[]).unwrap(), "");
+    }
+
+    /// The heavier of two lines wins; of two alike, or a line against an
+    /// unknown style, the first is kept.
+    #[test]
+    fn the_heavier_line_of_a_shared_edge_is_the_one_drawn() {
+        let side = |style: &str| -> SideLine { Some((style.into(), vec![])) };
+        assert!(line_weight("hair") < line_weight("thin"));
+        assert!(line_weight("thin") < line_weight("medium"));
+        assert!(line_weight("medium") < line_weight("double"));
+        assert!(line_weight("double") < line_weight("thick"));
+        assert_eq!(line_weight("unknown"), 0);
+        assert_eq!(heavier(side("thin"), side("thick")), side("thick"));
+        assert_eq!(heavier(side("thick"), side("thin")), side("thick"));
+        assert_eq!(heavier(None, side("hair")), side("hair"));
+        assert_eq!(heavier(side("thin"), None), side("thin"));
+        let red = Some(("thin".into(), vec![("rgb".into(), "FFFF0000".into())]));
+        assert_eq!(heavier(red.clone(), side("thin")), red);
+        assert_eq!(heavier(side("unknown"), None), side("unknown"));
+    }
+
+    /// Only a plain RGB color or the automatic one can be drawn again by a
+    /// format operation; a theme color, or a tinted one, cannot.
+    #[test]
+    fn a_line_is_drawn_again_only_in_a_color_a_format_operation_gives() {
+        let with = |color: &[(&str, &str)]| -> SideLine {
+            Some((
+                "thin".into(),
+                color
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect(),
+            ))
+        };
+        assert_eq!(as_line(&None), Some(None));
+        assert_eq!(as_line(&with(&[])), line("thin"));
+        assert_eq!(as_line(&with(&[("auto", "1")])), line("thin"));
+        assert_eq!(as_line(&with(&[("indexed", "64")])), line("thin"));
+        assert_eq!(
+            as_line(&with(&[("rgb", "ff00aa11")])),
+            Some(Some(("thin".into(), Some("00AA11".into()))))
+        );
+        assert_eq!(as_line(&with(&[("theme", "4")])), None);
+        assert_eq!(
+            as_line(&with(&[("rgb", "FF00AA11"), ("tint", "0.5")])),
+            None
+        );
+        assert_eq!(as_line(&with(&[("indexed", "10")])), None);
+        assert_eq!(as_line(&with(&[("rgb", "00AA11")])), None);
+    }
+
+    /// An outline draws on the range's edges only, inner lines between its
+    /// cells, and a line given later on the same side wins.
+    #[test]
+    fn border_edges_fall_on_the_sides_of_the_cells_they_bound() {
+        let border = |edges: &str, style: &str| BorderLine {
+            edges: edges.into(),
+            style: style.into(),
+            color: None,
+        };
+        let range = ((2, 4), (2, 4));
+        let outline = [border("outline", "thin")];
+        assert_eq!(
+            sides_of(&outline, range, (2, 2)),
+            [line("thin"), None, line("thin"), None]
+        );
+        assert_eq!(sides_of(&outline, range, (3, 3)), [None, None, None, None]);
+        assert_eq!(
+            sides_of(&outline, range, (4, 4)),
+            [None, line("thin"), None, line("thin")]
+        );
+        let inside = [border("inside", "dashed")];
+        assert_eq!(
+            sides_of(&inside, range, (3, 3)),
+            std::array::from_fn(|_| line("dashed"))
+        );
+        assert_eq!(
+            sides_of(&inside, range, (2, 2)),
+            [None, line("dashed"), None, line("dashed")]
+        );
+        // A one-column range is both the left and right edge.
+        assert_eq!(
+            sides_of(&outline, ((3, 3), (2, 4)), (3, 3)),
+            [line("thin"), line("thin"), None, None]
+        );
+        // Taken away after drawn: the top of the top row has no line.
+        let later = [border("all", "thin"), border("top", "none")];
+        assert_eq!(
+            sides_of(&later, range, (3, 2)),
+            [line("thin"), line("thin"), Some(None), line("thin")]
+        );
+        // A cell past the range, as an inserted column after it, takes the
+        // lines of the nearest cell of the range.
+        assert_eq!(
+            sides_of(&outline, range, (5, 3)),
+            sides_of(&outline, range, (4, 3))
+        );
+    }
+
+    /// A cell left out shows its row's format when the row sets one, else
+    /// its column's, else the default.
+    #[test]
+    fn a_cell_left_out_shows_its_rows_format_before_its_columns() {
+        let text = worksheet(concat!(
+            r#"<cols><col min="2" max="3" style="4"/></cols><sheetData>"#,
+            r#"<row r="1" s="5" customFormat="1"><c r="A1" s="1"/></row>"#,
+            r#"<row r="2" s="5"/>"#,
+            r#"</sheetData>"#
+        ));
+        let formats = formats_at(
+            &text,
+            [(1, 1), (2, 1), (1, 2), (2, 2), (3, 3), (4, 3)].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(formats[&(1, 1)], 1);
+        assert_eq!(formats[&(2, 1)], 5);
+        // A row's style without customFormat is not shown.
+        assert_eq!(formats[&(1, 2)], 0);
+        assert_eq!(formats[&(2, 2)], 4);
+        assert_eq!(formats[&(3, 3)], 4);
+        assert_eq!(formats[&(4, 3)], 0);
+    }
+
+    /// Cells left out are added in column order, rows left out in row
+    /// order, an empty row is opened, and the used range grows to hold them.
+    #[test]
+    fn restyling_adds_the_cells_and_rows_left_out_in_order() {
+        let text = worksheet(concat!(
+            r#"<dimension ref="A1:C3"/><sheetData>"#,
+            r#"<row r="1" spans="1:3"><c r="A1"><v>1</v></c><c r="C1" s="1"/></row>"#,
+            r#"<row r="3"/>"#,
+            r#"</sheetData>"#
+        ));
+        let result = restyle(&text, (2, 2), (1, 4), |_, _, _| Ok(Some(5))).unwrap();
+        assert_eq!(
+            result,
+            worksheet(concat!(
+                r#"<dimension ref="A1:C4"/><sheetData>"#,
+                r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1" s="5"/><c r="C1" s="1"/></row>"#,
+                r#"<row r="2"><c r="B2" s="5"/></row>"#,
+                r#"<row r="3"><c r="B3" s="5"/></row>"#,
+                r#"<row r="4"><c r="B4" s="5"/></row>"#,
+                r#"</sheetData>"#
+            ))
+        );
+    }
+
+    /// Each cell is offered the format it has or shows; a cell left out is
+    /// not written for the default format, and none leaves a cell as it is.
+    #[test]
+    fn restyling_offers_each_cell_its_format_and_writes_only_changes() {
+        let text = worksheet(
+            r#"<sheetData><row r="1" s="3" customFormat="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>"#,
+        );
+        let mut offered = vec![];
+        let result = restyle(&text, (1, 3), (1, 1), |column, _, current| {
+            offered.push((column, current));
+            Ok(match column {
+                1 => None,
+                2 => Some(0),
+                _ => Some(current),
+            })
+        })
+        .unwrap();
+        assert_eq!(offered, [(1, 2), (2, 3), (3, 3)]);
+        let styles = cell_styles(&result);
+        assert_eq!(styles["A1"], "2");
+        assert!(!styles.contains_key("B1"));
+        assert_eq!(styles["C1"], "3");
+        // No change at all leaves the text as it was.
+        assert_eq!(
+            restyle(&text, (1, 1), (1, 1), |_, _, s| Ok(Some(s))).unwrap(),
+            text
+        );
+        // An empty sheetData takes the new rows.
+        let empty = worksheet("<sheetData/>");
+        assert_eq!(
+            restyle(&empty, (1, 1), (2, 2), |_, _, _| Ok(Some(1))).unwrap(),
+            worksheet(r#"<sheetData><row r="2"><c r="A2" s="1"/></row></sheetData>"#)
+        );
+    }
+
+    /// A row added for a row left out goes before the next row, whose own
+    /// height changes at the same place: rows 2 and 4 are added around
+    /// row 3, whose opening tag is edited.
+    #[test]
+    fn a_row_added_before_a_row_whose_height_changes_is_written() {
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1" ht="30" customHeight="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>3</v></c></row></sheetData>"#
+        ));
+        let result = set_row_heights(&text, (1, 4), Some(15.5)).unwrap();
+        let doc = Document::parse(&result).unwrap();
+        let rows: Vec<(&str, Option<&str>)> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "row")))
+            .map(|n| (n.attribute("r").unwrap(), n.attribute("ht")))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", Some("15.5")),
+                ("2", Some("15.5")),
+                ("3", Some("15.5")),
+                ("4", Some("15.5")),
+            ]
+        );
+    }
+
+    #[test]
+    fn row_heights_are_set_on_rows_present_and_added_for_rows_left_out() {
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1" ht="30" customHeight="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>2</v></c></row>"#,
+            r#"<row r="6"><c r="A6"><v>6</v></c></row></sheetData>"#
+        ));
+        let result = set_row_heights(&text, (1, 4), Some(15.5)).unwrap();
+        let doc = Document::parse(&result).unwrap();
+        let rows: Vec<(&str, Option<&str>, Option<&str>)> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "row")))
+            .map(|n| {
+                (
+                    n.attribute("r").unwrap(),
+                    n.attribute("ht"),
+                    n.attribute("customHeight"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", Some("15.5"), Some("1")),
+                ("2", Some("15.5"), Some("1")),
+                ("3", Some("15.5"), Some("1")),
+                ("4", Some("15.5"), Some("1")),
+                ("6", None, None),
+            ]
+        );
+        assert_eq!(cell_styles(&result).len(), 3);
+    }
+
+    /// A height fitted to the text takes away the heights set, and adds no
+    /// row: a row left out is already fitted.
+    #[test]
+    fn a_fitted_row_height_removes_the_height_set_and_adds_no_rows() {
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1" ht="30" customHeight="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="3" ht="12"/></sheetData>"#
+        ));
+        assert_eq!(
+            set_row_heights(&text, (1, 4), None).unwrap(),
+            worksheet(concat!(
+                r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#,
+                r#"<row r="3"/></sheetData>"#
+            ))
+        );
+        let fitted = worksheet(r#"<sheetData><row r="2"/></sheetData>"#);
+        assert_eq!(set_row_heights(&fitted, (1, 5), None).unwrap(), fitted);
+    }
+
+    /// A column range reaching past the change is split where the change
+    /// begins and ends, keeping its other settings; the columns no range
+    /// holds take the width alone.
+    #[test]
+    fn column_widths_split_the_column_ranges_they_cross() {
+        let text = worksheet(concat!(
+            r#"<cols><col min="1" max="5" width="9" style="3" customWidth="1"/>"#,
+            r#"<col min="8" max="8" width="2"/><col min="12" max="12" width="4"/></cols>"#,
+            r#"<sheetData/>"#
+        ));
+        let result = set_column_widths(&text, (3, 9), 12.0).unwrap();
+        let doc = Document::parse(&result).unwrap();
+        let columns: Vec<[Option<&str>; 5]> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "col")))
+            .map(|n| ["min", "max", "width", "style", "customWidth"].map(|name| n.attribute(name)))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                [Some("1"), Some("2"), Some("9"), Some("3"), Some("1")],
+                [Some("3"), Some("5"), Some("12"), Some("3"), Some("1")],
+                [Some("6"), Some("7"), Some("12"), None, Some("1")],
+                [Some("8"), Some("8"), Some("12"), None, Some("1")],
+                [Some("9"), Some("9"), Some("12"), None, Some("1")],
+                [Some("12"), Some("12"), Some("4"), None, None],
+            ]
+        );
+    }
+
+    /// A sheet without column settings is given them before its cells.
+    #[test]
+    fn column_widths_go_before_the_cells_of_a_sheet_without_them() {
+        let text = format!(
+            r#"<x:worksheet xmlns:x="{NS}"><x:sheetFormatPr defaultRowHeight="15"/><x:sheetData/></x:worksheet>"#
+        );
+        assert_eq!(
+            set_column_widths(&text, (1, 1), 7.5).unwrap(),
+            format!(
+                r#"<x:worksheet xmlns:x="{NS}"><x:sheetFormatPr defaultRowHeight="15"/><x:cols><x:col min="1" max="1" width="7.5" customWidth="1"/></x:cols><x:sheetData/></x:worksheet>"#
+            )
+        );
+    }
+
+    /// A merge goes where the worksheet's schema places it, after the cells
+    /// and before the page settings; it needs no cell but the top left one
+    /// to be empty of values, and refuses one that holds a value or formula.
+    #[test]
+    fn a_range_whose_cells_past_the_first_are_empty_is_merged() {
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" s="2"/></row>"#,
+            r#"<row r="2"><c r="A2"><v></v></c></row></sheetData>"#,
+            r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#
+        ));
+        let merged = merge(&text, "A1:B2", (1, 2), (1, 2)).unwrap();
+        assert_eq!(merge_refs(&merged), ["A1:B2"]);
+        let doc = Document::parse(&merged).unwrap();
+        let order: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(order, ["sheetData", "mergeCells", "pageMargins"]);
+        assert_eq!(
+            child(doc.root_element(), "mergeCells")
+                .unwrap()
+                .attribute("count"),
+            Some("1")
+        );
+        for (cell, error) in [
+            (r#"<c r="B2"><v>0</v></c>"#, "B2 holds a value"),
+            (r#"<c r="B2"><f>A1</f></c>"#, "B2 holds a value"),
+            (
+                r#"<c r="B2" t="inlineStr"><is><t/></is></c>"#,
+                "B2 holds a value",
+            ),
+        ] {
+            let text = worksheet(&format!(
+                r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2">{cell}</row></sheetData>"#
+            ));
+            let message = merge(&text, "A1:B2", (1, 2), (1, 2))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(error), "{message}");
+        }
+    }
+
+    /// A merge touching an existing one, even at one corner, is refused.
+    #[test]
+    fn a_merge_overlapping_another_is_refused() {
+        let text =
+            worksheet(r#"<sheetData/><mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells>"#);
+        let message = merge(&text, "C3:D4", (3, 4), (3, 4))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("overlaps the merged range B2:C3"),
+            "{message}"
+        );
+        // Next to it, on either side, is not overlapping.
+        let beside = merge(&text, "D2:E3", (4, 5), (2, 3)).unwrap();
+        assert_eq!(merge_refs(&beside), ["B2:C3", "D2:E3"]);
+        let below = merge(&text, "B4:C4", (2, 3), (4, 4)).unwrap();
+        assert_eq!(merge_refs(&below), ["B2:C3", "B4:C4"]);
+    }
+
+    /// Only the merges wholly inside the range are taken apart; the last
+    /// taken leaves no empty merge list behind.
+    #[test]
+    fn unmerging_takes_apart_only_the_merges_inside_the_range() {
+        let text = worksheet(concat!(
+            r#"<sheetData/><mergeCells count="3"><mergeCell ref="A1:B1"/>"#,
+            r#"<mergeCell ref="A3:A4"/><mergeCell ref="C1:D2"/></mergeCells>"#
+        ));
+        let result = unmerge(&text, "A1:C4", (1, 3), (1, 4)).unwrap();
+        assert_eq!(merge_refs(&result), ["C1:D2"]);
+        let doc = Document::parse(&result).unwrap();
+        assert_eq!(
+            child(doc.root_element(), "mergeCells")
+                .unwrap()
+                .attribute("count"),
+            Some("1")
+        );
+        let message = unmerge(&result, "A1:C4", (1, 3), (1, 4))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("A1:C4 holds no merged range"), "{message}");
+        let all = unmerge(&result, "A1:D2", (1, 4), (1, 2)).unwrap();
+        assert_eq!(all, worksheet("<sheetData/>"));
+    }
+
+    /// Whole rows inserted take their style rows in turn: only those whose
+    /// style row lies in the formatted part are formatted like it, and
+    /// neighbouring ones join into one area.
+    #[test]
+    fn rows_inserted_like_a_formatted_row_are_formatted_alike() {
+        let part = Area {
+            columns: Some((1, 2)),
+            rows: Some((1, 1)),
+        };
+        assert_eq!(
+            formatted_alike(part, &rows_like(5, 2, 1), &[]),
+            [Area {
+                columns: Some((1, 2)),
+                rows: Some((5, 6)),
+            }]
+        );
+        // Two style rows taken in turn: rows 5 and 7 are like row 1.
+        let alternating = StructuralOperation {
+            style_rows: 2,
+            ..rows_like(5, 4, 1)
+        };
+        let rows: Vec<_> = formatted_alike(part, &alternating, &[])
+            .into_iter()
+            .map(|area| area.rows)
+            .collect();
+        assert_eq!(rows, [Some((5, 5)), Some((7, 7))]);
+        // The style row is read where the operations done leave it.
+        let done = [structural(OperationKind::InsertRows, 1, 1)];
+        assert!(formatted_alike(part, &rows_like(5, 1, 1), &done).is_empty());
+        let moved = Area {
+            rows: Some((2, 2)),
+            ..part
+        };
+        assert_eq!(formatted_alike(moved, &rows_like(5, 1, 1), &done).len(), 1);
+        // Rows inserted without a style row take no format.
+        assert!(
+            formatted_alike(part, &structural(OperationKind::InsertRows, 2, 1), &[]).is_empty()
+        );
+    }
+
+    /// Columns and cells inserted take the format of the ones before them,
+    /// within the band of the shift; nothing comes before the first.
+    #[test]
+    fn columns_and_cells_inserted_after_a_formatted_one_are_formatted_alike() {
+        let part = Area {
+            columns: Some((1, 3)),
+            rows: Some((1, 2)),
+        };
+        assert_eq!(
+            formatted_alike(part, &structural(OperationKind::InsertColumns, 4, 2), &[]),
+            [Area {
+                columns: Some((4, 5)),
+                rows: Some((1, 2)),
+            }]
+        );
+        assert!(
+            formatted_alike(part, &structural(OperationKind::InsertColumns, 5, 1), &[]).is_empty()
+        );
+        assert!(
+            formatted_alike(part, &structural(OperationKind::InsertColumns, 1, 1), &[]).is_empty()
+        );
+        let band = |kind, at, band| StructuralOperation {
+            band: Some(band),
+            ..structural(kind, at, 2)
+        };
+        // Cells shifted down in columns B:E, under the part's row 2.
+        assert_eq!(
+            formatted_alike(part, &band(OperationKind::InsertRows, 3, (2, 5)), &[]),
+            [Area {
+                columns: Some((2, 3)),
+                rows: Some((3, 4)),
+            }]
+        );
+        assert!(formatted_alike(part, &band(OperationKind::InsertRows, 3, (4, 5)), &[]).is_empty());
+        // Cells shifted right in row 2 only, after the part's column C.
+        assert_eq!(
+            formatted_alike(part, &band(OperationKind::InsertColumns, 4, (2, 9)), &[]),
+            [Area {
+                columns: Some((4, 5)),
+                rows: Some((2, 2)),
+            }]
+        );
+    }
+
+    /// A row formatted and then copied by inserting rows like it reaches the
+    /// rows inserted, which also take its height; operations recorded
+    /// before it, or on another sheet, do not.
+    #[test]
+    fn a_format_reaches_the_rows_inserted_after_it_like_its_own() {
+        let area = Area::parse("A2:B2").unwrap();
+        let other = StructuralOperation {
+            sheet: "T".into(),
+            ..rows_like(1, 1, 2)
+        };
+        // The style row is named as the workbook read has it: row 1, which
+        // the first insertion moves to row 2.
+        let operations = [rows_like(1, 1, 2), other, rows_like(4, 2, 1)];
+        let Reach { cells, sized } = reach(area, &operations, 1, "S", false).unwrap();
+        assert_eq!(
+            cells,
+            [
+                Area::parse("A2:B2").unwrap(),
+                Area {
+                    columns: Some((1, 2)),
+                    rows: Some((4, 5)),
+                }
+            ]
+        );
+        assert_eq!(
+            sized,
+            [Area {
+                columns: None,
+                rows: Some((4, 5)),
+            }]
+        );
+    }
+
+    /// The formats and merges of the cells copied land on the cells copied
+    /// to, the merges there giving way to those copied.
+    #[test]
+    fn copied_formats_and_merges_land_on_the_cells_copied_to() {
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c><c r="B1" s="1"/></row>"#,
+            r#"<row r="2"><c r="A2" s="2"/><c r="B2" s="3"/></row>"#,
+            r#"<row r="6"><c r="D6"><v>9</v></c></row></sheetData>"#,
+            r#"<mergeCells count="2"><mergeCell ref="A1:B1"/><mergeCell ref="D6:E6"/></mergeCells>"#
+        ));
+        let operation = FormatOperation {
+            copy_to: Some("D5".into()),
+            ..format_operation("A1:B2")
+        };
+        let result = copy_formats(&text, &operation, "D5", &[]).unwrap();
+        let styles = cell_styles(&result);
+        for (cell, style) in [("D5", "1"), ("E5", "1"), ("D6", "2"), ("E6", "3")] {
+            assert_eq!(styles[cell], style, "{cell}");
+        }
+        assert_eq!(merge_refs(&result), ["A1:B1", "D5:E5"]);
+        // The value copied over stays: only formats are copied.
+        assert!(
+            result.contains(r#"<c r="D6" s="2"><v>9</v></c>"#),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn copying_formats_through_part_of_a_merge_is_refused() {
+        let text = worksheet(concat!(
+            r#"<sheetData/><mergeCells count="2"><mergeCell ref="A1:B1"/>"#,
+            r#"<mergeCell ref="E6:F6"/></mergeCells>"#
+        ));
+        let refusal = |range: &str, to: &str, later: &[&StructuralOperation]| {
+            let operation = FormatOperation {
+                copy_to: Some(to.into()),
+                ..format_operation(range)
+            };
+            copy_formats(&text, &operation, to, later)
+                .unwrap_err()
+                .to_string()
+        };
+        let message = refusal("A2:B3", "D5", &[]);
+        assert!(
+            message.contains("part of the merged range E6:F6"),
+            "{message}"
+        );
+        let message = refusal("A1:A1", "H1", &[]);
+        assert!(message.contains("copy the whole merge"), "{message}");
+        let delete = structural(OperationKind::DeleteRows, 3, 1);
+        let message = refusal("A3:A3", "H1", &[&delete]);
+        assert!(
+            message.contains("deleted by a later operation"),
+            "{message}"
+        );
+        let insert = structural(OperationKind::InsertRows, 3, 1);
+        let message = refusal("A2:A3", "H1", &[&insert]);
+        assert!(message.contains("record the copy after it"), "{message}");
+        let message = refusal("A2:B2", "XFD1", &[]);
+        assert!(message.contains("past the end of the sheet"), "{message}");
+    }
+
+    /// A line the range draws on an edge takes away the line its neighbour
+    /// draws on the same edge, so that it goes with the range's cells; a
+    /// neighbour's line on an edge the range does not draw stays.
+    #[test]
+    fn a_neighbours_line_on_an_edge_the_range_draws_is_taken_away() {
+        let source = styles();
+        let mut formats = StyleFormats::new(&source).unwrap();
+        let text = worksheet(concat!(
+            r#"<sheetData><row r="1"><c r="B1" s="4"/></row>"#,
+            r#"<row r="2"><c r="A2" s="6"/><c r="B2" s="7"/><c r="C2" s="6"/></row>"#,
+            r#"<row r="3"><c r="B3" s="7"/></row></sheetData>"#
+        ));
+        let result = face_neighbors(&text, ((2, 2), (2, 2)), &mut formats).unwrap();
+        let cells = cell_styles(&result);
+        let above: usize = cells["B1"].parse().unwrap();
+        assert_ne!(above, 4);
+        assert_eq!(formats.line_on(above, "bottom").unwrap(), None);
+        // B2 draws no bottom, left or right: B3's top and A2's right stay;
+        // C2 draws its right side, which does not face B2.
+        for (cell, style) in [("A2", "6"), ("B2", "7"), ("C2", "6"), ("B3", "7")] {
+            assert_eq!(cells[cell], style, "{cell}");
+        }
+    }
+
+    /// A workbook written with formats: the cells take a format of their
+    /// own, the rows and columns their sizes, and every value stays.
+    #[test]
+    fn formats_are_written_into_the_workbook_and_values_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let bytes = Package::content(
+            r#"<dimension ref="A1"/><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#,
+        )
+        .styles(styles())
+        .bytes();
+        fs::write(&path, bytes).unwrap();
+        let operation = FormatOperation {
+            look: CellLook {
+                bold: Some(true),
+                ..CellLook::default()
+            },
+            row_height: Some(Some(20.0)),
+            column_width: Some(15.0),
+            ..format_operation("A1:B1")
+        };
+        let parts = apply_formats(&path, &[], &[operation]).unwrap();
+        // The plain format made bold is format 1, already listed: the styles
+        // part is left as it was.
+        assert_eq!(parts, ["xl/worksheets/sheet1.xml"]);
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(files.len(), 1, "the staged workbook is left behind");
+        let book = Workbook::open(&path).unwrap();
+        let sheet = std::str::from_utf8(&book.parts["xl/worksheets/sheet1.xml"]).unwrap();
+        let cells = cell_styles(sheet);
+        assert_eq!((cells["A1"].as_str(), cells["B1"].as_str()), ("1", "1"));
+        let doc = Document::parse(sheet).unwrap();
+        let row = doc
+            .descendants()
+            .find(|n| n.has_tag_name((NS, "row")))
+            .unwrap();
+        assert_eq!(row.attribute("ht"), Some("20"));
+        let col = doc
+            .descendants()
+            .find(|n| n.has_tag_name((NS, "col")))
+            .unwrap();
+        assert_eq!(
+            (
+                col.attribute("min"),
+                col.attribute("max"),
+                col.attribute("width")
+            ),
+            (Some("1"), Some("2"), Some("15"))
+        );
+        assert_eq!(
+            child(doc.root_element(), "dimension")
+                .unwrap()
+                .attribute("ref"),
+            Some("A1:B1")
+        );
+        let values: Vec<(&str, Option<f64>)> = book.cells[0]
+            .iter()
+            .map(|cell| (&*cell.address, cell.value.as_f64()))
+            .collect();
+        assert_eq!(values, [("A1", Some(1.0))]);
+    }
+
+    /// Sizes need no styles part, and a change that leaves the workbook as
+    /// it was writes nothing; formats need a styles part, and a sheet.
+    #[test]
+    fn formats_without_a_styles_part_or_sheet_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let bytes =
+            Package::content(r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#)
+                .bytes();
+        fs::write(&path, &bytes).unwrap();
+        assert!(apply_formats(&path, &[], &[]).unwrap().is_empty());
+        let fitted = FormatOperation {
+            row_height: Some(None),
+            ..format_operation("A1")
+        };
+        assert!(apply_formats(&path, &[], &[fitted]).unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let bold = FormatOperation {
+            look: CellLook {
+                bold: Some(true),
+                ..CellLook::default()
+            },
+            ..format_operation("A1")
+        };
+        let message = apply_formats(&path, &[], &[bold]).unwrap_err().to_string();
+        assert!(message.contains("no styles part"), "{message}");
+        let elsewhere = FormatOperation {
+            sheet: "T".into(),
+            column_width: Some(3.0),
+            ..format_operation("A1")
+        };
+        let message = apply_formats(&path, &[], &[elsewhere])
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("format sheet T is missing"), "{message}");
+    }
+
+    /// An inserted row is reported where its font differs from its style
+    /// row's, or the line between two of its cells does; a fill, as a
+    /// table's stripe, is not.
+    #[test]
+    fn an_inserted_row_unlike_its_style_row_is_reported_but_for_fills() {
+        let book = |inserted: &str| {
+            Package::content(&format!(
+                r#"<sheetData><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row><row r="3">{inserted}</row></sheetData>"#
+            ))
+            .styles(styles())
+            .workbook()
+        };
+        let operations = [rows_like(3, 1, 2)];
+        let unlike = book(r#"<c r="A3" s="2"/><c r="B3" s="1"/><c r="C3" s="6"/>"#);
+        assert_eq!(
+            inserted_row_differences(&unlike, &operations).unwrap(),
+            [json!({
+                "kind": "inserted_row_unlike",
+                "sheet": "S",
+                "row": 3,
+                "like_row": 2,
+                "differs": {"format": "B", "lines": "C"},
+            })]
+        );
+        let striped = book(r#"<c r="A3" s="2"/><c r="B3" s="3"/>"#);
+        assert!(
+            inserted_row_differences(&striped, &operations)
+                .unwrap()
+                .is_empty()
+        );
+        // Rows inserted without a style row are not compared.
+        let plain = [structural(OperationKind::InsertRows, 3, 1)];
+        assert!(
+            inserted_row_differences(&unlike, &plain)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Rows inserted below a table's last record and formatted like it carry
+    /// its heavier bottom line; the record takes the line drawn between the
+    /// records above in place of its own, in the columns whose lines between
+    /// records agree.
+    #[test]
+    fn a_tables_bottom_edge_moves_under_rows_inserted_like_its_last_record() {
+        let book = |b2: &str| {
+            Package::content(&format!(
+                concat!(
+                    r#"<sheetData><row r="2"><c r="A2" s="4"/>{}</row>"#,
+                    r#"<row r="3"><c r="A3" s="4"/><c r="B3" s="4"/></row>"#,
+                    r#"<row r="4"><c r="A4" s="5"/><c r="B4" s="5"/></row>"#,
+                    r#"<row r="5"><c r="A5" s="5"/><c r="B5" s="5"/></row></sheetData>"#
+                ),
+                b2
+            ))
+            .styles(styles())
+            .workbook()
+        };
+        let operations = [rows_like(5, 1, 4)];
+        let ranges = |book: &Workbook| -> Vec<(usize, String, Vec<BorderLine>, usize)> {
+            moved_edges(book, &operations)
+                .unwrap()
+                .into_iter()
+                .map(|(after, operation)| {
+                    (
+                        after,
+                        operation.range,
+                        operation.borders,
+                        operation.preceding,
+                    )
+                })
+                .collect()
+        };
+        let thin = vec![BorderLine {
+            edges: "bottom".into(),
+            style: "thin".into(),
+            color: None,
+        }];
+        assert_eq!(
+            ranges(&book(r#"<c r="B2" s="4"/>"#)),
+            [(0, "A4:B4".to_owned(), thin.clone(), 1)]
+        );
+        // Column B draws no line between rows 2 and 3: it is left as is.
+        assert_eq!(
+            ranges(&book(r#"<c r="B2"/>"#)),
+            [(0, "A4:A4".to_owned(), thin, 1)]
+        );
+        // Rows inserted like a record above the last move no edge.
+        assert!(
+            moved_edges(&book(r#"<c r="B2" s="4"/>"#), &[rows_like(5, 1, 3)])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rows_alternate_when_their_fills_differ_and_the_rest_is_alike() {
+        let row = |fills: &[&str], rests: &[&str]| -> (Vec<String>, Vec<String>) {
+            (
+                fills.iter().map(|s| (*s).to_owned()).collect(),
+                rests.iter().map(|s| (*s).to_owned()).collect(),
+            )
+        };
+        let red = row(&["red", "red", "red"], &["x", "x", "y"]);
+        assert!(alternate(
+            &red,
+            &row(&["blue", "blue", "blue"], &["x", "x", "z"])
+        ));
+        // Half the cells alike is not most of them.
+        assert!(!alternate(
+            &row(&["red", "red"], &["x", "x"]),
+            &row(&["blue", "blue"], &["x", "y"])
+        ));
+        // Without a fill differing, rows do not alternate.
+        assert!(!alternate(&red, &red));
+    }
+
+    /// A row deleted from a table striped by fills leaves two rows of one
+    /// fill meeting; the rows below take the fills the alternation calls
+    /// for, in the striped columns.
+    #[test]
+    fn a_row_deleted_from_a_striped_table_restripes_the_rows_below() {
+        let book = |rows: u32| {
+            let rows: String = (1..=rows)
+                .map(|row| {
+                    let s = if row % 2 == 1 { 2 } else { 3 };
+                    format!(
+                        r#"<row r="{row}"><c r="A{row}" s="{s}"/><c r="B{row}" s="{s}"/></row>"#
+                    )
+                })
+                .collect();
+            Package::content(&format!("<sheetData>{rows}</sheetData>"))
+                .styles(styles())
+                .workbook()
+        };
+        let delete = [structural(OperationKind::DeleteRows, 3, 1)];
+        let operations: Vec<(usize, String, Option<String>)> = restriped(&book(6), &delete)
+            .unwrap()
+            .into_iter()
+            .map(|(after, operation)| (after, operation.range, operation.look.fill_of))
+            .collect();
+        let styles_text = styles();
+        let formats = StyleFormats::new(&styles_text).unwrap();
+        let (red, blue) = (
+            formats.fill_and_rest(2).unwrap().0,
+            formats.fill_and_rest(3).unwrap().0,
+        );
+        assert_eq!(
+            operations,
+            [
+                (0, "A3:B3".to_owned(), Some(red.clone())),
+                (0, "A4:B4".to_owned(), Some(blue)),
+                (0, "A5:B5".to_owned(), Some(red)),
+            ]
+        );
+        // Three rows alternating are too few to be a striped table.
+        let delete = [structural(OperationKind::DeleteRows, 2, 1)];
+        assert!(restriped(&book(3), &delete).unwrap().is_empty());
+    }
 }

@@ -268,3 +268,417 @@ fn drop_unused_images(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    /// The PNG signature: what an image asset is checked for.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nreplacement";
+    const PART: &str = "xl/drawings/drawing1.xml";
+    const RELS: &str = "xl/drawings/_rels/drawing1.xml.rels";
+    const FROM_TO: &str = "<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>";
+
+    fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    fn drawing(body: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:r="{REL}">{body}</xdr:wsDr>"#
+        )
+    }
+
+    /// A picture `id` showing the image the blip `blip` (its attributes and
+    /// members) names.
+    fn picture_of(id: u32, blip: &str) -> String {
+        format!(
+            r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{id}" name="Picture {id}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip {blip}><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic>"#
+        )
+    }
+
+    /// A picture `id` showing the image of relationship `embed`.
+    fn picture(id: u32, embed: &str) -> String {
+        picture_of(id, &format!(r#"r:embed="{embed}"/"#))
+    }
+
+    fn shape(id: u32) -> String {
+        format!(
+            r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Shape {id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>"#
+        )
+    }
+
+    fn group(id: u32, objects: &str) -> String {
+        format!(
+            r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="{id}" name="Group {id}"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/>{objects}</xdr:grpSp>"#
+        )
+    }
+
+    fn anchored(object: &str) -> String {
+        format!("<xdr:twoCellAnchor>{FROM_TO}{object}<xdr:clientData/></xdr:twoCellAnchor>")
+    }
+
+    /// A picture 2 alone, and a group 3 of a picture 4 and a shape 5.
+    fn pictures() -> String {
+        drawing(
+            &[
+                anchored(&picture(2, "rId1")),
+                anchored(&group(3, &[picture(4, "rId2"), shape(5)].concat())),
+            ]
+            .concat(),
+        )
+    }
+
+    /// The IDs of the objects of `drawing`, in order, and how many anchors
+    /// hold them.
+    fn objects(drawing: &str) -> (Vec<String>, usize) {
+        let doc = xml(drawing.as_bytes()).unwrap();
+        let ids = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((XDR, "cNvPr")))
+            .map(|n| n.attribute("id").unwrap().to_owned())
+            .collect();
+        let anchors = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((XDR, "twoCellAnchor")))
+            .count();
+        (ids, anchors)
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn relationships(images: &[(&str, &str)]) -> String {
+        let list: String = images
+            .iter()
+            .map(|(id, target)| {
+                format!(r#"<Relationship Id="{id}" Type="{IMAGE}" Target="{target}"/>"#)
+            })
+            .collect();
+        format!(r#"<Relationships xmlns="{PKG_REL}">{list}</Relationships>"#)
+    }
+
+    /// The IDs of the relationships of a relationships part.
+    fn relationship_list(text: &[u8]) -> Vec<String> {
+        let doc = xml(text).unwrap();
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name((PKG_REL, "Relationship")))
+            .map(|n| n.attribute("Id").unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn an_object_goes_with_its_anchor_unless_a_group_holds_it() {
+        let text = pictures();
+        let without = without_object(&text, "2").unwrap().unwrap();
+        assert_eq!(objects(&without), (ids(&["3", "4", "5"]), 1));
+        let ungrouped = without_object(&text, "4").unwrap().unwrap();
+        assert_eq!(objects(&ungrouped), (ids(&["2", "3", "5"]), 2));
+        // A group taken away takes its objects with its anchor.
+        let no_group = without_object(&text, "3").unwrap().unwrap();
+        assert_eq!(objects(&no_group), (ids(&["2"]), 1));
+        assert_eq!(without_object(&text, "9").unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_picture_shows_an_image() {
+        let text = pictures();
+        assert!(shows_picture(&text, "2", "d#2").unwrap());
+        assert!(shows_picture(&text, "4", "d#4").unwrap());
+        assert!(!shows_picture(&text, "9", "d#9").unwrap());
+        assert_eq!(
+            refusal(shows_picture(&text, "5", "d#5")),
+            "drawing d#5 is not a picture"
+        );
+        assert_eq!(
+            refusal(shows_picture(&text, "3", "d#3")),
+            "drawing d#3 is not a picture"
+        );
+    }
+
+    /// A vector image shown in place of the picture's own would show
+    /// still: it goes with the image replaced.
+    #[test]
+    fn a_picture_shows_the_image_of_another_relationship_without_its_vector_image() {
+        let blip = format!(
+            r#"r:embed="rId1"><a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip xmlns:asvg="{SVG}" r:embed="rId2"/></a:ext></a:extLst></a:blip"#
+        );
+        let text = drawing(&anchored(&picture_of(2, &blip)));
+        assert_eq!(
+            named_relationships(&text).unwrap(),
+            BTreeSet::from(["rId1".to_owned(), "rId2".to_owned()])
+        );
+        let changed = with_image(&text, "2", "rId7").unwrap();
+        assert_eq!(
+            named_relationships(&changed).unwrap(),
+            BTreeSet::from(["rId7".to_owned()])
+        );
+        let doc = xml(changed.as_bytes()).unwrap();
+        assert!(!doc.descendants().any(|n| n.has_tag_name((SVG, "svgBlip"))));
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name((DRAWING, "extLst")))
+        );
+    }
+
+    #[test]
+    fn the_relationship_keeps_the_prefix_the_drawing_gives_it() {
+        let text = format!(
+            r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:rel="{REL}"><xdr:twoCellAnchor>{FROM_TO}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="p"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip rel:embed="rId1"/></xdr:blipFill><xdr:spPr/></xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+        );
+        let changed = with_image(&text, "2", "rId3").unwrap();
+        assert!(
+            changed.contains(r#"<a:blip rel:embed="rId3"/>"#),
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn a_linked_picture_or_one_without_an_embedded_image_keeps_its_image() {
+        for (object, problem) in [
+            (
+                picture_of(2, r#"r:link="rId1"/"#),
+                "the picture shows a linked file; replace it in Excel",
+            ),
+            (
+                picture_of(2, r#"r:embed="rId1" r:link="rId2"/"#),
+                "the picture shows a linked file; replace it in Excel",
+            ),
+            (picture_of(2, "/"), "picture without an embedded image"),
+            (
+                r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="p"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:spPr/></xdr:pic>"#.to_owned(),
+                "picture without an image",
+            ),
+        ] {
+            let text = drawing(&anchored(&object));
+            assert_eq!(refusal(with_image(&text, "2", "rId3")), problem);
+        }
+    }
+
+    /// The images the drawing named and names no more leave its
+    /// relationships, and the package unless another part names them; an
+    /// external image is no part of it.
+    #[test]
+    fn images_no_picture_shows_leave_the_drawing_and_the_package() {
+        let before = drawing(
+            &[
+                anchored(&picture(2, "rId1")),
+                anchored(&picture(3, "rId2")),
+                anchored(&picture_of(4, r#"r:link="rId3"/"#)),
+            ]
+            .concat(),
+        );
+        let after = drawing(&anchored(&picture(3, "rId2")));
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId1" Type="{IMAGE}" Target="../media/image1.png"/><Relationship Id="rId2" Type="{IMAGE}" Target="../media/image2.png"/><Relationship Id="rId3" Type="{IMAGE}" Target="https://example.invalid/a.png" TargetMode="External"/></Relationships>"#
+        );
+        let parts = BTreeMap::from([
+            (PART.to_owned(), before.into_bytes()),
+            (RELS.to_owned(), rels.into_bytes()),
+            ("xl/media/image1.png".to_owned(), PNG.to_vec()),
+            ("xl/media/image2.png".to_owned(), PNG.to_vec()),
+        ]);
+        let mut patched = BTreeMap::from([(PART.to_owned(), after.into_bytes())]);
+        let mut removed = BTreeSet::new();
+        drop_unused_images(&parts, &mut patched, &mut removed, PART).unwrap();
+        assert_eq!(relationship_list(&patched[RELS]), ids(&["rId2", "rId3"]));
+        assert_eq!(removed, BTreeSet::from(["xl/media/image1.png".to_owned()]));
+
+        // Another drawing showing the image keeps it in the package.
+        let mut shared = parts.clone();
+        shared.insert(
+            "xl/drawings/_rels/drawing2.xml.rels".to_owned(),
+            relationships(&[("rId1", "../media/image1.png")]).into_bytes(),
+        );
+        let mut patched = BTreeMap::from([(
+            PART.to_owned(),
+            drawing(&anchored(&picture(3, "rId2"))).into_bytes(),
+        )]);
+        let mut removed = BTreeSet::new();
+        drop_unused_images(&shared, &mut patched, &mut removed, PART).unwrap();
+        assert_eq!(relationship_list(&patched[RELS]), ids(&["rId2", "rId3"]));
+        assert!(removed.is_empty());
+
+        // A drawing the operations left alone drops nothing.
+        let mut patched = BTreeMap::new();
+        drop_unused_images(&parts, &mut patched, &mut removed, PART).unwrap();
+        assert!(patched.is_empty() && removed.is_empty());
+    }
+
+    /// A workbook of one sheet showing the drawing `body`, whose
+    /// relationships are the images `images` (ID and file under
+    /// `xl/media`).
+    fn package(body: &str, images: &[(&str, &str)]) -> Vec<u8> {
+        let targets: Vec<(&str, String)> = images
+            .iter()
+            .map(|(id, file)| (*id, format!("../media/{file}")))
+            .collect();
+        let targets: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|(id, target)| (*id, target.as_str()))
+            .collect();
+        let package = Package::content(r#"<sheetData/><drawing r:id="d1"/>"#)
+            .part(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="d1" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#),
+            )
+            .part(PART, drawing(body))
+            .part(RELS, relationships(&targets));
+        images
+            .iter()
+            .fold(package, |package, (_, file)| {
+                package.part(&format!("xl/media/{file}"), format!("image {file}"))
+            })
+            .bytes()
+    }
+
+    fn written(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    fn operation(number: u32, asset: Option<&str>) -> PictureOperation {
+        PictureOperation {
+            id: format!("p{number}"),
+            sheet: "S".into(),
+            drawing: format!("{PART}#{number}"),
+            asset: asset.map(str::to_owned),
+        }
+    }
+
+    fn assets(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([("assets/logo.png".to_owned(), bytes.to_vec())])
+    }
+
+    #[test]
+    fn a_replaced_picture_shows_the_new_image_and_the_unused_one_leaves() {
+        let (_dir, path) = written(&package(
+            &anchored(&picture(2, "rId1")),
+            &[("rId1", "image1.png")],
+        ));
+        let changed = apply_picture_operations(
+            &path,
+            &[operation(2, Some("assets/logo.png"))],
+            &assets(PNG),
+        )
+        .unwrap();
+        assert_eq!(
+            changed.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from(
+                [
+                    "[Content_Types].xml",
+                    PART,
+                    RELS,
+                    "xl/media/logo.png",
+                    "xl/media/image1.png"
+                ]
+                .map(str::to_owned)
+            )
+        );
+        assert!(!path.with_extension("pictures.xlsx").exists());
+        let book = Workbook::open(&path).unwrap();
+        assert_eq!(book.parts["xl/media/logo.png"], PNG);
+        assert!(!book.parts.contains_key("xl/media/image1.png"));
+        let shown = named_relationships(std::str::from_utf8(&book.parts[PART]).unwrap()).unwrap();
+        let rels = std::str::from_utf8(&book.parts[RELS]).unwrap();
+        assert_eq!(relationship_list(rels.as_bytes()), ids(&["rId2"]));
+        assert_eq!(shown, BTreeSet::from(["rId2".to_owned()]));
+        assert_eq!(
+            relationship(rels, "rId2").unwrap(),
+            Some((IMAGE.to_owned(), "../media/logo.png".to_owned()))
+        );
+        let types = std::str::from_utf8(&book.parts["[Content_Types].xml"]).unwrap();
+        assert!(
+            types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#),
+            "{types}"
+        );
+    }
+
+    #[test]
+    fn a_deleted_picture_takes_its_anchor_and_image_and_a_grouped_one_only_itself() {
+        let (_dir, path) = written(&package(
+            &[
+                anchored(&picture(2, "rId1")),
+                anchored(&group(3, &[picture(4, "rId2"), shape(5)].concat())),
+            ]
+            .concat(),
+            &[("rId1", "image1.png"), ("rId2", "image2.png")],
+        ));
+        apply_picture_operations(
+            &path,
+            &[operation(2, None), operation(4, None)],
+            &assets(PNG),
+        )
+        .unwrap();
+        let book = Workbook::open(&path).unwrap();
+        let text = std::str::from_utf8(&book.parts[PART]).unwrap();
+        assert_eq!(objects(text), (ids(&["3", "5"]), 1));
+        assert!(relationship_list(&book.parts[RELS]).is_empty());
+        assert!(!book.parts.keys().any(|part| part.starts_with("xl/media/")));
+    }
+
+    /// A picture's sheet deleted, or the picture deleted with its cells,
+    /// leave nothing to do.
+    #[test]
+    fn picture_operations_with_nothing_to_change_leave_the_workbook() {
+        assert!(
+            apply_picture_operations(Path::new("missing.xlsx"), &[], &BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        let bytes = package(&anchored(&picture(2, "rId1")), &[("rId1", "image1.png")]);
+        let (_dir, path) = written(&bytes);
+        let gone = [
+            PictureOperation {
+                drawing: "xl/drawings/drawing9.xml#2".into(),
+                ..operation(2, None)
+            },
+            operation(7, Some("assets/logo.png")),
+            operation(8, None),
+        ];
+        assert!(
+            apply_picture_operations(&path, &gone, &assets(PNG))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_replacement_needs_a_picture_and_a_png_image() {
+        let bytes = package(
+            &[anchored(&picture(2, "rId1")), anchored(&shape(5))].concat(),
+            &[("rId1", "image1.png")],
+        );
+        let (_dir, path) = written(&bytes);
+        for (operation, assets, problem) in [
+            (
+                operation(5, Some("assets/logo.png")),
+                assets(PNG),
+                format!("drawing {PART}#5 is not a picture"),
+            ),
+            (
+                operation(2, Some("assets/logo.png")),
+                BTreeMap::new(),
+                "image asset missing: assets/logo.png".to_owned(),
+            ),
+            (
+                operation(2, Some("assets/logo.png")),
+                assets(b"GIF89a"),
+                "image asset is not a PNG".to_owned(),
+            ),
+        ] {
+            let error = refusal(apply_picture_operations(&path, &[operation], &assets));
+            assert!(error.contains(&problem), "{error}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}

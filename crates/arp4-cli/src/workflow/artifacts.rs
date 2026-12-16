@@ -148,3 +148,216 @@ impl Workflow {
         self.status()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workflow(root: &Path) -> Workflow {
+        Workflow {
+            store: Store::open(&root.join("run")).unwrap(),
+            state: WorkflowState::test_state(),
+            validation_cache: Default::default(),
+        }
+    }
+
+    #[test]
+    fn collect_stores_the_files_of_a_folder_but_not_its_subfolders() {
+        let temp = tempfile::tempdir().unwrap();
+        let flow = workflow(temp.path());
+        let folder = temp.path().join("bundle");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("model.json"), b"{}\n").unwrap();
+        fs::write(folder.join("design.md"), "# 設計").unwrap();
+        fs::write(folder.join("nested/left.txt"), b"left out").unwrap();
+        let collected = flow.collect(&folder).unwrap();
+        assert_eq!(
+            obj(&collected).unwrap().keys().collect::<Vec<_>>(),
+            ["design.md", "model.json"]
+        );
+        let digest = s(&collected["design.md"]).unwrap();
+        assert_eq!(digest, hash("# 設計".as_bytes()));
+        assert_eq!(flow.store.get(digest).unwrap(), "# 設計".as_bytes());
+    }
+
+    /// A run that needs a decision keeps its draft under draft/ instead.
+    #[test]
+    fn export_is_refused_until_the_run_is_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut flow = workflow(temp.path());
+        for status in [
+            WorkflowStatus::New,
+            WorkflowStatus::NeedsDecision,
+            WorkflowStatus::Blocked,
+        ] {
+            flow.state.status = status;
+            assert!(
+                format!("{:#}", flow.export().unwrap_err())
+                    .contains("formal export requires complete")
+            );
+        }
+        assert!(!flow.store.managed("latest").unwrap().exists());
+    }
+
+    fn completed(temp: &Path) -> Workflow {
+        let mut flow = workflow(temp);
+        flow.state.status = WorkflowStatus::Complete;
+        flow.state.exports = json!({
+            "design.md":flow.store.put(b"# Design\n").unwrap(),
+            "model.json":flow.store.put(b"{}\n").unwrap()});
+        flow
+    }
+
+    #[test]
+    fn export_writes_each_file_with_a_manifest_and_may_repeat() {
+        let temp = tempfile::tempdir().unwrap();
+        let flow = completed(temp.path());
+        let latest = flow.store.managed("latest").unwrap();
+        assert_eq!(flow.export().unwrap(), json!({"export":latest}));
+        assert_eq!(fs::read(latest.join("design.md")).unwrap(), b"# Design\n");
+        assert_eq!(fs::read(latest.join("model.json")).unwrap(), b"{}\n");
+        assert_eq!(
+            read(&latest.join("manifest.json")).unwrap(),
+            flow.state.exports
+        );
+        flow.export().unwrap();
+        assert_eq!(fs::read(latest.join("design.md")).unwrap(), b"# Design\n");
+    }
+
+    /// An edited export is someone's work: export stops before writing any file.
+    #[test]
+    fn export_refuses_to_overwrite_an_edited_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let flow = completed(temp.path());
+        flow.export().unwrap();
+        let latest = flow.store.managed("latest").unwrap();
+        fs::write(latest.join("model.json"), b"{\"edited\":true}\n").unwrap();
+        fs::remove_file(latest.join("design.md")).unwrap();
+        let error = flow.export().unwrap_err();
+        assert!(format!("{error:#}").contains("modified export: model.json"));
+        assert!(!latest.join("design.md").exists());
+        assert_eq!(
+            fs::read(latest.join("model.json")).unwrap(),
+            b"{\"edited\":true}\n"
+        );
+    }
+
+    #[test]
+    fn an_export_name_naming_a_folder_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["../escape.md", "nested/design.md"] {
+            let mut flow = completed(temp.path());
+            flow.state.exports = json!({ name: flow.store.put(b"x").unwrap() });
+            let error = flow.export().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("invalid export name"),
+                "{name}"
+            );
+            drop(flow);
+        }
+        assert!(!temp.path().join("run/escape.md").exists());
+    }
+
+    /// A run that cannot complete publishes a draft for a human decision; the
+    /// formal export stays unavailable.
+    #[test]
+    fn a_decision_publishes_a_draft_with_its_open_issues_and_clears_the_tasks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut flow = workflow(temp.path());
+        let location = "/sheets/0/cells/0/value";
+        let input = json!({"schema_version":1,"structure_requirements":{"doc":[]},
+            "revisions":{"doc":"a".repeat(64)},"warnings":[],
+            "sources":[{"id":hash(&crate::data::encoded(&json!(["doc", location]))),"document":"doc",
+                "location":location,"text":"enabled",
+                "context":{"sheet":"表","cell":"A1","row":1,"column":1,"number_format":"General"}}]});
+        let typed: crate::specifications::Input = serde_json::from_value(input.clone()).unwrap();
+        let reply = json!({"packet":crate::semantic::packet(&typed, "doc").unwrap()["packet"],
+            "document":"doc","modules":{"app":"Application"},"exclusions":[],"open_issues":[],
+            "items":[{"key":"x","name":"x","section":"process","subject":"画面","property":"状態",
+                "condition":{"basis":"unspecified"},"value":{"kind":"text","text":"enabled"},
+                "statement":"enabled","evidence":["s1"],
+                "classification":{"category":"specification","module":"app","requirements":[],"related":[]}}]});
+        let (model, _, _) = crate::semantic::assemble(
+            &typed,
+            vec![serde_json::from_value(reply).unwrap()],
+            "author",
+        )
+        .unwrap();
+        let work = temp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let (input_path, model_path) = (work.join("input.json"), work.join("model.json"));
+        fs::write(&input_path, encode(&input)).unwrap();
+        fs::write(&model_path, encode(&serde_json::to_value(&model).unwrap())).unwrap();
+        flow.state.tasks = serde_json::from_value(
+            json!([{"id":"t","stage":"review","state":"pending","task":"unused"}]),
+        )
+        .unwrap();
+        flow.state.escalation = json!({"reason":"stalled_diagnostics"});
+        let status = flow
+            .needs_decision(&work, &input_path, &model_path, false)
+            .unwrap();
+        assert_eq!(status["status"], "needs_decision");
+        assert!(flow.state.tasks.is_empty());
+        assert_eq!(flow.state.status, WorkflowStatus::NeedsDecision);
+        assert_eq!(
+            obj(&flow.state.drafts).unwrap().keys().collect::<Vec<_>>(),
+            [
+                "design.draft.md",
+                "design.draft.report.json",
+                "open-issues.json"
+            ]
+        );
+        let draft = flow.store.managed("draft").unwrap();
+        assert_eq!(
+            fs::read(draft.join("design.draft.md")).unwrap(),
+            fs::read(work.join("design.draft.md")).unwrap()
+        );
+        let open = read(&draft.join("open-issues.json")).unwrap();
+        assert_eq!(open["reason"], "stalled_diagnostics");
+        assert_eq!(open["reviewed"], false);
+        assert!(
+            s(&open["next_action"])
+                .unwrap()
+                .contains("Formal export requires a complete run")
+        );
+        assert!(flow.export().is_err());
+    }
+
+    /// Compaction archives what no state refers to; what it refers to stays
+    /// as files, and archived objects can still be read.
+    #[test]
+    fn compact_archives_only_the_objects_no_state_refers_to() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut flow = workflow(temp.path());
+        let put = |text: &str| flow.store.put(text.as_bytes()).unwrap();
+        let (input, regions, reply, packet, task, plan, dead) = (
+            put("input"),
+            put("regions"),
+            put("reply"),
+            put("packet"),
+            put("task"),
+            put("{\"base\":1}"),
+            put("dead"),
+        );
+        flow.state.input = input.clone();
+        flow.state.regions = regions.clone();
+        flow.state.replies = json!({"doc":reply});
+        flow.state.incremental = json!({"doc":{"base":plan}});
+        flow.state.tasks =
+            serde_json::from_value(json!([{"id":"t","stage":"extract","state":"pending",
+            "task":task,"packet":packet}]))
+            .unwrap();
+        assert_eq!(flow.compact().unwrap()["archived_objects"], 1);
+        let object = |digest: &str| {
+            flow.store
+                .managed(&format!("objects/{digest}.json"))
+                .unwrap()
+        };
+        assert!(!object(&dead).exists());
+        for live in [&input, &regions, &reply, &packet, &task, &plan] {
+            assert!(object(live).exists(), "{live}");
+        }
+        assert_eq!(flow.store.get(&dead).unwrap(), b"dead");
+        assert_eq!(flow.compact().unwrap()["archived_objects"], 0);
+    }
+}

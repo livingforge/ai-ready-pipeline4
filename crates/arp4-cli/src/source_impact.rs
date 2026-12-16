@@ -287,3 +287,317 @@ fn attach_entries(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Entry;
+
+    /// A paragraph on line `line` of a text original under `headings`;
+    /// empty text is a blank cell.
+    fn cell(text: &str, headings: &[&str], line: usize) -> Value {
+        json!({"value":text,"type":"string","address":format!("A{line}"),
+            "position":{"kind":"paragraph","headings":headings,"columns":[],"line_start":line,
+                "line_end":line,"byte_start":line * 100,"byte_end":line * 100 + text.len()}})
+    }
+
+    /// The extraction of document `doc` from an original of hash `original`.
+    fn extraction(original: &str, cells: Vec<Value>) -> Extraction {
+        Extraction::from_value(json!({"document_id":"doc","source":{"sha256":original},
+            "sheets":[{"cells":cells}]}))
+        .unwrap()
+    }
+
+    /// The source ID of cell `index` of the first sheet of `doc`.
+    fn unit(index: usize) -> String {
+        hash(&encoded(&json!([
+            "doc",
+            format!("/sheets/0/cells/{index}/value")
+        ])))
+    }
+
+    fn changes(before: &Extraction, after: &Extraction, registry: Option<&Registry>) -> Vec<Value> {
+        compare(before, after, registry).unwrap()["changes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn kinds(changes: &[Value]) -> Vec<&str> {
+        changes
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap())
+            .collect()
+    }
+
+    fn entry(
+        id: &str,
+        status: &str,
+        quoted: &[&str],
+        snapshot: &str,
+        requirements: &[&str],
+    ) -> Entry {
+        let evidence: Vec<_> = quoted
+            .iter()
+            .map(|source| json!({"snapshot":snapshot,"span":{"source":source,"start":0,"end":1,"quote":"x"}}))
+            .collect();
+        serde_json::from_value(
+            json!({"id":id,"name":id,"category":"specification","module":"test",
+            "status":status,"subject":id,"property":"rule","condition":{"basis":"unspecified"},
+            "value":{"kind":"text","text":"rule"},"statement":"rule","acceptance":[],
+            "requirements":requirements,"related":[],"evidence":evidence,"approval":null}),
+        )
+        .unwrap()
+    }
+
+    /// A registry of `entries` whose one snapshot holds the sources `sources`
+    /// of `doc` at the revision of the extraction `of`, and its key.
+    fn registry(
+        of: &Extraction,
+        sources: &[String],
+        entries: Vec<(&str, &str, Vec<&str>, Vec<&str>)>,
+    ) -> Registry {
+        let input = json!({"revisions":{"doc":crate::extraction::hash(of).unwrap()},
+            "sources":sources.iter().map(|id| json!({"id":id,"document":"doc"})).collect::<Vec<_>>()});
+        let snapshot = hash(&encoded(&input));
+        Registry {
+            manifest: serde_json::from_value(json!({"schema_version":1,"project":"test","revision":1,
+                "parent":null,"modules":{},"open_issues":[],"records":{},"evidence":[],"archives":{},
+                "issued":[],"last_change":{"revision":1,"parent":null,"actor":"test","reason":"test",
+                "changed":[],"impacted":[],"approved":[],"aliases":{},"resolved_issues":{}}}))
+            .unwrap(),
+            entries: entries
+                .into_iter()
+                .map(|(id, status, quoted, requirements)| {
+                    (id.to_owned(), entry(id, status, &quoted, &snapshot, &requirements))
+                })
+                .collect(),
+            inputs: BTreeMap::from([(snapshot, input)]),
+            archives: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn the_same_original_is_not_compared_and_the_policy_is_stated() {
+        let before = extraction("one", vec![cell("first", &["A"], 1)]);
+        let after = extraction("one", vec![cell("changed", &["A"], 1)]);
+        let report = compare(&before, &after, None).unwrap();
+        assert_eq!(report["kind"], "source_impact");
+        assert_eq!(report["changes"], json!([]));
+        assert!(
+            report["policy"]
+                .as_str()
+                .unwrap()
+                .contains("never rewritten or transferred automatically")
+        );
+    }
+
+    #[test]
+    fn text_in_the_same_place_of_another_original_is_no_change() {
+        let cells = || vec![cell("first", &["A"], 1), cell("second", &["A"], 2)];
+        assert!(
+            changes(
+                &extraction("one", cells()),
+                &extraction("two", cells()),
+                None
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn added_and_removed_text_is_confirmed_and_calls_for_review() {
+        let short = extraction("one", vec![cell("first", &["A"], 1)]);
+        let long = extraction(
+            "two",
+            vec![cell("first", &["A"], 1), cell("new", &["B"], 2)],
+        );
+        let added = changes(&short, &long, None);
+        assert_eq!(kinds(&added), ["added"]);
+        assert_eq!(added[0]["path"], json!(format!("/sources/{}", unit(1))));
+        assert_eq!(added[0]["before"], json!([]));
+        assert_eq!(added[0]["after"][0]["text"], "new");
+        assert_eq!(added[0]["correspondence"], "confirmed");
+        assert_eq!(added[0]["review_required"], true);
+        let removed = changes(&long, &short, None);
+        assert_eq!(kinds(&removed), ["removed"]);
+        assert_eq!(removed[0]["before"][0]["source"], json!(unit(1)));
+        assert_eq!(removed[0]["review_required"], true);
+    }
+
+    /// Blank cells are no text to compare, but they count in a cell's place:
+    /// one inserted before a paragraph gives it another source ID.
+    #[test]
+    fn text_given_another_source_id_by_a_blank_cell_is_moved_without_review() {
+        let before = extraction("one", vec![cell("first", &["A"], 1)]);
+        let after = extraction("two", vec![cell("", &["A"], 1), cell("first", &["A"], 1)]);
+        let moved = changes(&before, &after, None);
+        assert_eq!(kinds(&moved), ["moved"]);
+        assert_eq!(moved[0]["before"][0]["source"], json!(unit(0)));
+        assert_eq!(moved[0]["after"][0]["source"], json!(unit(1)));
+        assert_eq!(moved[0]["correspondence"], "confirmed");
+        assert_eq!(moved[0]["review_required"], false);
+    }
+
+    #[test]
+    fn the_same_text_under_another_heading_is_confirmed_but_reviewed() {
+        let before = extraction("one", vec![cell("first", &["A"], 1)]);
+        let after = extraction("two", vec![cell("first", &["B"], 1)]);
+        let changed = changes(&before, &after, None);
+        assert_eq!(kinds(&changed), ["context_changed"]);
+        assert_eq!(changed[0]["correspondence"], "confirmed");
+        assert_eq!(changed[0]["review_required"], true);
+    }
+
+    /// Two changed paragraphs in one place could each be either one's
+    /// revision: neither is paired with a guess.
+    #[test]
+    fn several_changed_texts_in_one_place_are_reported_together_unpaired() {
+        let before = extraction("one", vec![cell("x", &["A"], 1), cell("y", &["A"], 2)]);
+        let after = extraction("two", vec![cell("a", &["A"], 1), cell("b", &["A"], 2)]);
+        let changed = changes(&before, &after, None);
+        assert_eq!(kinds(&changed), ["ambiguous"]);
+        assert_eq!(changed[0]["before"].as_array().unwrap().len(), 2);
+        assert_eq!(changed[0]["after"].as_array().unwrap().len(), 2);
+        assert_eq!(changed[0]["correspondence"], "requires_confirmation");
+        assert_eq!(changed[0]["review_required"], true);
+    }
+
+    #[test]
+    fn records_quoting_changed_text_and_records_depending_on_them_are_affected() {
+        let before = extraction(
+            "one",
+            vec![cell("limit 5", &["A"], 1), cell("other", &["B"], 2)],
+        );
+        let after = extraction(
+            "two",
+            vec![cell("limit 3", &["A"], 1), cell("other", &["B"], 2)],
+        );
+        let r = registry(
+            &before,
+            &[unit(0), unit(1)],
+            vec![
+                ("SPEC-000001", "approved", vec![unit(0).as_str()], vec![]),
+                ("SPEC-000002", "proposed", vec![], vec!["SPEC-000001"]),
+                ("SPEC-000003", "proposed", vec![], vec!["SPEC-000002"]),
+                ("SPEC-000004", "retired", vec![], vec!["SPEC-000001"]),
+                ("SPEC-000005", "retired", vec![unit(0).as_str()], vec![]),
+                ("SPEC-000006", "proposed", vec![unit(1).as_str()], vec![]),
+            ],
+        );
+        let unchanged = serde_json::to_value(&r.entries).unwrap();
+        let inputs = r.inputs.clone();
+        let changed = changes(&before, &after, Some(&r));
+        assert_eq!(kinds(&changed), ["modified_candidate"]);
+        assert_eq!(changed[0]["correspondence"], "requires_confirmation");
+        assert_eq!(changed[0]["direct_entries"], json!(["SPEC-000001"]));
+        assert_eq!(
+            changed[0]["affected_entries"],
+            json!(["SPEC-000001", "SPEC-000002", "SPEC-000003"])
+        );
+        assert_eq!(serde_json::to_value(&r.entries).unwrap(), unchanged);
+        assert_eq!(r.inputs, inputs);
+    }
+
+    /// A move does not change what the text says, so only the records
+    /// quoting it are named; a change of text also calls for review of the
+    /// records quoting the rest of its section.
+    #[test]
+    fn changed_text_reaches_its_section_but_moved_text_only_its_own_records() {
+        let before = extraction(
+            "one",
+            vec![cell("first", &["A"], 1), cell("second", &["A"], 2)],
+        );
+        let r = registry(
+            &before,
+            &[unit(0), unit(1)],
+            vec![
+                ("SPEC-000001", "proposed", vec![unit(0).as_str()], vec![]),
+                ("SPEC-000002", "proposed", vec![unit(1).as_str()], vec![]),
+            ],
+        );
+        let moved = extraction(
+            "two",
+            vec![
+                cell("first", &["A"], 1),
+                cell("", &["A"], 2),
+                cell("second", &["A"], 2),
+            ],
+        );
+        let report = changes(&before, &moved, Some(&r));
+        assert_eq!(kinds(&report), ["moved"]);
+        assert_eq!(report[0]["affected_entries"], json!(["SPEC-000002"]));
+        let edited = extraction(
+            "two",
+            vec![cell("first", &["A"], 1), cell("second, revised", &["A"], 2)],
+        );
+        let report = changes(&before, &edited, Some(&r));
+        assert_eq!(kinds(&report), ["modified_candidate"]);
+        assert_eq!(
+            report[0]["direct_entries"],
+            json!(["SPEC-000001", "SPEC-000002"])
+        );
+    }
+
+    /// Text added outside any heading belongs to the whole document, so
+    /// every record quoting the document is reviewed.
+    #[test]
+    fn text_added_outside_any_section_affects_every_record_quoting_the_document() {
+        let before = extraction(
+            "one",
+            vec![cell("first", &["A"], 1), cell("second", &["B"], 2)],
+        );
+        let after = extraction(
+            "two",
+            vec![
+                cell("first", &["A"], 1),
+                cell("second", &["B"], 2),
+                cell("preface", &[], 3),
+            ],
+        );
+        let r = registry(
+            &before,
+            &[unit(0), unit(1)],
+            vec![
+                ("SPEC-000001", "proposed", vec![unit(0).as_str()], vec![]),
+                ("SPEC-000002", "proposed", vec![unit(1).as_str()], vec![]),
+            ],
+        );
+        let report = changes(&before, &after, Some(&r));
+        assert_eq!(kinds(&report), ["added"]);
+        assert_eq!(
+            report[0]["affected_entries"],
+            json!(["SPEC-000001", "SPEC-000002"])
+        );
+    }
+
+    /// Records quoting this document in a capture of another version of it
+    /// are reported as such rather than matched to this version's text.
+    #[test]
+    fn records_quoting_another_version_are_stale_with_their_dependents() {
+        let before = extraction("one", vec![cell("first", &["A"], 1)]);
+        let mut r = registry(
+            &before,
+            &[unit(0)],
+            vec![
+                ("SPEC-000001", "proposed", vec![unit(0).as_str()], vec![]),
+                ("SPEC-000002", "proposed", vec![], vec!["SPEC-000001"]),
+            ],
+        );
+        let report = changes(&before, &before, Some(&r));
+        assert!(report.is_empty(), "{report:?}");
+        for input in r.inputs.values_mut() {
+            input["revisions"]["doc"] = json!("0".repeat(64));
+        }
+        let report = changes(&before, &before, Some(&r));
+        assert_eq!(kinds(&report), ["stale_evidence"]);
+        assert_eq!(report[0]["path"], "/registry/evidence");
+        assert_eq!(report[0]["correspondence"], "requires_confirmation");
+        assert_eq!(report[0]["review_required"], true);
+        assert_eq!(report[0]["direct_entries"], json!(["SPEC-000001"]));
+        assert_eq!(
+            report[0]["affected_entries"],
+            json!(["SPEC-000001", "SPEC-000002"])
+        );
+    }
+}

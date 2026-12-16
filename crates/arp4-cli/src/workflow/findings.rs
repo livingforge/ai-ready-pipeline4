@@ -292,3 +292,307 @@ impl Workflow {
             && escalation["findings"] == json!(self.findings())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::transitions::tests::{Run, input};
+
+    fn run() -> Run {
+        Run::new(input(&["doc", "other"], &["A"]), |_| {})
+    }
+
+    fn finding(message: &str, items: &[&str], action: &str) -> Value {
+        json!({"message":message,"items":items,"action":action})
+    }
+
+    /// The concern rows of `flow`, by the status and the message or code of each.
+    fn statuses(flow: &Workflow, diagnostics: &[Value]) -> Vec<(String, String)> {
+        flow.concern_rows(diagnostics)
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let value = row.get("finding").unwrap_or(&row["diagnostic"]);
+                let name = value["message"].as_str().or(value["code"].as_str());
+                (
+                    row["status"].as_str().unwrap().to_owned(),
+                    name.unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn original_findings_are_the_entry_s_and_those_it_groups() {
+        let one = finding("one", &["doc/a"], "field_repair");
+        let two = finding("two", &["doc/b"], "field_repair");
+        let entry =
+            json!({"finding":one,"findings":[{"finding":two},{"code":"assumed_condition"}]});
+        assert_eq!(original_findings(&entry), vec![&one, &two]);
+        assert!(original_findings(&json!({"code":"x"})).is_empty());
+    }
+
+    #[test]
+    fn a_concern_is_open_needs_a_decision_or_is_an_improvement_by_its_action() {
+        let mut run = run();
+        run.flow.state.findings = json!([
+            finding("better", &["doc/a"], "improvement"),
+            finding("wrong", &["doc/a"], "field_repair"),
+            finding("unclear", &["doc/b"], "manual_triage"),
+        ]);
+        let diagnostics = [
+            json!({"code":"missing_semantic_audit","item":"doc/a"}),
+            json!({"code":"assumed_condition","item":"doc/b","repair":{"action":"field_repair"}}),
+            json!({"code":"unsupported","item":"doc/c","repair":{"action":"validator_support"}}),
+        ];
+        let mut rows = statuses(&run.flow, &diagnostics);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("improvement", "better"),
+                ("needs_decision", "unclear"),
+                ("needs_decision", "unsupported"),
+                ("open", "assumed_condition"),
+                ("open", "wrong"),
+            ]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
+    }
+
+    #[test]
+    fn once_the_run_ends_every_concern_but_an_improvement_needs_a_decision() {
+        for terminal in [
+            |state: &mut WorkflowState| state.status = WorkflowStatus::NeedsDecision,
+            |state: &mut WorkflowState| state.escalation = json!({"reason":"round_limit"}),
+        ] {
+            let mut run = run();
+            run.flow.state.findings = json!([
+                finding("better", &["doc/a"], "improvement"),
+                finding("wrong", &["doc/a"], "field_repair"),
+            ]);
+            terminal(&mut run.flow.state);
+            let mut rows = statuses(&run.flow, &[]);
+            rows.sort();
+            assert_eq!(
+                rows,
+                [("improvement", "better"), ("needs_decision", "wrong")]
+                    .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn one_finding_reported_twice_is_one_concern_with_each_reason_once() {
+        let mut run = run();
+        let first = finding("name unclear", &["doc/a"], "field_repair");
+        run.flow.state.findings = json!([first]);
+        run.flow.state.deferred = json!([
+            {"code":"review_finding","finding":finding("the name", &["doc/a"], "field_repair"),
+                "reason":"Ask the author","repair":{"action":"manual_triage"}},
+            {"code":"review_finding","finding":finding("name again", &["doc/a"], "field_repair"),
+                "reason":"Ask the author","repair":{"action":"manual_triage"}},
+        ]);
+        let rows = run.flow.concern_rows(&[]).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        // The first report is the one listed; a deferral makes it a decision.
+        assert_eq!(rows[0]["finding"], first);
+        assert_eq!(rows[0]["status"], "needs_decision");
+        assert_eq!(rows[0]["reasons"], json!(["Ask the author"]));
+        assert_eq!(
+            rows[0]["id"],
+            json!(hash(finding_signature(&first).as_bytes()))
+        );
+    }
+
+    #[test]
+    fn a_deferred_restructure_stays_open_and_other_deferrals_need_a_decision() {
+        let mut run = run();
+        run.flow.state.deferred = json!([
+            {"code":"grouped","item":"doc/a","repair":{"action":"scoped_restructure"}},
+            {"code":"wrapped","finding":finding("split", &["doc/b"], "scoped_restructure"),
+                "repair":{"action":"manual_triage"}},
+            {"code":"inspect","item":"doc/c","repair":{"action":"original_inspection"}},
+        ]);
+        let mut rows = statuses(&run.flow, &[]);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("needs_decision", "inspect"),
+                ("open", "grouped"),
+                ("open", "split"),
+            ]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_wrapped_diagnostic_takes_the_item_and_document_of_its_wrapper() {
+        let mut run = run();
+        run.flow
+            .note_unresolved(vec![json!({"code":"assumed_condition","item":"doc/a","document":"doc",
+                "reason":"No source","diagnostic":{"code":"assumed_condition","message":"assumed"}})])
+            .unwrap();
+        let rows = run.flow.concern_rows(&[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["diagnostic"],
+            json!({"code":"assumed_condition","message":"assumed","item":"doc/a","document":"doc"})
+        );
+        assert_eq!(rows[0]["status"], "needs_decision");
+        assert_eq!(rows[0]["reasons"], json!(["No source"]));
+    }
+
+    #[test]
+    fn concerns_are_listed_for_the_documents_they_name() {
+        let mut run = run();
+        run.flow.state.findings = json!([
+            finding("in doc", &["doc/a"], "field_repair"),
+            finding("across", &["doc/a", "other/a"], "field_repair"),
+            finding("anywhere", &[], "manual_triage"),
+        ]);
+        let diagnostics = [
+            json!({"code":"named","document":"other","repair":{"action":"field_repair"}}),
+            json!({"code":"repaired","repair":{"action":"field_repair","documents":["other"]}}),
+        ];
+        let names = |document: Option<&str>| -> Vec<String> {
+            let mut names: Vec<String> = run
+                .flow
+                .concerns(document, &diagnostics)
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let value = row.get("finding").unwrap_or(&row["diagnostic"]);
+                    value["message"]
+                        .as_str()
+                        .or(value["code"].as_str())
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(Some("doc")), ["across", "anywhere", "in doc"]);
+        assert_eq!(
+            names(Some("other")),
+            ["across", "anywhere", "named", "repaired"]
+        );
+        assert_eq!(names(Some("third")), ["anywhere"]);
+        assert_eq!(names(None).len(), 5);
+        let rows = run.flow.concern_rows(&diagnostics).unwrap();
+        assert_eq!(
+            Workflow::concerns_of(&rows, Some("doc")),
+            run.flow.concerns(Some("doc"), &diagnostics).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_entry_noted_again_counts_another_report_and_takes_the_new_reason() {
+        let mut run = run();
+        assert!(run.flow.unresolved().unwrap().is_empty());
+        let first = json!({"code":"assumed_condition","item":"doc/a","reason":"first"});
+        let other = json!({"code":"assumed_condition","item":"doc/b","reason":"other"});
+        run.flow
+            .note_unresolved(vec![first, other.clone()])
+            .unwrap();
+        // The list is kept as an object, not in the state itself.
+        assert!(run.flow.state.unresolved.is_string());
+        run.flow
+            .note_unresolved(vec![
+                json!({"code":"assumed_condition","item":"doc/a","reason":"second"}),
+                json!({"code":"assumed_condition","item":"doc/a","reason":"third"}),
+            ])
+            .unwrap();
+        let list = run.flow.unresolved().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["reports"], 3);
+        assert_eq!(list[0]["reason"], "third");
+        assert_eq!(list[1], other);
+    }
+
+    #[test]
+    fn an_unresolved_entry_is_identified_as_a_finding_or_by_code_and_item() {
+        let found = finding("x", &["doc/b", "doc/a"], "field_repair");
+        assert_eq!(
+            Workflow::unresolved_signature(&json!({"code":"repair_declined","finding":found})),
+            finding_signature(&found)
+        );
+        assert_eq!(
+            Workflow::unresolved_signature(&json!({"code":"assumed_condition","item":"doc/a"})),
+            diagnostic_signature(&json!("assumed_condition"), "doc/a")
+        );
+    }
+
+    #[test]
+    fn a_declined_record_is_dropped_once_its_items_or_bases_change() {
+        let mut run = run();
+        let item = json!({"key":"a","name":"a"});
+        let changed = json!({"key":"a","name":"renamed"});
+        run.flow.state.replies = json!({"doc":"1".repeat(64)});
+        let kept_by_item = json!({"code":"x","item":"doc/a",
+            "fingerprints":{"doc/a":patch::fingerprint(&item)}});
+        let kept_by_base = json!({"code":"y","item":"doc/b","bases":{"doc":"1".repeat(64)}});
+        let stale_base = json!({"code":"z","item":"doc/c","bases":{"doc":"2".repeat(64)}});
+        let missing_item = json!({"code":"w","item":"doc/d",
+            "fingerprints":{"doc/d":patch::fingerprint(&item)}});
+        run.flow
+            .note_unresolved(vec![
+                kept_by_item.clone(),
+                kept_by_base.clone(),
+                stale_base,
+                missing_item,
+            ])
+            .unwrap();
+        let bases = BTreeMap::from([("doc".to_owned(), json!({"items":[item]}))]);
+        run.flow.prune_unresolved(&bases).unwrap();
+        assert_eq!(
+            run.flow.unresolved().unwrap(),
+            vec![kept_by_item, kept_by_base.clone()]
+        );
+        let bases = BTreeMap::from([("doc".to_owned(), json!({"items":[changed]}))]);
+        run.flow.prune_unresolved(&bases).unwrap();
+        assert_eq!(run.flow.unresolved().unwrap(), vec![kept_by_base]);
+    }
+
+    #[test]
+    fn the_unresolved_file_is_written_while_there_are_entries() {
+        let mut run = run();
+        let path = run.flow.store.root.join("unresolved.json");
+        run.flow.write_unresolved().unwrap();
+        assert!(!path.exists());
+        run.flow
+            .note_unresolved(vec![json!({"code":"x","item":"doc/a","reason":"why"})])
+            .unwrap();
+        run.flow.write_unresolved().unwrap();
+        let written = read(&path).unwrap();
+        assert_eq!(written["unresolved"], json!(run.flow.unresolved().unwrap()));
+        assert!(
+            written["meaning"]
+                .as_str()
+                .unwrap()
+                .contains("update --reply")
+        );
+        run.flow.state.unresolved = json!(run.flow.store.put_json(&json!([])).unwrap());
+        run.flow.write_unresolved().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_escalation_holds_until_the_replies_or_findings_change() {
+        let mut run = run();
+        assert!(!run.flow.escalated());
+        run.flow.state.replies = json!({"doc":"1".repeat(64)});
+        run.flow.state.findings = json!([finding("x", &["doc/a"], "field_repair")]);
+        run.flow.escalate("repair_no_progress");
+        assert_eq!(run.flow.state.escalation["reason"], "repair_no_progress");
+        assert!(run.flow.escalated());
+        run.flow.state.findings = json!([]);
+        assert!(!run.flow.escalated());
+        run.flow.escalate("unrepairable");
+        assert!(run.flow.escalated());
+        run.flow.state.replies = json!({"doc":"2".repeat(64)});
+        assert!(!run.flow.escalated());
+    }
+}

@@ -224,3 +224,328 @@ pub fn load_model(path: &std::path::Path) -> Result<Model> {
     );
     Ok(serde_json::from_value(value)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extraction::Extraction;
+    use std::path::Path;
+
+    /// Writes the extraction of `document` with `sheets` (and `extra`
+    /// members) and its document.yml into a folder of `root`, returning
+    /// the extraction's path.
+    fn extraction(root: &Path, document: &str, sheets: Value, extra: Value) -> PathBuf {
+        let folder = root.join(document);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = json!({"path":format!("{document}.xlsx"),"sha256":"a".repeat(64)});
+        let mut value = json!({"schema_version":"7","document_id":document,"source":source,
+            "parser":"test","sheets":sheets,"findings":[],"assets":[]});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let typed = Extraction::from_value(value).unwrap();
+        let path = folder.join("extraction.json");
+        std::fs::write(&path, crate::extraction::stored(&typed).unwrap()).unwrap();
+        std::fs::write(
+            folder.join("document.yml"),
+            encoded(
+                &json!({"schema_version":"1","document_id":document,"source":source,
+                "extraction":crate::extraction::hash(&typed).unwrap()}),
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn sheet(name: &str, cells: Value) -> Value {
+        json!({"name":name,"part":"xl/worksheets/sheet1.xml","state":"visible","merges":[],"cells":cells})
+    }
+
+    fn locations(input: &Input) -> Vec<(&str, &str)> {
+        input
+            .sources
+            .iter()
+            .map(|s| (s.location.as_str(), s.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn cell_values_and_formulas_become_sources_in_row_order_with_their_grid_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = extraction(
+            temp.path(),
+            "doc",
+            json!([sheet(
+                "設定",
+                json!([
+                    {"address":"B1","value":"右"},
+                    {"address":"A2","value":3,"formula":"1+2","cached":3},
+                    {"address":"A1","value":"左😀"},
+                    {"address":"C1","value":null},
+                    {"address":"C2","value":"  "}
+                ])
+            )]),
+            json!({}),
+        );
+        let input = capture(&[path], None).unwrap();
+        assert_eq!(
+            locations(&input),
+            [
+                ("/sheets/0/cells/2/value", "左😀"),
+                ("/sheets/0/cells/0/value", "右"),
+                ("/sheets/0/cells/1/value", "3"),
+                ("/sheets/0/cells/1/formula", "1+2"),
+            ]
+        );
+        let formula = input.sources[3].context.as_ref().unwrap();
+        assert_eq!(
+            (
+                formula.sheet.as_str(),
+                formula.cell.as_str(),
+                formula.row,
+                formula.column
+            ),
+            ("設定", "A2", 2, 1)
+        );
+        for source in &input.sources {
+            assert_eq!(source.id, hash(&encoded(&json!(["doc", source.location]))));
+        }
+        assert_eq!(input.schema_version, 1);
+        // Whether these cells read as a table is the structure inference's
+        // call; every captured document has an entry either way.
+        assert!(input.structure_requirements.contains_key("doc"));
+        assert!(input.revisions.contains_key("doc"));
+        assert!(input.warnings.is_empty() && input.merges.is_empty());
+    }
+
+    #[test]
+    fn notes_and_drawing_text_are_sources_without_a_cell() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut with = sheet("表", json!([{"address":"A1","value":"本文"}]));
+        with["comments"] = json!([{"address":"A1","kind":"note","author":null,"text":"注記"}]);
+        with["drawings"] = json!([{"id":"d1","part":"xl/drawings/drawing1.xml","kind":"shape",
+            "name":"図形","text":"図の文字","description":"代替テキスト",
+            "anchor":{"kind":"oneCellAnchor","from":{"col":1,"row":1}}}]);
+        let input = capture(
+            &[extraction(temp.path(), "doc", json!([with]), json!({}))],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            locations(&input),
+            [
+                ("/sheets/0/cells/0/value", "本文"),
+                ("/sheets/0/comments/0/text", "注記"),
+                ("/sheets/0/drawings/0/text", "図の文字"),
+                ("/sheets/0/drawings/0/description", "代替テキスト"),
+            ]
+        );
+        assert!(input.sources[1..].iter().all(|s| s.context.is_none()));
+    }
+
+    #[test]
+    fn a_document_of_only_blank_text_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = extraction(
+            temp.path(),
+            "doc",
+            json!([sheet("表", json!([{"address":"A1","value":" \n"}]))]),
+            json!({}),
+        );
+        assert_eq!(
+            format!("{:#}", capture(&[path], None).unwrap_err()),
+            "document has no extractable source text: doc"
+        );
+        assert_eq!(
+            format!("{:#}", capture(&[], None).unwrap_err()),
+            "no extractable source text"
+        );
+    }
+
+    #[test]
+    fn findings_assets_and_merges_are_recorded_for_their_document() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut merged = sheet("表", json!([{"address":"A1","value":"本文"}]));
+        merged["merges"] = json!(["A1:B1"]);
+        let path = extraction(
+            temp.path(),
+            "doc",
+            json!([merged, sheet("空", json!([{"address":"A1","value":"別"}]))]),
+            json!({"findings":[{"level":"warning","code":"skipped","message":"図形未抽出"}],
+                "assets":[{"path":"assets/a.png","sha256":"b".repeat(64)}]}),
+        );
+        let input = capture(&[path], None).unwrap();
+        assert_eq!(input.warnings.len(), 2);
+        assert!(
+            input.warnings[0].starts_with("doc: {"),
+            "{:?}",
+            input.warnings
+        );
+        assert!(input.warnings[0].contains("図形未抽出"));
+        assert_eq!(
+            input.warnings[1],
+            "doc: assets require original-document inspection"
+        );
+        assert_eq!(input.sheet_merges("doc", "表"), ["A1:B1"]);
+        // A sheet without merges records none.
+        assert_eq!(input.merges["doc"].len(), 1);
+    }
+
+    #[test]
+    fn sources_are_ordered_by_document_whatever_the_order_of_the_extractions() {
+        let temp = tempfile::tempdir().unwrap();
+        let cells = |text: &str| {
+            json!([sheet(
+                "表",
+                json!([{"address":"A1","value":text},{"address":"A2","value":"次"}])
+            )])
+        };
+        let a = extraction(temp.path(), "a", cells("甲"), json!({}));
+        let b = extraction(temp.path(), "b", cells("乙"), json!({}));
+        let forward = capture(&[a.clone(), b.clone()], None).unwrap();
+        let backward = capture(&[b, a.clone()], None).unwrap();
+        let order = |input: &Input| -> Vec<(String, String)> {
+            input
+                .sources
+                .iter()
+                .map(|s| (s.document.clone(), s.text.clone()))
+                .collect()
+        };
+        assert_eq!(
+            order(&forward),
+            [("a", "甲"), ("a", "次"), ("b", "乙"), ("b", "次")]
+                .map(|(d, t)| (d.to_owned(), t.to_owned()))
+        );
+        assert_eq!(order(&backward), order(&forward));
+        assert_eq!(
+            format!("{:#}", capture(&[a.clone(), a], None).unwrap_err()),
+            "duplicate input document: a"
+        );
+    }
+
+    /// Saves `input` under `folder` and loads it again.
+    fn reload(folder: &Path, input: &Value) -> Result<Input> {
+        let path = folder.join("input.json");
+        std::fs::write(&path, encoded(input)).unwrap();
+        load_input(&path)
+    }
+
+    #[test]
+    fn a_captured_input_loads_back_as_it_was_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut merged = sheet("表", json!([{"address":"A1","value":"本文"}]));
+        merged["merges"] = json!(["A1:B1"]);
+        let path = extraction(temp.path(), "doc", json!([merged]), json!({}));
+        let captured = serde_json::to_value(capture(&[path], None).unwrap()).unwrap();
+        let loaded = reload(temp.path(), &captured).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), captured);
+    }
+
+    #[test]
+    fn loading_an_input_refuses_forged_or_inconsistent_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = "/sheets/0/cells/0/value";
+        let valid = json!({"schema_version":1,"revisions":{"doc":"a".repeat(64)},
+            "structure_requirements":{"doc":[]},"warnings":[],
+            "sources":[{"id":hash(&encoded(&json!(["doc", location]))),"document":"doc",
+                "location":location,"text":"本文"}]});
+        reload(temp.path(), &valid).unwrap();
+        let changed = |change: &dyn Fn(&mut Value)| {
+            let mut input = valid.clone();
+            change(&mut input);
+            format!("{:#}", reload(temp.path(), &input).unwrap_err())
+        };
+        let id = valid["sources"][0]["id"].as_str().unwrap().to_owned();
+        for (expected, change) in [
+            (
+                "invalid input version or empty sources".to_owned(),
+                &(|i: &mut Value| i["schema_version"] = json!(2)) as &dyn Fn(&mut Value),
+            ),
+            (
+                "invalid input version or empty sources".to_owned(),
+                &|i: &mut Value| i["sources"] = json!([]),
+            ),
+            ("source identity mismatch".to_owned(), &|i: &mut Value| {
+                i["sources"][0]["location"] = json!("/sheets/0/cells/1/value")
+            }),
+            (
+                format!("invalid or duplicate source: {id}"),
+                &|i: &mut Value| {
+                    let copy = i["sources"][0].clone();
+                    i["sources"].as_array_mut().unwrap().push(copy);
+                },
+            ),
+            (
+                format!("invalid or duplicate source: {id}"),
+                &|i: &mut Value| i["sources"][0]["text"] = json!(" \t"),
+            ),
+            (
+                "structure requirements must account for every captured document; re-capture input"
+                    .to_owned(),
+                &|i: &mut Value| i["revisions"]["other"] = json!("b".repeat(64)),
+            ),
+            (
+                "unknown merge document or empty merge list".to_owned(),
+                &|i: &mut Value| i["merges"] = json!({"other":{"表":["A1:B1"]}}),
+            ),
+            (
+                "unknown merge document or empty merge list".to_owned(),
+                &|i: &mut Value| i["merges"] = json!({"doc":{"表":[]}}),
+            ),
+        ] {
+            assert_eq!(changed(change), expected);
+        }
+        // A member this version does not know is refused, not ignored.
+        assert!(changed(&|i: &mut Value| i["extra"] = json!(1)).contains("unknown field"));
+    }
+
+    #[test]
+    fn structure_requirements_must_name_every_document_with_known_reasons() {
+        let input = |requirements: Value| -> Input {
+            serde_json::from_value(
+                json!({"schema_version":1,"revisions":{"doc":"a".repeat(64)},
+                "structure_requirements":requirements,"warnings":[],"sources":[]}),
+            )
+            .unwrap()
+        };
+        validate_structure_requirements(&input(json!({"doc":[]}))).unwrap();
+        let refused = |requirements: Value| {
+            format!(
+                "{:#}",
+                validate_structure_requirements(&input(requirements)).unwrap_err()
+            )
+        };
+        assert!(refused(json!({})).starts_with("structure requirements must account"));
+        assert!(
+            refused(json!({"doc":[], "other":[]}))
+                .starts_with("structure requirements must account")
+        );
+        assert!(
+            refused(json!({"doc":["spreadsheet"]})).starts_with("invalid structure requirements: ")
+        );
+        assert!(
+            refused(json!({"doc":["table","table"]}))
+                .starts_with("invalid structure requirements: ")
+        );
+        assert_eq!(
+            refused(json!({"doc":["table","image"]})),
+            "document doc requires reviewed structure (table, image); run spec structure init/check/review and capture with --root and --document"
+        );
+    }
+
+    #[test]
+    fn loading_a_model_of_another_schema_version_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model.json");
+        let model = json!({"schema_version":1,"input_hash":"a".repeat(64),"items":[],
+            "exclusions":[],"audits":[],"decisions":[]});
+        std::fs::write(&path, encoded(&model)).unwrap();
+        assert_eq!(load_model(&path).unwrap().items.len(), 0);
+        std::fs::write(&path, encoded(&json!({"schema_version":2}))).unwrap();
+        assert_eq!(
+            format!("{:#}", load_model(&path).unwrap_err()),
+            "model schema_version 1 required; regenerate using spec prompt/schema"
+        );
+    }
+}

@@ -113,3 +113,102 @@ impl Workflow {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::transitions::tests::{Run, extraction, input};
+
+    #[test]
+    fn status_keeps_its_progress_fields_and_leaves_out_empty_ones() {
+        let run = Run::new(input(&["doc"], &["A"]), |_| {});
+        let status = run.flow.status().unwrap();
+        assert_eq!(status["status"], "new");
+        assert_eq!(status["tasks"], json!([]));
+        assert_eq!(status["next_actions"], json!([]));
+        assert_eq!(status["round"], 0);
+        assert_eq!(status["rounds_remaining"], 8);
+        assert_eq!(status["run_id"], "current");
+        for key in [
+            "blocked",
+            "exports",
+            "drafts",
+            "escalation",
+            "review_plan",
+            "notices",
+            "concerns",
+            "repair_rounds",
+        ] {
+            assert!(status.get(key).is_none(), "{key}: {status}");
+        }
+    }
+
+    #[test]
+    fn rounds_remaining_never_go_below_zero_and_escalation_shows_its_reason() {
+        let mut run = Run::new(input(&["doc"], &["A"]), |state| {
+            state.max_rounds = 2;
+            state.round = 3;
+        });
+        run.flow.state.escalation = json!({"reason":"round_limit","replies":{},"findings":[]});
+        let status = run.flow.status().unwrap();
+        assert_eq!(status["rounds_remaining"], 0);
+        assert_eq!(status["escalation"], json!({"reason":"round_limit"}));
+    }
+
+    #[test]
+    fn a_task_row_gives_the_short_reference_and_no_empty_field() {
+        let mut run = Run::started();
+        let task = run.tasks()[0].clone();
+        let status = run.flow.status().unwrap();
+        let row = &status["tasks"][0];
+        assert_eq!(
+            row,
+            &json!({"task_ref":&task.id[..8],"stage":"extract","state":"pending","document":"doc"})
+        );
+        let mut reply = extraction("doc", false);
+        reply["items"][0]["evidence"] = json!(["s9"]);
+        run.save(&task, &reply).unwrap_err();
+        let status = run.flow.status().unwrap();
+        assert_eq!(
+            status["tasks"][0]["diagnostics"]["code"],
+            "reply_validation_failed"
+        );
+        // The summary says only that the task has diagnostics.
+        let summary = run.flow.status_summary().unwrap();
+        let row = &summary["tasks"][0];
+        assert!(row.get("diagnostics").is_none());
+        assert_eq!(row["has_diagnostics"], true);
+        assert_eq!(summary["details_command"], "status");
+        for key in ["quality", "provenance", "review_plan", "references", "runs"] {
+            assert!(summary.get(key).is_none(), "{key}");
+        }
+        assert_eq!(summary["next_actions"], status["next_actions"]);
+    }
+
+    #[test]
+    fn a_kept_status_is_given_again_while_its_key_is_the_same() {
+        let mut run = Run::new(input(&["doc"], &["A"]), |_| {});
+        let first = run.flow.kept_status(false, "one").unwrap();
+        assert_eq!(first["round"], 0);
+        run.flow.state.round = 1;
+        assert_eq!(run.flow.kept_status(false, "one").unwrap(), first);
+        assert_eq!(run.flow.kept_status(false, "two").unwrap()["round"], 1);
+        // The summary is kept apart from the full status.
+        let summary = run.flow.kept_status(true, "two").unwrap();
+        assert_eq!(summary["details_command"], "status");
+        assert!(
+            run.flow
+                .store
+                .root
+                .join("status-cache/summary.json")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn the_working_directory_is_named_by_the_run() {
+        let run = Run::new(input(&["doc"], &["A"]), |_| {});
+        assert_eq!(run.flow.run_id(), "current");
+        assert_eq!(run.flow.working_dir(), ".arp/work/workflow/current");
+    }
+}

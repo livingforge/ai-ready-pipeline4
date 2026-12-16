@@ -291,3 +291,219 @@ pub(crate) fn find(
         .collect();
     Some((found, rest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::canvas::{BLACK, Canvas};
+
+    /// The height of the text the tests' pictures are read with: the
+    /// height of the canvas's words. A control is 19.2 to 54.4 pixels high.
+    const EM: f64 = 16.0;
+    const GREY: [u8; 3] = [122; 3];
+
+    /// The box `[x, y, w, h]` inside an outline drawn about it, recorded as
+    /// a rectangle with the id `id`.
+    fn rect(canvas: &mut Canvas, id: &str, [x, y, w, h]: [i64; 4]) -> Value {
+        canvas.outline([x - 2, y - 2, x + w, y + h], GREY);
+        json!({"id": id, "geometry": "rect", "box": [x, y, w, h]})
+    }
+
+    fn controls(canvas: &Canvas, shapes: &[Value]) -> Option<(Vec<Value>, Vec<Value>)> {
+        controls_at(canvas, shapes, 1.0)
+    }
+
+    fn controls_at(
+        canvas: &Canvas,
+        shapes: &[Value],
+        scale: f64,
+    ) -> Option<(Vec<Value>, Vec<Value>)> {
+        let regions = Regions::of(canvas.width, canvas.height, &canvas.pixels, 5);
+        find(&regions, &canvas.words, shapes, EM, scale)
+    }
+
+    /// The kinds of the controls found and their labels.
+    fn kinds(canvas: &Canvas, shapes: &[Value]) -> Vec<(String, Option<String>)> {
+        controls(canvas, shapes)
+            .map(|(found, _)| found)
+            .unwrap_or_default()
+            .iter()
+            .map(|c| {
+                (
+                    c["kind"].as_str().unwrap().to_string(),
+                    c.get("label").map(|l| l.as_str().unwrap().to_string()),
+                )
+            })
+            .collect()
+    }
+
+    fn word(text: &str, rect: [f64; 4], line: usize) -> Word {
+        Word {
+            text: text.into(),
+            rect,
+            line,
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_line_close_together_are_one_phrase() {
+        let words = [
+            word("date", [56.0, 0.0, 40.0, 16.0], 0),
+            word("Order", [0.0, 0.0, 50.0, 16.0], 0),
+            word("注文", [0.0, 30.0, 32.0, 16.0], 1),
+            word("日", [36.0, 30.0, 16.0, 16.0], 1),
+            // A gap wider than a text height parts the line.
+            word("Total", [200.0, 0.0, 50.0, 16.0], 0),
+        ];
+        let found: Vec<(String, [f64; 4])> = phrases(&words, EM)
+            .into_iter()
+            .map(|phrase| (phrase.text, phrase.bounds))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Order date".to_string(), [0.0, 0.0, 96.0, 16.0]),
+                ("Total".to_string(), [200.0, 0.0, 250.0, 16.0]),
+                ("注文日".to_string(), [0.0, 30.0, 52.0, 46.0]),
+            ]
+        );
+    }
+
+    /// A screen has a field to type in or a list to choose from: buttons
+    /// alone are no screen.
+    #[test]
+    fn a_picture_without_a_field_is_no_screen() {
+        let mut canvas = Canvas::new(300, 120);
+        assert!(controls(&canvas, &[]).is_none());
+        let button = rect(&mut canvas, "s1", [100, 40, 80, 30]);
+        canvas.word("OK", (130, 47), 0, BLACK);
+        assert!(controls(&canvas, &[button]).is_none());
+    }
+
+    #[test]
+    fn an_empty_wide_box_is_a_field_named_by_the_words_before_it() {
+        let mut canvas = Canvas::new(360, 120);
+        canvas.word("Name", (40, 47), 0, BLACK);
+        let field = rect(&mut canvas, "s1", [120, 40, 200, 30]);
+        let ellipse = json!({"id": "s2", "geometry": "ellipse", "box": [20, 90, 40, 20]});
+        let (found, rest) = controls(&canvas, &[field, ellipse.clone()]).unwrap();
+        assert_eq!(
+            found,
+            [json!({"kind": "input", "box": [120, 40, 200, 30], "label": "Name"})]
+        );
+        assert_eq!(rest, [ellipse]);
+    }
+
+    /// With text 16 high a control is from 19.2 to 54.4 pixels high, and a
+    /// field 64 pixels wide and 2.2 times as wide as high.
+    #[test]
+    fn a_box_is_a_field_only_of_the_height_and_width_of_one() {
+        let field = |w: i64, h: i64| {
+            let mut canvas = Canvas::new(360, 120);
+            let shape = rect(&mut canvas, "s1", [40, 30, w, h]);
+            kinds(&canvas, &[shape]).len()
+        };
+        assert_eq!(field(200, 19), 0);
+        assert_eq!(field(200, 20), 1);
+        assert_eq!(field(200, 54), 1);
+        assert_eq!(field(200, 55), 0);
+        assert_eq!(field(66, 30), 1);
+        assert_eq!(field(65, 30), 0);
+    }
+
+    #[test]
+    fn where_the_text_of_a_box_stands_tells_a_field_from_a_button() {
+        let kind = |x: i64| {
+            let mut canvas = Canvas::new(360, 120);
+            let field = rect(&mut canvas, "s1", [120, 40, 200, 30]);
+            canvas.word("abc", (x, 47), 0, BLACK);
+            kinds(&canvas, &[field])
+        };
+        // At its left: a field with text typed in.
+        assert_eq!(kind(126), [("input".to_string(), None)]);
+        // At its right: neither, and no field makes no screen.
+        assert!(kind(284).is_empty());
+        // In its middle: a button, which has no label, beside a field.
+        let mut canvas = Canvas::new(360, 160);
+        let field = rect(&mut canvas, "s1", [120, 40, 200, 30]);
+        let button = rect(&mut canvas, "s2", [120, 100, 200, 30]);
+        canvas.word("abc", (205, 107), 1, BLACK);
+        canvas.word("Find", (40, 107), 1, BLACK);
+        assert_eq!(
+            kinds(&canvas, &[field, button]),
+            [("input".to_string(), None), ("button".to_string(), None)]
+        );
+    }
+
+    /// A button whose words were not read shows strokes in its middle,
+    /// clear of its ends by a text height.
+    #[test]
+    fn a_box_with_strokes_in_its_middle_and_no_words_read_is_a_button() {
+        let mut canvas = Canvas::new(360, 160);
+        let field = rect(&mut canvas, "s1", [120, 40, 200, 30]);
+        let button = rect(&mut canvas, "s2", [120, 100, 80, 30]);
+        canvas.fill([150, 108, 170, 120], BLACK);
+        assert_eq!(
+            kinds(&canvas, &[field, button]),
+            [("input".to_string(), None), ("button".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn a_field_with_a_mark_drawn_at_its_right_end_is_a_list_to_choose_from() {
+        let mut canvas = Canvas::new(360, 120);
+        let field = rect(&mut canvas, "s1", [120, 40, 200, 30]);
+        canvas.polygon(&[(296, 50), (310, 50), (303, 59)], BLACK);
+        assert_eq!(kinds(&canvas, &[field]), [("select".to_string(), None)]);
+    }
+
+    /// Without words before it on its row, a field is named by those over
+    /// its left end, no more than 1.4 text heights over it.
+    #[test]
+    fn a_field_is_named_by_the_words_over_it_where_none_stand_before_it() {
+        let label = |over: i64, before: bool| {
+            let mut canvas = Canvas::new(360, 160);
+            let field = rect(&mut canvas, "s1", [120, 80, 200, 30]);
+            canvas.word("Mail", (122, 78 - over - 16), 0, BLACK);
+            if before {
+                canvas.word("Name", (40, 87), 1, BLACK);
+            }
+            kinds(&canvas, &[field]).remove(0).1
+        };
+        assert_eq!(label(4, false).as_deref(), Some("Mail"));
+        assert_eq!(label(20, false).as_deref(), Some("Mail"));
+        assert_eq!(label(26, false), None);
+        assert_eq!(label(4, true).as_deref(), Some("Name"));
+    }
+
+    /// A box that holds other shapes is a frame, not a control; a control
+    /// in it keeps the frame it is inside.
+    #[test]
+    fn a_box_holding_another_is_no_control_and_a_control_keeps_its_frame() {
+        let mut canvas = Canvas::new(560, 100);
+        let frame = rect(&mut canvas, "s1", [20, 20, 500, 50]);
+        let mut field = rect(&mut canvas, "s2", [120, 30, 200, 30]);
+        field["inside"] = json!("s1");
+        let (found, rest) = controls(&canvas, &[frame.clone(), field]).unwrap();
+        assert_eq!(
+            found,
+            [json!({"kind": "input", "box": [120, 30, 200, 30], "inside": "s1"})]
+        );
+        assert_eq!(rest, [frame]);
+    }
+
+    /// The shapes are recorded at a scale; the pixels are looked at as
+    /// found, and the controls recorded at the shapes' scale.
+    #[test]
+    fn the_controls_are_recorded_at_the_scale_of_the_shapes_with_their_text() {
+        let mut canvas = Canvas::new(360, 120);
+        canvas.word("Name", (40, 47), 0, BLACK);
+        rect(&mut canvas, "s1", [120, 40, 200, 30]);
+        let shape = json!({"id": "s1", "geometry": "rect", "box": [240, 80, 400, 60], "text": "x"});
+        let (found, _) = controls_at(&canvas, &[shape], 2.0).unwrap();
+        assert_eq!(
+            found,
+            [json!({"kind": "input", "box": [240, 80, 400, 60], "text": "x", "label": "Name"})]
+        );
+    }
+}

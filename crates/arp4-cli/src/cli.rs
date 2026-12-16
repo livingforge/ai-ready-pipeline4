@@ -2942,3 +2942,50 @@ pub(crate) fn log_since(text: &str) -> Result<String, String> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// clap checks a command's definition only when it is built in a debug
+    /// build: conflicting names, a `requires` naming no argument, a default
+    /// outside its possible values. The checks run for every subcommand,
+    /// including those `command` adds or changes after the derive.
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        command().debug_assert();
+    }
+
+    #[test]
+    fn log_since_takes_a_date_or_a_utc_date_and_time() {
+        for text in ["2026-12-10", "2026-12-10T06:19:44Z"] {
+            assert_eq!(log_since(text).unwrap(), text);
+        }
+        for text in [
+            "",
+            "2026-12-1",
+            "2026/12/10",
+            "2026-12-10T06:19:44",
+            "2026-12-10T06:19:44+09:00",
+            "2026-12-10 06:19:44Z",
+            "2026-12-10t06:19:44z",
+            "２０２６-12-10",
+        ] {
+            let error = log_since(text).unwrap_err();
+            assert!(error.starts_with(text), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn schema_kind_names_the_contracts_when_it_refuses_one() {
+        let schemas = arp4_cli::schemas();
+        let known = schemas.as_object().unwrap().keys().next().unwrap().clone();
+        assert_eq!(schema_kind(&known).unwrap(), known);
+        let error = schema_kind("no-such-contract").unwrap_err();
+        assert!(
+            error.starts_with("unknown contract no-such-contract;"),
+            "{error}"
+        );
+        assert!(error.contains(&known), "{error}");
+    }
+}

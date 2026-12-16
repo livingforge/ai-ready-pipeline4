@@ -704,3 +704,414 @@ fn mark_edit(
     let at = properties.range().start + raw.rfind("</").context("invalid pPr")?;
     Ok((at..at, mark))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A theme whose minor East Asian typeface is left empty, so that the
+    /// Japanese script font stands in for it.
+    const THEME: &str = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="t"><a:dk1><a:sysClr val="windowText" lastClr="111111"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:accent1><a:srgbClr val="4472c4"/></a:accent1></a:clrScheme><a:fontScheme name="t"><a:majorFont><a:latin typeface="Major Latin"/><a:ea typeface="Major EA"/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Minor Latin"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Jpan" typeface="Minor Jpan"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+
+    fn styles_xml(defaults: &str, styles: &str) -> String {
+        format!(
+            r#"<w:styles xmlns:w="{WORD}"><w:docDefaults><w:rPrDefault><w:rPr>{defaults}</w:rPr></w:rPrDefault></w:docDefaults>{styles}</w:styles>"#
+        )
+    }
+
+    fn word_styles(styles: Option<&str>, theme: bool) -> WordStyles {
+        let mut parts = BTreeMap::new();
+        if let Some(styles) = styles {
+            parts.insert("word/styles.xml".to_owned(), styles.as_bytes().to_vec());
+        }
+        if theme {
+            parts.insert(
+                "word/theme/theme1.xml".to_owned(),
+                THEME.as_bytes().to_vec(),
+            );
+        }
+        WordStyles::new(&parts).unwrap()
+    }
+
+    /// The font of the run showing `text` in the document body `body`.
+    fn font_of(styles: &WordStyles, body: &str, text: &str, place: Option<&TablePlace>) -> RunFont {
+        let xml = format!(r#"<w:document xmlns:w="{WORD}"><w:body>{body}</w:body></w:document>"#);
+        let doc = Document::parse(&xml).unwrap();
+        let run = doc
+            .descendants()
+            .find(|n| {
+                n.has_tag_name((WORD, "r"))
+                    && word_child(*n, "t").and_then(|t| t.text()) == Some(text)
+            })
+            .unwrap();
+        styles.run(run, place)
+    }
+
+    fn faces(font: &RunFont) -> (Option<&str>, Option<&str>) {
+        (font.latin.as_deref(), font.east_asian.as_deref())
+    }
+
+    #[test]
+    fn a_plain_run_takes_the_document_defaults_through_the_minor_theme_fonts() {
+        let styles = word_styles(
+            Some(&styles_xml(
+                r#"<w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/><w:sz w:val="21"/>"#,
+                "",
+            )),
+            true,
+        );
+        let font = font_of(
+            &styles,
+            "<w:p><w:r><w:t>plain</w:t></w:r></w:p>",
+            "plain",
+            None,
+        );
+        assert_eq!(faces(&font), (Some("Minor Latin"), Some("Minor Jpan")));
+        assert_eq!(font.size, Some(10.5));
+        assert_eq!(font.color, Some(Color::Auto));
+    }
+
+    #[test]
+    fn a_paragraph_style_overrides_the_defaults_and_its_base_fills_what_it_leaves_unset() {
+        let styles = word_styles(
+            Some(&styles_xml(
+                r#"<w:rFonts w:ascii="Default Latin" w:eastAsia="Default EA"/><w:sz w:val="21"/>"#,
+                r#"<w:style w:type="paragraph" w:styleId="Base"><w:rPr><w:color w:val="00ff00"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:basedOn w:val="Base"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:eastAsiaTheme="majorEastAsia"/><w:sz w:val="32"/></w:rPr></w:style>"#,
+            )),
+            true,
+        );
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>heading</w:t></w:r></w:p>"#,
+            "heading",
+            None,
+        );
+        assert_eq!(faces(&font), (Some("Major Latin"), Some("Major EA")));
+        assert_eq!(font.size, Some(16.0));
+        assert_eq!(font.color, Some(Color::rgb("00FF00")));
+    }
+
+    #[test]
+    fn direct_formatting_overrides_the_character_style_which_overrides_the_paragraph_style() {
+        let styles = word_styles(
+            Some(&styles_xml(
+                "",
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:rFonts w:ascii="Normal Latin" w:eastAsia="Normal EA"/><w:sz w:val="20"/><w:color w:val="000080"/></w:rPr></w:style><w:style w:type="character" w:styleId="Emph"><w:rPr><w:rFonts w:ascii="Emph Latin"/><w:i/><w:sz w:val="28"/></w:rPr></w:style>"#,
+            )),
+            false,
+        );
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:rStyle w:val="Emph"/><w:sz w:val="40"/></w:rPr><w:t>both</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Emph"/></w:rPr><w:t>styled</w:t></w:r><w:r><w:t>normal</w:t></w:r></w:p>"#,
+            "both",
+            None,
+        );
+        assert_eq!(faces(&font), (Some("Emph Latin"), Some("Normal EA")));
+        assert_eq!(font.size, Some(20.0));
+        assert_eq!(font.emphasis.italic, Some(true));
+        assert_eq!(font.color, Some(Color::rgb("000080")));
+
+        let styled = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:rStyle w:val="Emph"/></w:rPr><w:t>styled</w:t></w:r></w:p>"#,
+            "styled",
+            None,
+        );
+        assert_eq!(styled.size, Some(14.0));
+
+        // The default paragraph style applies to a paragraph naming none.
+        let normal = font_of(
+            &styles,
+            "<w:p><w:r><w:t>normal</w:t></w:r></w:p>",
+            "normal",
+            None,
+        );
+        assert_eq!(faces(&normal), (Some("Normal Latin"), Some("Normal EA")));
+        assert_eq!(normal.size, Some(10.0));
+        assert_eq!(normal.emphasis.italic, None);
+    }
+
+    #[test]
+    fn a_theme_font_wins_over_the_explicit_face_beside_it() {
+        let styles = word_styles(None, true);
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:asciiTheme="majorHAnsi" w:eastAsia="MS Mincho" w:eastAsiaTheme="minorEastAsia"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(faces(&font), (Some("Major Latin"), Some("Minor Jpan")));
+    }
+
+    #[test]
+    fn an_empty_explicit_face_is_left_to_the_level_below() {
+        let styles = word_styles(
+            Some(&styles_xml(r#"<w:rFonts w:ascii="Default Latin"/>"#, "")),
+            false,
+        );
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii=""/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(font.latin.as_deref(), Some("Default Latin"));
+    }
+
+    #[test]
+    fn a_document_without_styles_gives_only_the_direct_formatting_and_automatic_colour() {
+        let styles = word_styles(None, false);
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:eastAsia="Yu Gothic"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(
+            font,
+            RunFont {
+                east_asian: Some("Yu Gothic".into()),
+                color: Some(Color::Auto),
+                ..RunFont::default()
+            }
+        );
+    }
+
+    /// Word stops following `basedOn` when styles name each other in a loop.
+    #[test]
+    fn styles_based_on_each_other_in_a_loop_still_resolve() {
+        let styles = word_styles(
+            Some(&styles_xml(
+                "",
+                r#"<w:style w:type="paragraph" w:styleId="A"><w:basedOn w:val="B"/><w:rPr><w:sz w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/><w:rPr><w:rFonts w:ascii="From B"/><w:sz w:val="10"/></w:rPr></w:style>"#,
+            )),
+            false,
+        );
+        let font = font_of(
+            &styles,
+            r#"<w:p><w:pPr><w:pStyle w:val="A"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(font.size, Some(15.0));
+        assert_eq!(font.latin.as_deref(), Some("From B"));
+    }
+
+    #[test]
+    fn theme_colours_resolve_through_the_word_slot_names_and_explicit_ones_are_checked() {
+        let styles = word_styles(None, true);
+        let color = |element: &str| {
+            font_of(
+                &styles,
+                &format!("<w:p><w:r><w:rPr>{element}</w:rPr><w:t>x</w:t></w:r></w:p>"),
+                "x",
+                None,
+            )
+            .color
+        };
+        // `text1` is the slot `dk1`, and the theme colour wins over the value.
+        assert_eq!(
+            color(r#"<w:color w:val="FF0000" w:themeColor="text1"/>"#),
+            Some(Color::Rgb {
+                rgb: "111111".into(),
+                theme: Some("dk1".into()),
+            })
+        );
+        assert_eq!(
+            color(r#"<w:color w:val="FF0000" w:themeColor="accent1"/>"#),
+            Some(Color::Rgb {
+                rgb: "4472C4".into(),
+                theme: Some("accent1".into()),
+            })
+        );
+        assert_eq!(
+            color(r#"<w:color w:val="abcdef"/>"#),
+            Some(Color::rgb("ABCDEF"))
+        );
+        // A value that is no colour leaves the run automatic.
+        assert_eq!(color(r#"<w:color w:val="red"/>"#), Some(Color::Auto));
+    }
+
+    #[test]
+    fn off_values_turn_a_mark_of_the_style_off() {
+        let styles = word_styles(
+            Some(&styles_xml(
+                "",
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:i/><w:u w:val="single"/><w:strike/><w:highlight w:val="yellow"/></w:rPr></w:style>"#,
+            )),
+            false,
+        );
+        let inherited = font_of(&styles, "<w:p><w:r><w:t>x</w:t></w:r></w:p>", "x", None);
+        assert_eq!(
+            inherited.emphasis,
+            Emphasis {
+                italic: Some(true),
+                underline: Some(true),
+                strike: Some(true),
+                highlight: Some(true),
+            }
+        );
+        let off = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:i w:val="false"/><w:strike w:val="off"/><w:u w:val="none"/><w:highlight w:val="none"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(
+            off.emphasis,
+            Emphasis {
+                italic: Some(false),
+                underline: Some(false),
+                strike: Some(false),
+                highlight: Some(false),
+            }
+        );
+        // A double line strikes the text through even with the single one off.
+        let double = font_of(
+            &styles,
+            r#"<w:p><w:r><w:rPr><w:strike w:val="0"/><w:dstrike/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "x",
+            None,
+        );
+        assert_eq!(double.emphasis.strike, Some(true));
+    }
+
+    fn table_styles() -> WordStyles {
+        word_styles(
+            Some(&styles_xml(
+                r#"<w:sz w:val="20"/>"#,
+                r#"<w:style w:type="table" w:default="1" w:styleId="Plain"><w:rPr><w:rFonts w:ascii="Plain Latin"/></w:rPr></w:style><w:style w:type="table" w:styleId="Grid"><w:rPr><w:rFonts w:ascii="Grid Latin"/><w:sz w:val="18"/></w:rPr><w:tblStylePr w:type="firstRow"><w:rPr><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr></w:tblStylePr><w:tblStylePr w:type="firstCol"><w:rPr><w:color w:val="0000FF"/><w:i/></w:rPr></w:tblStylePr><w:tblStylePr w:type="lastRow"><w:rPr><w:sz w:val="16"/></w:rPr></w:tblStylePr></w:style><w:style w:type="paragraph" w:styleId="Big"><w:rPr><w:sz w:val="40"/></w:rPr></w:style>"#,
+            )),
+            false,
+        )
+    }
+
+    fn table(properties: &str, paragraph: &str) -> String {
+        format!(
+            r#"<w:tbl><w:tblPr>{properties}</w:tblPr><w:tr><w:tc><w:p>{paragraph}<w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+        )
+    }
+
+    #[test]
+    fn a_table_style_gives_its_first_row_format_over_the_whole_table_and_rows_over_columns() {
+        let styles = table_styles();
+        let body = table(r#"<w:tblStyle w:val="Grid"/>"#, "");
+        let corner = TablePlace {
+            first_row: true,
+            first_column: true,
+            ..TablePlace::default()
+        };
+        let font = font_of(&styles, &body, "cell", Some(&corner));
+        assert_eq!(font.latin.as_deref(), Some("Grid Latin"));
+        assert_eq!(font.size, Some(12.0));
+        assert_eq!(font.color, Some(Color::rgb("FF0000")));
+        assert_eq!(font.emphasis.italic, Some(true));
+
+        let inside = font_of(&styles, &body, "cell", Some(&TablePlace::default()));
+        assert_eq!(inside.size, Some(9.0));
+        assert_eq!(inside.color, Some(Color::Auto));
+
+        // A last row format applies only where the look turns it on.
+        let last = TablePlace {
+            last_row: true,
+            ..TablePlace::default()
+        };
+        assert_eq!(font_of(&styles, &body, "cell", Some(&last)).size, Some(9.0));
+        let on = table(
+            r#"<w:tblStyle w:val="Grid"/><w:tblLook w:lastRow="1"/>"#,
+            "",
+        );
+        assert_eq!(font_of(&styles, &on, "cell", Some(&last)).size, Some(8.0));
+    }
+
+    #[test]
+    fn the_table_look_turns_conditional_formats_off_by_attribute_or_by_its_bit_mask() {
+        let styles = table_styles();
+        let first_row = TablePlace {
+            first_row: true,
+            ..TablePlace::default()
+        };
+        for look in [
+            r#"<w:tblLook w:firstRow="0"/>"#,
+            r#"<w:tblLook w:val="0000"/>"#,
+        ] {
+            let body = table(&format!(r#"<w:tblStyle w:val="Grid"/>{look}"#), "");
+            let font = font_of(&styles, &body, "cell", Some(&first_row));
+            assert_eq!(font.size, Some(9.0), "{look}");
+        }
+        let body = table(r#"<w:tblStyle w:val="Grid"/><w:tblLook w:val="0020"/>"#, "");
+        assert_eq!(
+            font_of(&styles, &body, "cell", Some(&first_row)).size,
+            Some(12.0)
+        );
+    }
+
+    #[test]
+    fn a_paragraph_style_overrides_the_table_style_and_a_table_naming_none_takes_the_default() {
+        let styles = table_styles();
+        let body = table(
+            r#"<w:tblStyle w:val="Grid"/>"#,
+            r#"<w:pPr><w:pStyle w:val="Big"/></w:pPr>"#,
+        );
+        let font = font_of(&styles, &body, "cell", Some(&TablePlace::default()));
+        assert_eq!(font.size, Some(20.0));
+        assert_eq!(font.latin.as_deref(), Some("Grid Latin"));
+
+        let plain = table("", "");
+        let font = font_of(&styles, &plain, "cell", Some(&TablePlace::default()));
+        assert_eq!(font.latin.as_deref(), Some("Plain Latin"));
+        assert_eq!(font.size, Some(10.0));
+    }
+
+    #[test]
+    fn word_font_sizes_are_whole_or_half_points_up_to_1638() {
+        let edit = |size: f64| FontEdit {
+            size: Some(size),
+            ..FontEdit::default()
+        };
+        assert!(ensure_word_edit(&edit(10.5)).is_ok());
+        assert!(ensure_word_edit(&edit(1638.0)).is_ok());
+        assert!(ensure_word_edit(&edit(10.25)).is_err());
+        assert!(ensure_word_edit(&edit(1638.5)).is_err());
+        assert!(ensure_word_edit(&FontEdit::default()).is_ok());
+    }
+
+    #[test]
+    fn a_font_edit_replaces_theme_faces_and_keeps_the_schema_order() {
+        let source = format!(
+            r#"<w:r xmlns:w="{WORD}"><w:rPr><w:rStyle w:val="Emph"/><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsia="MS Mincho"/><w:color w:val="FF0000"/><w:sz w:val="20"/></w:rPr><w:t>x</w:t></w:r>"#
+        );
+        let doc = Document::parse(&source).unwrap();
+        let properties = doc
+            .descendants()
+            .find(|n| n.has_tag_name((WORD, "rPr")))
+            .unwrap();
+        let edit = FontEdit {
+            latin: Some("Arial".into()),
+            size: Some(11.0),
+            italic: Some(false),
+            ..FontEdit::default()
+        };
+        let edited = edited_run_properties(&source, Some(properties), "w:", &edit).unwrap();
+        assert_eq!(
+            edited,
+            r#"<w:rPr><w:rStyle w:val="Emph"/><w:rFonts w:eastAsia="MS Mincho" w:ascii="Arial" w:hAnsi="Arial"/><w:i w:val="0"/><w:iCs w:val="0"/><w:color w:val="FF0000"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>"#
+        );
+
+        let created = edited_run_properties(
+            &source,
+            None,
+            "w:",
+            &FontEdit {
+                color: Some(AUTO.into()),
+                underline: Some(false),
+                ..FontEdit::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            created,
+            r#"<w:rPr><w:color w:val="auto"/><w:u w:val="none"/></w:rPr>"#
+        );
+    }
+}

@@ -579,3 +579,315 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Drawn, [f64; 2])> {
     }
     Ok((drawn, size))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn(svg: &str) -> Drawn {
+        read(svg.as_bytes()).unwrap().0
+    }
+
+    fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    #[test]
+    fn numbers_are_split_at_signs_second_points_and_kept_with_exponents() {
+        assert_eq!(numbers("1-2.5.5e2"), [1.0, -2.5, 50.0]);
+        assert_eq!(numbers("10,20 -3E-1"), [10.0, 20.0, -0.3]);
+        // An `e` with no digits after it is no exponent.
+        assert_eq!(numbers("3e"), [3.0]);
+        assert_eq!(numbers("3em"), [3.0]);
+        assert!(numbers("").is_empty());
+        assert!(numbers("- + . e").is_empty());
+    }
+
+    #[test]
+    fn a_transform_list_applies_its_last_transform_first() {
+        let m = transform("translate(10, 0) scale(2)");
+        assert!(near(put(m, [1.0, 1.0]), [12.0, 2.0]));
+        let m = transform("scale(2) translate(10, 0)");
+        assert!(near(put(m, [1.0, 1.0]), [22.0, 2.0]));
+        // One number: no move down, or the same scale both ways.
+        assert!(near(put(transform("translate(5)"), [0.0, 0.0]), [5.0, 0.0]));
+        assert!(near(put(transform("scale(3)"), [1.0, 2.0]), [3.0, 6.0]));
+        // A turn about a point keeps that point where it is.
+        let m = transform("rotate(90, 10, 0)");
+        assert!(near(put(m, [10.0, 0.0]), [10.0, 0.0]));
+        assert!(near(put(m, [20.0, 0.0]), [10.0, 10.0]));
+    }
+
+    #[test]
+    fn an_unknown_transform_or_one_with_the_wrong_count_of_numbers_moves_nothing() {
+        for text in [
+            "skewX(30)",
+            "translate(1, 2, 3)",
+            "matrix(1 0 0 1 5)",
+            "rotate(90, 1)",
+            "translate(5",
+            "",
+        ] {
+            assert_eq!(transform(text), SAME, "{text}");
+        }
+        // What follows an unknown transform still applies.
+        assert!(near(
+            put(transform("skewX(30) translate(4 5)"), [0.0, 0.0]),
+            [4.0, 5.0]
+        ));
+    }
+
+    #[test]
+    fn colours_are_read_from_hex_rgb_and_names_and_none_from_other_paints() {
+        assert_eq!(colour("#abc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(colour(" #102030 "), Some([0x10, 0x20, 0x30]));
+        // The alpha of eight digits is dropped.
+        assert_eq!(colour("#11223344"), Some([0x11, 0x22, 0x33]));
+        assert_eq!(colour("rgb(1, 2, 300)"), Some([1, 2, 255]));
+        assert_eq!(colour("rgb(100%, 0%, 20%)"), Some([255, 0, 51]));
+        assert_eq!(colour("Grey"), Some([128, 128, 128]));
+        for paint in [
+            "none",
+            "#12345",
+            "#ggg",
+            "rgb(1, 2)",
+            "url(#gradient)",
+            "#あい",
+        ] {
+            assert_eq!(colour(paint), None, "{paint}");
+        }
+    }
+
+    #[test]
+    fn relative_path_commands_draw_what_the_absolute_ones_do() {
+        let absolute = subpaths("M10 10 L20 10 H30 V20 L10 20 Z");
+        let relative = subpaths("m10 10 l10 0 h10 v10 l-20 0 z");
+        assert_eq!(absolute, relative);
+        assert_eq!(
+            absolute,
+            [(
+                vec![
+                    [10.0, 10.0],
+                    [20.0, 10.0],
+                    [30.0, 10.0],
+                    [30.0, 20.0],
+                    [10.0, 20.0]
+                ],
+                true
+            )]
+        );
+        // The pairs after a move are lines; a move after a close starts a
+        // second subpath, measured from where the first one started.
+        assert_eq!(
+            subpaths("M0 0 5 0 5 5Z m1 1 2 0"),
+            [
+                (vec![[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]], true),
+                (vec![[1.0, 1.0], [3.0, 1.0]], false)
+            ]
+        );
+        assert!(subpaths("").is_empty());
+        // Lines before any move have no subpath to go in.
+        assert!(subpaths("L5 5").is_empty());
+    }
+
+    #[test]
+    fn a_curve_ends_where_it_says_and_a_smooth_one_mirrors_the_last_control() {
+        let path = subpaths("M0 0 C0 10 10 10 10 0");
+        let points = &path[0].0;
+        assert_eq!(points.len(), 9);
+        assert!(near(*points.last().unwrap(), [10.0, 0.0]));
+        assert!(points.iter().all(|p| p[1] >= 0.0 && p[1] <= 7.5 + 1e-9));
+        // A smooth curve mirrors the control (10, 10) about (10, 0): it
+        // bulges the other way.
+        let path = subpaths("M0 0 C0 10 10 10 10 0 S20 -10 20 0");
+        let second = &path[0].0[9..];
+        assert!(near(*second.last().unwrap(), [20.0, 0.0]));
+        assert!(second.iter().all(|p| p[1] <= 1e-9), "{second:?}");
+        // A quadratic curve whose control lies on the line is the line.
+        let path = subpaths("M0 0 Q5 5 10 10 T20 20");
+        assert!(path[0].0.iter().all(|p| (p[0] - p[1]).abs() < 1e-9));
+        assert!(near(*path[0].0.last().unwrap(), [20.0, 20.0]));
+    }
+
+    #[test]
+    fn an_arc_keeps_to_its_circle_and_its_sweep_picks_the_side() {
+        let centre = [5.0, 0.0];
+        for (d, above) in [
+            ("M0 0 A5 5 0 0 1 10 0", true),
+            ("M0 0 A5 5 0 0 0 10 0", false),
+        ] {
+            let points = &subpaths(d)[0].0;
+            assert_eq!(points.len(), 17, "{d}");
+            assert!(near(*points.last().unwrap(), [10.0, 0.0]), "{d}");
+            for p in &points[1..] {
+                let r = (p[0] - centre[0]).hypot(p[1] - centre[1]);
+                assert!((r - 5.0).abs() < 1e-6, "{d}: {p:?}");
+            }
+            // Between its ends, on one side of the chord.
+            for p in &points[1..16] {
+                assert_eq!(p[1] < 0.0, above, "{d}: {p:?}");
+            }
+        }
+        // Radii too small to reach are grown until they do.
+        let points = &subpaths("M0 0 A1 1 0 0 1 10 0")[0].0;
+        assert!(
+            points[1..]
+                .iter()
+                .all(|p| { ((p[0] - centre[0]).hypot(p[1] - centre[1]) - 5.0).abs() < 1e-6 })
+        );
+        // A radius of nought is a line to the end.
+        assert_eq!(
+            subpaths("M0 0 A0 5 0 0 1 10 0")[0].0,
+            [[0.0, 0.0], [10.0, 0.0]]
+        );
+    }
+
+    #[test]
+    fn the_size_is_the_view_boxs_and_its_origin_is_the_corner() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 50 200 80" width="400px" height="160px">
+            <rect x="110" y="60" width="20" height="10" stroke="black"/></svg>"#;
+        let (drawn, size) = read(svg.as_bytes()).unwrap();
+        assert_eq!(size, [200.0, 80.0]);
+        assert_eq!(
+            drawn.outlines[0].points,
+            [[10.0, 10.0], [30.0, 10.0], [30.0, 20.0], [10.0, 20.0]]
+        );
+        // Without a view box, its width and height, whatever their unit.
+        let svg = "\u{feff}<svg width=\"400px\" height=\"160pt\"/>";
+        assert_eq!(read(svg.as_bytes()).unwrap().1, [400.0, 160.0]);
+        assert_eq!(read(b"<svg/>").unwrap().1, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn what_is_no_svg_is_refused() {
+        assert!(read(b"<svg><rect></svg>").is_err());
+        assert!(read(&[0x3c, 0xff, 0xfe]).is_err());
+        assert!(read(b"").is_err());
+    }
+
+    #[test]
+    fn nested_transforms_place_a_shape_and_a_turn_leaves_its_geometry_untold() {
+        let d = drawn(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <g transform="translate(10,0)"><g transform="scale(2)">
+              <rect width="5" height="5" rx="1"/>
+              <rect width="5" height="5" transform="rotate(45)"/>
+              <circle cx="5" cy="5" r="5"/>
+            </g></g></svg>"#,
+        );
+        assert_eq!(d.outlines.len(), 3);
+        assert_eq!(d.outlines[0].geometry, Some("roundRect"));
+        assert_eq!(
+            d.outlines[0].points,
+            [[10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [10.0, 10.0]]
+        );
+        assert_eq!(d.outlines[1].geometry, None);
+        let circle = &d.outlines[2];
+        assert_eq!(circle.geometry, Some("ellipse"));
+        assert_eq!(circle.points.len(), 32);
+        assert!(
+            circle
+                .points
+                .iter()
+                .all(|p| { ((p[0] - 20.0).hypot(p[1] - 10.0) - 10.0).abs() < 1e-9 })
+        );
+    }
+
+    #[test]
+    fn what_is_hidden_unpainted_or_without_area_draws_nothing() {
+        let d = drawn(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <defs><rect width="5" height="5"/></defs>
+            <g style="display: none"><rect width="5" height="5"/></g>
+            <title><rect width="5" height="5"/></title>
+            <rect width="5" height="5" fill="none"/>
+            <rect width="0" height="5" stroke="black"/>
+            <ellipse rx="5" ry="0" stroke="black"/>
+            <line x2="10" y2="10"/>
+            <polyline points="0 0 10 10"/>
+            </svg>"#,
+        );
+        assert!(d.outlines.is_empty());
+        assert!(d.strokes.is_empty());
+    }
+
+    #[test]
+    fn paint_is_inherited_and_a_style_outweighs_an_attribute() {
+        let d = drawn(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <g fill="none" stroke="#ff0000">
+              <rect width="5" height="5"/>
+              <rect width="5" height="5" fill="blue" style="fill: #00ff00; stroke: none"/>
+              <line x2="10" marker-end="url(#arrow)"/>
+              <polyline points="0 0 10 0 10 10" marker-start="url(#a)" marker-end="none"/>
+              <polygon points="0 0 10 0 10 10"/>
+            </g></svg>"##,
+        );
+        let paints: Vec<_> = d.outlines.iter().map(|o| (o.fill, o.line)).collect();
+        assert_eq!(
+            paints,
+            [
+                (None, Some([255, 0, 0])),
+                (Some([0, 255, 0]), None),
+                (None, Some([255, 0, 0]))
+            ]
+        );
+        assert_eq!(d.outlines[2].geometry, None);
+        let strokes: Vec<_> = d
+            .strokes
+            .iter()
+            .map(|s| (s.points.len(), s.heads))
+            .collect();
+        assert_eq!(strokes, [(2, [false, true]), (3, [true, false])]);
+    }
+
+    #[test]
+    fn a_filled_path_is_an_outline_and_an_open_unfilled_one_a_line() {
+        let d = drawn(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <path d="M0 0 L10 0 L10 10"/>
+            <path d="M0 0 L10 0 L10 10" fill="none" stroke="black"/>
+            <path d="M0 0 L10 0 L10 10 L0 0" fill="none" stroke="black"/>
+            <path d="M0 0 L10 0" stroke="black"/>
+            </svg>"#,
+        );
+        assert_eq!(d.outlines.len(), 2);
+        assert_eq!(d.outlines[0].fill, Some([0, 0, 0]));
+        // Ends that meet close the path, filled or not.
+        assert_eq!(d.outlines[1].fill, None);
+        assert_eq!(d.outlines[1].points.len(), 4);
+        // Too few points to close: a line, filled as it is.
+        let strokes: Vec<usize> = d.strokes.iter().map(|s| s.points.len()).collect();
+        assert_eq!(strokes, [3, 2]);
+    }
+
+    #[test]
+    fn a_text_is_boxed_by_its_size_and_anchor_and_its_parts_by_their_heights() {
+        let d = drawn(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <text x="10" y="20" font-size="10">  a
+               b </text>
+            <text x="100" y="20" font-size="10" text-anchor="middle" textLength="40">mid</text>
+            <text style="font-size: 10px" text-anchor="end">
+              <tspan x="50" y="40">one</tspan><tspan x="80" y="40">two</tspan>
+              <tspan x="50" y="60">three</tspan><tspan>no place</tspan>
+            </text>
+            <text x="0" y="0">   </text>
+            </svg>"#,
+        );
+        let texts: Vec<&str> = d.labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["a b", "mid", "one", "two", "three"]);
+        // Three letters a little over half the size wide, from the baseline
+        // up most of the size and down the rest.
+        let b = d.labels[0].bounds;
+        let expected = [10.0, 11.5, 10.0 + 3.0 * 5.5, 21.5];
+        assert!((0..4).all(|i| (b[i] - expected[i]).abs() < 1e-9), "{b:?}");
+        assert_eq!(d.labels[1].bounds[0], 80.0);
+        assert_eq!(d.labels[1].bounds[2], 120.0);
+        // Anchored at their end.
+        assert!((d.labels[2].bounds[2] - 50.0).abs() < 1e-9);
+        let lines: Vec<usize> = d.labels.iter().map(|l| l.line).collect();
+        assert_eq!(lines[2], lines[3]);
+        assert!(lines[0] < lines[1] && lines[1] < lines[2] && lines[3] < lines[4]);
+    }
+}

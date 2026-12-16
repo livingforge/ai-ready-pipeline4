@@ -619,3 +619,569 @@ pub(crate) fn read(bytes: &[u8], size: [f64; 2]) -> Option<Drawn> {
     }
     Some(drawn)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Option<[u8; 3]> = Some([255, 0, 0]);
+    const BLUE: Option<[u8; 3]> = Some([0, 0, 255]);
+    const BLACK: Option<[u8; 3]> = Some([0, 0, 0]);
+    const WHITE: Option<[u8; 3]> = Some([255, 255, 255]);
+
+    fn ints(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn record(kind: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes = kind.to_le_bytes().to_vec();
+        bytes.extend(u32::try_from(8 + body.len()).unwrap().to_le_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    /// A header with the bounds `bounds`, the frame `frame` (hundredths of a
+    /// millimetre) and a device `device` pixels and `millimetres` large.
+    fn header(
+        bounds: [i32; 4],
+        frame: [i32; 4],
+        device: [i32; 2],
+        millimetres: [i32; 2],
+    ) -> Vec<u8> {
+        let mut body = ints(&bounds);
+        body.extend(ints(&frame));
+        body.extend(b" EMF");
+        body.resize(64, 0);
+        body.extend(ints(&device));
+        body.extend(ints(&millimetres));
+        record(1, &body)
+    }
+
+    fn ended(mut bytes: Vec<u8>, records: &[Vec<u8>]) -> Vec<u8> {
+        for r in records {
+            bytes.extend(r);
+        }
+        bytes.extend(record(14, &[0; 12]));
+        bytes
+    }
+
+    /// A metafile of `records` whose bounds are 100 units square, unframed.
+    fn metafile(records: &[Vec<u8>]) -> Vec<u8> {
+        ended(header([0, 0, 99, 99], [0; 4], [0, 0], [0, 0]), records)
+    }
+
+    /// What `records` draw in a picture a pixel a unit.
+    fn draw(records: &[Vec<u8>]) -> Drawn {
+        read(&metafile(records), [100.0, 100.0]).unwrap()
+    }
+
+    fn rect(kind: u32, [l, t, r, b]: [i32; 4]) -> Vec<u8> {
+        record(kind, &ints(&[l, t, r, b]))
+    }
+
+    fn select(handle: u32) -> Vec<u8> {
+        record(37, &handle.to_le_bytes())
+    }
+
+    fn pen(handle: i32, style: i32, reference: i32) -> Vec<u8> {
+        record(38, &ints(&[handle, style, 1, 0, reference]))
+    }
+
+    fn brush(handle: i32, style: i32, reference: i32) -> Vec<u8> {
+        record(39, &ints(&[handle, style, reference, 0]))
+    }
+
+    fn move_to(x: i32, y: i32) -> Vec<u8> {
+        record(27, &ints(&[x, y]))
+    }
+
+    fn line_to(x: i32, y: i32) -> Vec<u8> {
+        record(54, &ints(&[x, y]))
+    }
+
+    /// A record of `count` points of 16 bits, `points` given.
+    fn short_points(kind: u32, count: i32, points: &[[i16; 2]]) -> Vec<u8> {
+        let mut body = ints(&[0, 0, 0, 0, count]);
+        body.extend(points.iter().flatten().flat_map(|n| n.to_le_bytes()));
+        record(kind, &body)
+    }
+
+    fn world(kind: u32, m: [f32; 6], mode: u32) -> Vec<u8> {
+        let mut body: Vec<u8> = m.iter().flat_map(|n| n.to_le_bytes()).collect();
+        body.extend(mode.to_le_bytes());
+        record(kind, &body)
+    }
+
+    /// A string of 16-bit letters at `at`, with the advances `advances`
+    /// where any are given.
+    fn text(at: [i32; 2], text: &str, options: i32, advances: &[i32]) -> Vec<u8> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut string: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        string.resize(string.len().next_multiple_of(4), 0);
+        let offset = 8 + 68;
+        let spacing = if advances.is_empty() {
+            0
+        } else {
+            offset + string.len()
+        };
+        let mut body = vec![0; 28];
+        body.extend(ints(&[
+            at[0],
+            at[1],
+            i32::try_from(units.len()).unwrap(),
+            i32::try_from(offset).unwrap(),
+            options,
+            0,
+            0,
+            0,
+            0,
+            i32::try_from(spacing).unwrap(),
+        ]));
+        body.extend(string);
+        body.extend(ints(advances));
+        record(84, &body)
+    }
+
+    fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
+        points
+            .iter()
+            .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+                [
+                    b[0].min(p[0]),
+                    b[1].min(p[1]),
+                    b[2].max(p[0]),
+                    b[3].max(p[1]),
+                ]
+            })
+    }
+
+    fn close(a: [f64; 4], b: [f64; 4]) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() < 1e-9)
+    }
+
+    type Colour = Option<[u8; 3]>;
+
+    fn paints(drawn: &Drawn) -> Vec<(Colour, Colour)> {
+        drawn.outlines.iter().map(|o| (o.fill, o.line)).collect()
+    }
+
+    #[test]
+    fn what_is_no_enhanced_metafile_gives_nothing() {
+        assert!(read(&[], [100.0, 100.0]).is_none());
+        let good = metafile(&[]);
+        assert!(read(&good, [100.0, 100.0]).is_some());
+        let mut unsigned = good.clone();
+        unsigned[40..44].copy_from_slice(b" WMF");
+        assert!(read(&unsigned, [100.0, 100.0]).is_none());
+        let mut other = good.clone();
+        other[0] = 2;
+        assert!(read(&other, [100.0, 100.0]).is_none());
+        // A header cut short of the device it was made on.
+        assert!(read(&good[..60], [100.0, 100.0]).is_none());
+        // Bounds of no area, and no frame to fall back on.
+        let empty = header([0, 0, -1, 5], [0; 4], [0, 0], [0, 0]);
+        assert!(read(&empty, [100.0, 100.0]).is_none());
+    }
+
+    #[test]
+    fn boxes_are_white_with_a_black_outline_and_scaled_to_the_picture() {
+        let records = [
+            rect(43, [10, 20, 30, 40]),
+            rect(44, [0, 0, 10, 10]),
+            rect(42, [0, 0, 20, 10]),
+        ];
+        let drawn = read(&metafile(&records), [200.0, 50.0]).unwrap();
+        let shapes: Vec<_> = drawn
+            .outlines
+            .iter()
+            .map(|o| (o.geometry, o.fill, o.line, o.points.len()))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                (Some("rect"), WHITE, BLACK, 4),
+                (Some("roundRect"), WHITE, BLACK, 4),
+                (Some("ellipse"), WHITE, BLACK, 32)
+            ]
+        );
+        assert_eq!(
+            drawn.outlines[0].points,
+            [[20.0, 10.0], [60.0, 10.0], [60.0, 20.0], [20.0, 20.0]]
+        );
+        // The ellipse keeps to its box.
+        let b = bounds(&drawn.outlines[2].points);
+        assert!(close(b, [0.0, 0.0, 40.0, 5.0]), "{b:?}");
+    }
+
+    /// The frame, in hundredths of a millimetre, says what the picture
+    /// fills: a device of 1000 pixels in 100 millimetres has 10 a
+    /// millimetre, so a frame from 10 mm to 20 mm is units 100 to 200.
+    #[test]
+    fn the_frame_in_hundredths_of_a_millimetre_places_the_picture() {
+        let framed = ended(
+            header(
+                [0, 0, 9, 9],
+                [1000, 0, 2000, 1000],
+                [1000, 1000],
+                [100, 100],
+            ),
+            &[rect(43, [110, 20, 130, 40])],
+        );
+        let drawn = read(&framed, [100.0, 100.0]).unwrap();
+        assert_eq!(
+            drawn.outlines[0].points,
+            [[10.0, 20.0], [30.0, 20.0], [30.0, 40.0], [10.0, 40.0]]
+        );
+        // A frame of no area: the bounds, their last unit included.
+        let unframed = ended(
+            header([100, 0, 199, 99], [5, 5, 5, 5], [1000, 1000], [100, 100]),
+            &[rect(43, [110, 20, 130, 40])],
+        );
+        let drawn = read(&unframed, [100.0, 100.0]).unwrap();
+        assert_eq!(drawn.outlines[0].points[0], [10.0, 20.0]);
+    }
+
+    #[test]
+    fn pens_and_brushes_paint_what_is_drawn_after_they_are_selected() {
+        let drawn = draw(&[
+            // The stock null brush, then the stock null pen.
+            select(0x8000_0005),
+            rect(43, [0, 0, 10, 10]),
+            select(0x8000_0008),
+            rect(43, [0, 0, 10, 10]),
+            // Colours are written red, green, blue from the low byte up.
+            brush(1, 0, 0x0000_00ff),
+            select(1),
+            rect(43, [0, 0, 10, 10]),
+            pen(2, 0, 0x00ff_0000),
+            select(2),
+            rect(43, [0, 0, 10, 10]),
+            // A pen of the null style, and a brush of it.
+            pen(3, 5, 0x00ff_0000),
+            select(3),
+            rect(43, [0, 0, 10, 10]),
+            brush(4, 1, 0x0000_00ff),
+            select(4),
+            rect(43, [0, 0, 10, 10]),
+        ]);
+        assert_eq!(
+            paints(&drawn),
+            [(None, BLACK), (RED, None), (RED, BLUE), (RED, None)]
+        );
+    }
+
+    #[test]
+    fn an_extended_pen_has_its_colour_and_style_further_in() {
+        let ext = |handle: i32, style: i32, reference: i32| {
+            record(95, &ints(&[handle, 0, 0, 0, 0, style, 1, 0, reference]))
+        };
+        let drawn = draw(&[
+            ext(1, 0, 0x0000_00ff),
+            select(1),
+            rect(43, [0, 0, 10, 10]),
+            ext(2, 0x0001_0005, 0),
+            select(2),
+            rect(43, [0, 0, 10, 10]),
+        ]);
+        assert_eq!(paints(&drawn), [(WHITE, RED), (WHITE, None)]);
+    }
+
+    #[test]
+    fn a_deleted_or_unknown_object_selects_nothing() {
+        let drawn = draw(&[
+            pen(1, 0, 0x0000_00ff),
+            record(40, &1u32.to_le_bytes()),
+            select(1),
+            // A stock font, not a pen or brush.
+            select(0x8000_000d),
+            select(77),
+            rect(43, [0, 0, 10, 10]),
+        ]);
+        assert_eq!(paints(&drawn), [(WHITE, BLACK)]);
+    }
+
+    #[test]
+    fn a_line_runs_on_from_where_the_pen_is_and_a_null_pen_only_moves_it() {
+        let drawn = draw(&[
+            move_to(10, 10),
+            line_to(20, 10),
+            select(0x8000_0008),
+            line_to(20, 30),
+            select(0x8000_0007),
+            line_to(40, 30),
+        ]);
+        let strokes: Vec<_> = drawn.strokes.iter().map(|s| s.points.clone()).collect();
+        assert_eq!(
+            strokes,
+            [
+                vec![[10.0, 10.0], [20.0, 10.0]],
+                vec![[20.0, 30.0], [40.0, 30.0]]
+            ]
+        );
+        assert!(drawn.strokes.iter().all(|s| s.heads == [false, false]));
+    }
+
+    #[test]
+    fn records_of_short_points_draw_lines_polygons_and_curves() {
+        let three = [[0, 0], [10, 0], [10, 10]];
+        let drawn = draw(&[
+            short_points(87, 3, &three),
+            short_points(86, 3, &three),
+            short_points(85, 4, &[[0, 0], [0, 10], [10, 10], [10, 0]]),
+        ]);
+        assert_eq!(drawn.outlines.len(), 1);
+        assert_eq!(drawn.outlines[0].geometry, None);
+        assert_eq!(drawn.outlines[0].points.len(), 3);
+        assert_eq!(drawn.strokes.len(), 2);
+        assert_eq!(
+            drawn.strokes[0].points,
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]
+        );
+        let curve = &drawn.strokes[1].points;
+        assert_eq!(curve.len(), 9);
+        assert_eq!(curve[0], [0.0, 0.0]);
+        assert_eq!(*curve.last().unwrap(), [10.0, 0.0]);
+    }
+
+    #[test]
+    fn a_curve_onward_starts_where_the_pen_is_and_leaves_it_at_its_end() {
+        let drawn = draw(&[
+            move_to(0, 0),
+            short_points(88, 3, &[[0, 10], [10, 10], [10, 0]]),
+            line_to(20, 0),
+        ]);
+        assert_eq!(drawn.strokes.len(), 2);
+        let curve = &drawn.strokes[0].points;
+        assert_eq!(curve.len(), 9);
+        assert_eq!(curve[0], [0.0, 0.0]);
+        assert_eq!(*curve.last().unwrap(), [10.0, 0.0]);
+        assert_eq!(drawn.strokes[1].points, [[10.0, 0.0], [20.0, 0.0]]);
+    }
+
+    #[test]
+    fn a_count_of_points_past_its_record_or_of_one_point_draws_nothing() {
+        let drawn = draw(&[
+            short_points(87, 100, &[[0, 0], [10, 0]]),
+            short_points(87, 1, &[[0, 0]]),
+            short_points(86, 1, &[[0, 0]]),
+            // Points of 32 bits: three told, two given.
+            record(4, &ints(&[0, 0, 0, 0, 3, 0, 0, 10, 0])),
+        ]);
+        assert!(drawn.outlines.is_empty());
+        assert!(drawn.strokes.is_empty());
+    }
+
+    #[test]
+    fn several_figures_in_one_record_are_drawn_one_by_one() {
+        let several = |kind: u32, counts: &[i32], points: &[[i16; 2]]| {
+            let total = i32::try_from(points.len()).unwrap();
+            let mut body = ints(&[0, 0, 0, 0, i32::try_from(counts.len()).unwrap(), total]);
+            body.extend(ints(counts));
+            body.extend(points.iter().flatten().flat_map(|n| n.to_le_bytes()));
+            record(kind, &body)
+        };
+        let six = [[0, 0], [10, 0], [10, 10], [50, 50], [60, 50], [60, 60]];
+        let drawn = draw(&[
+            several(91, &[3, 3], &six),
+            several(90, &[2, 4], &six),
+            // Counts past the points given: the figures before them only.
+            several(90, &[3, 9], &six),
+        ]);
+        assert_eq!(drawn.outlines.len(), 2);
+        assert_eq!(drawn.outlines[1].points[0], [50.0, 50.0]);
+        let strokes: Vec<usize> = drawn.strokes.iter().map(|s| s.points.len()).collect();
+        assert_eq!(strokes, [2, 4, 3]);
+    }
+
+    #[test]
+    fn a_path_draws_only_when_it_is_filled_or_stroked() {
+        let figure = [move_to(0, 0), line_to(10, 0), line_to(10, 10)];
+        let path = |inner: &[Vec<u8>], last: &[Vec<u8>]| {
+            let mut records = vec![record(59, &[])];
+            records.extend(figure.iter().cloned());
+            records.extend(inner.iter().cloned());
+            records.push(record(60, &[]));
+            records.extend(last.iter().cloned());
+            records
+        };
+        let fill_and_stroke = record(63, &[0; 16]);
+        let stroke = record(64, &[0; 16]);
+        let fill = record(62, &[0; 16]);
+        // Closed, filled and drawn.
+        let drawn = draw(&path(
+            &[record(61, &[])],
+            std::slice::from_ref(&fill_and_stroke),
+        ));
+        assert_eq!(paints(&drawn), [(WHITE, BLACK)]);
+        assert_eq!(drawn.outlines[0].points.len(), 3);
+        assert_eq!(drawn.outlines[0].geometry, None);
+        assert!(drawn.strokes.is_empty());
+        // Open and drawn: a line.
+        let drawn = draw(&path(&[], &[stroke]));
+        assert!(drawn.outlines.is_empty());
+        assert_eq!(drawn.strokes[0].points.len(), 3);
+        // Open and filled: an outline with no line.
+        let drawn = draw(&path(&[], &[fill]));
+        assert_eq!(paints(&drawn), [(WHITE, None)]);
+        // Made but neither filled nor drawn, or abandoned: nothing.
+        let drawn = draw(&path(&[rect(43, [20, 20, 30, 30])], &[]));
+        assert!(drawn.outlines.is_empty() && drawn.strokes.is_empty());
+        let drawn = draw(&path(&[], &[record(66, &[]), fill_and_stroke]));
+        assert!(drawn.outlines.is_empty() && drawn.strokes.is_empty());
+    }
+
+    #[test]
+    fn the_world_transform_is_set_reset_and_combined_before_or_after() {
+        let scale = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let shift = [1.0, 0.0, 0.0, 1.0, 10.0, 0.0];
+        let drawn = draw(&[
+            world(35, [2.0, 0.0, 0.0, 2.0, 10.0, 0.0], 0),
+            rect(43, [0, 0, 10, 10]),
+            world(36, scale, 1),
+            rect(43, [0, 0, 10, 10]),
+            // Scaled before the shift, then after it.
+            world(35, shift, 0),
+            world(36, scale, 2),
+            rect(43, [0, 0, 10, 10]),
+            world(35, shift, 0),
+            world(36, scale, 3),
+            rect(43, [0, 0, 10, 10]),
+            // A mode it does not know leaves the transform as it is.
+            world(36, [9.0; 6], 9),
+            rect(43, [0, 0, 1, 1]),
+            // Turned: what it draws is no longer told.
+            world(35, [0.0, 1.0, -1.0, 0.0, 50.0, 0.0], 0),
+            rect(43, [0, 0, 10, 10]),
+        ]);
+        let corners: Vec<[f64; 4]> = drawn.outlines.iter().map(|o| bounds(&o.points)).collect();
+        assert_eq!(
+            corners[..5],
+            [
+                [10.0, 0.0, 30.0, 20.0],
+                [0.0, 0.0, 10.0, 10.0],
+                [10.0, 0.0, 30.0, 20.0],
+                [20.0, 0.0, 40.0, 20.0],
+                [20.0, 0.0, 22.0, 2.0]
+            ]
+        );
+        let geometries: Vec<_> = drawn.outlines.iter().map(|o| o.geometry).collect();
+        assert_eq!(geometries[4], Some("rect"));
+        assert_eq!(geometries[5], None);
+    }
+
+    #[test]
+    fn a_restored_state_is_the_one_saved_and_a_restore_of_nothing_keeps_it() {
+        let save = record(33, &[]);
+        let restore = |n: i32| record(34, &ints(&[n]));
+        let drawn = draw(&[
+            save.clone(),
+            select(0x8000_0008),
+            save,
+            select(0x8000_0005),
+            restore(-1),
+            rect(43, [0, 0, 10, 10]),
+            // By number from the first saved.
+            restore(1),
+            rect(43, [0, 0, 10, 10]),
+            select(0x8000_0005),
+            restore(-1),
+            rect(43, [0, 0, 10, 10]),
+        ]);
+        assert_eq!(
+            paints(&drawn),
+            [(WHITE, None), (WHITE, BLACK), (None, BLACK)]
+        );
+    }
+
+    #[test]
+    fn a_scaled_mapping_takes_the_window_to_the_viewport() {
+        let window = [
+            record(9, &ints(&[1000, 1000])),
+            record(10, &ints(&[500, 0])),
+            record(11, &ints(&[100, 100])),
+            record(12, &ints(&[0, 0])),
+        ];
+        let mut records = window.to_vec();
+        // A pixel a unit: the window and viewport go unused.
+        records.push(rect(43, [10, 0, 20, 10]));
+        records.push(record(17, &8u32.to_le_bytes()));
+        records.push(rect(43, [500, 0, 1000, 500]));
+        records.push(record(17, &1u32.to_le_bytes()));
+        records.push(rect(43, [10, 0, 20, 10]));
+        let drawn = draw(&records);
+        let corners: Vec<[f64; 4]> = drawn.outlines.iter().map(|o| bounds(&o.points)).collect();
+        assert_eq!(
+            corners,
+            [
+                [10.0, 0.0, 20.0, 10.0],
+                [0.0, 0.0, 50.0, 50.0],
+                [10.0, 0.0, 20.0, 10.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_string_is_boxed_by_its_font_its_advances_and_its_alignment() {
+        let drawn = draw(&[
+            text([10, 20], " Hi ", 0, &[]),
+            // A font 20 high, written as a negative height.
+            record(82, &ints(&[5, -20])),
+            select(5),
+            text([10, 20], "Hi", 0, &[5, 7]),
+            // Centred, from the baseline.
+            record(22, &30u32.to_le_bytes()),
+            text([50, 50], "Hi", 0, &[5, 7]),
+            // From where the pen is.
+            record(22, &1u32.to_le_bytes()),
+            move_to(70, 70),
+            text([0, 0], "Hi", 0, &[5, 7]),
+        ]);
+        let texts: Vec<&str> = drawn.labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Hi", "Hi", "Hi", "Hi"]);
+        let boxes: Vec<[f64; 4]> = drawn.labels.iter().map(|l| l.bounds).collect();
+        // Spaces counted, at about half the default height of 12 a letter.
+        assert!(
+            close(boxes[0], [10.0, 20.0, 10.0 + 4.0 * 0.55 * 12.0, 32.0]),
+            "{boxes:?}"
+        );
+        assert!(close(boxes[1], [10.0, 20.0, 22.0, 40.0]), "{boxes:?}");
+        assert!(close(boxes[2], [44.0, 34.0, 56.0, 54.0]), "{boxes:?}");
+        assert!(close(boxes[3], [70.0, 70.0, 82.0, 90.0]), "{boxes:?}");
+        let lines: Vec<usize> = drawn.labels.iter().map(|l| l.line).collect();
+        assert_eq!(lines, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn glyph_numbers_blank_strings_and_strings_past_their_record_give_no_words() {
+        let mut past = text([0, 0], "Hi", 0, &[]);
+        past[48..52].copy_from_slice(&1000u32.to_le_bytes());
+        let drawn = draw(&[
+            text([0, 0], "Hi", 0x10, &[]),
+            text([0, 0], "   ", 0, &[]),
+            text([0, 0], "", 0, &[]),
+            past,
+        ]);
+        assert!(drawn.labels.is_empty());
+    }
+
+    #[test]
+    fn the_reading_stops_at_the_end_record_or_at_a_record_that_cannot_be() {
+        let box_ = rect(43, [0, 0, 10, 10]);
+        let drawn = draw(&[box_.clone(), record(14, &[0; 12]), box_.clone()]);
+        assert_eq!(drawn.outlines.len(), 1);
+        // A record longer than what is left of the metafile.
+        let mut long = header([0, 0, 99, 99], [0; 4], [0, 0], [0, 0]);
+        long.extend(box_.clone());
+        long.extend(43u32.to_le_bytes());
+        long.extend(1000u32.to_le_bytes());
+        long.extend(box_.clone());
+        assert_eq!(read(&long, [100.0, 100.0]).unwrap().outlines.len(), 1);
+        // A record shorter than its own kind and length.
+        let mut short = header([0, 0, 99, 99], [0; 4], [0, 0], [0, 0]);
+        short.extend(box_.clone());
+        short.extend(43u32.to_le_bytes());
+        short.extend(4u32.to_le_bytes());
+        short.extend(box_);
+        assert_eq!(read(&short, [100.0, 100.0]).unwrap().outlines.len(), 1);
+    }
+}

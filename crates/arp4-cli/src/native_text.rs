@@ -407,3 +407,331 @@ pub fn delimited(raw: &str, delimiter: u8) -> Result<Sheet> {
     );
     Ok(cells.finish())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extraction::CellValue;
+
+    struct ReadCell {
+        id: String,
+        address: String,
+        value: String,
+        position: TextPosition,
+    }
+
+    fn read(sheet: &Sheet) -> Vec<ReadCell> {
+        sheet
+            .cells
+            .iter()
+            .map(|cell| {
+                let CellValue::String(value) = cell.value() else {
+                    panic!("{} is not text", cell.address());
+                };
+                ReadCell {
+                    id: cell.id().to_owned(),
+                    address: cell.address().to_owned(),
+                    value: value.to_owned(),
+                    position: serde_json::from_value(cell.position().unwrap().into_owned())
+                        .unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    /// Each cell's bytes in `raw`, in order and not overlapping.
+    fn originals<'a>(raw: &'a str, cells: &[ReadCell]) -> Vec<&'a str> {
+        let mut end = 0;
+        cells
+            .iter()
+            .map(|cell| {
+                let p = &cell.position;
+                assert!(
+                    end <= p.byte_start && p.byte_start <= p.byte_end,
+                    "{} overlaps",
+                    cell.address
+                );
+                assert!(p.line_start >= 1 && p.line_start <= p.line_end);
+                end = p.byte_end;
+                &raw[p.byte_start..p.byte_end]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lines_are_read_whatever_ends_them() {
+        let raw = "a\r\nbb\rc\n\nd";
+        let cells = read(&lines(raw).unwrap());
+        let values: Vec<_> = cells.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["a", "bb", "c", "", "d"]);
+        assert_eq!(originals(raw, &cells), values);
+        for (index, cell) in cells.iter().enumerate() {
+            let line = index as u32 + 1;
+            assert_eq!(cell.id, format!("text-{line}"));
+            assert_eq!(cell.address, format!("A{line}"));
+            assert_eq!(cell.position.kind, "line");
+            assert_eq!(
+                (cell.position.line_start, cell.position.line_end),
+                (line, line),
+                "{}",
+                cell.value
+            );
+            assert_eq!((cell.position.record, cell.position.column), (None, None));
+        }
+        assert_eq!(
+            cells
+                .iter()
+                .map(|c| (c.position.byte_start, c.position.byte_end))
+                .collect::<Vec<_>>(),
+            [(0, 1), (3, 5), (6, 7), (8, 8), (9, 10)]
+        );
+    }
+
+    #[test]
+    fn a_final_line_break_starts_no_line_and_an_empty_text_has_none() {
+        for (raw, expected) in [
+            ("", vec![]),
+            ("x", vec!["x"]),
+            ("x\n", vec!["x"]),
+            ("x\r\n", vec!["x"]),
+            ("\n", vec![""]),
+            ("x\n\n", vec!["x", ""]),
+        ] {
+            let cells = read(&lines(raw).unwrap());
+            let values: Vec<_> = cells.iter().map(|c| c.value.as_str()).collect();
+            assert_eq!(values, expected, "{raw:?}");
+        }
+    }
+
+    /// A byte order mark is not text, but the bytes are counted from the
+    /// start of the file that holds it.
+    #[test]
+    fn a_byte_order_mark_is_left_out_of_the_text_but_counted_in_its_bytes() {
+        let raw = "\u{feff}x\ny";
+        let cells = read(&lines(raw).unwrap());
+        assert_eq!(cells[0].value, "x");
+        assert_eq!(
+            (cells[0].position.byte_start, cells[0].position.line_start),
+            (3, 1)
+        );
+        assert_eq!(originals(raw, &cells), ["x", "y"]);
+        let raw = "\u{feff}# 題\n本文\n";
+        let cells = read(&markdown(raw).unwrap());
+        assert_eq!(cells[0].value, "# 題");
+        assert_eq!(cells[0].position.headings, ["題"]);
+        assert_eq!(originals(raw, &cells), ["# 題", "本文"]);
+        let raw = "\u{feff}a,b";
+        let cells = read(&delimited(raw, b',').unwrap());
+        assert_eq!(cells[0].value, "a");
+        assert_eq!(originals(raw, &cells), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_text_of_more_lines_than_a_sheet_holds_is_refused() {
+        let raw = "\n".repeat(1_048_577);
+        for (reader, result) in [("lines", lines(&raw)), ("markdown", markdown(&raw))] {
+            let error = result.err().unwrap_or_else(|| panic!("{reader} read it"));
+            assert!(
+                error.to_string().contains("line budget"),
+                "{reader}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_blocks_carry_the_headings_they_lie_under() {
+        let raw = "# A\ntext a\n## B\ntext b\n# C\ntext c\n";
+        let cells = read(&markdown(raw).unwrap());
+        let found: Vec<_> = cells
+            .iter()
+            .map(|c| {
+                (
+                    c.value.as_str(),
+                    c.position.kind.as_str(),
+                    c.position.headings.join(">"),
+                    c.position.line_start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("# A", "heading", "A".into(), 1),
+                ("text a", "paragraph", "A".into(), 2),
+                ("## B", "heading", "A>B".into(), 3),
+                ("text b", "paragraph", "A>B".into(), 4),
+                ("# C", "heading", "C".into(), 5),
+                ("text c", "paragraph", "C".into(), 6),
+            ]
+        );
+        assert_eq!(originals(raw, &cells).len(), 6);
+    }
+
+    #[test]
+    fn markdown_keeps_front_matter_tables_rules_and_text_outside_any_block() {
+        let raw = "---\ntitle: x\n---\n\n[ref]: https://example.com\n\n| 列1 | 列2 |\n|---|---|\n| a | b |\n\n***\n";
+        let cells = read(&markdown(raw).unwrap());
+        let found: Vec<_> = cells
+            .iter()
+            .map(|c| {
+                (
+                    c.position.kind.as_str(),
+                    c.value.as_str(),
+                    c.position.line_start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("front_matter", "---\ntitle: x\n---", 1),
+                // A link definition makes no event, but it is still evidence.
+                ("raw", "[ref]: https://example.com", 5),
+                ("table", "| 列1 | 列2 |\n|---|---|\n| a | b |", 7),
+                ("rule", "***", 11),
+            ]
+        );
+        assert_eq!(cells[2].position.columns, ["列1", "列2"]);
+        assert_eq!(cells[2].position.line_end, 9);
+        assert!(cells.iter().all(|c| c.position.headings.is_empty()));
+    }
+
+    /// Whatever the blocks, every line that is not blank lies in exactly one
+    /// cell, and each cell is the very text of its bytes.
+    #[test]
+    fn every_non_blank_line_of_markdown_lies_in_one_cell() {
+        for raw in [
+            "# 題\r\n\r\n本文\r\n続き\r\n",
+            "- a\n  - b\n\n> 引用\n> 続き\n\n```rust\nfn x() {}\n```\n",
+            "<div>\nhtml\n</div>\n\n本文[^1]\n\n[^1]: 注\n",
+            "本文\n\n\u{3000}\n\n次\n",
+            "見出し\n===\n\n   \n\t\n末尾",
+        ] {
+            let cells = read(&markdown(raw).unwrap());
+            let originals = originals(raw, &cells);
+            for (cell, original) in cells.iter().zip(&originals) {
+                assert_eq!(cell.value, *original, "{raw:?}");
+            }
+            let mut offset = 0;
+            for line in raw.split_inclusive('\n') {
+                let start = offset;
+                offset += line.len();
+                if line.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+                    continue;
+                }
+                let holding = cells
+                    .iter()
+                    .filter(|c| c.position.byte_start <= start && start < c.position.byte_end)
+                    .count();
+                assert_eq!(holding, 1, "{line:?} of {raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn delimited_fields_are_decoded_but_located_with_their_quotes() {
+        let raw = "a,b\r\n\"x,1\",\"he said \"\"hi\"\"\"\n";
+        let sheet = delimited(raw, b',').unwrap();
+        assert_eq!(sheet["part"], "delimited:records");
+        let cells = read(&sheet);
+        let found: Vec<_> = cells
+            .iter()
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    c.address.as_str(),
+                    c.value.as_str(),
+                    c.position.record,
+                    c.position.column,
+                    c.position.line_start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("record-1-column-1", "A1", "a", Some(1), Some(1), 1),
+                ("record-1-column-2", "B1", "b", Some(1), Some(2), 1),
+                ("record-2-column-1", "A2", "x,1", Some(2), Some(1), 2),
+                (
+                    "record-2-column-2",
+                    "B2",
+                    "he said \"hi\"",
+                    Some(2),
+                    Some(2),
+                    2
+                ),
+            ]
+        );
+        assert_eq!(
+            originals(raw, &cells),
+            ["a", "b", "\"x,1\"", "\"he said \"\"hi\"\"\""]
+        );
+        assert!(cells.iter().all(|c| c.position.kind == "field"));
+    }
+
+    #[test]
+    fn records_are_numbered_without_the_empty_lines_between_them() {
+        for (raw, lines) in [
+            ("a\n\nb\n", [1, 3]),
+            ("a\r\rb\r", [1, 3]),
+            ("a\r\n\r\nb", [1, 3]),
+        ] {
+            let cells = read(&delimited(raw, b',').unwrap());
+            let found: Vec<_> = cells
+                .iter()
+                .map(|c| (c.address.as_str(), c.value.as_str(), c.position.line_start))
+                .collect();
+            assert_eq!(
+                found,
+                [("A1", "a", lines[0]), ("A2", "b", lines[1])],
+                "{raw:?}"
+            );
+        }
+        // A quoted line break belongs to the field, which then spans two lines.
+        let raw = "\"x\r\ny\",z\n";
+        let cells = read(&delimited(raw, b',').unwrap());
+        assert_eq!(cells[0].value, "x\r\ny");
+        assert_eq!(
+            (cells[0].position.line_start, cells[0].position.line_end),
+            (1, 2)
+        );
+        assert_eq!(
+            (cells[1].address.as_str(), cells[1].position.line_start),
+            ("B1", 2)
+        );
+    }
+
+    #[test]
+    fn a_record_may_hold_as_many_fields_as_a_sheet_has_columns_and_no_more() {
+        let widest = "\t".repeat(16_383);
+        let cells = read(&delimited(&widest, b'\t').unwrap());
+        assert_eq!(cells.len(), 16_384);
+        assert_eq!(cells[26].address, "AA1");
+        assert_eq!(cells.last().unwrap().address, "XFD1");
+        let error = delimited(&"\t".repeat(16_384), b'\t').unwrap_err();
+        assert!(error.to_string().contains("column/cell budget"), "{error}");
+    }
+
+    #[test]
+    fn malformed_quoting_and_ragged_records_are_refused() {
+        for (raw, message) in [
+            ("\"abc", "unterminated quoted CSV field"),
+            ("a,\"b", "unterminated quoted CSV field"),
+            ("ab\"c", "quote in unquoted CSV field at byte 2"),
+            (
+                "\"a\"b",
+                "unexpected character after closing CSV quote at byte 3",
+            ),
+            ("a,b\nc\n", ""),
+        ] {
+            let error = delimited(raw, b',')
+                .err()
+                .unwrap_or_else(|| panic!("{raw:?} was read"));
+            assert!(error.to_string().contains(message), "{raw:?}: {error}");
+        }
+        // A quote that only doubles an escaped one does not end the field.
+        let cells = read(&delimited("\"a\"\"\",b", b',').unwrap());
+        assert_eq!(cells[0].value, "a\"");
+    }
+}

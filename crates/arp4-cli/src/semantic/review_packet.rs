@@ -552,3 +552,240 @@ impl<'a> ReviewBasis<'a> {
         Ok(packet)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Documents `a` and `b` of one source each, stated by items `a/x` in
+    /// module `app` and `b/y` in module `db`.
+    fn fixture() -> (Input, Model, Catalog) {
+        let mut sources = Vec::new();
+        for (document, text) in [("a", "enabled"), ("b", "visible")] {
+            let location = "/sheets/0/cells/0/value";
+            sources.push(json!({"id":hash(&encoded(&json!([document, location]))),
+                "document":document,"location":location,"text":text,
+                "context":{"sheet":"表","cell":"A1","row":1,"column":1,"number_format":"General"}}));
+        }
+        let input: Input = serde_json::from_value(json!({"schema_version":1,
+            "structure_requirements":{"a":[],"b":[]},"revisions":{"a":"a".repeat(64),"b":"b".repeat(64)},
+            "warnings":[],"sources":sources}))
+        .unwrap();
+        let reply = |document: &str, key: &str, module: &str, name: &str, text: &str| {
+            serde_json::from_value(json!({"packet":packet(&input, document).unwrap()["packet"],
+                "document":document,"modules":{module:name},"exclusions":[],"open_issues":[],
+                "items":[{"key":key,"name":key,"section":"process","subject":"画面","property":key,
+                    "condition":{"basis":"unspecified"},"value":{"kind":"text","text":text},
+                    "statement":text,"evidence":["s1"],
+                    "classification":{"category":"specification","module":module,"requirements":[],"related":[]}}]}))
+            .unwrap()
+        };
+        let replies = vec![
+            reply("a", "x", "app", "Application", "enabled"),
+            reply("b", "y", "db", "Database", "visible"),
+        ];
+        let (model, catalog, _) = assemble(&input, replies, "author").unwrap();
+        (input, model, catalog)
+    }
+
+    fn of(fixture: &(Input, Model, Catalog), document: Option<&str>) -> Value {
+        review_packet(&fixture.0, &fixture.1, &fixture.2, document).unwrap()
+    }
+
+    /// The model hash follows the input it was checked against.
+    fn rehash(fixture: &mut (Input, Model, Catalog)) {
+        fixture.1.input_hash = hash(&encoded(&serde_json::to_value(&fixture.0).unwrap()));
+    }
+
+    #[test]
+    fn a_selection_must_name_a_known_document_for_a_sheet_or_scope() {
+        let (input, model, catalog) = fixture();
+        let basis = ReviewBasis::new(&input, &model, &catalog).unwrap();
+        let scope = ReviewScope {
+            sources: vec!["s1".into()],
+            context: vec![],
+        };
+        for (document, sheet, scope, message) in [
+            (None, None, Some(&scope), "source scope requires document"),
+            (
+                Some("a"),
+                Some("表"),
+                Some(&scope),
+                "source scope requires document",
+            ),
+            (None, Some("表"), None, "sheet requires document"),
+            (Some("c"), None, None, "unknown document"),
+            (
+                Some("a"),
+                Some("missing"),
+                None,
+                "unknown or empty review sheet",
+            ),
+        ] {
+            let error = format!("{:#}", basis.packet(document, sheet, scope).unwrap_err());
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_naming_other_items_than_the_model_is_refused() {
+        let (input, model, mut catalog) = fixture();
+        let entry = catalog.entries.remove("b/y").unwrap();
+        assert!(ReviewBasis::new(&input, &model, &catalog).is_err());
+        catalog.entries.insert("b/z".into(), entry);
+        assert!(ReviewBasis::new(&input, &model, &catalog).is_err());
+    }
+
+    #[test]
+    fn the_packet_field_is_the_fingerprint_of_the_rest() {
+        let fixture = fixture();
+        for document in [Some("a"), None] {
+            let packet = of(&fixture, document);
+            assert_eq!(packet["packet"], packet_fingerprint(&packet));
+            assert_eq!(packet, of(&fixture, document), "deterministic");
+        }
+    }
+
+    /// Full source review is per document; the global packet compares claims.
+    #[test]
+    fn the_global_packet_shows_every_claim_and_module_but_no_sources() {
+        let fixture = fixture();
+        let global = of(&fixture, None);
+        assert!(global.get("sources").is_none());
+        assert!(global.get("exclusions").is_none());
+        let ids: Vec<&Value> = global["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &i["id"])
+            .collect();
+        assert_eq!(ids, [&json!("a/x"), &json!("b/y")]);
+        assert_eq!(
+            global["modules"],
+            json!({"app":"Application","db":"Database"})
+        );
+        // Without a document, a source shows its document with its alias.
+        assert_eq!(global["items"][1]["evidence"][0]["source"], "b/s1");
+    }
+
+    #[test]
+    fn a_document_packet_shows_its_own_sources_claims_and_modules() {
+        let fixture = fixture();
+        let a = of(&fixture, Some("a"));
+        assert_eq!(a["document"], "a");
+        assert_eq!(a["sources"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(a["sources"]["rows"][0][0], "s1");
+        assert_eq!(a["items"].as_array().unwrap().len(), 1);
+        assert_eq!(a["items"][0]["id"], "a/x");
+        assert_eq!(a["items"][0]["evidence"][0]["source"], "s1");
+        assert_eq!(a["modules"], json!({"app":"Application"}));
+        assert_eq!(a["external_sources"], json!([]));
+    }
+
+    /// A review stays current while nothing it shows changes.
+    #[test]
+    fn a_document_packet_changes_only_with_what_it_shows() {
+        let mut fixture = fixture();
+        let (a, b, global) = (
+            of(&fixture, Some("a")),
+            of(&fixture, Some("b")),
+            of(&fixture, None),
+        );
+        fixture.1.items[1].statement = "changed".into();
+        assert_eq!(of(&fixture, Some("a")), a);
+        assert_ne!(of(&fixture, Some("b"))["packet"], b["packet"]);
+        assert_ne!(of(&fixture, None)["packet"], global["packet"]);
+        // A link makes the target a dependency of the linking document.
+        fixture
+            .2
+            .entries
+            .get_mut("a/x")
+            .unwrap()
+            .related
+            .push("b/y".into());
+        let linked = of(&fixture, Some("a"));
+        assert_ne!(linked["packet"], a["packet"]);
+        assert_eq!(linked["relationship_targets"][0]["item"]["id"], "b/y");
+        assert_eq!(linked["external_sources"][0]["ref"], "b/s1");
+        assert_eq!(
+            linked["modules"],
+            json!({"app":"Application","db":"Database"})
+        );
+        fixture.1.items[1].statement = "changed again".into();
+        assert_ne!(of(&fixture, Some("a"))["packet"], linked["packet"]);
+    }
+
+    #[test]
+    fn a_warning_about_one_document_reaches_only_its_packet() {
+        let mut fixture = fixture();
+        let a = of(&fixture, Some("a"));
+        fixture.0.warnings.push("b: drawing not read".into());
+        rehash(&mut fixture);
+        assert_eq!(of(&fixture, Some("a"))["warnings"], a["warnings"]);
+        assert_eq!(of(&fixture, Some("a"))["items"], a["items"]);
+        let b = of(&fixture, Some("b"));
+        assert_eq!(b["warnings"], json!(["b: drawing not read"]));
+        assert!(
+            b["items"][0]["review_risk"]["signals"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("source_warning"))
+        );
+        // A warning naming no document concerns every claim.
+        fixture.0.warnings = vec!["unscoped".into()];
+        rehash(&mut fixture);
+        assert_eq!(
+            of(&fixture, Some("a"))["items"][0]["review_risk"]["score"],
+            2
+        );
+    }
+
+    #[test]
+    fn an_open_issue_reaches_only_the_packets_of_its_documents() {
+        let mut fixture = fixture();
+        fixture.2.open_issues = vec!["about b".into()];
+        fixture
+            .2
+            .open_issue_documents
+            .insert("about b".into(), BTreeSet::from(["b".to_owned()]));
+        assert_eq!(of(&fixture, Some("a"))["open_issues"], json!([]));
+        assert_eq!(of(&fixture, Some("b"))["open_issues"], json!(["about b"]));
+        assert_eq!(of(&fixture, None)["open_issues"], json!(["about b"]));
+    }
+
+    #[test]
+    fn review_risk_rises_with_requirements_relationships_and_warnings() {
+        let (_, model, catalog) = fixture();
+        let item = &model.items[0];
+        let classification = &catalog.entries["a/x"];
+        let plain = review_risk(item, classification, false);
+        assert_eq!(plain["level"], "low");
+        assert_eq!(plain["score"], 0);
+        assert_eq!(plain["signals"], json!([]));
+        assert_eq!(review_risk(item, classification, true)["level"], "medium");
+        let mut requirement = serde_json::to_value(item).unwrap();
+        requirement["kind"] = json!("requirement");
+        let requirement: spec::Item = serde_json::from_value(requirement).unwrap();
+        let mut linked: Classification =
+            serde_json::from_value(serde_json::to_value(classification).unwrap()).unwrap();
+        linked.related.push("b/y".into());
+        let risk = review_risk(&requirement, &linked, false);
+        assert_eq!(risk["level"], "high");
+        assert_eq!(risk["score"], 5);
+        assert_eq!(risk["signals"], json!(["requirement", "relationship"]));
+        assert_eq!(risk["purpose"], "triage_hint_not_approval");
+    }
+
+    #[test]
+    fn the_sources_of_an_item_include_its_condition_evidence() {
+        let (input, model, _) = fixture();
+        let mut item = serde_json::to_value(&model.items[0]).unwrap();
+        let other = json!({"source":input.sources[1].id,"start":0,"end":7,"quote":"visible"});
+        item["condition"] = json!({"basis":"stated","text":"visible","evidence":[other]});
+        let item: spec::Item = serde_json::from_value(item).unwrap();
+        assert_eq!(
+            item_source_ids(&item),
+            BTreeSet::from([input.sources[0].id.clone(), input.sources[1].id.clone()])
+        );
+    }
+}

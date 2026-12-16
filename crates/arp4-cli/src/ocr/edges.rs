@@ -506,3 +506,269 @@ pub(super) fn disagreement(
     }
     amiss
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture of `width` by `height` grey pixels, each as `shade` gives.
+    fn picture(width: usize, height: usize, shade: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| {
+                let value = shade(i % width, i / width);
+                [value, value, value, 255]
+            })
+            .collect()
+    }
+
+    /// The rules found, rounded to tenths of a pixel to compare.
+    fn found(rules: &[Rule]) -> Vec<(bool, f64, f64, f64)> {
+        let tenth = |n: f64| (n * 10.0).round() / 10.0;
+        rules
+            .iter()
+            .map(|rule| (rule.level, tenth(rule.at), tenth(rule.from), tenth(rule.to)))
+            .collect()
+    }
+
+    #[test]
+    fn two_pixels_are_as_far_apart_as_the_channel_they_differ_most_in() {
+        for (a, b, far) in [
+            ([0u8, 0, 0], [0u8, 0, 0], 0),
+            ([255, 255, 255], [247, 255, 255], 8),
+            ([10, 200, 30], [20, 180, 35], 20),
+            ([0, 0, 255], [255, 0, 0], 255),
+        ] {
+            assert_eq!(apart(&a, &b), far, "{a:?} {b:?}");
+            assert_eq!(apart(&b, &a), far, "{b:?} {a:?}");
+        }
+        // The alpha channel is no shade.
+        assert_eq!(apart(&[9, 9, 9, 0], &[9, 9, 9, 255]), 0);
+    }
+
+    #[test]
+    fn the_grain_is_what_pixels_side_by_side_mostly_differ_by() {
+        assert_eq!(grain(40, 40, &picture(40, 40, |_, _| 200)), 0);
+        // Every other column a little darker, as a picture saved with loss.
+        let grainy = picture(40, 40, |x, _| if x % 2 == 0 { 250 } else { 247 });
+        assert_eq!(grain(40, 40, &grainy), 3);
+        // A few edges in a flat picture are no grain.
+        let edged = picture(40, 40, |x, _| if x < 20 { 255 } else { 100 });
+        assert_eq!(grain(40, 40, &edged), 0);
+    }
+
+    #[test]
+    fn a_picture_too_small_or_short_of_pixels_has_no_changes() {
+        let flat = picture(2, 50, |_, _| 255);
+        assert!(separators(2, 50, &flat, 12.0, &[]).is_empty());
+        let lined = picture(100, 100, |_, y| if y == 50 { 240 } else { 255 });
+        assert!(separators(100, 100, &lined[..lined.len() - 4], 12.0, &[]).is_empty());
+        assert_eq!(separators(100, 100, &lined, 12.0, &[]).len(), 1);
+    }
+
+    #[test]
+    fn a_faint_thin_line_is_one_rule_in_its_middle() {
+        // A row and a column of pixels ten shades off the ground: the two
+        // sides of each are one change, in the middle of the line's pixel.
+        let pixels = picture(200, 160, |x, y| if y == 50 || x == 120 { 245 } else { 255 });
+        let rules = found(&separators(200, 160, &pixels, 12.0, &[]));
+        assert_eq!(
+            rules,
+            [(true, 50.5, 0.0, 200.0), (false, 120.5, 0.0, 160.0)],
+            "{rules:?}"
+        );
+        // A dark line on a dark ground is found alike.
+        let dark = picture(200, 160, |_, y| if y == 50 { 30 } else { 40 });
+        assert_eq!(
+            found(&separators(200, 160, &dark, 12.0, &[])),
+            [(true, 50.5, 0.0, 200.0)]
+        );
+    }
+
+    #[test]
+    fn a_change_smaller_than_the_least_step_is_none() {
+        // Seven shades is under the step; eight is one.
+        let under = picture(200, 100, |_, y| if y == 50 { 248 } else { 255 });
+        assert!(separators(200, 100, &under, 12.0, &[]).is_empty());
+        let at = picture(200, 100, |_, y| if y == 50 { 247 } else { 255 });
+        assert_eq!(separators(200, 100, &at, 12.0, &[]).len(), 1);
+    }
+
+    #[test]
+    fn the_grain_of_a_picture_raises_the_step_a_change_must_make() {
+        // A grain of 3 asks for 4 * 3 + 4 = 16 shades: a line 12 off the
+        // ground is lost in it, one 20 off is found.
+        let grained = |line: u8| {
+            picture(200, 100, move |x, y| {
+                let ground = if x % 2 == 0 { 250 } else { 247 };
+                if y == 50 { ground - line } else { ground }
+            })
+        };
+        assert!(separators(200, 100, &grained(12), 12.0, &[]).is_empty());
+        let rules = found(&separators(200, 100, &grained(20), 12.0, &[]));
+        assert_eq!(rules, [(true, 50.5, 0.0, 200.0)], "{rules:?}");
+    }
+
+    #[test]
+    fn the_edge_between_two_shades_lies_between_their_pixels() {
+        // A cell filled from row 50 down: one change, alone, where the
+        // fill begins.
+        let pixels = picture(200, 100, |_, y| if y >= 50 { 230 } else { 255 });
+        let rules = found(&separators(200, 100, &pixels, 12.0, &[]));
+        assert_eq!(rules, [(true, 50.0, 0.0, 200.0)], "{rules:?}");
+    }
+
+    #[test]
+    fn a_shade_that_changes_over_many_rows_is_no_edge() {
+        // Five shades a row down forty rows: each row differs from the one
+        // two away by ten, but the change is spread far wider than a line.
+        let pixels = picture(200, 120, |_, y| {
+            (255 - 5 * y.clamp(40, 80).saturating_sub(40)) as u8
+        });
+        assert!(separators(200, 120, &pixels, 12.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn stretches_of_a_line_too_short_alone_are_one_change_together() {
+        // em 12: a change is three heights of text, 36 pixels, at least.
+        // One stretch of 15 is too short; three along one line are long
+        // enough together, and each is kept.
+        let one = picture(200, 100, |x, y| {
+            if y == 50 && (20..35).contains(&x) {
+                230
+            } else {
+                255
+            }
+        });
+        assert!(separators(200, 100, &one, 12.0, &[]).is_empty());
+        let three = picture(200, 100, |x, y| {
+            if y == 50 && [20..35, 60..75, 100..115].iter().any(|r| r.contains(&x)) {
+                230
+            } else {
+                255
+            }
+        });
+        let rules = found(&separators(200, 100, &three, 12.0, &[]));
+        assert_eq!(
+            rules,
+            [
+                (true, 50.5, 20.0, 35.0),
+                (true, 50.5, 60.0, 75.0),
+                (true, 50.5, 100.0, 115.0)
+            ],
+            "{rules:?}"
+        );
+        // A stretch that runs through a word is a stroke of its letters:
+        // the two left are too short together.
+        let word = [[55.0, 40.0, 25.0, 20.0]];
+        let rules = found(&separators(200, 100, &three, 12.0, &word));
+        assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    #[test]
+    fn a_level_change_along_a_line_of_text_is_the_strokes_of_its_letters() {
+        // A long edge through the middle of words that cover most of it.
+        let pixels = picture(200, 100, |_, y| if y >= 50 { 230 } else { 255 });
+        let words = [[0.0, 44.0, 70.0, 12.0], [80.0, 44.0, 70.0, 12.0]];
+        assert!(separators(200, 100, &pixels, 12.0, &words).is_empty());
+        // Words that cover less than three fifths of it leave it.
+        let words = [[0.0, 44.0, 100.0, 12.0]];
+        assert_eq!(separators(200, 100, &pixels, 12.0, &words).len(), 1);
+        // An upright edge through a word is kept: letters are read along.
+        let pixels = picture(100, 200, |x, _| if x >= 50 { 230 } else { 255 });
+        let words = [[0.0, 44.0, 100.0, 12.0]];
+        assert_eq!(separators(100, 200, &pixels, 12.0, &words).len(), 1);
+    }
+
+    #[test]
+    fn a_word_in_the_strip_between_two_changes_keeps_them_apart() {
+        // A band ten rows high: its two edges are one gap, in its middle,
+        // where it holds no word.
+        let pixels = picture(
+            200,
+            100,
+            |_, y| if (50..60).contains(&y) { 230 } else { 255 },
+        );
+        let rules = found(&separators(200, 100, &pixels, 16.0, &[]));
+        assert_eq!(rules, [(true, 55.0, 0.0, 200.0)], "{rules:?}");
+        let words = [[80.0, 51.0, 40.0, 8.0]];
+        let rules = found(&separators(200, 100, &pixels, 16.0, &words));
+        assert_eq!(
+            rules,
+            [(true, 50.0, 0.0, 200.0), (true, 60.0, 0.0, 200.0)],
+            "{rules:?}"
+        );
+    }
+
+    fn placed(rects: &[([f64; 4], usize)]) -> Vec<Placed> {
+        rects
+            .iter()
+            .map(|(rect, cell)| Placed {
+                rect: *rect,
+                cell: *cell,
+            })
+            .collect()
+    }
+
+    fn upright(at: f64, from: f64, to: f64) -> Rule {
+        Rule {
+            level: false,
+            at,
+            from,
+            to,
+        }
+    }
+
+    #[test]
+    fn a_line_between_two_words_of_one_cell_is_amiss() {
+        let words = placed(&[([0.0, 0.0, 40.0, 10.0], 0), ([100.0, 0.0, 40.0, 10.0], 0)]);
+        let shown = [upright(70.0, 0.0, 10.0)];
+        assert_eq!(
+            disagreement(&words, &shown, &[], 10.0),
+            [(0, 1, "a line between, one cell")]
+        );
+        // In two cells, the layout parts them as the line does.
+        let words = placed(&[([0.0, 0.0, 40.0, 10.0], 0), ([100.0, 0.0, 40.0, 10.0], 1)]);
+        assert!(disagreement(&words, &shown, &[], 10.0).is_empty());
+    }
+
+    #[test]
+    fn a_line_that_runs_on_beside_two_words_of_one_cell_would_part_them() {
+        let words = placed(&[([0.0, 0.0, 40.0, 10.0], 0), ([100.0, 0.0, 40.0, 10.0], 0)]);
+        // From two heights of text under the words, it would run on
+        // between them.
+        let near = [upright(70.0, 30.0, 60.0)];
+        assert_eq!(
+            disagreement(&words, &near, &[], 10.0),
+            [(0, 1, "a line runs on between")]
+        );
+        // Further off, it is no line of theirs.
+        let far = [upright(70.0, 31.0, 60.0)];
+        assert!(disagreement(&words, &far, &[], 10.0).is_empty());
+        // Words a space apart are of one cell, whatever runs on.
+        let close = placed(&[([0.0, 0.0, 40.0, 10.0], 0), ([45.0, 0.0, 40.0, 10.0], 0)]);
+        assert!(disagreement(&close, &[upright(42.5, 30.0, 60.0)], &[], 10.0).is_empty());
+    }
+
+    #[test]
+    fn a_table_whose_cells_mostly_show_lines_has_no_cells_parted_without_one() {
+        // Four words in a row, each its own cell; lines between the first
+        // three.
+        let words = placed(&[
+            ([0.0, 0.0, 40.0, 10.0], 0),
+            ([100.0, 0.0, 40.0, 10.0], 1),
+            ([200.0, 0.0, 40.0, 10.0], 2),
+            ([300.0, 0.0, 40.0, 10.0], 3),
+        ]);
+        let table = [[0.0, 0.0, 400.0, 20.0]];
+        let shown = [upright(70.0, 0.0, 10.0), upright(170.0, 0.0, 10.0)];
+        assert_eq!(
+            disagreement(&words, &shown, &table, 10.0),
+            [(2, 3, "no line between, two cells")]
+        );
+        // Outside any table nothing tells where cells part.
+        assert!(disagreement(&words, &shown, &[], 10.0).is_empty());
+        // With a line between only half the pairs or fewer, the table
+        // shows not where its cells part.
+        assert!(disagreement(&words, &shown[..1], &table, 10.0).is_empty());
+    }
+}

@@ -296,3 +296,185 @@ pub(crate) fn record(marks: &[Mark], scale: f64) -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::canvas::{BLACK, Canvas};
+
+    /// The height of the text the tests' pictures are read with: the
+    /// height of the canvas's words. A box is 11 to 27 pixels a side.
+    const EM: f64 = 16.0;
+
+    fn marks(canvas: &Canvas) -> Vec<Mark> {
+        let reach = ((0.3 * EM).round() as usize).clamp(2, 10);
+        let regions = Regions::of(canvas.width, canvas.height, &canvas.pixels, reach);
+        let lots = Lots::of(&regions, 60);
+        find(&regions, &lots, &canvas.words, EM)
+    }
+
+    /// The marks found, each as its text, whether round and whether ticked.
+    fn summary(canvas: &Canvas) -> Vec<(String, bool, bool)> {
+        marks(canvas)
+            .into_iter()
+            .map(|mark| (mark.text, mark.round, mark.ticked))
+            .collect()
+    }
+
+    /// A square outlined from `(x, y)`, 26 pixels a side with its outline,
+    /// and a word beside it.
+    fn square(canvas: &mut Canvas, (x, y): (i64, i64), text: &str, line: usize) {
+        canvas.outline([x, y, x + 24, y + 24], BLACK);
+        canvas.word(text, (x + 40, y + 4), line, BLACK);
+    }
+
+    #[test]
+    fn a_blank_picture_has_no_boxes_to_tick() {
+        assert!(marks(&Canvas::new(80, 60)).is_empty());
+    }
+
+    #[test]
+    fn an_empty_square_is_an_unticked_box_named_by_the_word_after_it() {
+        let mut canvas = Canvas::new(200, 80);
+        square(&mut canvas, (20, 20), "Open", 0);
+        let found = marks(&canvas);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].bounds, [20.0, 20.0, 46.0, 46.0]);
+        assert_eq!(summary(&canvas), [("Open".to_string(), false, false)]);
+    }
+
+    /// A square is ticked from 8% of its inside drawn over: of the 20 by
+    /// 20 inside of a box 26 pixels a side, 32 pixels.
+    #[test]
+    fn a_square_is_ticked_from_a_share_of_its_inside_drawn_over() {
+        let ticked = |w: i64, h: i64| {
+            let mut canvas = Canvas::new(200, 80);
+            square(&mut canvas, (20, 20), "Done", 0);
+            canvas.fill([30, 30, 30 + w - 1, 30 + h - 1], BLACK);
+            summary(&canvas)[0].2
+        };
+        assert!(!ticked(4, 7));
+        assert!(ticked(4, 8));
+        // A tick as it is drawn.
+        let mut canvas = Canvas::new(200, 80);
+        square(&mut canvas, (20, 20), "Done", 0);
+        canvas.line((26, 33), (31, 39), 2, BLACK);
+        canvas.line((31, 39), (40, 26), 2, BLACK);
+        assert_eq!(summary(&canvas), [("Done".to_string(), false, true)]);
+    }
+
+    /// With text 16 high a box is 11 to 27 pixels a side, and as wide as
+    /// high within a tenth: a letter that is a box (日) is higher.
+    #[test]
+    fn a_box_is_one_only_of_the_size_and_squareness_of_one() {
+        let found = |w: i64, h: i64| {
+            let mut canvas = Canvas::new(200, 100);
+            canvas.outline([20, 20, 20 + w - 2, 20 + h - 2], BLACK);
+            canvas.word("Item", (70, 30), 0, BLACK);
+            marks(&canvas).len()
+        };
+        assert_eq!(found(27, 27), 1);
+        assert_eq!(found(28, 28), 0);
+        assert_eq!(found(11, 11), 1);
+        assert_eq!(found(10, 10), 0);
+        assert_eq!(found(24, 26), 1);
+        assert_eq!(found(24, 27), 0);
+    }
+
+    /// The outline of a kanji is a square among the letters of its word; a
+    /// box to tick stands apart: nothing within four tenths of its side.
+    #[test]
+    fn a_square_with_strokes_close_beside_it_is_a_letter_and_no_box() {
+        let found = |gap: i64| {
+            let mut canvas = Canvas::new(200, 80);
+            square(&mut canvas, (40, 20), "Name", 0);
+            canvas.fill([40 - gap - 2, 24, 40 - gap - 1, 42], BLACK);
+            marks(&canvas).len()
+        };
+        assert_eq!(found(9), 0);
+        assert_eq!(found(11), 1);
+    }
+
+    #[test]
+    fn a_circle_is_round_and_ticked_by_a_dot_in_it() {
+        let mut canvas = Canvas::new(200, 120);
+        canvas.ellipse([20, 20, 42, 42], BLACK);
+        canvas.word("Yes", (60, 23), 0, BLACK);
+        canvas.ellipse([20, 70, 42, 92], BLACK);
+        canvas.fill([28, 78, 34, 84], BLACK);
+        canvas.word("No", (60, 73), 1, BLACK);
+        assert_eq!(
+            summary(&canvas),
+            [
+                ("Yes".to_string(), true, false),
+                ("No".to_string(), true, true)
+            ]
+        );
+    }
+
+    /// A circle with no words beside it is a sign in a cell (yes), which
+    /// said to be unticked would say no; a square stays without words.
+    #[test]
+    fn a_circle_without_words_is_no_box_to_tick_and_a_square_is_one() {
+        let mut canvas = Canvas::new(200, 80);
+        canvas.ellipse([20, 20, 42, 42], BLACK);
+        canvas.outline([120, 20, 144, 44], BLACK);
+        assert_eq!(summary(&canvas), [(String::new(), false, false)]);
+    }
+
+    /// Windows draws its own boxes sunk into the screen: dark at the top
+    /// and the left, light at the foot and the right, white inside on a
+    /// grey screen. Two dark sides around the screen's own grey are none.
+    #[test]
+    fn a_box_drawn_sunk_is_a_box_only_where_its_inside_is_not_the_ground() {
+        let sunk = |inside: [u8; 3]| {
+            let mut canvas = Canvas::new(200, 80);
+            canvas.fill([0, 0, 199, 79], [240; 3]);
+            canvas.fill([20, 20, 40, 40], inside);
+            canvas.fill([20, 20, 40, 20], [128; 3]);
+            canvas.fill([20, 20, 20, 40], [128; 3]);
+            canvas.fill([20, 40, 40, 40], [255; 3]);
+            canvas.fill([40, 20, 40, 40], [255; 3]);
+            canvas.word("Show", (56, 22), 0, BLACK);
+            summary(&canvas)
+        };
+        assert_eq!(sunk([255; 3]), [("Show".to_string(), false, false)]);
+        assert!(sunk([240; 3]).is_empty());
+    }
+
+    #[test]
+    fn the_words_of_a_box_end_at_a_wide_gap_or_the_next_box() {
+        let mut canvas = Canvas::new(420, 60);
+        // Yes, and a word a gap of 30 (wider than 1.2 text heights) on.
+        square(&mut canvas, (20, 20), "Yes", 0);
+        canvas.word("later", (120, 24), 0, BLACK);
+        // No and too, a space apart, up to the end of the row.
+        square(&mut canvas, (220, 20), "No", 0);
+        canvas.word("too", (285, 24), 0, BLACK);
+        assert_eq!(
+            summary(&canvas),
+            [
+                ("Yes".to_string(), false, false),
+                ("No too".to_string(), false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_record_of_a_box_is_its_kind_state_and_box_at_the_scale() {
+        let mark = |round: bool, text: &str| Mark {
+            bounds: [10.0, 20.5, 30.0, 40.0],
+            round,
+            ticked: round,
+            text: text.into(),
+        };
+        let records = record(&[mark(false, ""), mark(true, "Yes")], 2.0);
+        assert_eq!(
+            records,
+            [
+                json!({"kind": "checkbox", "checked": false, "box": [20, 41, 40, 39]}),
+                json!({"kind": "radio", "checked": true, "box": [20, 41, 40, 39], "text": "Yes"}),
+            ]
+        );
+    }
+}

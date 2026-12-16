@@ -379,3 +379,313 @@ impl Graph {
         (shapes, connectors)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EM: f64 = 10.0;
+
+    fn shape(geometry: &'static str, bounds: [f64; 4]) -> Shape {
+        Shape {
+            geometry,
+            bounds,
+            fill: None,
+            line: None,
+            spans: None,
+        }
+    }
+
+    fn label(text: &str, bounds: [f64; 4], line: usize) -> Label {
+        Label {
+            text: text.into(),
+            bounds,
+            line,
+        }
+    }
+
+    /// A straight connector, traced a unit at a time.
+    fn connector(ends: [Option<usize>; 2], heads: [bool; 2], points: [[f64; 2]; 2]) -> Connector {
+        let [a, b] = points;
+        let steps = (a[0] - b[0]).hypot(a[1] - b[1]).ceil().max(1.0) as usize;
+        let trace = (0..=steps)
+            .map(|step| {
+                let t = step as f64 / steps as f64;
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+            })
+            .collect();
+        Connector {
+            ends,
+            heads,
+            points,
+            trace,
+        }
+    }
+
+    #[test]
+    fn a_shape_holds_what_its_outline_does_not_only_its_box() {
+        let rect = shape("rect", [0.0, 0.0, 100.0, 50.0]);
+        assert!(rect.holds(0.0, 0.0) && rect.holds(100.0, 50.0));
+        assert!(!rect.holds(100.1, 25.0) && !rect.holds(50.0, -0.1));
+        let ellipse = shape("ellipse", [0.0, 0.0, 100.0, 50.0]);
+        assert!(ellipse.holds(50.0, 25.0) && ellipse.holds(100.0, 25.0));
+        assert!(!ellipse.holds(5.0, 5.0));
+        // A quarter of the way along and down is on a diamond's side.
+        let diamond = shape("diamond", [0.0, 0.0, 100.0, 50.0]);
+        assert!(diamond.holds(25.0, 12.5) && diamond.holds(50.0, 0.0));
+        assert!(!diamond.holds(24.0, 12.0));
+        // A shape of no width holds the line it is.
+        let flat = shape("ellipse", [5.0, 0.0, 5.0, 10.0]);
+        assert!(flat.holds(5.0, 5.0));
+        assert!(!flat.holds(5.1, 5.0));
+    }
+
+    #[test]
+    fn a_shape_found_among_pixels_holds_what_its_rows_cover() {
+        let mut found = shape("rect", [0.0, 10.0, 100.0, 13.0]);
+        found.spans = Some(Spans {
+            top: 10,
+            rows: vec![Some((0, 4)), None, Some((2, 3))],
+        });
+        // A pixel reaches a unit past where it starts.
+        assert!(found.holds(4.5, 10.0) && found.holds(2.0, 12.9));
+        assert!(!found.holds(5.5, 10.0));
+        assert!(!found.holds(1.0, 11.0));
+        assert!(!found.holds(50.0, 10.0));
+    }
+
+    #[test]
+    fn one_letter_like_a_stroke_is_read_as_a_line() {
+        for text in ["|", " 1 ", "→", "ー", "+", "l"] {
+            assert!(stroke_like(text), "{text}");
+        }
+        for text in ["", " ", "11", "a", "A", "|-"] {
+            assert!(!stroke_like(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_shape_stands_in_the_smallest_shape_its_box_lies_in() {
+        let graph = Graph {
+            shapes: vec![
+                shape("rect", [0.0, 0.0, 100.0, 100.0]),
+                shape("rect", [10.0, 10.0, 60.0, 60.0]),
+                shape("ellipse", [20.0, 20.0, 30.0, 30.0]),
+                shape("rect", [200.0, 0.0, 210.0, 10.0]),
+                // Out of the largest by less than a unit.
+                shape("rect", [70.0, -0.5, 100.5, 20.0]),
+            ],
+            connectors: vec![],
+        };
+        assert_eq!(graph.inside(), [None, Some(0), Some(1), None, Some(0)]);
+        // Of two alike, neither is in the other.
+        let twins = Graph {
+            shapes: vec![shape("rect", [0.0, 0.0, 10.0, 10.0]); 2],
+            connectors: vec![],
+        };
+        assert_eq!(twins.inside(), [None, None]);
+        assert!(Graph::default().inside().is_empty());
+    }
+
+    #[test]
+    fn shapes_are_named_by_rows_from_the_top_and_connectors_follow_them() {
+        let graph = Graph {
+            shapes: vec![
+                shape("rect", [100.0, 0.0, 140.0, 20.0]),
+                // Its middle is lower by less than the text is high: of
+                // the same row, and to the left.
+                shape("rect", [0.0, 4.0, 40.0, 24.0]),
+                shape("rect", [0.0, 100.0, 40.0, 120.0]),
+            ],
+            connectors: vec![
+                connector(
+                    [None, Some(1)],
+                    [false, false],
+                    [[0.0, 300.0], [20.0, 24.0]],
+                ),
+                connector(
+                    [Some(0), Some(2)],
+                    [false, false],
+                    [[120.0, 20.0], [20.0, 100.0]],
+                ),
+                connector(
+                    [Some(1), Some(0)],
+                    [false, false],
+                    [[40.0, 18.0], [100.0, 18.0]],
+                ),
+                connector(
+                    [Some(1), Some(0)],
+                    [false, false],
+                    [[40.0, 8.0], [100.0, 8.0]],
+                ),
+            ],
+        };
+        let (shapes, connectors) = graph.record(&[], EM, 1.0);
+        let boxes: Vec<_> = shapes
+            .iter()
+            .map(|s| (s["id"].clone(), s["box"].clone()))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                (json!("s1"), json!([0, 4, 40, 20])),
+                (json!("s2"), json!([100, 0, 40, 20])),
+                (json!("s3"), json!([0, 100, 40, 20]))
+            ]
+        );
+        let joins: Vec<_> = connectors
+            .iter()
+            .map(|c| {
+                (
+                    c["id"].clone(),
+                    c.get("from").cloned(),
+                    c.get("to").cloned(),
+                )
+            })
+            .collect();
+        // By the shapes they join, then from the top down; one from no
+        // shape last.
+        assert_eq!(
+            joins,
+            [
+                (json!("c1"), Some(json!("s1")), Some(json!("s2"))),
+                (json!("c2"), Some(json!("s1")), Some(json!("s2"))),
+                (json!("c3"), Some(json!("s2")), Some(json!("s3"))),
+                (json!("c4"), None, Some(json!("s1")))
+            ]
+        );
+        assert_eq!(connectors[0]["points"], json!([[40, 8], [100, 8]]));
+    }
+
+    #[test]
+    fn a_line_with_its_arrowhead_at_its_start_runs_the_other_way() {
+        let shapes = vec![
+            shape("rect", [0.0, 0.0, 40.0, 20.0]),
+            shape("rect", [100.0, 0.0, 140.0, 20.0]),
+        ];
+        let arrows = [
+            ([true, false], "to", "s2", [[100, 10], [40, 10]]),
+            ([false, true], "to", "s1", [[40, 10], [100, 10]]),
+            ([true, true], "both", "s1", [[40, 10], [100, 10]]),
+            ([false, false], "none", "s1", [[40, 10], [100, 10]]),
+        ];
+        for (heads, arrow, from, points) in arrows {
+            let graph = Graph {
+                shapes: shapes.clone(),
+                connectors: vec![connector(
+                    [Some(0), Some(1)],
+                    heads,
+                    [[40.0, 10.0], [100.0, 10.0]],
+                )],
+            };
+            let (_, connectors) = graph.record(&[], EM, 1.0);
+            let c = &connectors[0];
+            assert_eq!(c["arrow"], arrow, "{heads:?}");
+            assert_eq!(c["from"], from, "{heads:?}");
+            assert_eq!(c["points"], json!(points), "{heads:?}");
+        }
+    }
+
+    #[test]
+    fn measures_are_scaled_and_rounded_and_colours_given_in_hex() {
+        let mut filled = shape("roundRect", [0.6, 1.2, 10.6, 6.2]);
+        filled.fill = Some([255, 0, 16]);
+        filled.line = Some([0, 0, 0]);
+        let graph = Graph {
+            shapes: vec![filled],
+            connectors: vec![connector(
+                [Some(0), None],
+                [false, false],
+                [[10.6, 3.0], [40.2, 3.0]],
+            )],
+        };
+        let (shapes, connectors) = graph.record(&[], EM, 2.0);
+        assert_eq!(
+            shapes[0],
+            json!({
+                "id": "s1",
+                "geometry": "roundRect",
+                "box": [1, 2, 20, 10],
+                "fill": "FF0010",
+                "line": "000000"
+            })
+        );
+        assert_eq!(
+            connectors[0],
+            json!({"id": "c1", "from": "s1", "arrow": "none", "points": [[21, 6], [80, 6]]})
+        );
+    }
+
+    #[test]
+    fn a_word_is_its_shapes_unless_the_shape_holds_others_and_it_stands_by_a_line() {
+        let graph = Graph {
+            shapes: vec![
+                shape("rect", [0.0, 0.0, 300.0, 200.0]),
+                shape("rect", [20.0, 80.0, 80.0, 120.0]),
+                shape("rect", [200.0, 80.0, 260.0, 120.0]),
+            ],
+            connectors: vec![connector(
+                [Some(1), Some(2)],
+                [false, true],
+                [[80.0, 100.0], [200.0, 100.0]],
+            )],
+        };
+        let labels = [
+            label("Zone", [10.0, 5.0, 40.0, 15.0], 0),
+            label("A", [45.0, 95.0, 55.0, 105.0], 1),
+            // Of one line with A, but in another shape.
+            label("B", [225.0, 95.0, 235.0, 105.0], 1),
+            label("I", [240.0, 95.0, 244.0, 105.0], 1),
+            label("yes", [130.0, 88.0, 145.0, 96.0], 2),
+            // A letter read where the line runs is the line.
+            label("1", [100.0, 97.0, 105.0, 103.0], 3),
+            label("far", [400.0, 400.0, 420.0, 410.0], 4),
+        ];
+        let (shapes, connectors) = graph.record(&labels, EM, 1.0);
+        let texts: Vec<_> = shapes.iter().map(|s| s.get("text").cloned()).collect();
+        assert_eq!(
+            texts,
+            [Some(json!("Zone")), Some(json!("A")), Some(json!("B I"))]
+        );
+        assert_eq!(shapes[1]["inside"], "s1");
+        assert!(shapes[0].get("inside").is_none());
+        assert_eq!(connectors[0]["text"], "yes");
+        // Away from every line, a word in a shape holding others is its own.
+        let (shapes, connectors) = Graph {
+            shapes: vec![
+                shape("rect", [0.0, 0.0, 300.0, 200.0]),
+                shape("rect", [20.0, 80.0, 80.0, 120.0]),
+            ],
+            connectors: vec![],
+        }
+        .record(&[label("yes", [130.0, 88.0, 145.0, 96.0], 0)], EM, 1.0);
+        assert_eq!(shapes[0]["text"], "yes");
+        assert!(connectors.is_empty());
+    }
+
+    #[test]
+    fn the_words_of_a_shape_are_spaced_as_written_and_their_rows_kept() {
+        let graph = Graph {
+            shapes: vec![shape("rect", [0.0, 0.0, 100.0, 100.0])],
+            connectors: vec![],
+        };
+        let labels = [
+            // Read from the bottom up, and out of order along a line.
+            label("x", [10.0, 60.0, 15.0, 70.0], 0),
+            label("y", [16.0, 60.0, 21.0, 70.0], 0),
+            label("world", [45.0, 40.0, 75.0, 50.0], 1),
+            label("Hello", [10.0, 40.0, 40.0, 50.0], 1),
+            label("東京", [10.0, 10.0, 30.0, 20.0], 2),
+            label("駅", [32.0, 10.0, 42.0, 20.0], 2),
+        ];
+        let (shapes, _) = graph.record(&labels, EM, 1.0);
+        assert_eq!(shapes[0]["text"], "東京駅\nHello world\nxy");
+    }
+
+    #[test]
+    fn an_empty_graph_records_nothing() {
+        let (shapes, connectors) =
+            Graph::default().record(&[label("lost", [0.0, 0.0, 10.0, 10.0], 0)], EM, 1.0);
+        assert!(shapes.is_empty() && connectors.is_empty());
+    }
+}

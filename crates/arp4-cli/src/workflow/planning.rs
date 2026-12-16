@@ -579,3 +579,330 @@ impl Workflow {
         self.status()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::transitions::tests::{Run, extracted, extraction, input};
+
+    /// The stage, document and sheet of each task, in order.
+    fn units(run: &Run) -> Vec<(Stage, Option<String>, Option<String>)> {
+        run.tasks()
+            .iter()
+            .map(|task| {
+                let packet = run.object(&task.packet);
+                (
+                    task.stage,
+                    task.document.clone(),
+                    packet["sheet"].as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn blocked(run: &Run) -> String {
+        assert_eq!(run.flow.state.status, WorkflowStatus::Blocked);
+        assert_eq!(run.flow.state.blocked[0]["code"], "validation_failed");
+        run.flow.state.blocked[0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_new_run_queues_one_extraction_for_each_document() {
+        let mut source = input(&["doc", "other"], &["A", "B"]);
+        source["warnings"] = json!(["a note"]);
+        let mut run = Run::new(source, |_| {});
+        run.flow.advance().unwrap();
+        assert_eq!(run.flow.state.status, WorkflowStatus::AwaitingReplies);
+        let tasks = run.tasks();
+        assert_eq!(tasks.len(), 2);
+        for (task, doc) in tasks.iter().zip(["doc", "other"]) {
+            assert_eq!(task.stage, Stage::Extract);
+            assert_eq!(task.state, TaskState::Pending);
+            assert_eq!(task.document.as_deref(), Some(doc));
+            assert_eq!(task.partition, None);
+            assert_eq!(json!(task.packet), run.flow.state.packets[doc]);
+            let packet = run.object(&task.packet);
+            assert_eq!(packet["document"], doc);
+            assert_eq!(packet["sources"]["rows"].as_array().unwrap().len(), 2);
+        }
+        assert_eq!(run.flow.state.notices, json!(["a note"]));
+    }
+
+    #[test]
+    fn a_source_cap_splits_an_extraction_into_partitions() {
+        let mut run = Run::new(input(&["doc"], &["A", "B"]), |state| {
+            state.extract_max_sources = 1;
+        });
+        run.flow.advance().unwrap();
+        let tasks = run.tasks();
+        assert_eq!(tasks.len(), 2);
+        let parent = run.object(&Some(
+            run.flow.state.packets["doc"].as_str().unwrap().to_owned(),
+        ))["packet"]
+            .clone();
+        for (index, task) in tasks.iter().enumerate() {
+            assert_eq!(task.partition, Some(index));
+            let packet = run.object(&task.packet);
+            assert_eq!(packet["sources"]["rows"].as_array().unwrap().len(), 1);
+            assert_eq!(packet["parent_packet"], parent);
+        }
+        assert_ne!(tasks[0].packet, tasks[1].packet);
+    }
+
+    #[test]
+    fn an_extraction_saved_for_the_same_task_is_reused() {
+        let mut run = Run::started();
+        let task = run.tasks()[0].clone();
+        run.save(&task, &extraction("doc", false)).unwrap();
+        let reply = run.flow.state.tasks[0].reply.clone();
+        // The tasks are planned again from nothing.
+        run.flow.state.tasks.clear();
+        run.flow.advance().unwrap();
+        let tasks = run.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, task.id);
+        assert_eq!(tasks[0].state, TaskState::Complete);
+        assert_eq!(tasks[0].reply, reply);
+        run.flow.advance().unwrap();
+        assert!(run.tasks().iter().all(|task| task.stage.is_review()));
+    }
+
+    #[test]
+    fn regions_or_replies_of_a_document_not_in_the_input_block_the_run() {
+        let mut run = Run::new(input(&["doc"], &["A"]), |_| {});
+        run.flow.state.regions = run
+            .flow
+            .store
+            .put_json(&json!({"third":[{"sources":["s1"]}]}))
+            .unwrap();
+        run.flow.advance().unwrap();
+        assert!(blocked(&run).contains("unknown document in regions or replies"));
+        assert!(run.tasks().is_empty());
+        let mut run = Run::new(input(&["doc"], &["A"]), |_| {});
+        let reply = json!(
+            run.flow
+                .store
+                .put_json(&extraction("third", false))
+                .unwrap()
+        );
+        run.flow.state.replies = json!({"third":reply});
+        run.flow.advance().unwrap();
+        assert!(blocked(&run).contains("unknown document in regions or replies"));
+    }
+
+    #[test]
+    fn a_reply_of_another_packet_is_stale() {
+        let mut run = Run::new(input(&["doc"], &["A", "B"]), |_| {});
+        let mut reply = extraction("doc", false);
+        reply["packet"] = json!("0".repeat(64));
+        run.flow.state.replies = json!({"doc":run.flow.store.put_json(&reply).unwrap()});
+        run.flow.advance().unwrap();
+        assert!(blocked(&run).contains("stale extraction reply"));
+    }
+
+    #[test]
+    fn the_review_granularity_chooses_the_review_units() {
+        let document = |doc: &str| Some(doc.to_owned());
+        for (granularity, expected) in [
+            (
+                ReviewGranularity::Adaptive,
+                vec![
+                    (Stage::Review, document("doc"), None),
+                    (Stage::GlobalReview, None, None),
+                ],
+            ),
+            (
+                ReviewGranularity::Document,
+                vec![
+                    (Stage::Review, document("doc"), None),
+                    (Stage::GlobalReview, None, None),
+                ],
+            ),
+            (
+                ReviewGranularity::Sheet,
+                vec![
+                    (Stage::Review, document("doc"), Some("A".to_owned())),
+                    (Stage::Review, document("doc"), Some("B".to_owned())),
+                    (Stage::GlobalReview, None, None),
+                ],
+            ),
+        ] {
+            let mut run = Run::new(input(&["doc"], &["A", "B"]), |state| {
+                state.review_granularity = granularity;
+            });
+            run.flow.advance().unwrap();
+            let task = run.tasks()[0].clone();
+            run.submit(&task, &extraction("doc", false));
+            assert_eq!(units(&run), expected, "{granularity:?}");
+        }
+    }
+
+    /// Adaptive review takes a document whole only while its sources are
+    /// small enough for one reviewer.
+    #[test]
+    fn adaptive_review_splits_a_large_document_by_sheet() {
+        let mut source = input(&["doc"], &["A", "B"]);
+        source["sources"][0]["text"] = json!(format!("A enabled {}", "x".repeat(100 * 1024)));
+        let mut run = Run::new(source, |_| {});
+        // The extraction is imported, as init --reply does.
+        let typed: crate::specifications::Input =
+            serde_json::from_value(run.flow.store.json(&run.flow.state.input).unwrap()).unwrap();
+        let mut reply = extraction("doc", false);
+        reply["packet"] = crate::semantic::packet(&typed, "doc").unwrap()["packet"].clone();
+        run.flow.state.replies = json!({"doc":run.flow.store.put_json(&reply).unwrap()});
+        run.flow.advance().unwrap();
+        assert_eq!(
+            units(&run),
+            vec![
+                (Stage::Review, Some("doc".to_owned()), Some("A".to_owned())),
+                (Stage::Review, Some("doc".to_owned()), Some("B".to_owned())),
+                (Stage::GlobalReview, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_review_plan_keeps_omitted_sources_as_context_only() {
+        let source = input(&["doc"], &["A", "B"]);
+        let omitted = source["sources"][1]["id"].as_str().unwrap().to_owned();
+        let mut run = Run::new(source, |state| {
+            state.review_plan = Some(
+                serde_json::from_value(json!({"omitted_sources":{omitted:"Limited budget"}}))
+                    .unwrap(),
+            );
+        });
+        run.flow.advance().unwrap();
+        let task = run.tasks()[0].clone();
+        run.submit(&task, &extraction("doc", false));
+        let review = run
+            .tasks()
+            .into_iter()
+            .find(|task| task.stage == Stage::Review)
+            .unwrap();
+        let packet = run.object(&review.packet);
+        assert_eq!(packet["sources"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(packet["sources"]["rows"][0][0], "s1");
+        assert_eq!(
+            packet["context_sources"]["rows"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_is_planned_as_a_repair_of_its_item() {
+        let run = extracted(true);
+        let tasks = run.tasks();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.stage, Stage::Repair);
+        assert_eq!(task.document.as_deref(), Some("doc"));
+        assert_eq!(json!(task.base), run.flow.state.replies["doc"]);
+        assert_eq!(task.effort_hint.as_deref(), Some("medium"));
+        let scope = run.object(&task.scope);
+        assert_eq!(scope["allowed_keys"], json!(["a"]));
+        assert_eq!(scope["findings"][0]["key"], "a");
+        assert!(run.flow.state.escalation.is_null());
+    }
+
+    #[test]
+    fn at_the_round_limit_repair_is_skipped_and_the_draft_awaits_a_decision() {
+        let mut run = Run::new(input(&["doc"], &["A", "B"]), |state| {
+            state.max_rounds = 1;
+            state.round = 1;
+        });
+        run.flow.advance().unwrap();
+        let task = run.tasks()[0].clone();
+        run.submit(&task, &extraction("doc", true));
+        assert_eq!(run.flow.state.escalation["reason"], "round_limit");
+        assert!(run.tasks().iter().all(|task| task.stage.is_review()));
+        run.review_all(|_| json!([]));
+        assert_eq!(run.flow.state.status, WorkflowStatus::NeedsDecision);
+        assert!(run.tasks().is_empty());
+        assert!(run.flow.state.exports.as_object().unwrap().is_empty());
+        let drafts = run.flow.state.drafts.as_object().unwrap();
+        for name in [
+            "design.draft.md",
+            "design.draft.report.json",
+            "open-issues.json",
+        ] {
+            assert!(drafts.contains_key(name), "{name}");
+            assert!(run.flow.store.root.join("draft").join(name).is_file());
+        }
+        let open = run
+            .flow
+            .store
+            .json(drafts["open-issues.json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(open["reason"], "round_limit");
+        assert_eq!(open["reviewed"], true);
+        assert!(!open["concerns"].as_array().unwrap().is_empty());
+        // A run awaiting a decision stays where it is.
+        let state = serde_json::to_value(&run.flow.state).unwrap();
+        run.flow.advance().unwrap();
+        assert_eq!(serde_json::to_value(&run.flow.state).unwrap(), state);
+    }
+
+    #[test]
+    fn an_unchanged_model_with_only_known_findings_is_not_reviewed_again() {
+        let mut run = extracted(false);
+        run.review_all(|task| {
+            if task.stage == Stage::GlobalReview {
+                json!([{"message":"ambiguous","items":[],"action":"manual_triage"}])
+            } else {
+                json!([])
+            }
+        });
+        assert_eq!(run.flow.state.status, WorkflowStatus::NeedsDecision);
+        assert_eq!(run.flow.state.escalation["reason"], "unrepairable");
+        let open = run
+            .flow
+            .store
+            .json(run.flow.state.drafts["open-issues.json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(open["reviewed"], false);
+        assert_eq!(open["concerns"][0]["finding"]["message"], "ambiguous");
+    }
+
+    #[test]
+    fn a_clean_review_publishes_the_model_with_its_improvements() {
+        let mut run = extracted(false);
+        let improvement =
+            json!({"message":"shorter name","items":["doc/a"],"action":"improvement"});
+        run.review_all(|task| {
+            if task.stage == Stage::Review {
+                json!([improvement])
+            } else {
+                json!([])
+            }
+        });
+        assert_eq!(run.flow.state.status, WorkflowStatus::Complete);
+        assert!(run.tasks().is_empty());
+        let exports = run.flow.state.exports.as_object().unwrap();
+        for name in [
+            "model.json",
+            "design.md",
+            "improvements.json",
+            "provenance.json",
+        ] {
+            assert!(exports.contains_key(name), "{name}");
+            assert!(run.flow.store.root.join("latest").join(name).is_file());
+        }
+        let improvements = run
+            .flow
+            .store
+            .json(exports["improvements.json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(improvements["findings"], json!([improvement]));
+        let design = String::from_utf8(
+            run.flow
+                .store
+                .get(exports["design.md"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(design.ends_with("not proof of semantic completeness.\n"));
+    }
+}

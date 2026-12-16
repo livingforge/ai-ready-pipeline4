@@ -685,3 +685,203 @@ pub(crate) fn find(
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::canvas::{BLACK, Canvas};
+
+    const RED: [u8; 3] = [220, 0, 0];
+    const YELLOW: [u8; 3] = [255, 230, 0];
+
+    /// What is told of the words of `canvas`, its text 16 pixels high.
+    fn marked(canvas: &Canvas, scale: f64) -> Vec<Value> {
+        let regions = Regions::of(canvas.width, canvas.height, &canvas.pixels, 5);
+        let lots = Lots::of(&regions, 60);
+        find(&regions, &lots, &canvas.words, 16.0, scale)
+    }
+
+    #[test]
+    fn looks_are_alike_where_their_colours_are_close_and_their_lines_the_same() {
+        let look = |colour: Option<[u8; 3]>, strike: bool| Look {
+            colour,
+            marker: None,
+            strike,
+            underline: false,
+        };
+        assert!(Look::default().plain());
+        assert!(!look(Some(RED), false).plain());
+        assert!(look(Some(RED), false).like(&look(Some([220, 48, 0]), false)));
+        assert!(!look(Some(RED), false).like(&look(Some([220, 49, 0]), false)));
+        assert!(!look(Some(RED), false).like(&look(None, false)));
+        assert!(!look(None, true).like(&look(None, false)));
+        assert!(look(None, true).like(&look(None, true)));
+    }
+
+    #[test]
+    fn the_box_of_a_word_is_whole_pixels_within_the_picture() {
+        let pixels = vec![255; 100 * 50 * 4];
+        let regions = Regions::of(100, 50, &pixels, 3);
+        assert_eq!(
+            pixels_of(&regions, [10.4, 5.6, 20.2, 10.0]),
+            [10, 5, 31, 16]
+        );
+        assert_eq!(
+            pixels_of(&regions, [-5.0, 40.0, 200.0, 30.0]),
+            [0, 40, 100, 50]
+        );
+    }
+
+    fn pixels_of(regions: &Regions<'_>, rect: [f64; 4]) -> [i64; 4] {
+        pixels(regions, &rect)
+    }
+
+    #[test]
+    fn words_written_as_the_rest_are_not_told_of() {
+        let mut canvas = Canvas::new(400, 120);
+        for (n, text) in ["plain", "black", "words"].iter().enumerate() {
+            canvas.word(text, (20 + 70 * n as i64, 50), 0, BLACK);
+        }
+        assert!(marked(&canvas, 1.0).is_empty());
+    }
+
+    #[test]
+    fn words_in_another_colour_side_by_side_are_one_run() {
+        let mut canvas = Canvas::new(500, 120);
+        canvas.word("some", (20, 50), 0, BLACK);
+        canvas.word("plain", (70, 50), 0, BLACK);
+        canvas.word("red", (130, 50), 0, RED);
+        canvas.word("text", (170, 50), 0, RED);
+        canvas.word("here", (220, 50), 0, BLACK);
+        let found = marked(&canvas, 2.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "red text");
+        assert_eq!(found[0]["color"], "DC0000");
+        // Measured at twice what it is found as.
+        assert_eq!(found[0]["box"], json!([260, 100, 160, 32]));
+        assert!(found[0].get("highlight").is_none());
+    }
+
+    #[test]
+    fn one_letter_in_a_colour_alone_is_no_word_written_so() {
+        // A letter in a colour among others is as often the edges a screen
+        // softens with colours; two such letters side by side are written so.
+        let mut canvas = Canvas::new(500, 120);
+        for (n, text) in ["black", "words", "here"].iter().enumerate() {
+            canvas.word(text, (20 + 70 * n as i64, 20), 0, BLACK);
+        }
+        canvas.word("R", (240, 20), 0, RED);
+        canvas.word("x", (270, 20), 0, BLACK);
+        assert!(marked(&canvas, 1.0).is_empty());
+        canvas.word("R", (20, 70), 1, RED);
+        canvas.word("G", (35, 70), 1, RED);
+        let found = marked(&canvas, 1.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "R G");
+    }
+
+    #[test]
+    fn a_filled_mark_read_as_a_letter_is_no_word_to_tell_of() {
+        // The mark of a legend in the colour of the words beside it.
+        let mut canvas = Canvas::new(500, 120);
+        for (n, text) in ["black", "words", "here"].iter().enumerate() {
+            canvas.word(text, (20 + 70 * n as i64, 20), 0, BLACK);
+        }
+        canvas.fill([20, 72, 29, 83], RED);
+        canvas.words.push(Word {
+            text: "■".into(),
+            rect: [20.0, 70.0, 10.0, 16.0],
+            line: 1,
+        });
+        canvas.word("Sales", (40, 70), 1, RED);
+        let found = marked(&canvas, 1.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "Sales");
+        assert_eq!(found[0]["box"], json!([40, 70, 50, 16]));
+    }
+
+    #[test]
+    fn a_colour_that_ends_a_little_past_the_words_is_a_marker() {
+        let mut canvas = Canvas::new(400, 120);
+        canvas.fill([88, 48, 212, 67], YELLOW);
+        canvas.word("marked", (90, 50), 0, BLACK);
+        canvas.word("words", (160, 50), 0, BLACK);
+        let found = marked(&canvas, 1.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "marked words");
+        assert_eq!(found[0]["highlight"], "FFE600");
+        assert!(found[0].get("color").is_none());
+    }
+
+    #[test]
+    fn a_fill_that_runs_on_past_the_words_is_no_marker() {
+        // A fill as tight above and below as a marker's, but running on
+        // far to each side: that of a cell or a shape.
+        let mut canvas = Canvas::new(400, 120);
+        canvas.fill([40, 48, 260, 67], YELLOW);
+        canvas.word("marked", (90, 50), 0, BLACK);
+        canvas.word("words", (160, 50), 0, BLACK);
+        assert!(marked(&canvas, 1.0).is_empty());
+        // As is one that runs on above and below.
+        let mut canvas = Canvas::new(400, 120);
+        canvas.fill([88, 20, 212, 100], YELLOW);
+        canvas.word("marked", (90, 50), 0, BLACK);
+        canvas.word("words", (160, 50), 0, BLACK);
+        assert!(marked(&canvas, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_line_through_a_word_strikes_it_and_one_far_past_the_text_rules_it() {
+        let mut canvas = Canvas::new(400, 120);
+        canvas.word("struck", (40, 50), 0, BLACK);
+        canvas.word("plain", (200, 50), 0, BLACK);
+        canvas.line((40, 58), (99, 58), 2, BLACK);
+        let found = marked(&canvas, 1.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "struck");
+        assert_eq!(found[0]["strike"], true);
+        assert!(found[0].get("underline").is_none());
+        // Run on twelve pixels to the left, past what a line through words
+        // runs past them, it rules something.
+        let mut canvas = Canvas::new(400, 120);
+        canvas.word("struck", (40, 50), 0, BLACK);
+        canvas.word("plain", (200, 50), 0, BLACK);
+        canvas.line((28, 58), (99, 58), 2, BLACK);
+        assert!(marked(&canvas, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_thin_line_along_the_foot_of_a_word_underlines_it() {
+        let mut canvas = Canvas::new(400, 120);
+        canvas.word("under", (40, 50), 0, BLACK);
+        canvas.word("plain", (120, 50), 0, BLACK);
+        canvas.line((40, 68), (89, 68), 2, BLACK);
+        let found = marked(&canvas, 1.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["text"], "under");
+        assert_eq!(found[0]["underline"], true);
+        assert!(found[0].get("strike").is_none());
+        // A rule under the words running far past them is no underline.
+        let mut canvas = Canvas::new(400, 120);
+        canvas.word("under", (40, 50), 0, BLACK);
+        canvas.word("plain", (120, 50), 0, BLACK);
+        canvas.line((40, 68), (380, 68), 2, BLACK);
+        assert!(marked(&canvas, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_line_under_a_word_of_one_letter_runs_on_past_it() {
+        // The foot of a letter may be strokes by themselves: under a word
+        // of one letter only a line longer than it is an underline.
+        let underlined = |from: i64, to: i64| {
+            let mut canvas = Canvas::new(200, 120);
+            canvas.word("A", (40, 50), 0, BLACK);
+            canvas.line((from, 68), (to, 68), 2, BLACK);
+            marked(&canvas, 1.0)
+        };
+        assert!(underlined(40, 49).is_empty());
+        let found = underlined(35, 54);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["underline"], true);
+    }
+}

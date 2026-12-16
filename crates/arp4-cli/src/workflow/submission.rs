@@ -177,3 +177,211 @@ impl Workflow {
         self.save()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::transitions::tests::{Run, extracted, extraction};
+
+    fn message(result: Result<()>) -> String {
+        format!("{:#}", result.unwrap_err())
+    }
+
+    /// A run at its reviews, with the document review first.
+    fn reviewing() -> (Run, Task) {
+        let run = extracted(false);
+        let task = run
+            .tasks()
+            .into_iter()
+            .find(|task| task.stage == Stage::Review)
+            .unwrap();
+        (run, task)
+    }
+
+    #[test]
+    fn a_saved_or_running_task_takes_no_other_reply() {
+        let mut run = Run::started();
+        let task = run.tasks()[0].clone();
+        run.save(&task, &extraction("doc", false)).unwrap();
+        let submissions = run.flow.state.submissions.len();
+        assert_eq!(
+            message(run.save(&task, &extraction("doc", true))),
+            "task already complete or running; recover running tasks first"
+        );
+        run.flow.state.tasks[0].state = TaskState::Running;
+        assert!(run.save(&task, &extraction("doc", false)).is_err());
+        assert_eq!(run.flow.state.submissions.len(), submissions);
+    }
+
+    #[test]
+    fn an_accepted_extraction_completes_its_task_and_is_cached_by_it() {
+        let mut run = Run::started();
+        let task = run.tasks()[0].clone();
+        run.save(&task, &extraction("doc", false)).unwrap();
+        let saved = &run.flow.state.tasks[0];
+        assert_eq!(saved.state, TaskState::Complete);
+        assert_eq!(
+            run.flow.state.extraction_cache[&task.id],
+            json!(saved.reply)
+        );
+        let reply = run.object(&saved.reply);
+        // The packet and document left out are filled from the task.
+        assert_eq!(reply["document"], "doc");
+        assert_eq!(reply["packet"], run.object(&task.packet)["packet"]);
+        let entry = run.flow.state.submissions.last().unwrap();
+        assert_eq!(entry["accepted"], true);
+        assert_eq!(entry["task"], json!(task.id));
+        assert_eq!(entry["actor"], "test");
+        // What was saved is what a later command reads.
+        let state = WorkflowState::decode(run.flow.store.load().unwrap()).unwrap();
+        assert_eq!(state.tasks[0].state, TaskState::Complete);
+    }
+
+    #[test]
+    fn a_rejected_reply_is_recorded_and_leaves_the_task_open() {
+        let mut run = Run::started();
+        let task = run.tasks()[0].clone();
+        let mut reply = extraction("doc", false);
+        reply["items"][0]["evidence"] = json!(["s9"]);
+        let error = run.save(&task, &reply).unwrap_err();
+        let diagnostics = crate::data::rejection(&error).unwrap().clone();
+        assert_eq!(diagnostics["code"], "reply_validation_failed");
+        assert!(
+            diagnostics["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("current draft revision")
+        );
+        let saved = &run.flow.state.tasks[0];
+        assert_eq!(saved.state, TaskState::Pending);
+        assert!(saved.reply.is_none());
+        assert!(saved.rejected_reply.is_some());
+        assert!(saved.error.is_some());
+        assert_eq!(saved.diagnostics, diagnostics);
+        assert!(
+            run.flow
+                .state
+                .extraction_cache
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let entry = run.flow.state.submissions.last().unwrap();
+        assert_eq!(entry["accepted"], false);
+        assert!(entry["error"].is_string());
+        // The rejection is saved, so a reader sees it after the command fails.
+        let state = WorkflowState::decode(run.flow.store.load().unwrap()).unwrap();
+        assert_eq!(state.tasks[0].diagnostics, diagnostics);
+        // A corrected reply then clears what the rejection left.
+        run.save(&task, &extraction("doc", false)).unwrap();
+        let saved = &run.flow.state.tasks[0];
+        assert_eq!(saved.state, TaskState::Complete);
+        assert!(saved.error.is_none() && saved.rejected_reply.is_none());
+        assert!(saved.diagnostics.is_null() && saved.draft.is_none());
+    }
+
+    #[test]
+    fn a_reply_breaking_the_schema_is_rejected_with_its_diagnostics() {
+        let run = Run::started();
+        let task = run.tasks()[0].clone();
+        let mut reply = run
+            .flow
+            .complete_reply(&task, extraction("doc", false))
+            .unwrap();
+        reply["unexpected"] = json!(true);
+        let error = run.flow.validate(&task, &reply).unwrap_err();
+        let rejection = crate::data::rejection(&error).unwrap();
+        assert_eq!(rejection["code"], "reply_validation_failed");
+        assert!(!rejection["diagnostics"].as_array().unwrap().is_empty());
+        assert!(run.flow.validate(&task, &json!([])).is_err());
+    }
+
+    #[test]
+    fn a_review_of_another_packet_is_refused() {
+        let (run, task) = reviewing();
+        let mut reply = run
+            .flow
+            .complete_reply(&task, run.review(&task, json!([])))
+            .unwrap();
+        run.flow.validate(&task, &reply).unwrap();
+        reply["packet"] = json!("0".repeat(64));
+        assert_eq!(
+            message(run.flow.validate(&task, &reply)),
+            "reply packet/document mismatch"
+        );
+    }
+
+    #[test]
+    fn a_review_audits_each_source_of_its_packet_once() {
+        let (run, task) = reviewing();
+        let complete = |audits: Value, findings: Value| {
+            run.flow
+                .complete_reply(
+                    &task,
+                    json!({"document":"doc","audits":audits,"findings":findings}),
+                )
+                .unwrap()
+        };
+        let audit = |sources: &[&str]| json!([{"sources":sources,"rationale":"Checked"}]);
+        assert_eq!(
+            message(
+                run.flow
+                    .validate(&task, &complete(audit(&["s1", "s2", "s9"]), json!([])))
+            ),
+            "duplicate or out-of-scope audit"
+        );
+        let twice = json!([{"sources":["s1"],"rationale":"Checked"},{"sources":["s1","s2"],"rationale":"Again"}]);
+        assert_eq!(
+            message(run.flow.validate(&task, &complete(twice, json!([])))),
+            "duplicate or out-of-scope audit"
+        );
+        assert_eq!(
+            message(
+                run.flow
+                    .validate(&task, &complete(audit(&["s1"]), json!([])))
+            ),
+            "successful review must audit every source"
+        );
+        let improvement =
+            json!([{"message":"shorter name","items":["doc/a"],"action":"improvement"}]);
+        assert_eq!(
+            message(
+                run.flow
+                    .validate(&task, &complete(audit(&["s1"]), improvement))
+            ),
+            "successful review must audit every source"
+        );
+        // A review that reports a defect need not have audited every source.
+        let defect = json!([{"message":"wrong state","items":["doc/a"],"action":"field_repair"}]);
+        run.flow
+            .validate(&task, &complete(audit(&["s1"]), defect))
+            .unwrap();
+        run.flow
+            .validate(&task, &complete(audit(&["s1", "s2"]), json!([])))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_repair_is_checked_against_the_base_it_was_given() {
+        let run = extracted(true);
+        let task = run.tasks()[0].clone();
+        assert_eq!(task.stage, Stage::Repair);
+        let valid = run
+            .flow
+            .complete_reply(
+                &task,
+                json!({"changes":[{"key":"a","set":{"condition":{"basis":"unspecified"}}}]}),
+            )
+            .unwrap();
+        run.flow.validate(&task, &valid).unwrap();
+        // A key outside the scope of the repair is refused.
+        let outside = run
+            .flow
+            .complete_reply(&task, json!({"changes":[{"key":"b","set":{"name":"B"}}]}))
+            .unwrap();
+        assert!(run.flow.validate(&task, &outside).is_err());
+        let mut stale = valid.clone();
+        stale["base"] = json!("0".repeat(64));
+        assert!(run.flow.validate(&task, &stale).is_err());
+    }
+}

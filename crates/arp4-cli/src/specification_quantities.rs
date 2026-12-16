@@ -860,3 +860,595 @@ pub(super) fn canonical_unit(number: &str, unit: &str) -> (String, String) {
     }
     (decimal(&digits, 0), "ミリ秒".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn source(id: &str, text: &str, context: Option<Value>) -> Source {
+        let mut source = json!({"id":id,"document":"doc","location":format!("/{id}"),"text":text});
+        if let Some(context) = context {
+            source["context"] = context;
+        }
+        serde_json::from_value(source).unwrap()
+    }
+
+    fn cell(sheet: &str, row: u32, column: u32) -> Value {
+        json!({"sheet":sheet,"cell":"A1","row":row,"column":column,"number_format":"General"})
+    }
+
+    /// A span of `source` quoting the first occurrence of `quote` in `text`,
+    /// with offsets in characters as the model records them.
+    fn span(source: &str, text: &str, quote: &str) -> Value {
+        let byte = text
+            .find(quote)
+            .unwrap_or_else(|| panic!("{quote} in {text}"));
+        let start = text[..byte].chars().count();
+        json!({"source":source,"start":start,"end":start + quote.chars().count(),"quote":quote})
+    }
+
+    fn item(property: &str, name: &str, value: Value) -> Item {
+        serde_json::from_value(json!({"id":"doc/item","name":name,"kind":"specification",
+            "subject":"ログイン","property":property,"condition":{"basis":"unspecified"},
+            "value":value,"statement":"文","requirements":[],"evidence":[]}))
+        .unwrap()
+    }
+
+    fn quantity(text: &str, quote: &str, amount: Value, unit: &str, comparison: &str) -> Value {
+        json!({"kind":"quantity","amount":amount,"unit":unit,"comparison":comparison,
+            "interpretation":{"kind":"canonical"},"basis":span("s1", text, quote)})
+    }
+
+    /// The issue of `value` cited from a single source `s1` holding `text`.
+    fn issue(text: &str, value: Value) -> Option<&'static str> {
+        let source = source("s1", text, None);
+        quantity_issue(
+            &item("失敗上限", "上限", value),
+            &BTreeMap::from([("s1", &source)]),
+        )
+    }
+
+    #[test]
+    fn decimals_are_normalized_exactly_without_rounding_through_floats() {
+        for (raw, scale, expected) in [
+            ("1,234", 0, "1234"),
+            ("1.5", 4, "15000"),
+            ("1.23456", 3, "1234.56"),
+            ("0.001", 3, "1"),
+            ("0.05", 0, "0.05"),
+            ("1.50", 0, "1.5"),
+            ("15000.0", 0, "15000"),
+            ("007", 0, "7"),
+            ("0", 0, "0"),
+            ("0.0", 0, "0"),
+            ("0", 8, "0"),
+            // Past the 53 bits of an f64 mantissa: every digit is kept.
+            ("9,007,199,254,740,993", 0, "9007199254740993"),
+            (
+                "123456789012345678901234567890",
+                8,
+                "12345678901234567890123456789000000000",
+            ),
+        ] {
+            let normalized = decimal(raw, scale);
+            assert_eq!(normalized, expected, "{raw} × 10^{scale}");
+            // A normalized decimal is its own normal form.
+            assert_eq!(decimal(&normalized, 0), normalized, "{raw}");
+        }
+    }
+
+    #[test]
+    fn fixed_time_units_become_milliseconds_and_every_other_unit_is_kept() {
+        for (number, unit, expected) in [
+            ("1.5", "秒", ("1500", "ミリ秒")),
+            ("0.0005", "秒", ("0.5", "ミリ秒")),
+            ("2", "分", ("120000", "ミリ秒")),
+            ("1", "時間", ("3600000", "ミリ秒")),
+            ("250", "ms", ("250", "ミリ秒")),
+            ("250.0", "ミリ秒", ("250", "ミリ秒")),
+            // Calendar spans and storage units have no fixed length.
+            ("3", "月", ("3", "月")),
+            ("1", "年", ("1", "年")),
+            ("1", "日", ("1", "日")),
+            ("2", "GB", ("2", "GB")),
+            // What cannot be multiplied exactly is left as written.
+            ("1e3", "秒", ("1e3", "秒")),
+        ] {
+            let (number_out, unit_out) = canonical_unit(number, unit);
+            assert_eq!(
+                (number_out.as_str(), unit_out.as_str()),
+                expected,
+                "{number} {unit}"
+            );
+        }
+        // Milliseconds that overflow are left as written, not wrapped.
+        let huge = format!("1{}", "0".repeat(35));
+        assert_eq!(canonical_unit(&huge, "時間"), (huge.clone(), "時間".into()));
+        // One minute is one minute however it is written.
+        let minute = canonical_unit("1", "分");
+        assert_eq!(canonical_unit("60", "秒"), minute);
+        assert_eq!(canonical_unit("60000", "ms"), minute);
+    }
+
+    #[test]
+    fn modifiers_give_one_comparison_and_conflicting_modifiers_give_none() {
+        use Comparison::*;
+        for (prefix, suffix, expected) in [
+            ("", "", None),
+            ("平均", "", None),
+            ("約", "", Some(Approx)),
+            ("上限", "", Some(Lte)),
+            ("最大", "", Some(Lte)),
+            ("最低", "", Some(Gte)),
+            ("最小", "", Some(Gte)),
+            ("", "以上", Some(Gte)),
+            ("", "以下", Some(Lte)),
+            ("", "以内", Some(Lte)),
+            ("", "を上限", Some(Lte)),
+            ("", "未満", Some(Lt)),
+            ("", "超", Some(Gt)),
+            ("", "を超える", Some(Gt)),
+            ("", "を超えた", Some(Gt)),
+            ("", "程度", Some(Approx)),
+            ("", "ごと", None),
+            ("", "毎", None),
+            ("", "（平均）", None),
+            ("", "(平均)", None),
+            // Agreeing modifiers say it once; a neutral suffix keeps the prefix.
+            ("最大", "以下", Some(Lte)),
+            ("約", "程度", Some(Approx)),
+            ("最大", "ごと", Some(Lte)),
+            // Conflicting or unknown modifiers are never resolved by picking one.
+            ("最大", "以上", None),
+            ("約", "未満", None),
+            ("最大", "前後", None),
+        ] {
+            assert_eq!(
+                comparison_from_modifiers(prefix, suffix),
+                expected,
+                "{prefix}…{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_quantities_are_found_and_numbers_that_are_not_quantities_are_exempted() {
+        use QuantityExemption::*;
+        let date = |quote: &str| vec![(CalendarDate, quote.to_owned())];
+        for (text, quantity, exemptions) in [
+            ("", false, vec![]),
+            ("仕様の概要", false, vec![]),
+            ("応答は3秒以内", true, vec![]),
+            ("日次でバックアップ", true, vec![]),
+            ("一度だけ通知する", true, vec![]),
+            ("四半期ごとに見直す", true, vec![]),
+            // A number before a separate unregistered word may carry a unit.
+            ("3 ノードで構成", true, vec![]),
+            // A yearless M/D is a ratio unless a temporal particle follows.
+            ("3/4 の賛成", true, vec![]),
+            ("3/4 に締め切り", false, date("3/4")),
+            ("2026年4月1日に開始", false, date("2026年4月1日")),
+            ("2026/04/01 開始", false, date("2026/04/01")),
+            ("2026 年度の計画", false, date("2026年度")),
+            // A date glued to further digits is not a bounded date.
+            ("12026年4月", true, vec![]),
+            (
+                "SHA-256 で署名",
+                false,
+                vec![(Identifier, "SHA-256".to_owned())],
+            ),
+            ("x64 環境", false, vec![(Identifier, "x64".to_owned())]),
+            ("v1.2 で修正", false, vec![(Version, "v1.2".to_owned())]),
+            (
+                "第 2 版 を参照",
+                false,
+                vec![(Version, "第 2 版".to_owned())],
+            ),
+            // "x4" multiplies; it does not name anything.
+            ("x4 構成", true, vec![]),
+            // A known unit keeps a number glued to a name a quantity.
+            ("Top-5件を返す", true, vec![]),
+        ] {
+            let scan = scan_text(text);
+            assert_eq!(scan.quantity, quantity, "{text}");
+            assert_eq!(scan.exemptions, exemptions, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_number_of_a_text_is_classified_and_each_exemption_reported_once() {
+        let scan = scan_text("2026年4月1日 と 2026年4月1日 に SHA-256 を 3 回");
+        assert!(scan.quantity);
+        assert_eq!(
+            scan.exemptions,
+            vec![
+                (QuantityExemption::CalendarDate, "2026年4月1日".to_owned()),
+                (QuantityExemption::Identifier, "SHA-256".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_dates_must_be_complete_and_bounded() {
+        assert_eq!(bounded_date("2026/04/01", 0, 10), Some("2026/04/01"));
+        assert_eq!(bounded_date("2026-12", 0, 7), Some("2026-12"));
+        // Month 13 ends the date at month 1, so it no longer covers the number.
+        assert_eq!(bounded_date("2026/13/01", 0, 10), None);
+        assert_eq!(bounded_date("2026/04/011", 0, 11), None);
+        assert_eq!(bounded_date("12026/04/01", 1, 11), None);
+        assert_eq!(month_day("12/31まで", 0, 5), Some("12/31"));
+        assert_eq!(month_day("12/31 から", 3, 5), Some("12/31"));
+        assert_eq!(month_day("12/31", 0, 5), None);
+        assert_eq!(month_day("1/2/3に", 4, 5), None);
+        assert_eq!(month_day("13/1に", 3, 4), None);
+        assert_eq!(spaced_date("2026 年度", (0, 4)), Some("2026年度".into()));
+        assert_eq!(spaced_date("2026  年4月", (0, 4)), Some("2026年4月".into()));
+        // Without spacing the bounded date decides; digits after the
+        // spacing make another number, not a date.
+        assert_eq!(spaced_date("2026年度", (0, 4)), None);
+        assert_eq!(spaced_date("2026 1月", (0, 4)), None);
+        assert_eq!(spaced_date("2026 年度1", (0, 4)), None);
+    }
+
+    #[test]
+    fn identifiers_need_a_letter_glued_before_the_number() {
+        use QuantityExemption::*;
+        for (text, number, expected) in [
+            ("voyage-4 モデル", (7, 8), Some((Identifier, "voyage-4"))),
+            // The name runs on past the number.
+            ("gpt-4o-mini で", (4, 5), Some((Identifier, "gpt-4o-mini"))),
+            ("ver.2 で", (4, 5), Some((Version, "ver.2"))),
+            ("V3 で", (1, 2), Some((Version, "V3"))),
+            ("x86 向け", (1, 3), Some((Identifier, "x86"))),
+            ("x4 構成", (1, 2), None),
+            ("-5 日", (1, 2), None),
+            ("あ5 件", (3, 4), None),
+            ("5 件", (0, 1), None),
+        ] {
+            assert_eq!(
+                identifier(text, number.0, number.1),
+                expected.map(|(kind, quote)| (kind, quote.to_owned())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_canonical_quantity_must_agree_with_its_complete_cited_phrase() {
+        let text = "応答は3秒以内とする";
+        for (amount, unit, comparison, expected) in [
+            (json!(3), "秒", "lte", None),
+            (json!(3.0), "秒", "lte", None),
+            (json!(3), "秒", "eq", Some("quantity_source_mismatch")),
+            (json!(4), "秒", "lte", Some("quantity_source_mismatch")),
+            // Validation compares the cited unit; it does not convert it.
+            (
+                json!(3000),
+                "ミリ秒",
+                "lte",
+                Some("quantity_source_mismatch"),
+            ),
+        ] {
+            assert_eq!(
+                issue(
+                    text,
+                    quantity(text, "3秒以内", amount.clone(), unit, comparison)
+                ),
+                expected,
+                "{amount} {unit} {comparison}"
+            );
+        }
+        // A basis that leaves the modifier out is pointed at the whole phrase.
+        assert_eq!(
+            issue(text, quantity(text, "3秒", json!(3), "秒", "lte")),
+            Some("quantity_basis_mismatch")
+        );
+        let two = "初回3秒、以降5秒";
+        assert_eq!(
+            issue(two, quantity(two, two, json!(3), "秒", "eq")),
+            Some("ambiguous_quantity_basis")
+        );
+        assert_eq!(
+            issue("未定", quantity("未定", "未定", json!(0), "秒", "eq")),
+            Some("unsupported_quantity_expression")
+        );
+        let mut missing = quantity(text, "3秒以内", json!(3), "秒", "lte");
+        missing.as_object_mut().unwrap().remove("basis");
+        assert_eq!(issue(text, missing), Some("missing_quantity_basis"));
+    }
+
+    #[test]
+    fn scales_periods_and_means_are_read_from_the_phrase() {
+        let mean = |semantics: &str| {
+            let mut value = quantity("平均4明細", "平均4明細", json!(4), "明細", "eq");
+            value["semantics"] = json!(semantics);
+            issue("平均4明細", value)
+        };
+        assert_eq!(mean("mean"), None);
+        assert_eq!(mean("scalar"), Some("quantity_source_mismatch"));
+        // A scale word multiplies the amount, or joins the unit.
+        let scaled = |amount: Value, unit: &str| {
+            issue(
+                "1.5万件",
+                quantity("1.5万件", "1.5万件", amount, unit, "eq"),
+            )
+        };
+        assert_eq!(scaled(json!(15000), "件"), None);
+        assert_eq!(scaled(json!(1.5), "万件"), None);
+        assert_eq!(scaled(json!(1.5), "件"), Some("quantity_source_mismatch"));
+        let period = |semantics: &str| {
+            let mut value = quantity("月次で集計", "月次", json!(1), "月", "eq");
+            value["semantics"] = json!(semantics);
+            issue("月次で集計", value)
+        };
+        assert_eq!(period("period"), None);
+        assert_eq!(period("scalar"), Some("quantity_source_mismatch"));
+        // A bare number takes its unit only from a cited unit basis.
+        let mut bare = quantity("上限 3", "上限 3", json!(3), "回", "lte");
+        assert_eq!(
+            issue("上限 3", bare.clone()),
+            Some("missing_quantity_unit_basis")
+        );
+        bare["unit_basis"] = json!({"source":"s2","start":0,"end":1,"quote":"回"});
+        assert_eq!(issue("上限 3", bare), None);
+    }
+
+    #[test]
+    fn partial_signed_ranged_and_compound_quantities_are_refused() {
+        for (text, quote, unit, expected) in [
+            ("3〜5秒", "3〜5秒", "秒", "unsupported_quantity_expression"),
+            (
+                "平均約4明細",
+                "約4明細",
+                "明細",
+                "unsupported_quantity_expression",
+            ),
+            ("-5日", "5日", "日", "unsupported_quantity_expression"),
+            ("100件/ノード", "100件", "件", "unsupported_quantity_unit"),
+            ("5msec", "5ms", "ms", "unsupported_quantity_unit"),
+        ] {
+            assert_eq!(
+                issue(text, quantity(text, quote, json!(5), unit, "eq")),
+                Some(expected),
+                "{quote} in {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mean_must_be_stated_by_the_semantics_not_by_the_property_or_name() {
+        let text = "4明細";
+        let value = || quantity(text, text, json!(4), "明細", "eq");
+        let source = source("s1", text, None);
+        let sources = BTreeMap::from([("s1", &source)]);
+        assert_eq!(
+            quantity_issue(&item("平均明細数", "明細数", value()), &sources),
+            Some("quantity_semantics_in_property")
+        );
+        assert_eq!(
+            quantity_issue(&item("明細数", "明細数の平均値", value()), &sources),
+            Some("quantity_semantics_in_name")
+        );
+        assert_eq!(
+            quantity_issue(&item("明細数", "明細数", value()), &sources),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mean_label_counts_only_from_the_same_row_or_a_heading_above() {
+        let value_cell = source("s2", "4明細", Some(cell("表", 3, 2)));
+        let check = |label: Source, label_id: &str, quote: &str, semantics: &str| {
+            let mut value = json!({"kind":"quantity","amount":4,"unit":"明細","comparison":"eq",
+                "interpretation":{"kind":"canonical"},"semantics":semantics,
+                "basis":span("s2", "4明細", "4明細"),
+                "semantics_basis":{"source":label_id,"start":0,"end":quote.chars().count(),"quote":quote}});
+            if semantics == "scalar" {
+                value.as_object_mut().unwrap().remove("semantics");
+            }
+            let sources = BTreeMap::from([("s1", &label), ("s2", &value_cell)]);
+            quantity_issue(&item("明細数", "明細数", value), &sources)
+        };
+        let label = |sheet: &str, row: u32, column: u32| {
+            source("s1", "平均", Some(cell(sheet, row, column)))
+        };
+        let invalid = Some("invalid_quantity_semantics_basis");
+        assert_eq!(check(label("表", 3, 1), "s1", "平均", "mean"), None);
+        assert_eq!(check(label("表", 1, 2), "s1", "平均", "mean"), None);
+        for (case, result) in [
+            (
+                "another sheet",
+                check(label("別表", 3, 1), "s1", "平均", "mean"),
+            ),
+            ("below", check(label("表", 4, 2), "s1", "平均", "mean")),
+            (
+                "another column",
+                check(label("表", 1, 3), "s1", "平均", "mean"),
+            ),
+            (
+                "other wording",
+                check(label("表", 3, 1), "s1", "平均値", "mean"),
+            ),
+            ("not cited", check(label("表", 3, 1), "s9", "平均", "mean")),
+            (
+                "the value cell",
+                check(label("表", 3, 1), "s2", "平均", "mean"),
+            ),
+            ("scalar", check(label("表", 3, 1), "s1", "平均", "scalar")),
+            (
+                "no context",
+                check(source("s1", "平均", None), "s1", "平均", "mean"),
+            ),
+        ] {
+            assert_eq!(result, invalid, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_opaque_unit_is_cited_once_with_a_strict_number_before_it() {
+        let opaque = |quote: &str, amount: Value, unit: &str, comparison: &str| {
+            issue(
+                quote,
+                json!({"kind":"quantity","amount":amount,"unit":unit,"comparison":comparison,
+                    "interpretation":{"kind":"opaque_unit"},"basis":span("s1", quote, quote)}),
+            )
+        };
+        for (quote, amount, unit, comparison, expected) in [
+            ("3ノード", json!(3), "ノード", "eq", None),
+            ("最大3ノード", json!(3), "ノード", "lte", None),
+            ("3 ノード程度", json!(3), "ノード", "approx", None),
+            ("1.2万 ノード", json!(12000), "ノード", "eq", None),
+            ("40問", json!(40), "問", "eq", None),
+            (
+                "最大3ノード",
+                json!(3),
+                "ノード",
+                "eq",
+                Some("quantity_source_mismatch"),
+            ),
+            (
+                "3ノード、2ノード",
+                json!(3),
+                "ノード",
+                "eq",
+                Some("ambiguous_quantity_basis"),
+            ),
+            (
+                "3ノードA",
+                json!(3),
+                "ノード",
+                "eq",
+                Some("unsupported_quantity_unit"),
+            ),
+            (
+                "3ノード/秒",
+                json!(3),
+                "ノード",
+                "eq",
+                Some("unsupported_quantity_unit"),
+            ),
+            // The unit cannot take digits from the amount.
+            (
+                "31ノード",
+                json!(3),
+                "1ノード",
+                "eq",
+                Some("unsupported_quantity_unit"),
+            ),
+            (
+                "約3ノード以上",
+                json!(3),
+                "ノード",
+                "approx",
+                Some("unsupported_quantity_expression"),
+            ),
+            (
+                "三ノード",
+                json!(3),
+                "ノード",
+                "eq",
+                Some("unsupported_quantity_expression"),
+            ),
+        ] {
+            assert_eq!(
+                opaque(quote, amount, unit, comparison),
+                expected,
+                "{quote} as {unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn reviewed_lexical_rules_accept_only_their_registered_wording() {
+        let reviewed = |rule: &str, quote: &str, amount: u32, unit: &str, semantics: &str| {
+            let mut value = json!({"kind":"quantity","amount":amount,"unit":unit,"comparison":"eq",
+                "interpretation":{"kind":"reviewed_lexical","rule":rule},
+                "basis":span("s1", quote, quote)});
+            if semantics != "scalar" {
+                value["semantics"] = json!(semantics);
+            }
+            issue(quote, value)
+        };
+        assert_eq!(reviewed("once", "一度だけ", 1, "回", "scalar"), None);
+        assert_eq!(reviewed("once", "一回だけ", 1, "回", "scalar"), None);
+        assert_eq!(
+            reviewed("once", "二度だけ", 2, "回", "scalar"),
+            Some("unsupported_quantity_expression")
+        );
+        assert_eq!(
+            reviewed("once", "一度だけ", 2, "回", "scalar"),
+            Some("quantity_source_mismatch")
+        );
+        assert_eq!(
+            reviewed("quarterly", "四半期ごとに", 1, "四半期", "period"),
+            None
+        );
+        assert_eq!(
+            reviewed("quarterly", "四半期毎", 1, "四半期", "scalar"),
+            Some("quantity_source_mismatch")
+        );
+        assert_eq!(
+            reviewed("quarterly", "一度だけ", 1, "回", "scalar"),
+            Some("unsupported_quantity_expression")
+        );
+    }
+
+    #[test]
+    fn text_and_pending_values_are_checked_for_hidden_quantities() {
+        let text = |text: &str| json!({"kind":"text","text":text});
+        assert_eq!(
+            issue("3件まで処理", text("3件まで処理")),
+            Some("quantity_in_text")
+        );
+        assert_eq!(
+            issue("2026年4月1日に開始", text("2026年4月1日に開始")),
+            None
+        );
+        assert_eq!(
+            issue(
+                "3件",
+                json!({"kind":"quantity_expression","basis":span("s1", "3件", "3件")})
+            ),
+            Some("quantity_interpretation_required")
+        );
+        let exempted = item("方式", "方式", text("SHA-256 で署名"));
+        assert_eq!(
+            quantity_exemptions(&exempted),
+            vec![json!({"item":"doc/item","quote":"SHA-256","reason":"identifier"})]
+        );
+        let counted = item("方式", "方式", text("3件まで処理"));
+        assert!(quantity_exemptions(&counted).is_empty());
+    }
+
+    #[test]
+    fn a_diagnostic_lists_the_lexical_candidates_inside_the_basis() {
+        let text = "応答は3秒以内とする";
+        let source = source("s1", text, None);
+        let sources = BTreeMap::from([("s1", &source)]);
+        let wrong = item(
+            "応答時間",
+            "応答時間",
+            quantity(text, "3秒", json!(3), "秒", "lte"),
+        );
+        let diagnostic = quantity_diagnostic(&wrong, &sources).unwrap();
+        assert_eq!(diagnostic["code"], "quantity_basis_mismatch");
+        assert_eq!(diagnostic["item"], "doc/item");
+        assert!(diagnostic["message"].as_str().unwrap().contains("basis"));
+        assert_eq!(diagnostic["basis"]["quote"], "3秒");
+        let candidates = diagnostic["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0]["quote"], "3秒以内");
+        assert_eq!(
+            (&candidates[0]["start"], &candidates[0]["end"]),
+            (&json!(3), &json!(7))
+        );
+        assert_eq!(candidates[0]["suffix"], "以内");
+        let right = item(
+            "応答時間",
+            "応答時間",
+            quantity(text, "3秒以内", json!(3), "秒", "lte"),
+        );
+        assert_eq!(quantity_diagnostic(&right, &sources), None);
+    }
+}

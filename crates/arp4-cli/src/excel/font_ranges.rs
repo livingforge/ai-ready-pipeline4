@@ -297,3 +297,245 @@ impl Workbook {
         Ok((written, patched.into_keys().collect()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    fn bold(chars: std::ops::Range<usize>) -> RangeEdit {
+        RangeEdit {
+            chars,
+            edit: FontEdit {
+                bold: Some(true),
+                ..FontEdit::default()
+            },
+        }
+    }
+
+    fn sized(chars: std::ops::Range<usize>, size: f64) -> RangeEdit {
+        RangeEdit {
+            chars,
+            edit: FontEdit {
+                size: Some(size),
+                ..FontEdit::default()
+            },
+        }
+    }
+
+    fn runs(list: &[(&str, Option<&str>)]) -> Runs {
+        list.iter()
+            .map(|(text, properties)| ((*text).to_owned(), properties.map(str::to_owned)))
+            .collect()
+    }
+
+    const BASE: &str = r#"<rPr><sz val="11"/><rFont val="Calibri"/></rPr>"#;
+
+    #[test]
+    fn a_styles_font_becomes_run_properties_naming_its_font_as_runs_do() {
+        assert_eq!(
+            run_properties_of(r#"<font><b/><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font>"#)
+                .unwrap(),
+            r#"<rPr><b/><sz val="11"/><color theme="1"/><rFont val="Calibri"/><family val="2"/><scheme val="minor"/></rPr>"#
+        );
+        // Only the element is renamed, not a face that is called so.
+        assert_eq!(
+            run_properties_of(r#"<font><name val="name"/></font>"#).unwrap(),
+            r#"<rPr><rFont val="name"/></rPr>"#
+        );
+        assert_eq!(run_properties_of("<font/>").unwrap(), "<rPr></rPr>");
+        assert!(run_properties_of("<font>").is_err());
+    }
+
+    #[test]
+    fn a_range_inside_a_run_parts_it_in_three() {
+        assert_eq!(
+            ranged_runs(runs(&[("Hello world", None)]), BASE, &[bold(2..5)]).unwrap(),
+            runs(&[
+                ("He", None),
+                (
+                    "llo",
+                    Some(r#"<rPr><sz val="11"/><rFont val="Calibri"/><b/></rPr>"#)
+                ),
+                (" world", None),
+            ])
+        );
+    }
+
+    /// A run with properties of its own keeps them under the range's; a run
+    /// in the cell's font takes the cell's font first.
+    #[test]
+    fn a_range_across_runs_edits_each_runs_own_properties() {
+        let italic = r#"<rPr><i/><sz val="9"/></rPr>"#;
+        assert_eq!(
+            ranged_runs(
+                runs(&[("ab", Some(italic)), ("cd", None)]),
+                BASE,
+                &[sized(1..3, 14.0)]
+            )
+            .unwrap(),
+            runs(&[
+                ("a", Some(italic)),
+                ("b", Some(r#"<rPr><i/><sz val="14"/></rPr>"#)),
+                (
+                    "c",
+                    Some(r#"<rPr><rFont val="Calibri"/><sz val="14"/></rPr>"#)
+                ),
+                ("d", None),
+            ])
+        );
+    }
+
+    #[test]
+    fn overlapping_ranges_apply_in_the_order_given() {
+        let parted = ranged_runs(
+            runs(&[("abcd", None)]),
+            BASE,
+            &[sized(0..3, 12.0), sized(1..4, 20.0), bold(2..3)],
+        )
+        .unwrap();
+        assert_eq!(
+            parted,
+            runs(&[
+                (
+                    "a",
+                    Some(r#"<rPr><rFont val="Calibri"/><sz val="12"/></rPr>"#)
+                ),
+                (
+                    "b",
+                    Some(r#"<rPr><rFont val="Calibri"/><sz val="20"/></rPr>"#)
+                ),
+                (
+                    "c",
+                    Some(r#"<rPr><rFont val="Calibri"/><sz val="20"/><b/></rPr>"#)
+                ),
+                (
+                    "d",
+                    Some(r#"<rPr><rFont val="Calibri"/><sz val="20"/></rPr>"#)
+                ),
+            ])
+        );
+    }
+
+    /// Ranges count characters, not bytes, so text outside the Basic
+    /// Multilingual Plane is one character; an empty run holds none.
+    #[test]
+    fn ranges_count_characters_and_skip_empty_runs() {
+        let parted = ranged_runs(
+            runs(&[("売上😀", None), ("", Some("<rPr><b/></rPr>")), ("x", None)]),
+            BASE,
+            &[bold(2..4)],
+        )
+        .unwrap();
+        let texts: Vec<_> = parted.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts, ["売上", "😀", "x"]);
+        assert!(parted[0].1.is_none());
+        assert!(parted[1].1.as_deref().unwrap().ends_with("<b/></rPr>"));
+        assert!(parted[2].1.as_deref().unwrap().ends_with("<b/></rPr>"));
+    }
+
+    #[test]
+    fn runs_no_range_reaches_are_kept_as_they_were() {
+        let original = runs(&[("ab", Some("<rPr><i/></rPr>")), ("cd", None)]);
+        assert_eq!(ranged_runs(original.clone(), BASE, &[]).unwrap(), original);
+        assert_eq!(
+            ranged_runs(original.clone(), BASE, &[bold(4..6)]).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn run_text_keeps_its_spaces_and_escapes_what_xml_needs() {
+        assert_eq!(
+            text_element(" a<b>&c\r_x0041_ "),
+            r#"<t xml:space="preserve"> a&lt;b&gt;&amp;c&#13;_x005F_x0041_ </t>"#
+        );
+    }
+
+    /// A workbook of one sheet `S` whose cells are `cells`, with the shared
+    /// strings `shared` and two fonts.
+    fn workbook(cells: &str, shared: &[&str]) -> Workbook {
+        Package::sheet(format!(
+            r#"<worksheet xmlns="{NS}"><sheetData><row r="1">{cells}</row></sheetData></worksheet>"#
+        ))
+        .styles(format!(
+            r#"<styleSheet xmlns="{NS}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><i/><sz val="9"/><name val="Arial"/></font></fonts><cellXfs count="2"><xf fontId="0"/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>"#
+        ))
+        .shared_strings(shared)
+        .workbook()
+    }
+
+    fn change(cell: &str, range: [u64; 2], after: Value) -> Value {
+        json!({"sheet":"S","cell":cell,"range":range,"after":after})
+    }
+
+    fn sheet_xml(book: &Workbook) -> &str {
+        std::str::from_utf8(&book.parts["xl/worksheets/sheet1.xml"]).unwrap()
+    }
+
+    /// A shared string becomes the cell's own text, its runs parted where
+    /// the range starts and ends, in the font of the cell's format.
+    #[test]
+    fn a_shared_string_cell_becomes_rich_text_of_its_own() {
+        let book = workbook(r#"<c r="A1" s="1" t="s"><v>0</v></c>"#, &["<t>abcd</t>"]);
+        let (written, changed) = book
+            .with_font_ranges(&[change("A1", [1, 3], json!({"bold":true}))])
+            .unwrap();
+        assert_eq!(changed, ["xl/worksheets/sheet1.xml"]);
+        let font = r#"<i/><sz val="9"/><rFont val="Arial"/>"#;
+        assert!(
+            sheet_xml(&written).contains(&format!(
+                r#"<c r="A1" s="1" t="inlineStr"><is xmlns="{NS}"><r><t xml:space="preserve">a</t></r><r><rPr>{font}<b/></rPr><t xml:space="preserve">bc</t></r><r><t xml:space="preserve">d</t></r></is></c>"#
+            )),
+            "{}",
+            sheet_xml(&written)
+        );
+    }
+
+    /// Phonetic readings follow the runs and are kept as they were.
+    #[test]
+    fn an_inline_string_keeps_its_runs_and_phonetic_readings() {
+        let book = workbook(
+            r#"<c r="A1" t="inlineStr"><is><r><rPr><b/></rPr><t>東京</t></r><r><t>都</t></r><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></is></c>"#,
+            &[],
+        );
+        let (written, _) = book
+            .with_font_ranges(&[change("A1", [1, 2], json!({"size":20}))])
+            .unwrap();
+        let sheet = sheet_xml(&written);
+        assert!(
+            sheet.contains(r#"<r><rPr><b/></rPr><t xml:space="preserve">東</t></r><r><rPr><b/><sz val="20"/></rPr><t xml:space="preserve">京</t></r><r><t xml:space="preserve">都</t></r><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></is>"#),
+            "{sheet}"
+        );
+    }
+
+    #[test]
+    fn a_range_is_refused_on_cells_without_that_much_text() {
+        let book = workbook(
+            r#"<c r="A1"><v>12</v></c><c r="B1" t="s"><v>0</v></c>"#,
+            &["<t>ab</t>"],
+        );
+        let refusal = |change: Value| book.with_font_ranges(&[change]).err().unwrap().to_string();
+        let bold = json!({"bold":true});
+        assert!(refusal(change("A1", [0, 1], bold.clone())).contains("holds no text of its own"));
+        assert!(
+            refusal(change("B1", [1, 3], bold.clone()))
+                .contains("ends past its text of 2 characters")
+        );
+        assert!(refusal(change("C1", [0, 1], bold.clone())).contains("has no cell element"));
+        assert!(refusal(change("B1", [0, 1], json!({"size":410}))).contains("1 to 409 points"));
+        assert!(
+            refusal(change(
+                "B1",
+                [0, 1],
+                json!({"latin":"Arial","east_asian":"Meiryo"})
+            ))
+            .contains("one font name")
+        );
+        let missing = json!({"sheet":"T","cell":"A1","range":[0,1],"after":bold});
+        assert!(book.with_font_ranges(&[missing]).is_err());
+        // The whole text may take a range ending at its last character.
+        book.with_font_ranges(&[change("B1", [0, 2], json!({"size":409}))])
+            .unwrap();
+    }
+}

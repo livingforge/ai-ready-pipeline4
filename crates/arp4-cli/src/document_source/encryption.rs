@@ -585,3 +585,394 @@ impl Scheme {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use std::io::Write;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// AES-128 encryption of `data` padded with zeros to whole blocks,
+    /// chained from `iv` (CBC) or not (ECB).
+    fn encrypt(key: &[u8], data: &[u8], iv: Option<&[u8]>) -> Vec<u8> {
+        let cipher = aes::Aes128::new_from_slice(key).unwrap();
+        let mut out = data.to_vec();
+        out.resize(data.len().div_ceil(16) * 16, 0);
+        let mut previous = iv.map(<[u8]>::to_vec);
+        for block in out.as_chunks_mut::<16>().0 {
+            if let Some(previous) = &previous {
+                for (byte, chained) in block.iter_mut().zip(previous) {
+                    *byte ^= chained;
+                }
+            }
+            cipher.encrypt_block(<&mut Array<u8, _>>::try_from(block.as_mut_slice()).unwrap());
+            if previous.is_some() {
+                previous = Some(block.to_vec());
+            }
+        }
+        out
+    }
+
+    fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut file = cfb::CompoundFile::create(Cursor::new(vec![])).unwrap();
+        for (name, bytes) in streams {
+            file.create_stream(name).unwrap().write_all(bytes).unwrap();
+        }
+        file.flush().unwrap();
+        file.into_inner().into_inner()
+    }
+
+    fn refusal(info: &[u8]) -> String {
+        match Scheme::parse(info) {
+            Ok(_) => panic!("the encryption info was accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    const PARAMETERS: &str = r#"saltSize="16" blockSize="16" keyBits="128" hashSize="64" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512""#;
+
+    /// Agile `EncryptionInfo` with the attributes `data` of `keyData`,
+    /// `encryptor` of the password's `encryptedKey` and the element
+    /// `integrity`.
+    fn agile_info(data: &str, encryptor: &str, integrity: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><encryption xmlns="http://schemas.microsoft.com/office/2006/encryption" xmlns:p="{PASSWORD_ENCRYPTOR}"><keyData {data}/>{integrity}<keyEncryptors><keyEncryptor uri="{PASSWORD_ENCRYPTOR}"><p:encryptedKey {encryptor}/></keyEncryptor></keyEncryptors></encryption>"#
+        );
+        let mut info = vec![4, 0, 4, 0, 0x40, 0, 0, 0];
+        info.extend(xml.as_bytes());
+        info
+    }
+
+    /// Valid encryptor attributes, which decrypt to nothing in particular.
+    fn encryptor() -> String {
+        let value = STANDARD.encode([0u8; 64]);
+        format!(
+            r#"spinCount="10" {PARAMETERS} saltValue="{}" encryptedVerifierHashInput="{value}" encryptedVerifierHashValue="{value}" encryptedKeyValue="{value}""#,
+            STANDARD.encode([0u8; 16])
+        )
+    }
+
+    const DATA_SALT: [u8; 16] = [0x11; 16];
+    const PASSWORD_SALT: [u8; 16] = [0x22; 16];
+    const SECRET: [u8; 16] = [0x33; 16];
+
+    /// `package` encrypted with Agile encryption (AES-128, SHA-512) under
+    /// `password`, with its integrity check.
+    fn agile_file(package: &[u8], password: &str) -> Vec<u8> {
+        let hash = Hash::Sha512;
+        let spins = 10;
+        let spun = hash.spun(&PASSWORD_SALT, password, spins);
+        let with_password = |block_key: &[u8], data: &[u8]| {
+            let key = sized(hash.digest(&[&spun, block_key]), 16);
+            STANDARD.encode(encrypt(&key, data, Some(&PASSWORD_SALT)))
+        };
+        let verifier = [0x44u8; 16];
+        let verifier_input =
+            with_password(&[0xFE, 0xA7, 0xD2, 0x76, 0x3B, 0x4B, 0x9E, 0x79], &verifier);
+        let verifier_hash = with_password(
+            &[0xD7, 0xAA, 0x0F, 0x6D, 0x30, 0x61, 0x34, 0x4E],
+            &hash.digest(&[&verifier]),
+        );
+        let key_value = with_password(&[0x14, 0x6E, 0x0B, 0xE7, 0xAB, 0xAC, 0xD0, 0xD6], &SECRET);
+
+        let mut stream = (package.len() as u64).to_le_bytes().to_vec();
+        for (index, segment) in package.chunks(SEGMENT).enumerate() {
+            let iv = sized(
+                hash.digest(&[&DATA_SALT, &(index as u32).to_le_bytes()]),
+                16,
+            );
+            stream.extend(encrypt(&SECRET, segment, Some(&iv)));
+        }
+        let hmac_key = [0x55u8; 64];
+        let hmac_value = hash.hmac(&hmac_key, &stream);
+        let with_secret = |block_key: &[u8], data: &[u8]| {
+            let iv = sized(hash.digest(&[&DATA_SALT, block_key]), 16);
+            STANDARD.encode(encrypt(&SECRET, data, Some(&iv)))
+        };
+        let integrity = format!(
+            r#"<dataIntegrity encryptedHmacKey="{}" encryptedHmacValue="{}"/>"#,
+            with_secret(&[0x5F, 0xB2, 0xAD, 0x01, 0x0C, 0xB9, 0xE1, 0xF6], &hmac_key),
+            with_secret(
+                &[0xA0, 0x67, 0x7F, 0x02, 0xB2, 0x2C, 0x84, 0x33],
+                &hmac_value
+            ),
+        );
+        let info = agile_info(
+            &format!(r#"{PARAMETERS} saltValue="{}""#, STANDARD.encode(DATA_SALT)),
+            &format!(
+                r#"spinCount="{spins}" {PARAMETERS} saltValue="{}" encryptedVerifierHashInput="{verifier_input}" encryptedVerifierHashValue="{verifier_hash}" encryptedKeyValue="{key_value}""#,
+                STANDARD.encode(PASSWORD_SALT)
+            ),
+            &integrity,
+        );
+        compound_file(&[("/EncryptionInfo", &info), ("/EncryptedPackage", &stream)])
+    }
+
+    #[test]
+    fn hmac_matches_the_rfc_2202_and_rfc_4231_vectors() {
+        let message = b"what do ya want for nothing?";
+        assert_eq!(
+            Hash::Sha1.hmac(b"Jefe", message),
+            hex("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")
+        );
+        assert_eq!(
+            Hash::Sha256.hmac(b"Jefe", message),
+            hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+        assert_eq!(
+            Hash::Sha384.hmac(b"Jefe", message),
+            hex(
+                "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+            )
+        );
+        // A key longer than the hash's block is hashed first.
+        let long_key = [0xAAu8; 131];
+        let message = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            Hash::Sha256.hmac(&long_key, message),
+            hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+        );
+        assert_eq!(
+            Hash::Sha512.hmac(&long_key, message),
+            hex(
+                "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+            )
+        );
+    }
+
+    /// Expected values computed independently with Python's hashlib.
+    #[test]
+    fn the_password_hash_is_the_salted_utf16_hash_spun_with_the_iteration_number() {
+        let salt: Vec<u8> = (0..16).collect();
+        assert_eq!(
+            Hash::Sha1.spun(&salt, "pw", 0),
+            hex("d99590d2f869b29fd0481d293b1278086520e554")
+        );
+        assert_eq!(
+            Hash::Sha512.spun(&salt, "パスワード", 3),
+            hex(
+                "4a6e7e084156ee541eaddd643e49cda18d33e4a2aff2df12582fbe854d46d05c4dae9176c89c598b6e1ac5470159d8cbe98eb22843ed9899706c1e7fb9b8b744"
+            )
+        );
+    }
+
+    #[test]
+    fn hash_names_follow_the_encryption_info_spelling() {
+        assert_eq!(Hash::named("SHA-1").unwrap().digest(&[]).len(), 20);
+        assert_eq!(Hash::named("SHA1").unwrap().digest(&[]).len(), 20);
+        assert_eq!(Hash::named("SHA384").unwrap().block_size(), 128);
+        assert!(Hash::named("MD5").is_err());
+        assert!(Hash::named("sha256").is_err());
+    }
+
+    #[test]
+    fn keys_and_ivs_are_cut_or_padded_with_0x36() {
+        assert_eq!(sized(vec![1, 2, 3], 5), vec![1, 2, 3, 0x36, 0x36]);
+        assert_eq!(sized(vec![1, 2, 3], 2), vec![1, 2]);
+    }
+
+    #[test]
+    fn aes_decrypts_the_fips_197_and_sp_800_38a_vectors() {
+        let plain = hex("00112233445566778899aabbccddeeff");
+        let aes128 = Aes::new(&hex("000102030405060708090a0b0c0d0e0f")).unwrap();
+        assert_eq!(
+            aes128
+                .ecb(&hex("69c4e0d86a7b0430d8cdb78070b4c55a"))
+                .unwrap(),
+            plain
+        );
+        let aes256 = Aes::new(&(0..32).collect::<Vec<u8>>()).unwrap();
+        assert_eq!(
+            aes256
+                .ecb(&hex("8ea2b7ca516745bfeafc49904b496089"))
+                .unwrap(),
+            plain
+        );
+        // CBC chains each block from the cipher text before it.
+        let cbc = Aes::new(&hex("2b7e151628aed2a6abf7158809cf4f3c")).unwrap();
+        assert_eq!(
+            cbc.cbc(
+                &hex("000102030405060708090a0b0c0d0e0f"),
+                &hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"),
+            )
+            .unwrap(),
+            hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+        );
+    }
+
+    #[test]
+    fn aes_refuses_partial_blocks_and_unsupported_key_lengths() {
+        let cipher = Aes::new(&[0; 16]).unwrap();
+        assert!(cipher.ecb(&[0; 15]).is_err());
+        assert!(cipher.cbc(&[0; 16], &[0; 17]).is_err());
+        assert!(Aes::new(&[0; 24]).is_ok());
+        let error = Aes::new(&[0; 20]).err().unwrap();
+        assert!(error.to_string().contains("160 bits"), "{error}");
+    }
+
+    #[test]
+    fn encryption_info_of_other_versions_or_cut_short_is_refused() {
+        assert!(refusal(&[4, 0, 4, 0]).contains("truncated"));
+        assert!(refusal(&[3, 0, 3, 0, 0, 0, 0, 0]).contains("extensible"));
+        assert!(refusal(&[1, 0, 1, 0, 0, 0, 0, 0]).contains("version 1.1"));
+        // Standard encryption with AES flags but no header after them.
+        assert!(refusal(&[3, 0, 2, 0, 0x24, 0, 0, 0, 0x20, 0, 0, 0]).contains("truncated"));
+        // Standard encryption without the AES flag (RC4).
+        assert!(refusal(&[3, 0, 2, 0, 0x04, 0, 0, 0, 0x20, 0, 0, 0]).contains("only AES"));
+    }
+
+    #[test]
+    fn agile_encryption_other_than_aes_cbc_with_a_bounded_spin_count_is_refused() {
+        let data = format!(r#"{PARAMETERS} saltValue="{}""#, STANDARD.encode([0u8; 16]));
+        assert!(Scheme::parse(&agile_info(&data, &encryptor(), "")).is_ok());
+        for (from, to, message) in [
+            (r#""AES""#, r#""3DES""#, "only AES"),
+            ("ChainingModeCBC", "ChainingModeCFB", "chaining"),
+            (r#"blockSize="16""#, r#"blockSize="8""#, "16-byte blocks"),
+            ("SHA512", "MD5", "hash algorithm"),
+        ] {
+            let error = refusal(&agile_info(&data.replace(from, to), &encryptor(), ""));
+            assert!(error.contains(message), "{error}");
+        }
+        let error = refusal(&agile_info(
+            &data,
+            &encryptor().replace(r#"spinCount="10""#, r#"spinCount="10000001""#),
+            "",
+        ));
+        assert!(error.contains("spinCount"), "{error}");
+        let error = refusal(&agile_info(
+            &data,
+            &encryptor().replace("encryptedKeyValue", "otherValue"),
+            "",
+        ));
+        assert!(error.contains("encryptedKeyValue"), "{error}");
+        // A file whose keys are only for certificates has no password.
+        let mut certificate = agile_info(&data, &encryptor(), "");
+        let xml = String::from_utf8(certificate.split_off(8))
+            .unwrap()
+            .replace(
+                PASSWORD_ENCRYPTOR,
+                "http://schemas.microsoft.com/office/2006/keyEncryptor/certificate",
+            );
+        certificate.extend(xml.as_bytes());
+        assert!(refusal(&certificate).contains("not encrypted with a password"));
+    }
+
+    /// The key follows from the password as [MS-OFFCRYPTO] 2.3.4.7 says; the
+    /// expected key was computed independently with Python's hashlib.
+    #[test]
+    fn standard_encryption_derives_the_known_key_and_a_wrong_password_opens_nothing() {
+        let key = hex("b12ce65640930d35c329652c86686fd9");
+        let salt = [0x66u8; 16];
+        let verifier = [0x77u8; 16];
+        let mut header = vec![];
+        for value in [0x24u32, 0, 0x660E, 0x8004, 128, 0x18, 0, 0] {
+            header.extend(value.to_le_bytes());
+        }
+        header.extend(b"P\0\0\0");
+        let mut info = vec![3, 0, 2, 0];
+        info.extend(0x24u32.to_le_bytes());
+        info.extend((header.len() as u32).to_le_bytes());
+        info.extend(&header);
+        info.extend(16u32.to_le_bytes());
+        info.extend(salt);
+        info.extend(encrypt(&key, &verifier, None));
+        info.extend(20u32.to_le_bytes());
+        info.extend(encrypt(&key, &Hash::Sha1.digest(&[&verifier]), None));
+
+        let scheme = Scheme::parse(&info).unwrap();
+        assert_eq!(scheme.key("Password1234_").unwrap(), Some(key.clone()));
+        assert_eq!(scheme.key("password1234_").unwrap(), None);
+
+        let package = b"PK\x03\x04 a package of twenty-nine";
+        let mut stream = (package.len() as u64).to_le_bytes().to_vec();
+        stream.extend(encrypt(&key, package, None));
+        let mut plain = scheme.decrypt_package(&key, &stream).unwrap();
+        plain.truncate(package.len());
+        assert_eq!(plain, package);
+
+        let mut odd = info.clone();
+        odd[12 + header.len()] = 8;
+        assert!(refusal(&odd).contains("salt size 8"));
+    }
+
+    #[test]
+    fn an_agile_package_of_several_segments_decrypts_with_the_right_password_only() {
+        let package: Vec<u8> = (0..SEGMENT + 904).map(|i| (i % 251) as u8).collect();
+        let file = agile_file(&package, "secret");
+        let passwords = |list: &[&str]| list.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            decrypt(&file, &passwords(&["wrong", "secret"])).unwrap(),
+            package
+        );
+        let error = decrypt(&file, &passwords(&["wrong", "Secret"])).unwrap_err();
+        assert!(error.to_string().contains("none of the 2"), "{error}");
+        let error = decrypt(&file, &[]).unwrap_err();
+        assert!(error.to_string().contains("--password-stdin"), "{error}");
+    }
+
+    #[test]
+    fn an_agile_package_altered_after_encryption_fails_its_integrity_check() {
+        let package = vec![0x5Au8; 100];
+        let file = agile_file(&package, "secret");
+        let mut compound = cfb::CompoundFile::open(Cursor::new(file.as_slice())).unwrap();
+        let info = stream(&mut compound, "/EncryptionInfo").unwrap();
+        let mut encrypted = stream(&mut compound, "/EncryptedPackage").unwrap();
+        *encrypted.last_mut().unwrap() ^= 1;
+        let altered = compound_file(&[
+            ("/EncryptionInfo", &info),
+            ("/EncryptedPackage", &encrypted),
+        ]);
+        let error = decrypt(&altered, &["secret".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("integrity"), "{error}");
+    }
+
+    #[test]
+    fn an_encrypted_package_declaring_more_than_it_holds_is_refused() {
+        let info = agile_info(
+            &format!(r#"{PARAMETERS} saltValue="{}""#, STANDARD.encode([0u8; 16])),
+            &encryptor(),
+            "",
+        );
+        let mut package = 33u64.to_le_bytes().to_vec();
+        package.extend([0u8; 32]);
+        let file = compound_file(&[("/EncryptionInfo", &info), ("/EncryptedPackage", &package)]);
+        let error = decrypt(&file, &["x".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("declares 33 bytes"), "{error}");
+
+        let short = compound_file(&[("/EncryptionInfo", &info), ("/EncryptedPackage", b"1234")]);
+        let error = decrypt(&short, &["x".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("size field"), "{error}");
+    }
+
+    #[test]
+    fn protection_tells_a_password_from_rights_management_and_ignores_other_files() {
+        assert_eq!(
+            protection(&compound_file(&[
+                ("/EncryptionInfo", b"info"),
+                ("/EncryptedPackage", b"package"),
+            ])),
+            Some(Protection::Password)
+        );
+        assert_eq!(
+            protection(&compound_file(&[("/EncryptedPackage", b"package")])),
+            Some(Protection::RightsManagement)
+        );
+        // A binary Office file (.doc) is a compound file without a package.
+        assert_eq!(
+            protection(&compound_file(&[("/WordDocument", b"text")])),
+            None
+        );
+        assert_eq!(protection(b"PK\x03\x04"), None);
+        // A file that only starts like a compound file.
+        assert_eq!(protection(&OLE), None);
+    }
+}

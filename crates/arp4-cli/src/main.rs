@@ -4825,8 +4825,10 @@ fn export_to_file(
     if !full {
         summarize_export(&mut result, include_hashes)?;
         let members = result.as_object_mut().unwrap();
-        // The report beside the file holds the details.
+        // The report beside the file holds the details, and the parts of
+        // the file it changed.
         members.remove("excluded_by_reason");
+        members.remove("changed_parts");
         // state says the file was written.
         members.remove("written");
     }

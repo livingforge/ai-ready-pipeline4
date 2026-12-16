@@ -660,6 +660,7 @@ fn shape_size(sheet: &Sheet, styles: &Styles, shape: Node<'_, '_>) -> Option<(f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::excel::test_workbook::Package;
 
     #[test]
     fn columns_are_counted_in_digits_of_the_normal_font_as_excel_lays_them_out() {
@@ -702,42 +703,17 @@ mod tests {
         let drawing = format!(
             r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="g"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/><a:chOff x="0" y="0"/><a:chExt cx="2743200" cy="1524000"/></a:xfrm></xdr:grpSpPr><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="s"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1371600" cy="762000"/></a:xfrm></xdr:spPr><xdr:txBody><a:bodyPr lIns="0" rIns="0" tIns="0" bIns="0"/><a:p><a:r><a:rPr sz="1000"/><a:t>短い</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
         );
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, content) in [
-            (
-                "xl/workbook.xml",
-                format!(
-                    r#"<workbook xmlns="{NS}" xmlns:r="{REL}"><sheets><sheet name="S" sheetId="1" r:id="r1"/></sheets></workbook>"#
-                ),
+        let book = Package::content(
+            r#"<sheetFormatPr defaultRowHeight="15" customHeight="1"/><cols><col min="1" max="2" width="10" customWidth="1"/></cols><sheetData/><drawing r:id="d"/>"#,
+        )
+        .part(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="d" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#
             ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                format!(
-                    r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="r1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
-                ),
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                format!(
-                    r#"<worksheet xmlns="{NS}" xmlns:r="{REL}"><sheetFormatPr defaultRowHeight="15" customHeight="1"/><cols><col min="1" max="2" width="10" customWidth="1"/></cols><sheetData/><drawing r:id="d"/></worksheet>"#
-                ),
-            ),
-            (
-                "xl/worksheets/_rels/sheet1.xml.rels",
-                format!(
-                    r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="d" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#
-                ),
-            ),
-            ("xl/drawings/drawing1.xml", drawing),
-            (
-                "[Content_Types].xml",
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#.to_owned(),
-            ),
-        ] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(content.as_bytes()).unwrap();
-        }
-        let book = Workbook::from_bytes(zip.finish().unwrap().into_inner()).unwrap();
+        )
+        .part("xl/drawings/drawing1.xml", drawing)
+        .workbook();
         let target = |after| FitTarget {
             edit: 0,
             sheet: "S",

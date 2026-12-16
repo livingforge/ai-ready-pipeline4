@@ -1174,3 +1174,281 @@ fn read(
     };
     axes.into_iter().take(8).find_map(on)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::canvas::{BLACK, Canvas};
+
+    const BLUE: [u8; 3] = [68, 114, 196];
+    const ORANGE: [u8; 3] = [237, 125, 49];
+
+    fn word(text: &str, rect: [f64; 4], line: usize) -> Word {
+        Word {
+            text: text.into(),
+            rect,
+            line,
+        }
+    }
+
+    /// The chart in `canvas`, its text 16 pixels high.
+    fn chart_of(canvas: &Canvas) -> Option<Value> {
+        let regions = Regions::of(canvas.width, canvas.height, &canvas.pixels, 5);
+        find(&regions, &canvas.words, 16.0, 1.0)
+    }
+
+    /// A canvas with the axes of a chart: the value axis at the left, from
+    /// 30 down, the axis along the foot at 280 from 80 to 500, and the
+    /// numbers `labels` along the value axis, each in the middle of its
+    /// height, their right ends at 70.
+    fn axes(width: usize, labels: &[(&str, i64)]) -> Canvas {
+        let mut canvas = Canvas::new(width, 340);
+        canvas.line((80, 30), (80, 280), 2, BLACK);
+        canvas.line((80, 280), (500, 280), 2, BLACK);
+        for (n, (text, y)) in labels.iter().enumerate() {
+            canvas.word(text, (70 - 10 * text.len() as i64, y - 8), n, BLACK);
+        }
+        canvas
+    }
+
+    /// Bars from the axis, `heights` high, one a category, named under it.
+    fn bars(canvas: &mut Canvas, heights: &[i64], colour: [u8; 3]) {
+        for (n, height) in heights.iter().enumerate() {
+            let x = 120 + 130 * n as i64;
+            canvas.fill([x, 280 - height, x + 39, 279], colour);
+            canvas.word(["Q1", "Q2", "Q3"][n], (x + 10, 292), 10, BLACK);
+        }
+    }
+
+    const ZERO_TO_HUNDRED: [(&str, i64); 3] = [("0", 280), ("50", 180), ("100", 80)];
+
+    #[test]
+    fn a_number_is_read_with_its_separators_sign_and_unit() {
+        for (text, value) in [
+            ("1500", Some(1500.0)),
+            ("1,500", Some(1500.0)),
+            ("1.5", Some(1.5)),
+            ("-3", Some(-3.0)),
+            ("－3", Some(-3.0)),
+            ("▲2", Some(-2.0)),
+            ("12%", Some(12.0)),
+            ("¥1,000", Some(1000.0)),
+            ("$ 20", Some(20.0)),
+            ("１２．５", Some(12.5)),
+            ("", None),
+            ("%", None),
+            ("Q1", None),
+            ("1a", None),
+            ("1.2.3", None),
+        ] {
+            assert_eq!(number(text), value, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_number_read_in_parts_is_made_whole() {
+        // 1 , 500 close together on one line.
+        let words = [
+            word("1", [0.0, 0.0, 8.0, 16.0], 0),
+            word(",", [9.0, 2.0, 3.0, 16.0], 0),
+            word("500", [13.0, 0.0, 24.0, 16.0], 0),
+        ];
+        let whole = whole_numbers(&words, 16.0);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].text, "1,500");
+        assert_eq!(whole[0].rect, [0.0, 0.0, 37.0, 18.0]);
+        // Three digits after one to three, the separator not read.
+        let texts = |words: &[Word]| -> Vec<String> {
+            whole_numbers(words, 16.0)
+                .into_iter()
+                .map(|word| word.text)
+                .collect()
+        };
+        let pair = |before: &str, after: &str, gap: f64, line: usize| {
+            let width = 8.0 * before.chars().count() as f64;
+            [
+                word(before, [0.0, 0.0, width, 16.0], 0),
+                word(after, [width + gap, 0.0, 24.0, 16.0], line),
+            ]
+        };
+        assert_eq!(texts(&pair("12", "345", 4.0, 0)), ["12345"]);
+        // Not where the first begins with a nought, is four digits long,
+        // stands on another line or too far off.
+        assert_eq!(texts(&pair("0", "500", 4.0, 0)), ["0", "500"]);
+        assert_eq!(texts(&pair("1234", "567", 4.0, 0)), ["1234", "567"]);
+        assert_eq!(texts(&pair("12", "345", 4.0, 1)), ["12", "345"]);
+        assert_eq!(texts(&pair("12", "345", 12.5, 0)), ["12345"]);
+        assert_eq!(texts(&pair("12", "345", 13.0, 0)), ["12", "345"]);
+        // Nor where the second is no number.
+        assert_eq!(texts(&pair("12", "abc", 4.0, 0)), ["12", "abc"]);
+    }
+
+    #[test]
+    fn a_value_is_rounded_to_the_fineness_of_a_pixel_of_the_axis() {
+        for (value, per_pixel, rounded_to) in [
+            (123.456, 0.5, 123.5),
+            (123.456, -0.5, 123.5),
+            (123.456, 5.0, 123.0),
+            (1234.0, 25.0, 1230.0),
+            (0.12345, 0.002, 0.123),
+            (60.000_000_1, 0.5, 60.0),
+        ] {
+            assert_eq!(rounded(value, per_pixel), rounded_to, "{value} {per_pixel}");
+        }
+        // No value is written as minus nought.
+        assert!(rounded(-0.04, 0.5).is_sign_positive());
+    }
+
+    #[test]
+    fn bars_standing_on_the_axis_are_read_against_its_numbers() {
+        let mut canvas = axes(520, &ZERO_TO_HUNDRED);
+        bars(&mut canvas, &[120, 200, 80], BLUE);
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(chart["type"], "bar", "{chart}");
+        assert_eq!(chart["categories"], json!(["Q1", "Q2", "Q3"]), "{chart}");
+        assert_eq!(
+            chart["value_axis"],
+            json!({"min": 0.0, "max": 100.0, "per_pixel": 0.5})
+        );
+        assert_eq!(chart["plot"], json!([80, 64, 422, 216]), "{chart}");
+        let series = chart["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1, "{chart}");
+        assert_eq!(series[0]["type"], "bar");
+        assert_eq!(series[0]["color"], "4472C4");
+        assert_eq!(series[0]["values"], json!([60.0, 100.0, 40.0]), "{chart}");
+        assert!(series[0].get("name").is_none());
+        assert!(chart.get("stacked").is_none());
+        assert!(chart.get("horizontal").is_none());
+    }
+
+    #[test]
+    fn a_series_is_named_by_the_words_beside_a_mark_of_its_colour() {
+        let mut canvas = axes(620, &ZERO_TO_HUNDRED);
+        bars(&mut canvas, &[120, 200, 80], BLUE);
+        canvas.fill([520, 100, 531, 111], BLUE);
+        canvas.word("Sales", (540, 98), 11, BLACK);
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(chart["series"][0]["name"], "Sales", "{chart}");
+        assert_eq!(chart["series"][0]["values"], json!([60.0, 100.0, 40.0]));
+    }
+
+    #[test]
+    fn a_box_of_another_colour_on_a_bar_is_a_bar_stacked_on_it() {
+        let mut canvas = axes(520, &ZERO_TO_HUNDRED);
+        bars(&mut canvas, &[120, 160, 80], BLUE);
+        // 20, 20 and 10 on each.
+        for (n, (height, on)) in [(40, 120), (40, 160), (20, 80)].into_iter().enumerate() {
+            let x = 120 + 130 * n as i64;
+            canvas.fill([x, 280 - on - height, x + 39, 279 - on], ORANGE);
+        }
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(chart["stacked"], true, "{chart}");
+        let values: Vec<(&str, &Value)> = chart["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["color"].as_str().unwrap(), &s["values"]))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("4472C4", &json!([60.0, 80.0, 40.0])),
+                ("ED7D31", &json!([20.0, 20.0, 10.0]))
+            ],
+            "{chart}"
+        );
+    }
+
+    #[test]
+    fn a_line_across_the_plot_is_read_over_each_category() {
+        let mut canvas = axes(520, &ZERO_TO_HUNDRED);
+        // Through 60, 100 and 40 over Jan, Feb and Mar.
+        let points = [(150, 159), (280, 79), (410, 199)];
+        canvas.line(points[0], points[1], 2, BLUE);
+        canvas.line(points[1], points[2], 2, BLUE);
+        for (n, name) in ["Jan", "Feb", "Mar"].iter().enumerate() {
+            canvas.word(name, (points[n].0 - 15, 292), 10, BLACK);
+        }
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(chart["type"], "line", "{chart}");
+        assert_eq!(chart["categories"], json!(["Jan", "Feb", "Mar"]));
+        let series = chart["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1, "{chart}");
+        assert_eq!(series[0]["type"], "line");
+        assert_eq!(series[0]["color"], "4472C4");
+        // Each read to a pixel or so: half a unit each.
+        let values: Vec<f64> = series[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        for (read, meant) in values.iter().zip([60.0, 100.0, 40.0]) {
+            assert!((read - meant).abs() <= 1.0, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn one_misread_number_among_four_is_left_out_of_the_axis() {
+        // 0, 50, 100, 150 a pixel each, 100 read as 700.
+        let labels = [("0", 280), ("50", 230), ("700", 180), ("150", 130)];
+        let mut canvas = axes(520, &labels);
+        bars(&mut canvas, &[120, 60, 140], BLUE);
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(
+            chart["value_axis"],
+            json!({"min": 0.0, "max": 150.0, "per_pixel": 1.0}),
+            "{chart}"
+        );
+        assert_eq!(chart["series"][0]["values"], json!([120.0, 60.0, 140.0]));
+    }
+
+    #[test]
+    fn numbers_that_are_no_even_rising_scale_of_three_or_more_make_no_chart() {
+        let chart = |labels: &[(&str, i64)]| {
+            let mut canvas = axes(520, labels);
+            bars(&mut canvas, &[120, 200, 80], BLUE);
+            chart_of(&canvas)
+        };
+        // Two numbers are too few to tell a scale by.
+        assert!(chart(&[("0", 280), ("100", 80)]).is_none());
+        // Numbers growing down the picture are those of a column of a table.
+        assert!(chart(&[("100", 280), ("50", 180), ("0", 80)]).is_none());
+        // Numbers far from even are no axis.
+        assert!(chart(&[("0", 280), ("50", 250), ("100", 80)]).is_none());
+        // The same picture with even numbers is a chart.
+        assert!(chart(&ZERO_TO_HUNDRED).is_some());
+    }
+
+    #[test]
+    fn a_picture_without_numbers_or_marks_shows_no_chart() {
+        assert!(chart_of(&Canvas::new(200, 200)).is_none());
+        // Axes and their numbers with nothing on them.
+        assert!(chart_of(&axes(520, &ZERO_TO_HUNDRED)).is_none());
+    }
+
+    #[test]
+    fn bars_lying_along_from_an_axis_at_the_left_are_read_turned() {
+        // The axis upright at 99, the numbers 0, 50 and 100 in a row under
+        // the plot, their middles at 101, 251 and 401: three pixels a unit.
+        let mut canvas = Canvas::new(520, 340);
+        canvas.line((99, 30), (99, 260), 2, BLACK);
+        for (text, middle) in [("0", 101), ("50", 251), ("100", 401)] {
+            canvas.word(text, (middle - 5 * text.len() as i64, 270), 9, BLACK);
+        }
+        for (n, (name, value)) in [("A", 60), ("B", 100), ("C", 40)].into_iter().enumerate() {
+            let y = 50 + 70 * n as i64;
+            canvas.fill([101, y, 100 + 3 * value, y + 29], BLUE);
+            canvas.word(name, (80, y + 7), n, BLACK);
+        }
+        let chart = chart_of(&canvas).expect("a chart");
+        assert_eq!(chart["type"], "bar", "{chart}");
+        assert_eq!(chart["horizontal"], true, "{chart}");
+        assert_eq!(chart["categories"], json!(["A", "B", "C"]), "{chart}");
+        assert_eq!(
+            chart["series"][0]["values"],
+            json!([60.0, 100.0, 40.0]),
+            "{chart}"
+        );
+    }
+}

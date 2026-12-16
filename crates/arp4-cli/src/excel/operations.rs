@@ -692,3 +692,811 @@ pub fn recorded_on_rows(
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheets() -> Vec<Value> {
+        vec![json!({"name":"S"}), json!({"name":"T"})]
+    }
+
+    /// An operation `kind` on the sheet `S` with the members `fields` adds
+    /// or replaces.
+    fn op(id: &str, kind: &str, fields: Value) -> Value {
+        let mut value = json!({"id":id,"kind":kind,"sheet":"S","reason":"test"});
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        value
+    }
+
+    fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    fn rows(fields: Value) -> Result<Vec<StructuralOperation>> {
+        parse_operations(&[op("a", "insert_rows", fields)], &sheets())
+    }
+
+    #[test]
+    fn every_operation_needs_a_valid_unique_id_a_known_sheet_and_a_reason() {
+        let insert = op("a", "insert_rows", json!({"at":1,"count":1}));
+        for (key, field, problem) in [
+            ("id", json!("bad id"), "invalid ID: bad id"),
+            ("id", json!("con"), "reserved ID: con"),
+            ("id", json!(7), "expected string"),
+            ("sheet", json!("U"), "unknown operation sheet"),
+            ("reason", json!("  "), "operation reason required"),
+            ("reason", Value::Null, "expected string"),
+        ] {
+            let mut value = insert.clone();
+            value[key] = field;
+            let error = refusal(parse_operations(&[value], &sheets()));
+            assert!(error.contains(problem), "{key}: {error}");
+        }
+        let error = refusal(parse_operations(&[insert.clone(), insert], &sheets()));
+        assert!(error.contains("duplicate Excel operation ID"), "{error}");
+    }
+
+    /// Sheet operations are parsed on their own and need no reason here;
+    /// the other kinds the writeback takes are left to their parsers but
+    /// share the IDs.
+    #[test]
+    fn row_and_column_parsing_passes_over_other_kinds_but_checks_their_ids() {
+        let values = [
+            json!({"kind":"add_sheet","name":"New"}),
+            op("f", "format_cells", json!({"range":"A1"})),
+            op("a", "insert_rows", json!({"at":1,"count":1})),
+            op("p", "place_drawing", json!({"drawing":"x#1"})),
+            op("n", "set_note", json!({})),
+        ];
+        let parsed = parse_operations(&values, &sheets()).unwrap();
+        assert_eq!(
+            parsed.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        let error = refusal(parse_operations(
+            &[op("x", "sort_rows", json!({}))],
+            &sheets(),
+        ));
+        assert!(
+            error.contains("unsupported Excel operation: sort_rows"),
+            "{error}"
+        );
+        let error = refusal(parse_operations(
+            &[
+                op("a", "format_cells", json!({"range":"A1"})),
+                op("a", "insert_rows", json!({"at":1,"count":1})),
+            ],
+            &sheets(),
+        ));
+        assert!(error.contains("duplicate Excel operation ID"), "{error}");
+    }
+
+    #[test]
+    fn row_and_column_operations_stay_within_the_sheet() {
+        let parse = |kind: &str, at: u64, count: u64| {
+            parse_operations(&[op("a", kind, json!({"at":at,"count":count}))], &sheets())
+        };
+        let parsed = parse("delete_rows", 3, 2).unwrap();
+        assert_eq!(
+            parsed[0],
+            StructuralOperation {
+                id: "a".into(),
+                sheet: "S".into(),
+                kind: OperationKind::DeleteRows,
+                at: 3,
+                count: 2,
+                style_from: None,
+                style_rows: 1,
+                merges: false,
+                vba_unchanged: false,
+                band: None,
+            }
+        );
+        for (kind, at, count) in [
+            ("insert_rows", 1_048_576, 1),
+            ("delete_rows", 1, 1_048_576),
+            ("insert_columns", 16_384, 1),
+            ("delete_columns", 1, 16_384),
+        ] {
+            parse(kind, at, count).unwrap();
+        }
+        for (kind, at, count) in [
+            ("insert_rows", 1_048_576, 2),
+            ("insert_rows", 0, 1),
+            ("insert_rows", 1, 0),
+            ("insert_columns", 16_384, 2),
+            ("delete_columns", 16_385, 1),
+            ("delete_rows", 1, 4_294_967_297),
+        ] {
+            assert!(
+                refusal(parse(kind, at, count)).contains("out of range")
+                    || refusal(parse(kind, at, count)).contains("outside bounds"),
+                "{kind} {at} {count}"
+            );
+        }
+        let error = refusal(rows(json!({"at":"1","count":1})));
+        assert!(error.contains("operation at must be integer"), "{error}");
+        let error = refusal(rows(json!({"at":1})));
+        assert!(error.contains("operation count must be integer"), "{error}");
+    }
+
+    #[test]
+    fn columns_move_to_another_place_inside_the_sheet() {
+        let parse = |fields: Value| parse_operations(&[op("a", "move_columns", fields)], &sheets());
+        let parsed = parse(json!({"at":1,"count":2,"to":5})).unwrap();
+        assert_eq!(parsed[0].kind, OperationKind::MoveColumns { to: 5 });
+        parse(json!({"at":1,"count":2,"to":16_383})).unwrap();
+        for (at, count, to) in [(3, 1, 3), (1, 2, 16_384), (2, 1, 0)] {
+            let error = refusal(parse(json!({"at":at,"count":count,"to":to})));
+            assert!(
+                error.contains("invalid move_columns destination"),
+                "{at} {count} {to}: {error}"
+            );
+        }
+        let error = refusal(parse(json!({"at":1,"count":1})));
+        assert!(error.contains("move to must be integer"), "{error}");
+    }
+
+    #[test]
+    fn style_rows_belong_to_a_row_insertion_that_names_them() {
+        let parsed =
+            rows(json!({"at":5,"count":4,"style_from":2,"style_rows":2,"merges":true})).unwrap();
+        assert_eq!(
+            (parsed[0].style_from, parsed[0].style_rows, parsed[0].merges),
+            (Some(2), 2, true)
+        );
+        for (fields, problem) in [
+            (
+                json!({"at":5,"count":3,"style_from":2,"style_rows":2}),
+                "inserts a multiple of 2 rows",
+            ),
+            (
+                json!({"at":5,"count":2,"style_rows":2}),
+                "style_rows and merges need style_from",
+            ),
+            (
+                json!({"at":5,"count":2,"merges":true}),
+                "style_rows and merges need style_from",
+            ),
+            (
+                json!({"at":5,"count":2,"style_from":0}),
+                "style_from outside bounds",
+            ),
+            (
+                json!({"at":5,"count":2,"style_from":1_048_576,"style_rows":2}),
+                "style rows outside bounds",
+            ),
+            (
+                json!({"at":5,"count":2,"style_from":2,"style_rows":0}),
+                "style rows outside bounds",
+            ),
+        ] {
+            let error = refusal(rows(fields.clone()));
+            assert!(error.contains(problem), "{fields}: {error}");
+        }
+        let error = refusal(parse_operations(
+            &[op(
+                "a",
+                "insert_columns",
+                json!({"at":2,"count":1,"style_from":1}),
+            )],
+            &sheets(),
+        ));
+        assert!(
+            error.contains("style_from applies to insert_rows only"),
+            "{error}"
+        );
+    }
+
+    /// Cells shifted down or up are rows inserted or deleted in the columns
+    /// of the range; shifted right or left, columns in its rows.
+    #[test]
+    fn cells_shifted_are_a_row_or_column_operation_within_their_band() {
+        let shift = |kind: &str, range: &str, shift: &str| {
+            parse_operations(
+                &[op("c", kind, json!({"range":range,"shift":shift}))],
+                &sheets(),
+            )
+        };
+        let summary = |parsed: Vec<StructuralOperation>| {
+            let operation = &parsed[0];
+            (
+                operation.kind.clone(),
+                operation.at,
+                operation.count,
+                operation.band,
+            )
+        };
+        assert_eq!(
+            summary(shift("insert_cells", "B3:D4", "down").unwrap()),
+            (OperationKind::InsertRows, 3, 2, Some((2, 4)))
+        );
+        assert_eq!(
+            summary(shift("delete_cells", "B3:D4", "up").unwrap()),
+            (OperationKind::DeleteRows, 3, 2, Some((2, 4)))
+        );
+        assert_eq!(
+            summary(shift("insert_cells", "B3:D4", "right").unwrap()),
+            (OperationKind::InsertColumns, 2, 3, Some((3, 4)))
+        );
+        assert_eq!(
+            summary(shift("delete_cells", "B3:D4", "left").unwrap()),
+            (OperationKind::DeleteColumns, 2, 3, Some((3, 4)))
+        );
+        for (kind, range, direction, problem) in [
+            (
+                "insert_cells",
+                "B3:D4",
+                "up",
+                "insert_cells shifts cells down or right",
+            ),
+            (
+                "delete_cells",
+                "B3:D4",
+                "right",
+                "delete_cells shifts cells up or left",
+            ),
+            ("insert_cells", "B:D", "down", "cell range without rows"),
+            ("delete_cells", "3:4", "up", "cell range without columns"),
+        ] {
+            let error = refusal(shift(kind, range, direction));
+            assert!(error.contains(problem), "{kind} {range}: {error}");
+        }
+    }
+
+    fn image(id: &str, fields: Value) -> Value {
+        let mut value = op(
+            id,
+            "add_image",
+            json!({"asset":"assets/logo.png","anchor":{"from":{"cell":"B2"},"to":{"cell":"D4"}}}),
+        );
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        value
+    }
+
+    /// An image counts the row and column operations recorded before it,
+    /// which are not sheet, format or other drawing operations.
+    #[test]
+    fn an_image_counts_the_row_and_column_operations_recorded_before_it() {
+        let values = [
+            op("a", "insert_rows", json!({"at":1,"count":1})),
+            op("f", "format_cells", json!({"range":"A1"})),
+            json!({"kind":"rename_sheet","sheet":"S","name":"U"}),
+            image(
+                "i",
+                json!({"anchor":{"from":{"cell":"B2","col_offset":5},"to":{"cell":"D4","row_offset":7}}}),
+            ),
+            op("c", "delete_cells", json!({"range":"A1:A2","shift":"up"})),
+            op("p", "place_drawing", json!({"drawing":"x#1"})),
+            image("j", json!({"name":"Logo","sheet":"T"})),
+        ];
+        let images = parse_image_operations(&values, &sheets()).unwrap();
+        let summary: Vec<_> = images
+            .iter()
+            .map(|image| {
+                (
+                    image.id.as_str(),
+                    image.sheet.as_str(),
+                    image.name.as_deref(),
+                    image.preceding,
+                )
+            })
+            .collect();
+        assert_eq!(summary, [("i", "S", None, 1), ("j", "T", Some("Logo"), 2)]);
+        let first = &images[0];
+        assert_eq!(
+            (
+                first.from.column,
+                first.from.row,
+                first.from.column_offset,
+                first.from.row_offset
+            ),
+            (2, 2, 5, 0)
+        );
+        assert_eq!(
+            (
+                first.to.column,
+                first.to.row,
+                first.to.column_offset,
+                first.to.row_offset
+            ),
+            (4, 4, 0, 7)
+        );
+    }
+
+    /// Within one cell the offsets give an image its width and height.
+    #[test]
+    fn an_image_anchor_has_positive_width_and_height() {
+        let parse = |anchor: Value| {
+            parse_image_operations(&[image("i", json!({"anchor":anchor}))], &sheets())
+        };
+        parse(json!({"from":{"cell":"B2"},"to":{"cell":"B2","col_offset":1,"row_offset":1}}))
+            .unwrap();
+        for anchor in [
+            json!({"from":{"cell":"B2"},"to":{"cell":"B2"}}),
+            json!({"from":{"cell":"B2"},"to":{"cell":"A3"}}),
+            json!({"from":{"cell":"B3"},"to":{"cell":"D2"}}),
+            json!({"from":{"cell":"B2","col_offset":9},"to":{"cell":"B3","col_offset":9}}),
+        ] {
+            let error = refusal(parse(anchor.clone()));
+            assert!(
+                error.contains("image anchor must have positive width and height"),
+                "{anchor}: {error}"
+            );
+        }
+        for (anchor, problem) in [
+            (Value::Null, "image anchor required"),
+            (json!({"to":{"cell":"B2"}}), "image anchor from required"),
+            (json!({"from":{"cell":"B2"}}), "image anchor to required"),
+            (
+                json!({"from":{"cell":"B0"},"to":{"cell":"C3"}}),
+                "invalid anchor from cell",
+            ),
+            (
+                json!({"from":{"cell":"B2"},"to":{"cell":"3"}}),
+                "invalid anchor to cell",
+            ),
+        ] {
+            let error = refusal(parse(anchor.clone()));
+            assert!(error.contains(problem), "{anchor}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_image_is_a_plain_path_under_the_assets_with_a_nonempty_name() {
+        for asset in ["assets/logo.png", "assets/sub/logo.png"] {
+            parse_image_operations(&[image("i", json!({"asset":asset}))], &sheets()).unwrap();
+        }
+        for asset in [
+            "media/logo.png",
+            "/assets/logo.png",
+            "assets/../logo.png",
+            "assets/./logo.png",
+            "assets//logo.png",
+            "assets\\logo.png",
+            "assets/",
+        ] {
+            let error = refusal(parse_image_operations(
+                &[image("i", json!({"asset":asset}))],
+                &sheets(),
+            ));
+            assert!(
+                error.contains("image asset must be a project assets path"),
+                "{asset}: {error}"
+            );
+        }
+        let error = refusal(parse_image_operations(
+            &[image("i", json!({"name":" "}))],
+            &sheets(),
+        ));
+        assert!(error.contains("image name must be nonempty"), "{error}");
+        let error = refusal(parse_image_operations(
+            &[image("i", json!({})), image("i", json!({}))],
+            &sheets(),
+        ));
+        assert!(error.contains("duplicate Excel operation ID"), "{error}");
+    }
+
+    fn shape(fields: Value) -> Result<Vec<ShapeAddition>> {
+        let mut value = op(
+            "s",
+            "add_drawing",
+            json!({"geometry":"rect","anchor":{"from":{"cell":"A1"},"to":{"cell":"C3"}}}),
+        );
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        parse_shape_additions(&[value], &sheets())
+    }
+
+    #[test]
+    fn a_shape_takes_defaults_for_what_it_leaves_out() {
+        let plain = &shape(json!({})).unwrap()[0];
+        assert_eq!(plain.text, "");
+        assert_eq!((plain.fill.as_deref(), plain.line.as_deref()), (None, None));
+        assert_eq!(plain.font, ShapeFont::default());
+        assert_eq!(
+            (plain.horizontal.as_str(), plain.vertical.as_str()),
+            ("left", "top")
+        );
+        let given = &shape(json!({
+            "geometry":"textBox","name":"Note","text":"a\tb\nc","fill":"none","line":"00FF00",
+            "font":{"name":"Meiryo","size":409,"color":"0000FF","bold":true,"underline":true},
+            "horizontal":"center","vertical":"bottom"
+        }))
+        .unwrap()[0];
+        assert_eq!(given.geometry, "textBox");
+        assert_eq!(given.name.as_deref(), Some("Note"));
+        assert_eq!(given.text, "a\tb\nc");
+        assert_eq!(
+            (given.fill.as_deref(), given.line.as_deref()),
+            (None, Some("00FF00"))
+        );
+        assert_eq!(
+            given.font,
+            ShapeFont {
+                name: Some("Meiryo".into()),
+                size: Some(409.0),
+                color: Some("0000FF".into()),
+                bold: true,
+                italic: false,
+                underline: true,
+                strike: false,
+            }
+        );
+        assert_eq!(
+            (given.horizontal.as_str(), given.vertical.as_str()),
+            ("center", "bottom")
+        );
+        shape(json!({"font":{"size":1}})).unwrap();
+    }
+
+    #[test]
+    fn a_shape_refuses_what_it_cannot_draw() {
+        for (fields, problem) in [
+            (
+                json!({"geometry":"triangle"}),
+                "geometry must be rect, roundRect, ellipse or textBox",
+            ),
+            (
+                json!({"fill":"ff0000"}),
+                "fill must be six uppercase hexadecimal digits (RRGGBB) or none",
+            ),
+            (json!({"fill":"GG0000"}), "fill must be six uppercase"),
+            (json!({"line":"FF00"}), "line must be six uppercase"),
+            (
+                json!({"font":{"size":0.5}}),
+                "font size must be 1 to 409 points",
+            ),
+            (
+                json!({"font":{"size":409.5}}),
+                "font size must be 1 to 409 points",
+            ),
+            (
+                json!({"font":{"color":"red"}}),
+                "font color must be six uppercase",
+            ),
+            (
+                json!({"font":{"name":" "}}),
+                "font name must be one nonempty font name",
+            ),
+            (
+                json!({"font":{"name":"A\u{7}"}}),
+                "font name must be one nonempty font name",
+            ),
+            (json!({"text":"a\rb"}), "must not hold control characters"),
+            (
+                json!({"horizontal":"justify"}),
+                "horizontal must be left, center, right",
+            ),
+            (
+                json!({"vertical":"center"}),
+                "vertical must be top, middle, bottom",
+            ),
+            (json!({"name":""}), "shape name must be nonempty"),
+            (
+                json!({"anchor":{"from":{"cell":"C3"},"to":{"cell":"A1"}}}),
+                "shape anchor must have positive width and height",
+            ),
+        ] {
+            let error = refusal(shape(fields.clone()));
+            assert!(error.contains(problem), "{fields}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_picture_operation_names_its_drawing_with_its_part() {
+        let values = [
+            op(
+                "r",
+                "replace_image",
+                json!({"drawing":"xl/drawings/drawing1.xml#2","asset":"assets/new.png"}),
+            ),
+            op("x", "insert_rows", json!({"at":1,"count":1})),
+            op(
+                "d",
+                "delete_drawing",
+                json!({"drawing":"xl/drawings/drawing1.xml#3","asset":"assets/unused.png"}),
+            ),
+        ];
+        assert_eq!(
+            parse_picture_operations(&values, &sheets()).unwrap(),
+            [
+                PictureOperation {
+                    id: "r".into(),
+                    sheet: "S".into(),
+                    drawing: "xl/drawings/drawing1.xml#2".into(),
+                    asset: Some("assets/new.png".into()),
+                },
+                PictureOperation {
+                    id: "d".into(),
+                    sheet: "S".into(),
+                    drawing: "xl/drawings/drawing1.xml#3".into(),
+                    asset: None,
+                },
+            ]
+        );
+        for (value, problem) in [
+            (
+                op("d", "delete_drawing", json!({"drawing":"2"})),
+                "drawing ID without its part",
+            ),
+            (
+                op("r", "replace_image", json!({"drawing":"d#2"})),
+                "expected string",
+            ),
+            (
+                op(
+                    "r",
+                    "replace_image",
+                    json!({"drawing":"d#2","asset":"assets/../x.png"}),
+                ),
+                "image asset must be a project assets path",
+            ),
+        ] {
+            let error = refusal(parse_picture_operations(&[value], &sheets()));
+            assert!(error.contains(problem), "{error}");
+        }
+    }
+
+    fn place(fields: Value) -> Result<Vec<PlaceOperation>> {
+        let mut value = op(
+            "p",
+            "place_drawing",
+            json!({"drawing":"xl/drawings/drawing1.xml#2"}),
+        );
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        parse_place_operations(
+            &[op("a", "insert_rows", json!({"at":1,"count":1})), value],
+            &sheets(),
+        )
+    }
+
+    #[test]
+    fn a_drawing_is_placed_by_both_corners_or_sized_from_its_top_left() {
+        let corners = place(json!({
+            "from":"B2","to":"D4","from_offset":{"col":5,"row":6},"to_offset":{"col":7,"row":8},
+            "placement":"oneCell"
+        }))
+        .unwrap();
+        assert_eq!(
+            corners,
+            [PlaceOperation {
+                id: "p".into(),
+                sheet: "S".into(),
+                drawing: "xl/drawings/drawing1.xml#2".into(),
+                from: Some((2, 2)),
+                to: Some((4, 4)),
+                offsets: Some([(5, 6), (7, 8)]),
+                placement: Some("oneCell".into()),
+                size: None,
+                preceding: 1,
+            }]
+        );
+        let sized = place(json!({"size":{"width":10,"height":20_000}})).unwrap();
+        assert_eq!(
+            (sized[0].from, sized[0].size),
+            (None, Some((10.0, 20_000.0)))
+        );
+        let sized = place(json!({"from":"C3","size":{"width":10,"height":20}})).unwrap();
+        assert_eq!(sized[0].from, Some((3, 3)));
+        let placement = place(json!({"placement":"absolute"})).unwrap();
+        assert_eq!(
+            (placement[0].from, placement[0].to, placement[0].size),
+            (None, None, None)
+        );
+        // Within one column, the offsets decide.
+        place(json!({
+            "from":"B2","to":"B4","from_offset":{"col":0,"row":0},"to_offset":{"col":10,"row":0}
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_placement_refuses_corners_and_sizes_that_do_not_fit_together() {
+        for (fields, problem) in [
+            (json!({"from":"B2"}), "placed by both corners, from and to"),
+            (
+                json!({"from":"B2","to":"D4","size":{"width":10,"height":5}}),
+                "placed by both corners, from and to",
+            ),
+            (
+                json!({"placement":"oneCell","size":{"width":10,"height":5}}),
+                "placed by both corners, from and to",
+            ),
+            (
+                json!({"size":{"width":10}}),
+                "sized by both its width and height",
+            ),
+            (
+                json!({"size":{"width":0,"height":5}}),
+                "width and height are points above 0",
+            ),
+            (
+                json!({"size":{"width":20_000.5,"height":5}}),
+                "width and height are points above 0",
+            ),
+            (
+                json!({"from":"B2","to":"D4","from_offset":{"col":1,"row":1}}),
+                "by both corners, from_offset and to_offset",
+            ),
+            (
+                json!({"from":"D2","to":"B4"}),
+                "to corner must lie right of and below the from corner",
+            ),
+            (
+                json!({"from":"B2","to":"B4"}),
+                "to corner must lie right of and below the from corner",
+            ),
+            (
+                json!({"from":"B2","to":"D2"}),
+                "to corner must lie right of and below the from corner",
+            ),
+            (json!({"drawing":"drawing1"}), "drawing ID without its part"),
+            (json!({"from":"B0","to":"C3"}), "invalid Excel coordinate"),
+        ] {
+            let error = refusal(place(fields.clone()));
+            assert!(error.contains(problem), "{fields}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_format_operation_reads_its_heights_borders_and_copy_destination() {
+        let values = [
+            op(
+                "f",
+                "format_cells",
+                json!({
+                    "range":"A1:B2","row_height":"auto","bold":true,"fill":"FF0000","wrap":false,
+                    "borders":[{"edges":"outline","style":"thin","color":"000000"},{"edges":"inside","style":"none"}],
+                    "column_width":12.5,"merge":true
+                }),
+            ),
+            op("a", "insert_rows", json!({"at":1,"count":1})),
+            op(
+                "c",
+                "copy_cells",
+                json!({"range":"A1:B2","to":"D5","row_height":15,"from":"C3"}),
+            ),
+        ];
+        let parsed = parse_format_operations(&values, &sheets()).unwrap();
+        let format = &parsed[0];
+        assert_eq!(format.row_height, Some(None));
+        assert_eq!(
+            (format.look.bold, format.look.fill.as_deref()),
+            (Some(true), Some("FF0000"))
+        );
+        assert_eq!(
+            (format.alignment.wrap, format.alignment.shrink),
+            (Some(false), None)
+        );
+        assert_eq!(
+            format.borders,
+            [
+                BorderLine {
+                    edges: "outline".into(),
+                    style: "thin".into(),
+                    color: Some("000000".into()),
+                },
+                BorderLine {
+                    edges: "inside".into(),
+                    style: "none".into(),
+                    color: None,
+                },
+            ]
+        );
+        assert_eq!(
+            (format.column_width, format.merge, format.copy_to.as_deref()),
+            (Some(12.5), Some(true), None)
+        );
+        assert_eq!(format.preceding, 0);
+        let copy = &parsed[1];
+        assert_eq!(copy.row_height, Some(Some(15.0)));
+        assert_eq!(
+            (copy.copy_to.as_deref(), copy.from.as_deref()),
+            (Some("D5"), Some("C3"))
+        );
+        assert_eq!(copy.preceding, 1);
+    }
+
+    #[test]
+    fn a_format_operation_refuses_cells_it_cannot_read() {
+        for (kind, fields, problem) in [
+            (
+                "format_cells",
+                json!({"range":"A1","from":"11"}),
+                "invalid format source cell",
+            ),
+            (
+                "format_cells",
+                json!({"range":"A1","row_height":"tall"}),
+                "row height must be points",
+            ),
+            (
+                "copy_cells",
+                json!({"range":"A1","to":"Z"}),
+                "invalid copy destination cell",
+            ),
+            ("copy_cells", json!({"range":"A1"}), "expected string"),
+            (
+                "format_cells",
+                json!({"range":"A1","borders":[{"edges":"all"}]}),
+                "expected string",
+            ),
+            ("format_cells", json!({}), "expected string"),
+        ] {
+            let error = refusal(parse_format_operations(
+                &[op("f", kind, fields.clone())],
+                &sheets(),
+            ));
+            assert!(error.contains(problem), "{fields}: {error}");
+        }
+        assert!(
+            parse_format_operations(
+                &[op("f", "format_cells", json!({"range":"not a range"}))],
+                &sheets()
+            )
+            .is_err()
+        );
+    }
+
+    /// What an operation recorded before rows inserted touched is found
+    /// where those rows leave it; the sheet's other operations, and those
+    /// of another sheet, elsewhere.
+    #[test]
+    fn operations_are_found_on_the_rows_later_operations_leave_them_on() {
+        let values = [
+            op("f", "format_cells", json!({"range":"A5:B5"})),
+            op("a", "insert_rows", json!({"at":1,"count":2})),
+            op("c", "copy_cells", json!({"range":"A1","to":"C7"})),
+            op(
+                "p",
+                "place_drawing",
+                json!({"drawing":"d#1","from":"B7","to":"C8"}),
+            ),
+            image(
+                "i",
+                json!({"anchor":{"from":{"cell":"A1"},"to":{"cell":"B2"}}}),
+            ),
+            op("t", "format_cells", json!({"range":"A7","sheet":"T"})),
+        ];
+        // A copy is read both as cells' formats and as what cells carry: the
+        // pairs found are compared as a set.
+        let found = |rows: (u32, u32)| -> BTreeSet<(String, String)> {
+            recorded_on_rows(&values, &sheets(), "S", rows)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        let pairs = |list: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+            list.iter()
+                .map(|(id, range)| ((*id).to_owned(), (*range).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            found((7, 7)),
+            pairs(&[("f", "A7:B7"), ("c", "C7"), ("p", "B7:C8")])
+        );
+        assert_eq!(found((1, 2)), pairs(&[("c", "A1"), ("i", "A1:B2")]));
+        // A row deleted after takes what was recorded on it.
+        let deleted = [
+            op("f", "format_cells", json!({"range":"A3"})),
+            op("d", "delete_rows", json!({"at":3,"count":1})),
+        ];
+        assert!(
+            recorded_on_rows(&deleted, &sheets(), "S", (1, 1_048_575))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

@@ -736,3 +736,423 @@ pub(super) fn run_edits<'a, 'input>(
     }
     Ok(edits)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const RELATIONSHIPS: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    const THEME: &str = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="t"><a:dk1><a:srgbClr val="111111"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="222222"/></a:dk2><a:lt2><a:srgbClr val="EEEEEE"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme><a:fontScheme name="t"><a:majorFont><a:latin typeface="Major Latin"/><a:ea typeface="Major EA"/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Minor Latin"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Jpan" typeface="Minor Jpan"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+
+    fn rels(kind: &str, target: &str) -> Vec<u8> {
+        format!(
+            r#"<Relationships xmlns="{PACKAGE_REL}"><Relationship Id="rId1" Type="{RELATIONSHIPS}/{kind}" Target="{target}"/></Relationships>"#
+        )
+        .into_bytes()
+    }
+
+    fn placeholder_shape(ph: &str, list: &str, paragraphs: &str) -> String {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="s"/><p:cNvSpPr/><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>{list}{paragraphs}</p:txBody></p:sp>"#
+        )
+    }
+
+    fn part(root: &str, inner: &str) -> String {
+        format!(r#"<p:{root} xmlns:p="{PRESENTATION}" xmlns:a="{DRAWING}">{inner}</p:{root}>"#)
+    }
+
+    fn tree(shapes: &str) -> String {
+        format!("<p:cSld><p:spTree>{shapes}</p:spTree></p:cSld>")
+    }
+
+    /// A deck whose master maps the text colour to `dk2`, styles titles in
+    /// the theme's heading fonts and body text in its body fonts, and whose
+    /// layout sizes the first level of its body placeholder.
+    fn deck() -> BTreeMap<String, Vec<u8>> {
+        let master = part(
+            "sldMaster",
+            &format!(
+                r#"{}<p:clrMap bg1="lt1" tx1="dk2" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4000"><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr sz="3200"><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/></a:defRPr></a:lvl1pPr><a:lvl2pPr><a:defRPr sz="2800"/></a:lvl2pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+                tree(&format!(
+                    "{}{}",
+                    placeholder_shape(r#"<p:ph type="title"/>"#, "", "<a:p/>"),
+                    placeholder_shape(
+                        r#"<p:ph type="body" idx="1"/>"#,
+                        r#"<a:lstStyle><a:lvl2pPr><a:defRPr><a:latin typeface="Master Body"/></a:defRPr></a:lvl2pPr></a:lstStyle>"#,
+                        "<a:p/>"
+                    ),
+                ))
+            ),
+        );
+        let layout = part(
+            "sldLayout",
+            &tree(&format!(
+                "{}{}",
+                placeholder_shape(r#"<p:ph type="title"/>"#, "", "<a:p/>"),
+                placeholder_shape(
+                    r#"<p:ph idx="1"/>"#,
+                    r#"<a:lstStyle><a:lvl1pPr><a:defRPr sz="2000"/></a:lvl1pPr></a:lstStyle>"#,
+                    "<a:p/>"
+                ),
+            )),
+        );
+        let presentation = part(
+            "presentation",
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="1400"><a:latin typeface="Default Latin"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let table_styles = format!(
+            r#"<a:tblStyleLst xmlns:a="{DRAWING}" def="{{STYLE-A}}"><a:tblStyle styleId="{{STYLE-A}}" styleName="Plain"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="dk1"/></a:tcTxStyle></a:wholeTbl><a:firstRow><a:tcTxStyle b="on" i="on"><a:fontRef idx="major"/><a:srgbClr val="FF0000"/></a:tcTxStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#
+        );
+        [
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                rels("slideLayout", "../slideLayouts/slideLayout1.xml"),
+            ),
+            ("ppt/slideLayouts/slideLayout1.xml", layout.into_bytes()),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                rels("slideMaster", "../slideMasters/slideMaster1.xml"),
+            ),
+            ("ppt/slideMasters/slideMaster1.xml", master.into_bytes()),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                rels("theme", "../theme/theme1.xml"),
+            ),
+            ("ppt/theme/theme1.xml", THEME.as_bytes().to_vec()),
+            ("ppt/presentation.xml", presentation.into_bytes()),
+            ("ppt/tableStyles.xml", table_styles.into_bytes()),
+        ]
+        .into_iter()
+        .map(|(name, bytes)| (name.to_owned(), bytes))
+        .collect()
+    }
+
+    /// The font of the run showing `text` on the slide `part` of `parts`
+    /// whose XML is `xml`, in a table cell at `place`.
+    fn font_of(
+        parts: &BTreeMap<String, Vec<u8>>,
+        part_name: &str,
+        xml: &str,
+        text: &str,
+        place: Option<&TablePlace>,
+    ) -> Value {
+        resolved(parts, part_name, xml, text, place).0
+    }
+
+    /// The font and emphasis of the run showing `text`, as `font_of`.
+    fn resolved(
+        parts: &BTreeMap<String, Vec<u8>>,
+        part_name: &str,
+        xml: &str,
+        text: &str,
+        place: Option<&TablePlace>,
+    ) -> (Value, ElementEmphasis) {
+        let doc = Document::parse(xml).unwrap();
+        let texts = PresentationTexts::new(parts);
+        let presentation = PresentationParts::new(&texts);
+        let fonts = SlideFonts::new(parts, part_name, &doc, &presentation).unwrap();
+        let run = doc
+            .descendants()
+            .find(|n| {
+                n.has_tag_name((DRAWING, "r"))
+                    && drawing_child(*n, "t").and_then(|t| t.text()) == Some(text)
+            })
+            .unwrap();
+        fonts.runs_font(&[(run, false, 0..text.chars().count())], place, None)
+    }
+
+    fn slide(shapes: &str) -> String {
+        part("sld", &tree(shapes))
+    }
+
+    fn run(text: &str) -> String {
+        format!("<a:r><a:t>{text}</a:t></a:r>")
+    }
+
+    fn faces(font: &Value) -> (&Value, &Value) {
+        (&font["latin"], &font["east_asian"])
+    }
+
+    #[test]
+    fn a_title_takes_the_heading_fonts_of_the_theme_through_the_title_style() {
+        let parts = deck();
+        let xml = slide(&placeholder_shape(
+            r#"<p:ph type="ctrTitle"/>"#,
+            "",
+            &format!("<a:p>{}</a:p>", run("Title")),
+        ));
+        let font = font_of(&parts, "ppt/slides/slide1.xml", &xml, "Title", None);
+        assert_eq!(faces(&font), (&json!("Major Latin"), &json!("Major EA")));
+        assert_eq!(font["size"], json!(40));
+        // The master maps the text colour to `dk2`.
+        assert_eq!(font["color"], json!("222222"));
+        assert_eq!(font["color_theme"], json!("dk2"));
+    }
+
+    #[test]
+    fn a_layout_placeholder_found_by_index_overrides_the_master_body_style_per_level() {
+        let parts = deck();
+        let xml = slide(&placeholder_shape(
+            r#"<p:ph idx="1"/>"#,
+            "",
+            &format!(
+                r#"<a:p>{}</a:p><a:p><a:pPr lvl="1"/>{}</a:p>"#,
+                run("first"),
+                run("second")
+            ),
+        ));
+        let first = font_of(&parts, "ppt/slides/slide1.xml", &xml, "first", None);
+        assert_eq!(first["size"], json!(20));
+        // An empty East Asian theme font is the theme's Japanese one.
+        assert_eq!(faces(&first), (&json!("Minor Latin"), &json!("Minor Jpan")));
+
+        // The layout sizes only the first level; the second falls through to
+        // the master placeholder's face and the body style's size.
+        let second = font_of(&parts, "ppt/slides/slide1.xml", &xml, "second", None);
+        assert_eq!(second["size"], json!(28));
+        assert_eq!(
+            faces(&second),
+            (&json!("Master Body"), &json!("Minor Jpan"))
+        );
+    }
+
+    #[test]
+    fn the_run_properties_override_the_shape_list_style_which_overrides_the_layout() {
+        let parts = deck();
+        let xml = slide(&placeholder_shape(
+            r#"<p:ph idx="1"/>"#,
+            r#"<a:lstStyle><a:lvl1pPr><a:defRPr sz="1600"><a:latin typeface="Own List"/></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            r#"<a:p><a:r><a:rPr sz="1200" i="1"><a:ea typeface="+mj-ea"/></a:rPr><a:t>own</a:t></a:r><a:r><a:t>listed</a:t></a:r></a:p>"#,
+        ));
+        let (own, emphasis) = resolved(&parts, "ppt/slides/slide1.xml", &xml, "own", None);
+        assert_eq!(own["size"], json!(12));
+        assert_eq!(faces(&own), (&json!("Own List"), &json!("Major EA")));
+        assert_eq!(emphasis.every.italic, Some(true));
+        let listed = font_of(&parts, "ppt/slides/slide1.xml", &xml, "listed", None);
+        assert_eq!(listed["size"], json!(16));
+        assert_eq!(faces(&listed), (&json!("Own List"), &json!("Minor Jpan")));
+    }
+
+    #[test]
+    fn a_text_box_takes_its_shape_style_then_the_presentation_default_text_style() {
+        let parts = deck();
+        let plain = r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="box"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>box</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let styled = r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="shape"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="major"><a:schemeClr val="accent1"/></a:fontRef></p:style><p:txBody><a:bodyPr/><a:p><a:r><a:t>styled</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let xml = slide(&format!("{plain}{styled}"));
+
+        let box_font = font_of(&parts, "ppt/slides/slide1.xml", &xml, "box", None);
+        assert_eq!(box_font["size"], json!(14));
+        assert_eq!(
+            faces(&box_font),
+            (&json!("Default Latin"), &json!("Minor Jpan"))
+        );
+        assert_eq!(box_font["color"], json!("222222"));
+
+        let styled_font = font_of(&parts, "ppt/slides/slide1.xml", &xml, "styled", None);
+        assert_eq!(
+            faces(&styled_font),
+            (&json!("Major Latin"), &json!("Major EA"))
+        );
+        assert_eq!(styled_font["size"], json!(14));
+        assert_eq!(styled_font["color"], json!("4472C4"));
+        assert_eq!(styled_font["color_theme"], json!("accent1"));
+    }
+
+    #[test]
+    fn a_slide_colour_map_override_changes_the_text_colour() {
+        let parts = deck();
+        let xml = part(
+            "sld",
+            &format!(
+                r#"{}<p:clrMapOvr><a:overrideClrMapping tx1="lt1"/></p:clrMapOvr>"#,
+                tree(&placeholder_shape(
+                    r#"<p:ph type="title"/>"#,
+                    "",
+                    &format!("<a:p>{}</a:p>", run("Light"))
+                ))
+            ),
+        );
+        let font = font_of(&parts, "ppt/slides/slide1.xml", &xml, "Light", None);
+        assert_eq!(font["color"], json!("FFFFFF"));
+        assert_eq!(font["color_theme"], json!("lt1"));
+    }
+
+    /// Without a layout, master or theme, PowerPoint sizes text by its role
+    /// and level and the typeface is its own choice.
+    #[test]
+    fn a_slide_without_master_takes_the_sizes_powerpoint_gives_each_role() {
+        let parts = BTreeMap::new();
+        let xml = slide(&format!(
+            "{}{}",
+            placeholder_shape(
+                r#"<p:ph type="title"/>"#,
+                "",
+                &format!("<a:p>{}</a:p>", run("Title"))
+            ),
+            placeholder_shape(
+                r#"<p:ph type="body" idx="1"/>"#,
+                "",
+                &format!(
+                    r#"<a:p>{}</a:p><a:p><a:pPr lvl="2"/>{}</a:p><a:p><a:pPr lvl="8"/>{}</a:p>"#,
+                    run("one"),
+                    run("three"),
+                    run("nine")
+                )
+            ),
+        ));
+        let font = |text: &str| font_of(&parts, "ppt/slides/slide1.xml", &xml, text, None);
+        assert_eq!(font("Title")["size"], json!(44));
+        assert_eq!(font("Title")["latin"], Value::Null);
+        assert_eq!(font("Title")["color"], Value::Null);
+        assert_eq!(font("one")["size"], json!(32));
+        assert_eq!(font("three")["size"], json!(24));
+        assert_eq!(font("nine")["size"], json!(20));
+    }
+
+    #[test]
+    fn notes_body_text_is_twelve_points_in_the_notes_master_theme() {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+            rels("notesMaster", "../notesMasters/notesMaster1.xml"),
+        );
+        parts.insert(
+            "ppt/notesMasters/notesMaster1.xml".to_owned(),
+            part("notesMaster", &tree("")).into_bytes(),
+        );
+        parts.insert(
+            "ppt/notesMasters/_rels/notesMaster1.xml.rels".to_owned(),
+            rels("theme", "../theme/theme2.xml"),
+        );
+        parts.insert("ppt/theme/theme2.xml".to_owned(), THEME.as_bytes().to_vec());
+        let xml = part(
+            "notes",
+            &tree(&placeholder_shape(
+                r#"<p:ph type="body" idx="1"/>"#,
+                "",
+                &format!("<a:p>{}</a:p>", run("note")),
+            )),
+        );
+        let font = font_of(
+            &parts,
+            "ppt/notesSlides/notesSlide1.xml",
+            &xml,
+            "note",
+            None,
+        );
+        assert_eq!(font["size"], json!(12));
+        assert_eq!(faces(&font), (&json!("Minor Latin"), &json!("Minor Jpan")));
+        assert_eq!(font["color"], json!("111111"));
+    }
+
+    fn table_slide(properties: &str) -> String {
+        let cell = |text: &str| {
+            format!(
+                "<a:tc><a:txBody><a:bodyPr/><a:p>{}</a:p></a:txBody><a:tcPr/></a:tc>",
+                run(text)
+            )
+        };
+        slide(&format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><a:tbl><a:tblPr {properties}</a:tblPr><a:tblGrid><a:gridCol/></a:tblGrid><a:tr h="100">{}</a:tr><a:tr h="100">{}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
+            cell("head"),
+            cell("body")
+        ))
+    }
+
+    #[test]
+    fn a_table_cell_takes_the_first_row_part_of_the_table_style_where_the_table_turns_it_on() {
+        let parts = deck();
+        let first = TablePlace {
+            first_row: true,
+            ..TablePlace::default()
+        };
+        let xml = table_slide(r#"firstRow="1">"#);
+        let (head, emphasis) =
+            resolved(&parts, "ppt/slides/slide1.xml", &xml, "head", Some(&first));
+        assert_eq!(faces(&head), (&json!("Major Latin"), &json!("Major EA")));
+        assert_eq!(head["color"], json!("FF0000"));
+        assert_eq!(emphasis.every.italic, Some(true));
+        // The size comes from the presentation's default text style.
+        assert_eq!(head["size"], json!(14));
+
+        let body = font_of(
+            &parts,
+            "ppt/slides/slide1.xml",
+            &xml,
+            "body",
+            Some(&TablePlace::default()),
+        );
+        assert_eq!(faces(&body), (&json!("Minor Latin"), &json!("Minor Jpan")));
+        assert_eq!(body["color"], json!("111111"));
+        assert_eq!(body["color_theme"], json!("dk1"));
+
+        let off = table_slide(">");
+        let head = font_of(&parts, "ppt/slides/slide1.xml", &off, "head", Some(&first));
+        assert_eq!(head["latin"], json!("Minor Latin"));
+        assert_eq!(head["color"], json!("111111"));
+    }
+
+    /// A built-in table style the file does not define colours its text in a
+    /// way only PowerPoint knows, so the colour is left unknown.
+    #[test]
+    fn a_table_style_the_file_does_not_define_leaves_the_colour_unknown() {
+        let parts = deck();
+        let xml = table_slide(
+            r#"firstRow="1"><a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId>"#,
+        );
+        let font = font_of(
+            &parts,
+            "ppt/slides/slide1.xml",
+            &xml,
+            "body",
+            Some(&TablePlace::default()),
+        );
+        assert_eq!(font["color"], Value::Null);
+        assert_eq!(font["size"], json!(14));
+    }
+
+    #[test]
+    fn an_empty_placeholder_shows_the_font_of_its_paragraph_end() {
+        let parts = deck();
+        let xml = slide(&placeholder_shape(
+            r#"<p:ph idx="1"/>"#,
+            "",
+            r#"<a:p><a:endParaRPr sz="2400"><a:latin typeface="Ending"/></a:endParaRPr></a:p>"#,
+        ));
+        let doc = Document::parse(&xml).unwrap();
+        let texts = PresentationTexts::new(&parts);
+        let presentation = PresentationParts::new(&texts);
+        let fonts = SlideFonts::new(&parts, "ppt/slides/slide1.xml", &doc, &presentation).unwrap();
+        let paragraph = doc
+            .descendants()
+            .find(|n| n.has_tag_name((DRAWING, "p")))
+            .unwrap();
+        let (font, _) = fonts.runs_font(&[], None, Some(paragraph));
+        assert_eq!(font["size"], json!(24));
+        assert_eq!(faces(&font), (&json!("Ending"), &json!("Minor Jpan")));
+    }
+
+    #[test]
+    fn a_placeholder_matches_by_index_then_type_then_the_master_type_it_takes_after() {
+        let list = |kind: &str, index: Option<&str>| Placeholder {
+            kind: kind.to_owned(),
+            index: index.map(str::to_owned),
+            levels: vec![],
+        };
+        let placeholders = [
+            list("title", None),
+            list("body", Some("1")),
+            list("pic", Some("2")),
+        ];
+        let found = |kind: &str, index: Option<&str>| {
+            find(&placeholders, kind, index).map(|p| (p.kind.as_str(), p.index.as_deref()))
+        };
+        assert_eq!(found("obj", Some("2")), Some(("pic", Some("2"))));
+        assert_eq!(found("ctrTitle", None), Some(("title", None)));
+        assert_eq!(found("subTitle", Some("9")), Some(("body", Some("1"))));
+        assert_eq!(found("ftr", None), None);
+    }
+}

@@ -1122,3 +1122,1174 @@ pub(super) fn apply_image_operations(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    /// The PNG signature and the start of a header: what an image asset is
+    /// checked for.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn operation(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: "op".into(),
+            sheet: "S".into(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    fn rows(kind: OperationKind, at: u32, count: u32) -> Vec<StructuralOperation> {
+        vec![operation(kind, at, count)]
+    }
+
+    fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    /// The marker `name` (`from`, `to`) at [column, column offset, row, row
+    /// offset].
+    fn marker(name: &str, [column, column_offset, row, row_offset]: [u64; 4]) -> String {
+        format!(
+            "<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>{column_offset}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{row_offset}</xdr:rowOff></xdr:{name}>"
+        )
+    }
+
+    /// A two-cell anchor of the shape `id`, with the placement `edit_as`
+    /// unless it is empty.
+    fn two_cell(edit_as: &str, id: u32, from: [u64; 4], to: [u64; 4]) -> String {
+        let edit_as = if edit_as.is_empty() {
+            String::new()
+        } else {
+            format!(r#" editAs="{edit_as}""#)
+        };
+        format!(
+            r#"<xdr:twoCellAnchor{edit_as}>{}{}<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Shape {id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"#,
+            marker("from", from),
+            marker("to", to)
+        )
+    }
+
+    fn drawing(body: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:r="{REL}">{body}</xdr:wsDr>"#
+        )
+    }
+
+    /// The markers of each cell anchor of `drawing` by the ID of its
+    /// object, each [column, column offset, row, row offset].
+    type Markers = (Option<[u64; 4]>, Option<[u64; 4]>);
+    fn markers(drawing: &str) -> BTreeMap<String, Markers> {
+        let doc = xml(drawing.as_bytes()).unwrap();
+        doc.descendants()
+            .filter(|n| {
+                n.has_tag_name((XDR, "twoCellAnchor")) || n.has_tag_name((XDR, "oneCellAnchor"))
+            })
+            .map(|anchor| {
+                let id = anchor
+                    .descendants()
+                    .find(|n| n.has_tag_name((XDR, "cNvPr")))
+                    .and_then(|n| n.attribute("id"))
+                    .unwrap()
+                    .to_owned();
+                let point = |name: &str| {
+                    let marker = child_ns(anchor, XDR, name)?;
+                    Some(["col", "colOff", "row", "rowOff"].map(|part| {
+                        child_ns(marker, XDR, part)
+                            .and_then(|n| n.text())
+                            .unwrap()
+                            .parse()
+                            .unwrap()
+                    }))
+                };
+                (id, (point("from"), point("to")))
+            })
+            .collect()
+    }
+
+    fn point(column: u32, row: u32, column_offset: u64, row_offset: u64) -> AnchorPoint {
+        AnchorPoint {
+            column,
+            row,
+            column_offset,
+            row_offset,
+        }
+    }
+
+    #[test]
+    fn an_image_asset_is_a_png_under_assets_with_a_plain_file_name() {
+        validate_image_asset("assets/sub/logo-1_a.b.PNG", PNG).unwrap();
+        for (path, bytes, problem) in [
+            ("media/logo.png", PNG, "only PNG image assets are supported"),
+            (
+                "assets/logo.jpg",
+                PNG,
+                "only PNG image assets are supported",
+            ),
+            ("assets/my logo.png", PNG, "unsupported characters"),
+            ("assets/ロゴ.png", PNG, "unsupported characters"),
+            ("assets/logo.png", b"GIF89a".as_slice(), "is not a PNG"),
+        ] {
+            let error = refusal(validate_image_asset(path, bytes));
+            assert!(error.contains(problem), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_image_asset_may_hold_up_to_64_mib() {
+        let mut bytes = vec![0; 64 * 1024 * 1024 + 1];
+        bytes[..PNG.len()].copy_from_slice(PNG);
+        let error = refusal(validate_image_asset("assets/big.png", &bytes));
+        assert!(error.contains("exceeds size budget"), "{error}");
+        bytes.pop();
+        validate_image_asset("assets/big.png", &bytes).unwrap();
+    }
+
+    /// Rows inserted between an object's corners stretch one that moves and
+    /// sizes with its cells and not one that only moves; rows inserted above
+    /// move both, and leave one that stays where it is.
+    #[test]
+    fn each_placement_follows_rows_inserted_its_own_way() {
+        let from = [(1, false), (2, false)];
+        let to = Some([(3, false), (6, false)]);
+        let inside = rows(OperationKind::InsertRows, 5, 2);
+        let above = rows(OperationKind::InsertRows, 1, 2);
+        let rows_of = |placement: &str, operations: &[StructuralOperation]| {
+            let (from, to) = move_corners(placement, from, to, operations).unwrap();
+            let to = to.unwrap();
+            assert_eq!((from[0], to[0]), ((1, false), (3, false)), "{placement}");
+            (from[1].0, to[1].0)
+        };
+        assert_eq!(rows_of("twoCell", &inside), (2, 8));
+        assert_eq!(rows_of("oneCell", &inside), (2, 6));
+        assert_eq!(rows_of("absolute", &inside), (2, 6));
+        assert_eq!(rows_of("twoCell", &above), (4, 8));
+        assert_eq!(rows_of("oneCell", &above), (4, 8));
+        assert_eq!(rows_of("absolute", &above), (2, 6));
+    }
+
+    /// A corner at the top edge of a row (offset 0) lies on the line above
+    /// it: rows inserted at that row go below a bottom corner there, and
+    /// push down a top corner there.
+    #[test]
+    fn rows_inserted_at_a_corner_on_the_edge_of_its_row() {
+        let insert = rows(OperationKind::InsertRows, 6, 3);
+        let bottom = |at_edge: bool| {
+            let (_, to) = move_corners(
+                "twoCell",
+                [(0, true), (1, true)],
+                Some([(2, at_edge), (5, at_edge)]),
+                &insert,
+            )
+            .unwrap();
+            to.unwrap()[1]
+        };
+        assert_eq!(bottom(true), (5, false));
+        assert_eq!(bottom(false), (8, false));
+        let (from, _) = move_corners(
+            "twoCell",
+            [(0, true), (5, true)],
+            Some([(2, true), (9, true)]),
+            &insert,
+        )
+        .unwrap();
+        assert_eq!(from[1], (8, false));
+    }
+
+    /// A corner whose row is deleted lands on the row after the deletion and
+    /// loses its offset, which no longer fits there; an absolute object keeps
+    /// both.
+    #[test]
+    fn a_corner_in_a_deleted_row_resets_its_offset() {
+        let delete = rows(OperationKind::DeleteRows, 4, 1);
+        let from = [(1, false), (3, false)];
+        let to = Some([(3, false), (8, false)]);
+        let (moved_from, moved_to) = move_corners("twoCell", from, to, &delete).unwrap();
+        assert_eq!(moved_from, [(1, false), (3, true)]);
+        assert_eq!(moved_to, Some([(3, false), (7, false)]));
+        let (kept_from, kept_to) = move_corners("absolute", from, to, &delete).unwrap();
+        assert_eq!(kept_from, [(1, false), (3, false)]);
+        assert_eq!(kept_to, Some([(3, false), (8, false)]));
+    }
+
+    /// Cells shifted down in a band of columns move an object lying across
+    /// the band, one whose right corner is on the left edge of the column
+    /// after it included, and leave one reaching out of the band.
+    #[test]
+    fn cells_shifted_in_a_band_move_only_objects_the_band_holds_across() {
+        let mut shift = operation(OperationKind::InsertRows, 2, 1);
+        // Columns A to C.
+        shift.band = Some((1, 3));
+        let shift = [shift];
+        let row_after = |from_column: u32, to_column: (u32, bool)| {
+            move_corners(
+                "twoCell",
+                [(from_column, false), (4, false)],
+                Some([to_column, (6, false)]),
+                &shift,
+            )
+            .unwrap()
+            .0[1]
+                .0
+        };
+        assert_eq!(row_after(1, (2, false)), 5, "B:C");
+        assert_eq!(row_after(0, (2, false)), 5, "A:C");
+        assert_eq!(row_after(1, (3, true)), 5, "B:C up to the edge of D");
+        assert_eq!(row_after(1, (3, false)), 4, "B:D");
+    }
+
+    #[test]
+    fn a_corner_past_the_last_index_is_refused() {
+        let error = refusal(move_corners(
+            "twoCell",
+            [(0, false), (u32::MAX, false)],
+            None,
+            &rows(OperationKind::InsertRows, 1, 1),
+        ));
+        assert!(error.contains("anchor coordinate overflow"), "{error}");
+    }
+
+    /// A two-cell object goes with deleted rows that hold it whole, its
+    /// bottom corner at most on the top edge of the row after them.
+    #[test]
+    fn a_two_cell_object_goes_with_the_rows_holding_it_whole() {
+        // Rows 3 to 5: 0-based 2 to 4, the top edge of the next row 5.
+        let delete = rows(OperationKind::DeleteRows, 3, 3);
+        let deleted = |from_row: u32, to: (u32, bool)| {
+            deleted_with_cells(
+                "twoCell",
+                [(0, false), (from_row, false)],
+                Some([(2, false), to]),
+                &delete,
+            )
+            .unwrap()
+        };
+        assert!(deleted(2, (4, false)));
+        assert!(deleted(4, (4, false)));
+        assert!(deleted(2, (5, true)));
+        assert!(!deleted(2, (5, false)), "reaching into the row after");
+        assert!(!deleted(1, (4, false)), "starting in the row before");
+    }
+
+    #[test]
+    fn objects_that_keep_their_size_and_cells_shifted_in_a_band_delete_nothing() {
+        let delete = rows(OperationKind::DeleteRows, 3, 3);
+        let from = [(0, false), (2, false)];
+        let to = Some([(2, false), (4, false)]);
+        for placement in ["oneCell", "absolute"] {
+            assert!(!deleted_with_cells(placement, from, to, &delete).unwrap());
+        }
+        assert!(!deleted_with_cells("twoCell", from, None, &delete).unwrap());
+        let mut shifted = operation(OperationKind::DeleteRows, 3, 3);
+        shifted.band = Some((1, 16384));
+        assert!(!deleted_with_cells("twoCell", from, to, &[shifted]).unwrap());
+    }
+
+    /// A deletion takes an object where the operations before it moved it.
+    #[test]
+    fn a_deletion_takes_an_object_where_earlier_insertions_moved_it() {
+        // Rows 3 and 4, then 5 and 6.
+        let from = [(0, false), (2, false)];
+        let to = Some([(2, false), (3, false)]);
+        let insert = operation(OperationKind::InsertRows, 1, 2);
+        let deleted = |at: u32| {
+            deleted_with_cells(
+                "twoCell",
+                from,
+                to,
+                &[insert.clone(), operation(OperationKind::DeleteRows, at, 2)],
+            )
+            .unwrap()
+        };
+        assert!(deleted(5));
+        assert!(!deleted(3));
+    }
+
+    /// An extraction leaves out offsets of 0: a missing offset puts the
+    /// corner on the edge of its cell.
+    #[test]
+    fn an_extracted_anchor_without_offsets_lies_on_cell_edges() {
+        let delete = rows(OperationKind::DeleteRows, 3, 3);
+        let mut anchor =
+            json!({"kind":"twoCellAnchor","from":{"col":0,"row":2},"to":{"col":2,"row":5}});
+        assert!(anchor_deleted(&anchor, &delete).unwrap());
+        anchor["to"]["rowOff"] = json!(1);
+        assert!(!anchor_deleted(&anchor, &delete).unwrap());
+        anchor["to"]["rowOff"] = json!(0);
+        anchor["edit_as"] = json!("oneCell");
+        assert!(!anchor_deleted(&anchor, &delete).unwrap());
+        let one_cell =
+            json!({"kind":"oneCellAnchor","from":{"col":0,"row":2},"ext":{"cx":"1","cy":"1"}});
+        assert!(!anchor_deleted(&one_cell, &delete).unwrap());
+        let invalid =
+            json!({"kind":"twoCellAnchor","from":{"col":"A","row":2},"to":{"col":2,"row":5}});
+        assert!(refusal(anchor_deleted(&invalid, &delete)).contains("invalid drawing marker"));
+    }
+
+    #[test]
+    fn a_projected_anchor_drops_the_offset_of_a_corner_whose_row_is_deleted() {
+        let anchor = json!({"kind":"twoCellAnchor","from":{"col":1,"colOff":7,"row":3,"rowOff":500},"to":{"col":3,"row":8,"rowOff":40}});
+        let projected = project_anchor(&anchor, &rows(OperationKind::DeleteRows, 4, 1)).unwrap();
+        assert_eq!(projected["from"], json!({"col":1,"colOff":7,"row":3}));
+        assert_eq!(projected["to"], json!({"col":3,"row":7,"rowOff":40}));
+    }
+
+    #[test]
+    fn a_projected_absolute_anchor_stays_and_a_one_cell_anchor_keeps_its_extent() {
+        let insert = rows(OperationKind::InsertRows, 1, 2);
+        let absolute =
+            json!({"kind":"absoluteAnchor","pos":{"x":"1","y":"2"},"ext":{"cx":"3","cy":"4"}});
+        assert_eq!(project_anchor(&absolute, &insert).unwrap(), absolute);
+        let one_cell =
+            json!({"kind":"oneCellAnchor","from":{"col":1,"row":3},"ext":{"cx":"30","cy":"40"}});
+        assert_eq!(
+            project_anchor(&one_cell, &insert).unwrap(),
+            json!({"kind":"oneCellAnchor","from":{"col":1,"row":5},"ext":{"cx":"30","cy":"40"}})
+        );
+    }
+
+    const ID: &str = "xl/drawings/drawing1.xml#2";
+
+    fn placement(placement: Option<&str>, preceding: usize) -> PlaceOperation {
+        PlaceOperation {
+            id: "place".into(),
+            sheet: "S".into(),
+            drawing: ID.into(),
+            from: None,
+            to: None,
+            offsets: None,
+            placement: placement.map(str::to_owned),
+            size: None,
+            preceding,
+        }
+    }
+
+    /// An object over rows 3 to 5, its corners inside its cells.
+    fn held() -> Value {
+        json!({"kind":"twoCellAnchor","from":{"col":1,"colOff":10,"row":2,"rowOff":10},"to":{"col":3,"colOff":10,"row":4,"rowOff":10}})
+    }
+
+    #[test]
+    fn a_placement_decides_whether_a_later_deletion_takes_the_object() {
+        let delete = rows(OperationKind::DeleteRows, 3, 3);
+        assert!(drawing_deleted("S", ID, &held(), &delete, &[]).unwrap());
+        // Moving with its top left cell only, it keeps its size and stays.
+        let before = [placement(Some("oneCell"), 0)];
+        assert!(!drawing_deleted("S", ID, &held(), &delete, &before).unwrap());
+        // Given that placement after the deletion, it is gone already.
+        let after = [placement(Some("oneCell"), 1)];
+        assert!(drawing_deleted("S", ID, &held(), &delete, &after).unwrap());
+        assert!(
+            drawing_anchor("S", ID, &held(), &delete, &after)
+                .unwrap()
+                .is_none()
+        );
+        // The placement of another object leaves it to its own.
+        let mut other = placement(Some("oneCell"), 0);
+        other.drawing = "xl/drawings/drawing1.xml#3".into();
+        assert!(drawing_deleted("S", ID, &held(), &delete, &[other]).unwrap());
+    }
+
+    #[test]
+    fn operations_on_another_sheet_leave_a_drawing_where_it_is() {
+        let mut insert = operation(OperationKind::InsertRows, 1, 4);
+        insert.sheet = "T".into();
+        let mut delete = operation(OperationKind::DeleteRows, 3, 3);
+        delete.sheet = "T".into();
+        assert_eq!(
+            drawing_anchor("S", ID, &held(), &[insert, delete.clone()], &[]).unwrap(),
+            Some(held())
+        );
+        assert!(!drawing_deleted("S", ID, &held(), &[delete], &[]).unwrap());
+    }
+
+    /// Corners a placement sets are in the cells the operations before it
+    /// leave, and the operations after it move them.
+    #[test]
+    fn a_placement_moves_with_the_operations_recorded_after_it() {
+        let operations = [
+            operation(OperationKind::InsertRows, 1, 1),
+            operation(OperationKind::InsertRows, 1, 2),
+        ];
+        let mut placed = placement(None, 1);
+        placed.from = Some((2, 2));
+        placed.to = Some((3, 4));
+        let anchor = drawing_anchor("S", ID, &held(), &operations, &[placed])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            anchor["from"],
+            json!({"col":1,"row":3,"colOff":0,"rowOff":0})
+        );
+        assert_eq!(anchor["to"], json!({"col":2,"row":5,"colOff":0,"rowOff":0}));
+    }
+
+    /// Sized by its width and height, an object becomes a one-cell anchor
+    /// of that extent, which a deletion of its rows no longer takes.
+    #[test]
+    fn a_sized_placement_makes_a_one_cell_anchor_of_that_extent() {
+        let mut sized = placement(None, 0);
+        sized.from = Some((3, 3));
+        sized.size = Some((10.0, 20.5));
+        let delete = rows(OperationKind::DeleteRows, 3, 3);
+        let anchor = drawing_anchor("S", ID, &held(), &delete, std::slice::from_ref(&sized))
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchor["kind"], "oneCellAnchor");
+        assert_eq!(anchor["ext"], json!({"cx":"127000","cy":"260350"}));
+        assert!(anchor.get("to").is_none() && anchor.get("edit_as").is_none());
+        // Its row deleted, it lands on the row after, without its offset.
+        assert_eq!(anchor["from"], json!({"col":2,"row":2,"colOff":0}));
+        assert!(!drawing_deleted("S", ID, &held(), &delete, &[sized]).unwrap());
+    }
+
+    #[test]
+    fn points_round_to_the_nearest_emu() {
+        assert_eq!(emu(1.0), 12_700);
+        assert_eq!(emu(0.75), 9_525);
+        // 0.508 and 0.381 EMU.
+        assert_eq!(emu(0.00004), 1);
+        assert_eq!(emu(0.00003), 0);
+    }
+
+    #[test]
+    fn rows_inserted_rewrite_each_anchor_of_a_drawing_by_its_placement() {
+        let (from, to) = ([1, 10, 2, 20], [3, 30, 6, 40]);
+        let one_cell = format!(
+            r#"<xdr:oneCellAnchor>{}<xdr:ext cx="1" cy="1"/><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="4" name="Shape 4"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#,
+            marker("from", [0, 0, 6, 5])
+        );
+        let original = drawing(
+            &[
+                two_cell("", 1, from, to),
+                two_cell("oneCell", 2, from, to),
+                two_cell("absolute", 3, from, to),
+                one_cell,
+            ]
+            .concat(),
+        );
+        let rewritten = rewrite_drawing_anchors(
+            &original,
+            &rows(OperationKind::InsertRows, 5, 2),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let moved = markers(&rewritten);
+        assert_eq!(moved["1"], (Some(from), Some([3, 30, 8, 40])));
+        assert_eq!(moved["2"], (Some(from), Some(to)));
+        assert_eq!(moved["3"], (Some(from), Some(to)));
+        assert_eq!(moved["4"], (Some([0, 0, 8, 5]), None));
+    }
+
+    #[test]
+    fn a_marker_in_a_deleted_row_loses_its_offset_in_the_drawing() {
+        let original = drawing(&two_cell("", 1, [1, 10, 3, 500], [3, 30, 8, 40]));
+        let rewritten = rewrite_drawing_anchors(
+            &original,
+            &rows(OperationKind::DeleteRows, 4, 1),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            markers(&rewritten)["1"],
+            (Some([1, 10, 3, 0]), Some([3, 30, 7, 40]))
+        );
+    }
+
+    /// Rows 3 and 4 deleted take the two-cell anchor over them, but not the
+    /// one a placement moves, whose placement decides, and not one that
+    /// only moves with its cells.
+    #[test]
+    fn deleted_rows_take_a_two_cell_anchor_unless_a_placement_decides() {
+        let (from, to) = ([1, 0, 2, 0], [3, 0, 4, 0]);
+        let original =
+            drawing(&[two_cell("", 1, from, to), two_cell("oneCell", 2, from, to)].concat());
+        let delete = rows(OperationKind::DeleteRows, 3, 2);
+        let rewritten = rewrite_drawing_anchors(&original, &delete, &BTreeSet::new()).unwrap();
+        let left = markers(&rewritten);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["2"]);
+        assert_eq!(left["2"], (Some(from), Some(to)));
+        let placed =
+            rewrite_drawing_anchors(&original, &delete, &BTreeSet::from(["1".to_owned()])).unwrap();
+        assert_eq!(markers(&placed)["1"], (Some(from), Some([3, 0, 2, 0])));
+        assert_eq!(move_placed_anchors(&original, &delete).unwrap(), placed);
+    }
+
+    #[test]
+    fn a_drawing_without_operations_is_left_as_written_and_an_empty_coordinate_refused() {
+        let original = format!(
+            "<?xml version=\"1.0\"?>\n{}",
+            drawing(&two_cell("", 1, [1, 0, 2, 0], [3, 0, 4, 0]))
+        )
+        .replace("<xdr:row>2</xdr:row>", "<xdr:row></xdr:row>");
+        assert_eq!(
+            rewrite_drawing_anchors(&original, &[], &BTreeSet::new()).unwrap(),
+            original
+        );
+        let error = refusal(rewrite_drawing_anchors(
+            &original,
+            &rows(OperationKind::InsertRows, 1, 1),
+            &BTreeSet::new(),
+        ));
+        assert!(error.contains("anchor coordinate is empty"), "{error}");
+    }
+
+    #[test]
+    fn a_text_link_follows_its_cell_like_a_formula_of_the_sheet() {
+        let shape = |id: u32, link: &str| {
+            format!(
+                r#"<xdr:oneCellAnchor>{}<xdr:ext cx="1" cy="1"/><xdr:sp macro="" textlink="{link}"><xdr:nvSpPr><xdr:cNvPr id="{id}" name="s{id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#,
+                marker("from", [0, 0, 0, 0])
+            )
+        };
+        let original = drawing(&[shape(1, "$B$5"), shape(2, "Data!$B$5"), shape(3, "")].concat());
+        let links = |sheet: &str| {
+            let mut insert = operation(OperationKind::InsertRows, 2, 1);
+            insert.sheet = sheet.into();
+            let operations = [insert];
+            let rewritten =
+                rewrite_text_links(&original, "S", &Moves::new(&operations, BTreeMap::new()))
+                    .unwrap();
+            let doc = xml(rewritten.as_bytes()).unwrap();
+            doc.descendants()
+                .filter_map(|n| n.attribute("textlink"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(links("S"), ["$B$6", "Data!$B$5", ""]);
+        assert_eq!(links("Data"), ["$B$5", "Data!$B$6", ""]);
+    }
+
+    #[test]
+    fn a_worksheet_names_its_drawing_and_the_drawing_relationships() {
+        let worksheet = format!(
+            r#"<worksheet xmlns="{NS}" xmlns:r="{REL}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rId2"/></worksheet>"#
+        );
+        let parts = |kind: &str, target: &str| {
+            BTreeMap::from([
+                (
+                    "xl/worksheets/_rels/sheet1.xml.rels".to_owned(),
+                    format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId2" Type="{REL}/{kind}" Target="{target}"/></Relationships>"#).into_bytes(),
+                ),
+                ("xl/drawings/drawing1.xml".to_owned(), drawing("").into_bytes()),
+                ("xl/media/image1.png".to_owned(), PNG.to_vec()),
+            ])
+        };
+        let found = |parts: &BTreeMap<String, Vec<u8>>, worksheet: &str| {
+            worksheet_drawing(parts, "xl/worksheets/sheet1.xml", worksheet)
+        };
+        assert_eq!(
+            found(&parts("drawing", "../drawings/drawing1.xml"), &worksheet).unwrap(),
+            Some((
+                "xl/drawings/drawing1.xml".to_owned(),
+                "xl/drawings/_rels/drawing1.xml.rels".to_owned()
+            ))
+        );
+        let without = format!(r#"<worksheet xmlns="{NS}"><sheetData/></worksheet>"#);
+        assert_eq!(found(&BTreeMap::new(), &without).unwrap(), None);
+        for (kind, target, problem) in [
+            ("image", "../drawings/drawing1.xml", "has wrong type"),
+            (
+                "drawing",
+                "../media/image1.png",
+                "missing or outside drawings",
+            ),
+            (
+                "drawing",
+                "../drawings/drawing2.xml",
+                "missing or outside drawings",
+            ),
+        ] {
+            let error = refusal(found(&parts(kind, target), &worksheet));
+            assert!(error.contains(problem), "{target}: {error}");
+        }
+        let error = refusal(found(&BTreeMap::new(), &worksheet));
+        assert!(error.contains("relationships missing"), "{error}");
+    }
+
+    #[test]
+    fn a_new_part_takes_the_first_free_number() {
+        let taken = BTreeSet::from([
+            "xl/drawings/drawing1.xml",
+            "xl/drawings/drawing2.xml",
+            "xl/drawings/drawing4.xml",
+        ]);
+        assert_eq!(
+            next_part(|name| taken.contains(name), "xl/drawings", "drawing"),
+            "xl/drawings/drawing3.xml"
+        );
+        assert_eq!(
+            next_part(|_| false, "xl/drawings", "drawing"),
+            "xl/drawings/drawing1.xml"
+        );
+    }
+
+    #[test]
+    fn a_content_type_is_added_once() {
+        const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
+        let types = format!(
+            r#"<Types xmlns="{CONTENT_TYPES}"><Default Extension="PNG" ContentType="image/png"/></Types>"#
+        );
+        // An extension matches whatever its case.
+        assert_eq!(
+            ensure_content_type(&types, "png", "image/png", None).unwrap(),
+            types
+        );
+        let part = Some("/xl/drawings/drawing1.xml");
+        let added = ensure_content_type(&types, "xml", DRAWING_TYPE, part).unwrap();
+        assert_eq!(
+            ensure_content_type(&added, "xml", DRAWING_TYPE, part).unwrap(),
+            added
+        );
+        let added = ensure_content_type(&added, "jpeg", "image/jpeg", None).unwrap();
+        let doc = xml(added.as_bytes()).unwrap();
+        let entries: Vec<(&str, &str, &str)> = doc
+            .root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|n| {
+                (
+                    n.tag_name().name(),
+                    n.attribute("Extension")
+                        .or(n.attribute("PartName"))
+                        .unwrap(),
+                    n.attribute("ContentType").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("Default", "PNG", "image/png"),
+                ("Override", "/xl/drawings/drawing1.xml", DRAWING_TYPE),
+                ("Default", "jpeg", "image/jpeg"),
+            ]
+        );
+        let error = refusal(ensure_content_type("<Types/>", "png", "image/png", None));
+        assert!(error.contains("invalid content types part"), "{error}");
+    }
+
+    #[test]
+    fn a_media_name_reuses_the_same_image_and_numbers_another() {
+        let parts = BTreeMap::from([
+            ("xl/media/logo.png".to_owned(), PNG.to_vec()),
+            ("xl/media/logo-1.png".to_owned(), b"other".to_vec()),
+        ]);
+        let name = |requested: &str, bytes: &[u8]| {
+            next_media_name(|name| parts.get(name), requested, bytes)
+        };
+        assert_eq!(name("assets/logo.png", PNG).unwrap(), "xl/media/logo.png");
+        assert_eq!(
+            name("assets/logo.png", b"other").unwrap(),
+            "xl/media/logo-1.png"
+        );
+        assert_eq!(
+            name("assets/logo.png", b"third").unwrap(),
+            "xl/media/logo-2.png"
+        );
+        assert_eq!(name("assets/new.PNG", PNG).unwrap(), "xl/media/new.PNG");
+        for requested in ["assets/logo.gif", "png"] {
+            assert!(refusal(name(requested, PNG)).contains("image asset must be PNG"));
+        }
+    }
+
+    #[test]
+    fn a_new_object_takes_the_id_after_the_largest() {
+        let (from, to) = ([0, 0, 0, 0], [1, 0, 1, 0]);
+        assert_eq!(next_doc_pr_id(&drawing("")).unwrap(), 1);
+        let both = drawing(&[two_cell("", 7, from, to), two_cell("", 3, from, to)].concat());
+        assert_eq!(next_doc_pr_id(&both).unwrap(), 8);
+        let last = drawing(&two_cell("", u32::MAX, from, to));
+        assert!(refusal(next_doc_pr_id(&last)).contains("ID overflow"));
+        let without = drawing(&two_cell("", 1, from, to).replace(r#"id="1" "#, ""));
+        assert!(refusal(next_doc_pr_id(&without)).contains("ID missing"));
+    }
+
+    #[test]
+    fn a_picture_added_takes_its_file_name_numbered_past_the_names_in_use() {
+        let (from, to) = ([0, 0, 0, 0], [1, 0, 1, 0]);
+        let existing = drawing(
+            &[
+                two_cell("", 1, from, to).replace("Shape 1", "logo.png"),
+                two_cell("", 2, from, to).replace("Shape 2", "logo.png (1)"),
+            ]
+            .concat(),
+        );
+        let names = picture_names(&existing).unwrap();
+        assert_eq!(
+            names,
+            BTreeSet::from(["logo.png".to_owned(), "logo.png (1)".to_owned()])
+        );
+        assert_eq!(
+            picture_name(&names, None, "assets/logo.png").unwrap(),
+            "logo.png (2)"
+        );
+        assert_eq!(
+            picture_name(&names, None, "assets/mark.png").unwrap(),
+            "mark.png"
+        );
+        assert_eq!(
+            picture_name(&names, Some("Logo"), "assets/logo.png").unwrap(),
+            "Logo"
+        );
+        let error = refusal(picture_name(&names, Some("logo.png"), "assets/x.png"));
+        assert!(error.contains("duplicate drawing name"), "{error}");
+        let error = refusal(picture_name(&names, Some(" "), "assets/x.png"));
+        assert!(error.contains("image name must be nonempty"), "{error}");
+    }
+
+    #[test]
+    fn an_image_anchor_moves_with_its_top_left_cell_and_embeds_its_image() {
+        let name = r#"a "b" & <c>"#;
+        let operation = ImageOperation {
+            id: "image".into(),
+            sheet: "S".into(),
+            asset: "assets/logo.png".into(),
+            name: None,
+            from: point(2, 3, 5, 6),
+            to: point(4, 7, 0, 0),
+            preceding: 0,
+        };
+        let anchor = image_anchor_xml(&operation, "rId9", 12, name);
+        let doc = xml(anchor.as_bytes()).unwrap();
+        let root = doc.root_element();
+        assert!(root.has_tag_name((XDR, "twoCellAnchor")));
+        assert_eq!(root.attribute("editAs"), Some("oneCell"));
+        assert_eq!(
+            markers(&anchor)["12"],
+            (Some([1, 5, 2, 6]), Some([3, 0, 6, 0]))
+        );
+        assert_eq!(
+            picture_names(&anchor).unwrap(),
+            BTreeSet::from([name.to_owned()])
+        );
+        let blip = doc
+            .descendants()
+            .find(|n| n.has_tag_name((DRAWING, "blip")))
+            .unwrap();
+        assert_eq!(blip.attribute((REL, "embed")), Some("rId9"));
+    }
+
+    fn shape(geometry: &str, text: &str) -> ShapeAddition {
+        ShapeAddition {
+            id: "shape".into(),
+            sheet: "S".into(),
+            geometry: geometry.into(),
+            name: None,
+            from: point(1, 1, 0, 0),
+            to: point(3, 4, 0, 0),
+            text: text.into(),
+            fill: None,
+            line: None,
+            font: ShapeFont::default(),
+            horizontal: "left".into(),
+            vertical: "top".into(),
+            preceding: 0,
+        }
+    }
+
+    fn element<'a, 'input>(
+        doc: &'a Document<'input>,
+        namespace: &str,
+        name: &str,
+    ) -> Node<'a, 'input> {
+        doc.descendants()
+            .find(|n| n.has_tag_name((namespace, name)))
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    /// The fill colour (`a:solidFill/a:srgbClr`) an element holds.
+    fn fill(node: Node<'_, '_>) -> Option<String> {
+        child_ns(child_ns(node, DRAWING, "solidFill")?, DRAWING, "srgbClr")?
+            .attribute("val")
+            .map(str::to_owned)
+    }
+
+    /// A text box is a rectangle marked as a box; its text is a paragraph a
+    /// line, an empty line holding no run, in black unless a colour is given.
+    #[test]
+    fn a_text_box_writes_a_paragraph_a_line() {
+        let mut operation = shape("textBox", "a < b & c\n\nlast");
+        operation.horizontal = "center".into();
+        operation.vertical = "middle".into();
+        let anchor = shape_anchor_xml(&operation, 4, "Box");
+        let doc = xml(anchor.as_bytes()).unwrap();
+        assert_eq!(
+            element(&doc, DRAWING, "prstGeom").attribute("prst"),
+            Some("rect")
+        );
+        assert_eq!(element(&doc, XDR, "cNvSpPr").attribute("txBox"), Some("1"));
+        assert_eq!(
+            element(&doc, DRAWING, "bodyPr").attribute("anchor"),
+            Some("ctr")
+        );
+        assert_eq!(
+            markers(&anchor)["4"],
+            (Some([0, 0, 0, 0]), Some([2, 0, 3, 0]))
+        );
+        let paragraphs: Vec<(String, Option<&str>)> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((DRAWING, "p")))
+            .map(|p| {
+                let text: String = p
+                    .descendants()
+                    .filter(|n| n.has_tag_name((DRAWING, "t")))
+                    .filter_map(|n| n.text())
+                    .collect();
+                let align = child_ns(p, DRAWING, "pPr").and_then(|n| n.attribute("algn"));
+                (text, align)
+            })
+            .collect();
+        assert_eq!(
+            paragraphs,
+            [
+                ("a < b & c".to_owned(), Some("ctr")),
+                (String::new(), Some("ctr")),
+                ("last".to_owned(), Some("ctr")),
+            ]
+        );
+        let properties = element(&doc, XDR, "spPr");
+        assert!(child_ns(properties, DRAWING, "noFill").is_some());
+        let line = child_ns(properties, DRAWING, "ln").unwrap();
+        assert!(child_ns(line, DRAWING, "noFill").is_some());
+        for run in doc
+            .descendants()
+            .filter(|n| n.has_tag_name((DRAWING, "rPr")) || n.has_tag_name((DRAWING, "endParaRPr")))
+        {
+            assert_eq!(fill(run).as_deref(), Some("000000"));
+        }
+    }
+
+    #[test]
+    fn a_shape_takes_its_colours_and_font() {
+        let mut operation = shape("ellipse", "x");
+        operation.fill = Some("FF0000".into());
+        operation.line = Some("00FF00".into());
+        operation.font = ShapeFont {
+            name: Some("Meiryo & Co".into()),
+            size: Some(10.5),
+            color: Some("0000FF".into()),
+            bold: true,
+            italic: true,
+            underline: true,
+            strike: true,
+        };
+        operation.horizontal = "right".into();
+        operation.vertical = "bottom".into();
+        let anchor = shape_anchor_xml(&operation, 4, "Oval");
+        let doc = xml(anchor.as_bytes()).unwrap();
+        assert_eq!(
+            element(&doc, DRAWING, "prstGeom").attribute("prst"),
+            Some("ellipse")
+        );
+        assert_eq!(element(&doc, XDR, "cNvSpPr").attribute("txBox"), None);
+        assert_eq!(fill(element(&doc, XDR, "spPr")).as_deref(), Some("FF0000"));
+        let line = element(&doc, DRAWING, "ln");
+        assert_eq!(line.attribute("w"), Some("9525"));
+        assert_eq!(fill(line).as_deref(), Some("00FF00"));
+        let run = element(&doc, DRAWING, "rPr");
+        for (attribute, value) in [
+            ("sz", "1050"),
+            ("b", "1"),
+            ("i", "1"),
+            ("u", "sng"),
+            ("strike", "sngStrike"),
+        ] {
+            assert_eq!(run.attribute(attribute), Some(value), "{attribute}");
+        }
+        assert_eq!(fill(run).as_deref(), Some("0000FF"));
+        for face in ["latin", "ea"] {
+            assert_eq!(
+                child_ns(run, DRAWING, face).and_then(|n| n.attribute("typeface")),
+                Some("Meiryo & Co")
+            );
+        }
+        assert_eq!(element(&doc, DRAWING, "pPr").attribute("algn"), Some("r"));
+        assert_eq!(
+            element(&doc, DRAWING, "bodyPr").attribute("anchor"),
+            Some("b")
+        );
+    }
+
+    /// The reference takes the worksheet's prefix and goes before the
+    /// members the schema puts after it; the declaration and root stay.
+    #[test]
+    fn a_drawing_reference_goes_before_the_members_that_follow_it() {
+        let worksheet = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<x:worksheet xmlns:x=\"{NS}\"><x:sheetData/><x:pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/><x:legacyDrawing xmlns:r=\"{REL}\" r:id=\"v\"/><x:tableParts count=\"0\"/></x:worksheet>"
+        );
+        let written = append_drawing_reference(&worksheet, "rId3").unwrap();
+        let start = worksheet.find("<x:sheetData").unwrap();
+        assert_eq!(written[..start], worksheet[..start]);
+        let doc = xml(written.as_bytes()).unwrap();
+        let members: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "sheetData",
+                "pageMargins",
+                "drawing",
+                "legacyDrawing",
+                "tableParts"
+            ]
+        );
+        let reference = element(&doc, NS, "drawing");
+        assert_eq!(reference.attribute((REL, "id")), Some("rId3"));
+        assert!(written.contains("<x:drawing "), "{written}");
+    }
+
+    #[test]
+    fn an_anchor_added_goes_before_the_drawing_extensions() {
+        let original = drawing(r#"<xdr:extLst><xdr:ext uri="x"/></xdr:extLst>"#);
+        let anchor = two_cell("", 3, [0, 0, 0, 0], [1, 0, 1, 0]);
+        let written = append_drawing_anchor(&original, &anchor).unwrap();
+        let doc = xml(written.as_bytes()).unwrap();
+        let members: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(Node::is_element)
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(members, ["twoCellAnchor", "extLst"]);
+    }
+
+    const DRAWING_PART: &str = "xl/drawings/drawing1.xml";
+    const DRAWING_RELS: &str = "xl/drawings/_rels/drawing1.xml.rels";
+
+    /// The ID and target of each relationship of a relationships part.
+    fn relationships(text: &[u8]) -> Vec<(String, String)> {
+        let text = std::str::from_utf8(text).unwrap();
+        let doc = xml(text.as_bytes()).unwrap();
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name((PKG_REL, "Relationship")))
+            .map(|n| {
+                (
+                    n.attribute("Id").unwrap().to_owned(),
+                    n.attribute("Target").unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pictures_added_take_the_free_relationship_ids_in_turn() {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId1" Type="{REL}/image" Target="../media/a.png"/><Relationship Id="rId3" Type="{REL}/image" Target="../media/b.png"/></Relationships>"#
+        );
+        let parts = BTreeMap::from([(DRAWING_RELS.to_owned(), rels.into_bytes())]);
+        let mut patched = BTreeMap::new();
+        let mut added = DrawingRelationships::read(&parts, &patched, DRAWING_PART).unwrap();
+        assert_eq!(added.add(DRAWING_PART, "xl/media/c.png").unwrap(), "rId2");
+        assert_eq!(added.add(DRAWING_PART, "xl/media/d.png").unwrap(), "rId4");
+        added.write(&mut patched).unwrap();
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(id, target)| ((*id).to_owned(), (*target).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            relationships(&patched[DRAWING_RELS]),
+            pairs(&[
+                ("rId1", "../media/a.png"),
+                ("rId3", "../media/b.png"),
+                ("rId2", "../media/c.png"),
+                ("rId4", "../media/d.png"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_drawing_without_relationships_gets_its_part_only_when_a_picture_is_added() {
+        let parts = BTreeMap::new();
+        let mut patched = BTreeMap::new();
+        DrawingRelationships::read(&parts, &patched, DRAWING_PART)
+            .unwrap()
+            .write(&mut patched)
+            .unwrap();
+        assert!(patched.is_empty());
+        let mut added = DrawingRelationships::read(&parts, &patched, DRAWING_PART).unwrap();
+        assert_eq!(added.add(DRAWING_PART, "xl/media/c.png").unwrap(), "rId1");
+        added.write(&mut patched).unwrap();
+        assert_eq!(
+            relationships(&patched[DRAWING_RELS]),
+            [("rId1".to_owned(), "../media/c.png".to_owned())]
+        );
+        // The relationships the other edits wrote are read before the original's.
+        let parts = BTreeMap::from([(DRAWING_RELS.to_owned(), b"<Other/>".to_vec())]);
+        let mut added = DrawingRelationships::read(&parts, &patched, DRAWING_PART).unwrap();
+        assert_eq!(added.add(DRAWING_PART, "xl/media/d.png").unwrap(), "rId2");
+        let mut added = DrawingRelationships::read(&parts, &BTreeMap::new(), DRAWING_PART).unwrap();
+        let error = refusal(added.add(DRAWING_PART, "xl/media/d.png"));
+        assert!(error.contains("invalid relationships part"), "{error}");
+    }
+
+    fn text(parts: &BTreeMap<String, Vec<u8>>, name: &str) -> String {
+        String::from_utf8(parts[name].clone()).unwrap()
+    }
+
+    /// A picture added to a sheet without drawings brings its drawing, the
+    /// worksheet's reference to it and the relationships and content types
+    /// both need; row operations recorded after it move it.
+    #[test]
+    fn a_picture_added_to_a_sheet_without_drawings_brings_its_drawing() {
+        let book = Package::content("<sheetData/>").workbook();
+        let image = ImageOperation {
+            id: "image".into(),
+            sheet: "S".into(),
+            asset: "assets/logo.png".into(),
+            name: None,
+            from: point(2, 2, 0, 0),
+            to: point(4, 5, 0, 0),
+            preceding: 0,
+        };
+        let assets = BTreeMap::from([("assets/logo.png".to_owned(), PNG.to_vec())]);
+        let mut patched = BTreeMap::new();
+        apply_image_operations(
+            &book.parts,
+            &mut patched,
+            &book.sheets,
+            &rows(OperationKind::InsertRows, 1, 1),
+            &Additions {
+                images: &[image],
+                shapes: &[],
+            },
+            &[],
+            &assets,
+        )
+        .unwrap();
+        assert_eq!(patched["xl/media/logo.png"], PNG);
+        let worksheet = text(&patched, "xl/worksheets/sheet1.xml");
+        let doc = xml(worksheet.as_bytes()).unwrap();
+        let reference = element(&doc, NS, "drawing").attribute((REL, "id")).unwrap();
+        assert_eq!(
+            relationship(
+                &text(&patched, "xl/worksheets/_rels/sheet1.xml.rels"),
+                reference
+            )
+            .unwrap(),
+            Some((
+                format!("{REL}/drawing"),
+                "../drawings/drawing1.xml".to_owned()
+            ))
+        );
+        let drawing = text(&patched, DRAWING_PART);
+        assert_eq!(
+            markers(&drawing)["1"],
+            (Some([1, 0, 2, 0]), Some([3, 0, 5, 0]))
+        );
+        assert_eq!(
+            picture_names(&drawing).unwrap(),
+            BTreeSet::from(["logo.png".to_owned()])
+        );
+        let doc = xml(drawing.as_bytes()).unwrap();
+        let embed = element(&doc, DRAWING, "blip")
+            .attribute((REL, "embed"))
+            .unwrap();
+        assert_eq!(
+            relationships(&patched[DRAWING_RELS]),
+            [(embed.to_owned(), "../media/logo.png".to_owned())]
+        );
+        let types = text(&patched, "[Content_Types].xml");
+        assert!(
+            types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#),
+            "{types}"
+        );
+        assert!(
+            types.contains(r#"PartName="/xl/drawings/drawing1.xml""#),
+            "{types}"
+        );
+    }
+
+    /// Objects added to a drawing take IDs after the largest left once the
+    /// row operations have deleted what they take, names none in use, and
+    /// go in after the objects there, pictures before shapes.
+    #[test]
+    fn objects_added_to_a_drawing_take_fresh_ids_and_names() {
+        let existing = [
+            // Rows 10 and 11, which are deleted.
+            two_cell("", 1, [0, 0, 9, 0], [2, 0, 11, 0]),
+            two_cell("", 5, [0, 0, 1, 0], [2, 0, 3, 0]).replace("Shape 5", "logo.png"),
+            two_cell("", 3, [0, 0, 1, 0], [2, 0, 3, 0]),
+        ]
+        .concat();
+        let book = Package::content(r#"<sheetData/><drawing r:id="d1"/>"#)
+            .part(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="d1" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#),
+            )
+            .part(DRAWING_PART, drawing(&existing))
+            .workbook();
+        let image = ImageOperation {
+            id: "image".into(),
+            sheet: "S".into(),
+            asset: "assets/logo.png".into(),
+            name: None,
+            from: point(5, 5, 0, 0),
+            to: point(6, 6, 0, 0),
+            preceding: 1,
+        };
+        let mut box_shape = shape("textBox", "x");
+        box_shape.preceding = 1;
+        let mut named = shape("rect", "y");
+        named.name = Some("Shape 3".into());
+        named.preceding = 1;
+        let assets = BTreeMap::from([("assets/logo.png".to_owned(), PNG.to_vec())]);
+        let delete = rows(OperationKind::DeleteRows, 10, 2);
+        let add = |shapes: &[ShapeAddition]| {
+            let mut patched = BTreeMap::new();
+            apply_image_operations(
+                &book.parts,
+                &mut patched,
+                &book.sheets,
+                &delete,
+                &Additions {
+                    images: std::slice::from_ref(&image),
+                    shapes,
+                },
+                &[],
+                &assets,
+            )
+            .map(|()| patched)
+        };
+        let mut unnamed = shape("rect", "y");
+        unnamed.preceding = 1;
+        let patched = add(&[box_shape, unnamed]).unwrap();
+        let drawing = text(&patched, DRAWING_PART);
+        let doc = xml(drawing.as_bytes()).unwrap();
+        let objects: Vec<(&str, &str)> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((XDR, "cNvPr")))
+            .map(|n| (n.attribute("id").unwrap(), n.attribute("name").unwrap()))
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                ("5", "logo.png"),
+                ("3", "Shape 3"),
+                ("6", "logo.png (1)"),
+                ("7", "TextBox 1"),
+                ("8", "Shape 1"),
+            ]
+        );
+        // "Shape 3" is in use.
+        let error = refusal(add(&[named]));
+        assert!(error.contains("duplicate drawing name"), "{error}");
+    }
+}

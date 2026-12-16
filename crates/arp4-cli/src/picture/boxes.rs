@@ -1028,3 +1028,226 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64) -> Boxes {
     graph.connectors = once;
     Boxes { graph, cells }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::canvas::{BLACK, Canvas};
+
+    /// The height of the text the tests' pictures are read with: the
+    /// height of the canvas's words.
+    const EM: f64 = 16.0;
+
+    /// The areas of a canvas, measured with the reach a picture of text
+    /// `EM` high is read with.
+    fn regions(canvas: &Canvas) -> Regions<'_> {
+        let reach = ((0.3 * EM).round() as usize).clamp(2, 10);
+        Regions::of(canvas.width, canvas.height, &canvas.pixels, reach)
+    }
+
+    fn found(canvas: &Canvas) -> Boxes {
+        find(&regions(canvas), &canvas.words, EM)
+    }
+
+    #[test]
+    fn the_outline_is_the_colour_crossed_furthest_from_the_inside() {
+        let (white, grey, black) = ([255; 3], [128; 3], [0; 3]);
+        assert_eq!(outline(&[grey, black, grey], white, white), Some(black));
+        assert_eq!(outline(&[], white, white), None);
+    }
+
+    /// The soft edge of an area without an outline steps from its colour
+    /// to the ground's: those steps are no outline, eight either way.
+    #[test]
+    fn colours_between_the_inside_and_the_outside_are_a_soft_edge_and_no_outline() {
+        let (inside, outside) = ([200; 3], [255; 3]);
+        assert_eq!(outline(&[[230; 3], [210; 3]], inside, outside), None);
+        assert_eq!(outline(&[[192; 3]], inside, outside), None);
+        assert_eq!(outline(&[[191; 3]], inside, outside), Some([191; 3]));
+        // A channel out of the band between them makes it an outline.
+        assert_eq!(
+            outline(&[[230, 150, 230]], inside, outside),
+            Some([230, 150, 230])
+        );
+    }
+
+    #[test]
+    fn a_step_across_strokes_reaches_a_wide_area_only_within_its_limit() {
+        // A white picture parted by a black rule 3 pixels thick at x = 30.
+        let mut canvas = Canvas::new(60, 40);
+        canvas.fill([30, 0, 32, 39], BLACK);
+        let regions = regions(&canvas);
+        let wide: Vec<bool> = (0..regions.list.len()).map(|r| regions.wide(r)).collect();
+        let right = regions.label[20 * 60 + 45] as usize;
+        let (reached, crossed) = across(&regions, &wide, (30, 20), (1, 0), 3).unwrap();
+        assert_eq!(reached, right);
+        assert_eq!(crossed, [[0; 3]; 3]);
+        // Three strokes to cross take more than two steps.
+        assert!(across(&regions, &wide, (30, 20), (1, 0), 2).is_none());
+        // Off the picture nothing is reached.
+        assert!(across(&regions, &wide, (31, 20), (0, -1), 100).is_none());
+    }
+
+    #[test]
+    fn a_blank_picture_has_no_shapes_lines_or_cells() {
+        let canvas = Canvas::new(120, 80);
+        let boxes = found(&canvas);
+        assert!(boxes.graph.shapes.is_empty());
+        assert!(boxes.graph.connectors.is_empty());
+        assert_eq!(boxes.cells, 0);
+    }
+
+    #[test]
+    fn an_outlined_rectangle_is_a_shape_of_its_inside_with_the_outline_for_its_line() {
+        let mut canvas = Canvas::new(160, 100);
+        canvas.outline([30, 20, 130, 70], BLACK);
+        let boxes = found(&canvas);
+        assert_eq!(boxes.graph.shapes.len(), 1);
+        let shape = &boxes.graph.shapes[0];
+        assert_eq!(shape.geometry, "rect");
+        // Inside the outline two pixels thick.
+        assert_eq!(shape.bounds, [32.0, 22.0, 130.0, 70.0]);
+        assert_eq!(shape.line, Some(BLACK));
+        assert_eq!(shape.fill, None);
+    }
+
+    #[test]
+    fn a_filled_box_is_a_shape_with_its_fill_and_no_line() {
+        let mut canvas = Canvas::new(160, 100);
+        canvas.fill([30, 20, 130, 70], [200, 220, 250]);
+        let boxes = found(&canvas);
+        assert_eq!(boxes.graph.shapes.len(), 1);
+        let shape = &boxes.graph.shapes[0];
+        assert_eq!(shape.geometry, "rect");
+        assert_eq!(shape.bounds, [30.0, 20.0, 131.0, 71.0]);
+        assert_eq!(shape.fill, Some([200, 220, 250]));
+        assert_eq!(shape.line, None);
+    }
+
+    /// A shape is at least 1.2 text heights wide and 0.9 high: with text
+    /// 16 high, 19.2 and 14.4 pixels.
+    #[test]
+    fn a_box_narrower_or_lower_than_the_least_is_no_shape() {
+        let shapes = |w: i64, h: i64| {
+            let mut canvas = Canvas::new(100, 80);
+            canvas.fill([30, 30, 30 + w - 1, 30 + h - 1], [90, 140, 200]);
+            found(&canvas).graph.shapes.len()
+        };
+        assert_eq!(shapes(20, 20), 1);
+        assert_eq!(shapes(19, 20), 0);
+        assert_eq!(shapes(20, 15), 1);
+        assert_eq!(shapes(20, 14), 0);
+    }
+
+    /// An area of the ground's colour at the picture's edge is the ground
+    /// a line parts, not a shape: a box cut off by the edge is not one,
+    /// unless it is filled with another colour.
+    #[test]
+    fn a_white_box_the_edge_cuts_off_is_ground_and_a_filled_one_a_shape() {
+        let mut canvas = Canvas::new(160, 100);
+        canvas.line((0, 20), (80, 20), 2, BLACK);
+        canvas.line((0, 70), (80, 70), 2, BLACK);
+        canvas.line((80, 20), (80, 71), 2, BLACK);
+        assert!(found(&canvas).graph.shapes.is_empty());
+        canvas.fill([0, 22, 79, 69], [250, 220, 160]);
+        let boxes = found(&canvas);
+        assert_eq!(boxes.graph.shapes.len(), 1);
+        assert_eq!(boxes.graph.shapes[0].fill, Some([250, 220, 160]));
+    }
+
+    #[test]
+    fn the_inside_of_a_large_letter_read_as_a_word_is_no_shape() {
+        let mut canvas = Canvas::new(120, 100);
+        canvas.outline([30, 20, 70, 60], BLACK);
+        assert_eq!(found(&canvas).graph.shapes.len(), 1);
+        canvas.words.push(Word {
+            text: "口".into(),
+            rect: [29.0, 19.0, 44.0, 44.0],
+            line: 0,
+        });
+        assert!(found(&canvas).graph.shapes.is_empty());
+    }
+
+    /// Two boxes, A at the left and B at the right, joined at their middles
+    /// by a line 2 pixels thick, with an arrowhead at B when `head`.
+    fn joined(head: bool) -> Canvas {
+        let mut canvas = Canvas::new(320, 100);
+        canvas.outline([20, 20, 100, 70], BLACK);
+        canvas.outline([220, 20, 300, 70], BLACK);
+        canvas.line((102, 45), (218, 45), 2, BLACK);
+        if head {
+            canvas.head((218, 45), (1, 0), BLACK);
+        }
+        canvas
+    }
+
+    #[test]
+    fn a_line_between_two_shapes_joins_them_with_an_arrowhead_where_it_has_one() {
+        let boxes = found(&joined(true));
+        assert_eq!(boxes.graph.shapes.len(), 2);
+        assert!(boxes.graph.shapes[0].bounds[0] < boxes.graph.shapes[1].bounds[0]);
+        assert_eq!(boxes.graph.connectors.len(), 1);
+        let connector = &boxes.graph.connectors[0];
+        assert_eq!(connector.ends, [Some(0), Some(1)]);
+        assert_eq!(connector.heads, [false, true]);
+        // It ends at the right side of A and the left side of B.
+        assert!(connector.points[0][0] > 100.0 && connector.points[0][0] < 120.0);
+        assert!(connector.points[1][0] > 200.0 && connector.points[1][0] < 220.0);
+
+        let plain = found(&joined(false));
+        assert_eq!(plain.graph.connectors.len(), 1);
+        assert_eq!(plain.graph.connectors[0].ends, [Some(0), Some(1)]);
+        assert_eq!(plain.graph.connectors[0].heads, [false, false]);
+    }
+
+    /// A line from a shape that leads to no other is kept only when it
+    /// runs on two text heights from the shape.
+    #[test]
+    fn a_line_from_a_shape_to_nothing_is_one_only_when_long() {
+        let line_to = |end: i64| {
+            let mut canvas = Canvas::new(260, 100);
+            canvas.outline([20, 20, 100, 70], BLACK);
+            canvas.line((102, 45), (end, 45), 2, BLACK);
+            found(&canvas).graph.connectors
+        };
+        assert!(line_to(130).is_empty());
+        let long = line_to(200);
+        assert_eq!(long.len(), 1);
+        assert_eq!(long[0].ends, [Some(0), None]);
+        assert!(long[0].points[1][0] > 190.0);
+    }
+
+    #[test]
+    fn the_cells_of_a_ruled_table_are_cells_and_no_shapes() {
+        let mut canvas = Canvas::new(200, 140);
+        for y in [20, 65, 110] {
+            canvas.line((20, y), (180, y), 2, BLACK);
+        }
+        for x in [20, 100, 180] {
+            canvas.line((x, 20), (x, 111), 2, BLACK);
+        }
+        let boxes = found(&canvas);
+        assert_eq!(boxes.cells, 4);
+        assert!(boxes.graph.shapes.is_empty());
+    }
+
+    /// Where more than a third of the picture is strokes it is no drawing
+    /// of lines: the shapes stay and no line is looked for.
+    #[test]
+    fn no_lines_are_looked_for_in_a_picture_mostly_of_strokes() {
+        let mut canvas = joined(true);
+        assert_eq!(found(&canvas).graph.connectors.len(), 1);
+        let mut taller = Canvas::new(320, 400);
+        taller.pixels[..canvas.pixels.len()].copy_from_slice(&canvas.pixels);
+        // Below the boxes, two columns of each three black.
+        for x in 0..320 {
+            if x % 3 != 0 {
+                taller.fill([x, 100, x, 399], BLACK);
+            }
+        }
+        canvas = taller;
+        let boxes = found(&canvas);
+        assert_eq!(boxes.graph.shapes.len(), 2);
+        assert!(boxes.graph.connectors.is_empty());
+    }
+}

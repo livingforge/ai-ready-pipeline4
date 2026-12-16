@@ -385,3 +385,459 @@ impl Store {
         Ok(reply)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    /// A workbook of one sheet 表 holding `cells`: a value starting with `=`
+    /// is a formula (whose result is the rest after `|`), with `'` a text,
+    /// and any other a number when it reads as one.
+    fn workbook(cells: &[(&str, &str)]) -> Vec<u8> {
+        let mut rows: BTreeMap<u32, String> = BTreeMap::new();
+        for (address, value) in cells {
+            let (_, row) = excel::coordinate(address).unwrap();
+            let cell = if let Some(formula) = value.strip_prefix('=') {
+                let (formula, result) = formula.split_once('|').unwrap();
+                format!(r#"<c r="{address}"><f>{formula}</f><v>{result}</v></c>"#)
+            } else if let Some(text) = value.strip_prefix('\'') {
+                format!(r#"<c r="{address}" t="inlineStr"><is><t>{text}</t></is></c>"#)
+            } else if value.parse::<f64>().is_ok() {
+                format!(r#"<c r="{address}"><v>{value}</v></c>"#)
+            } else {
+                format!(r#"<c r="{address}" t="inlineStr"><is><t>{value}</t></is></c>"#)
+            };
+            rows.entry(row).or_default().push_str(&cell);
+        }
+        let data: String = rows
+            .iter()
+            .map(|(row, cells)| format!(r#"<row r="{row}">{cells}</row>"#))
+            .collect();
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#.to_owned(),
+            ),
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<Relationships xmlns="{PKG}"><Relationship Id="r1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "xl/workbook.xml",
+                format!(
+                    r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><sheets><sheet name="表" sheetId="1" r:id="s1"/></sheets></workbook>"#
+                ),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                format!(
+                    r#"<Relationships xmlns="{PKG}"><Relationship Id="s1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="st" Type="{REL}/styles" Target="styles.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "xl/styles.xml",
+                format!(
+                    r#"<styleSheet xmlns="{MAIN}"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf xfId="0"/></cellXfs></styleSheet>"#
+                ),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                format!(r#"<worksheet xmlns="{MAIN}"><sheetData>{data}</sheetData></worksheet>"#),
+            ),
+        ];
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// A project holding the proposal of `table.xlsx` with `cells`.
+    fn project(cells: &[(&str, &str)]) -> (tempfile::TempDir, Store) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::init(temp.path(), "docs").unwrap();
+        let path = temp.path().join("docs/table.xlsx");
+        fs::write(&path, workbook(cells)).unwrap();
+        store.import(&path).unwrap();
+        (temp, store)
+    }
+
+    /// A store no test reads from: the paths that return before reading the
+    /// document are the ones tried with it.
+    fn nowhere() -> Store {
+        Store {
+            root: PathBuf::from("no-project"),
+            arp: PathBuf::from("no-project/.arp"),
+        }
+    }
+
+    /// The reply of a `rows insert` of operation `op` over rows `first` to
+    /// `last`, writing `written` by row key.
+    fn inserted(first: u32, last: u32, state: &str, written: Value) -> Value {
+        json!({"span":{"first":first.to_string(),"last":last.to_string()},
+            "operation":{"id":"op"},"state":state,"written":written})
+    }
+
+    /// A column of running numbers with a heading: No, then 1 to `count`.
+    fn numbered(count: u32) -> Vec<(String, String)> {
+        std::iter::once(("A1".to_owned(), "No".to_owned()))
+            .chain((1..=count).map(|n| (format!("A{}", n + 1), n.to_string())))
+            .collect()
+    }
+
+    fn cells(owned: &[(String, String)]) -> Vec<(&str, &str)> {
+        owned
+            .iter()
+            .map(|(address, value)| (address.as_str(), value.as_str()))
+            .collect()
+    }
+
+    /// The values of sheet 表 of the proposal as it reads now, by address.
+    fn shown(store: &Store) -> BTreeMap<String, Value> {
+        let (reading, _) = store
+            .extraction_view("table.xlsx", true, &["表".to_owned()])
+            .unwrap();
+        let sheets: Vec<&Value> = match &reading["sheets"] {
+            Value::Array(sheets) => sheets.iter().collect(),
+            Value::Object(sheets) => sheets.values().collect(),
+            other => panic!("no sheets: {other}"),
+        };
+        sheets
+            .iter()
+            .flat_map(|sheet| sheet["cells"].as_array().into_iter().flatten())
+            .map(|cell| {
+                (
+                    cell["address"].as_str().unwrap().to_owned(),
+                    cell["value"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn code(error: &anyhow::Error) -> Value {
+        crate::data::rejection(error)
+            .unwrap_or_else(|| panic!("not a rejection: {error:#}"))["code"]
+            .clone()
+    }
+
+    #[test]
+    fn a_whole_number_is_read_from_a_number_or_from_digits() {
+        let read = |value: Value| Number::read(&value).map(|n| (n.value, n.text, n.width));
+        assert_eq!(read(json!(12)), Some((12, false, 0)));
+        assert_eq!(read(json!(-3)), Some((-3, false, 0)));
+        assert_eq!(read(json!(4.0)), Some((4, false, 0)));
+        assert_eq!(read(json!(" 12 ")), Some((12, true, 0)));
+        // Leading zeros give the width the number is written in.
+        assert_eq!(read(json!("007")), Some((7, true, 3)));
+        assert_eq!(read(json!("0")), Some((0, true, 0)));
+        for none in [
+            json!(4.5),
+            json!(2e9),
+            json!(""),
+            json!("1234567"),
+            json!("-1"),
+            json!("1.0"),
+            json!("１２"),
+            json!("No"),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(Number::read(&none).is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_written_in_the_form_it_was_read_in() {
+        let form = |value: Value| Number::read(&value).unwrap();
+        assert_eq!(form(json!(3)).write(4), json!(4));
+        assert_eq!(form(json!("3")).write(4), json!("4"));
+        assert_eq!(form(json!("03")).write(4), json!("04"));
+        // A number wider than the zeros keeps all its digits.
+        assert_eq!(form(json!("09")).write(100), json!("100"));
+    }
+
+    /// An insert that names no rows, writes no numbers, or writes them in
+    /// the later rows of a record laid out over several, is not checked:
+    /// the document is not read.
+    #[test]
+    fn an_insert_writing_no_numbers_in_the_first_rows_of_its_records_is_not_checked() {
+        let store = nowhere();
+        let warnings = |inserted: Value| store.numbering_warnings("t.xlsx", true, "表", &inserted);
+        for reply in [
+            json!({}),
+            json!({"span":{"first":"4","last":"4"},"operation":{"id":"op"}}),
+            inserted(4, 4, "written", json!({"op-1":{"B":"名前"}})),
+            inserted(4, 4, "written", json!({"other-1":{"A":3}})),
+            inserted(4, 4, "written", json!({"op-0":{"A":3}})),
+            json!({"span":{"first":"4","last":"5"},"operation":{"id":"op","style_rows":2},
+                "state":"written","written":{"op-2":{"A":3}}}),
+        ] {
+            assert!(warnings(reply.clone()).unwrap().is_empty(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn renumber_refuses_what_is_no_column_and_an_insert_without_rows() {
+        let store = nowhere();
+        let reply = inserted(4, 4, "written", json!({}));
+        for column in ["1", "", "列", "ZZZZ"] {
+            let error = store
+                .renumber_inserted("t.xlsx", true, "表", column, &reply, "r")
+                .unwrap_err();
+            assert_eq!(code(&error), "invalid_renumber", "{column}");
+        }
+        let error = store
+            .renumber_inserted("t.xlsx", true, "表", "A", &json!({}), "r")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("the insert names no rows"));
+    }
+
+    /// Rows planned are not in the sheet yet: the row they go before still
+    /// holds the number that comes next.
+    #[test]
+    fn a_number_that_does_not_go_on_from_the_record_above_is_warned_of() {
+        let (_temp, store) = project(&cells(&numbered(4)));
+        let warnings = |first: u32, state: &str, number: Value| {
+            store
+                .numbering_warnings(
+                    "table.xlsx",
+                    true,
+                    "表",
+                    &inserted(first, first, state, json!({"op-1":{"A":number}})),
+                )
+                .unwrap()
+        };
+        // After the last record, 5 goes on and 4 repeats.
+        assert!(warnings(6, "planned", json!(5)).is_empty());
+        let wrong = warnings(6, "planned", json!(4));
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(
+            wrong[0].starts_with(
+                "column A holds the running numbers of the table, up to 4 in A5 above the new rows: A6 is written 4 where the run goes on with 5. "
+            ) && wrong[0].contains("documents operations remove table.xlsx op")
+                && wrong[0].contains("--renumber A"),
+            "{wrong:?}"
+        );
+        // Inside the table the record below holds the number written.
+        let repeated = warnings(3, "planned", json!(2));
+        assert_eq!(repeated.len(), 1, "{repeated:?}");
+        assert!(
+            repeated[0].contains(
+                "up to 1 in A2 above the new rows: the records below still number from 2, which the new ones repeat"
+            ),
+            "{repeated:?}"
+        );
+        // Written as text, the number counts the same.
+        assert!(
+            warnings(6, "planned", json!("4"))[0]
+                .contains("A6 is written 4 where the run goes on with 5")
+        );
+    }
+
+    /// Once written, the rows below the new ones are the records that were
+    /// there: their numbers are compared from the row after the insert.
+    #[test]
+    fn written_rows_are_compared_with_the_records_below_them() {
+        // Row 4 stands for the row inserted after the second record.
+        let (_temp, store) = project(&[("A1", "No"), ("A2", "1"), ("A3", "2"), ("A5", "3")]);
+        let reply = |number: i64| inserted(4, 4, "written", json!({"op-1":{"A":number}}));
+        let both = store
+            .numbering_warnings("table.xlsx", true, "表", &reply(9))
+            .unwrap();
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(
+            both[0].contains(
+                ": A4 is written 9 where the run goes on with 3; the records below still number from 3"
+            ),
+            "{both:?}"
+        );
+    }
+
+    /// Numbers that are no run (a code beside the records, or one number
+    /// alone that is not 1) are no running numbers to warn of.
+    #[test]
+    fn a_column_without_a_run_above_the_new_rows_is_not_warned_of() {
+        for column in [
+            vec![("A1", "No"), ("A2", "7"), ("A3", "3")],
+            vec![("A1", "No"), ("A2", "x"), ("A3", "5")],
+            vec![("A1", "No"), ("A2", "1"), ("A3", "2"), ("A4", "'合計")],
+        ] {
+            let (_temp, store) = project(&column);
+            let reply = inserted(5, 5, "planned", json!({"op-1":{"A":99}}));
+            assert!(
+                store
+                    .numbering_warnings("table.xlsx", true, "表", &reply)
+                    .unwrap()
+                    .is_empty(),
+                "{column:?}"
+            );
+        }
+    }
+
+    /// The numbers of the columns of an index start again at 1 in each
+    /// index: a new index starting at 1 is no break of a run.
+    #[test]
+    fn numbers_that_start_again_in_each_record_are_not_warned_of() {
+        let (_temp, store) = project(&[
+            ("A1", "No"),
+            ("A2", "1"),
+            ("A3", "2"),
+            ("A4", "1"),
+            ("A5", "2"),
+        ]);
+        let reply = inserted(6, 7, "planned", json!({"op-1":{"A":1},"op-2":{"A":2}}));
+        assert!(
+            store
+                .numbering_warnings("table.xlsx", true, "表", &reply)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The new record takes the number after the one above; the records
+    /// below that went on with the run move down, up to the next table's
+    /// numbers, which start again. A heading between them is passed.
+    #[test]
+    fn renumber_numbers_the_new_records_and_moves_the_run_below() {
+        let (_temp, store) = project(&[
+            ("A1", "No"),
+            ("A2", "1"),
+            ("A3", "2"),
+            ("A5", "3"),
+            ("A6", "'第二部"),
+            ("A7", "4"),
+            ("A9", "No"),
+            ("A10", "1"),
+        ]);
+        let reply = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                " a ",
+                &inserted(4, 4, "written", json!({})),
+                "番号を振る",
+            )
+            .unwrap();
+        assert_eq!(reply["column"], "A");
+        assert_eq!(reply["inserted"], json!({"A4":3}));
+        assert_eq!(
+            reply["following"],
+            json!({"first":"A5","last":"A7","cells":2,"by":1,"was":"3-4","now":"4-5"})
+        );
+        assert!(reply.get("content").is_some(), "{reply}");
+        let shown = shown(&store);
+        for (address, value) in [("A4", 3), ("A5", 4), ("A6", 0), ("A7", 5), ("A10", 1)] {
+            let expected = if value == 0 {
+                json!("第二部")
+            } else {
+                json!(value)
+            };
+            assert_eq!(
+                shown.get(address),
+                Some(&expected),
+                "{address} in {shown:?}"
+            );
+        }
+    }
+
+    /// At the head of a table the new records take the number of the
+    /// record below, in its form: text padded with zeros stays so.
+    #[test]
+    fn renumber_at_the_head_of_a_table_starts_from_the_record_below_in_its_form() {
+        let (_temp, store) = project(&[("A1", "No"), ("A4", "'01"), ("A5", "'02")]);
+        let reply = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                "A",
+                &inserted(2, 3, "written", json!({})),
+                "番号を振る",
+            )
+            .unwrap();
+        assert_eq!(reply["inserted"], json!({"A2":"01","A3":"02"}));
+        assert_eq!(
+            reply["following"],
+            json!({"first":"A4","last":"A5","cells":2,"by":2,"was":"1-2","now":"3-4"})
+        );
+        let shown = shown(&store);
+        for (address, value) in [("A2", "01"), ("A3", "02"), ("A4", "03"), ("A5", "04")] {
+            assert_eq!(shown.get(address), Some(&json!(value)), "{shown:?}");
+        }
+    }
+
+    /// A record laid out over two rows takes one number, in its first row.
+    #[test]
+    fn renumber_gives_a_record_of_several_rows_one_number() {
+        let (_temp, store) = project(&[("A1", "No"), ("A2", "1"), ("A4", "2")]);
+        let reply = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                "A",
+                &json!({"span":{"first":"6","last":"9"},"operation":{"id":"op","style_rows":2}}),
+                "番号を振る",
+            )
+            .unwrap();
+        assert_eq!(reply["inserted"], json!({"A6":3,"A8":4}));
+        assert!(reply.get("following").is_none(), "{reply}");
+    }
+
+    /// Numbers more than a few rows away are another table's: with none
+    /// near, the column holds no run.
+    #[test]
+    fn renumber_refuses_a_column_with_no_number_near_the_new_rows() {
+        let (_temp, store) = project(&[("A1", "No"), ("A2", "1"), ("A3", "2"), ("B6", "x")]);
+        let error = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                "A",
+                &inserted(7, 7, "written", json!({})),
+                "r",
+            )
+            .unwrap_err();
+        assert_eq!(code(&error), "invalid_renumber");
+        let error = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                "B",
+                &inserted(7, 7, "written", json!({})),
+                "r",
+            )
+            .unwrap_err();
+        assert_eq!(code(&error), "invalid_renumber");
+    }
+
+    /// Numbers that are formulas count for themselves and are left alone.
+    #[test]
+    fn renumber_leaves_numbers_that_are_formulas() {
+        let (_temp, store) = project(&[("A1", "No"), ("A2", "1"), ("A3", "=A2+1|2")]);
+        let reply = store
+            .renumber_inserted(
+                "table.xlsx",
+                true,
+                "表",
+                "A",
+                &inserted(4, 4, "written", json!({})),
+                "r",
+            )
+            .unwrap();
+        assert_eq!(reply["state"], "left_to_formulas", "{reply}");
+        assert!(reply.get("content").is_none(), "{reply}");
+    }
+}

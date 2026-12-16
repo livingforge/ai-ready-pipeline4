@@ -309,3 +309,223 @@ pub(super) fn shifted_rows(
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn operation(
+        kind: OperationKind,
+        at: u32,
+        count: u32,
+        band: Option<(u32, u32)>,
+    ) -> StructuralOperation {
+        StructuralOperation {
+            id: "op".into(),
+            sheet: "S".into(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band,
+        }
+    }
+
+    /// Cells of column B (row 1) shifted down (right) from `at`.
+    fn down(at: u32, count: u32) -> StructuralOperation {
+        operation(OperationKind::InsertRows, at, count, Some((2, 2)))
+    }
+
+    fn up(at: u32, count: u32) -> StructuralOperation {
+        operation(OperationKind::DeleteRows, at, count, Some((2, 2)))
+    }
+
+    /// The rows of the sheet whose `sheetData` holds `rows`, as `operations`
+    /// leave them with `changes` written at their final places.
+    fn shifted(
+        rows: &str,
+        operations: &[StructuralOperation],
+        changes: &[((u32, u32), Value)],
+    ) -> Result<String> {
+        let sheet = format!(r#"<worksheet xmlns="{NS}"><sheetData>{rows}</sheetData></worksheet>"#);
+        let doc = Document::parse(&sheet)?;
+        let sheet_data = child(doc.root_element(), "sheetData").unwrap();
+        let parts = BTreeMap::new();
+        let shared = SharedStrings::new(&parts);
+        let moves = Moves::new(operations, BTreeMap::new());
+        let changes: BTreeMap<(u32, u32), Value> = changes.iter().cloned().collect();
+        let context = RowTransform {
+            shared: &shared,
+            original: &sheet,
+            original_row: 0,
+            final_row: 0,
+            sheet: "S",
+            operations,
+            moves: &moves,
+            changes: &changes,
+            // Structural operations always ask Excel to calculate again.
+            recalc: true,
+        };
+        let formats = super::super::writeback::CellFormats::read(doc.root_element(), operations)?;
+        let mut borders = super::super::writeback::SharedBorders::new(None);
+        let rows = shifted_rows(
+            sheet_data,
+            "",
+            &context,
+            &formats,
+            &BTreeMap::new(),
+            &mut borders,
+        )?;
+        Ok(rows.into_iter().map(|row| row.raw).collect())
+    }
+
+    #[test]
+    fn an_inserted_row_is_shown_with_the_attributes_of_its_style_row() {
+        assert_eq!(
+            inserted_row_tag(
+                r#"<row r="3" spans="1:3" hidden="1" collapsed="1" ht="20" customHeight="1"><c r="A3"/></row>"#,
+                7
+            )
+            .unwrap(),
+            r#"<row r="7" spans="1:3" ht="20" customHeight="1">"#
+        );
+        assert_eq!(
+            inserted_row_tag(r#"<x:row r="3" hidden="true"/>"#, 1_048_576).unwrap(),
+            r#"<x:row r="1048576"/>"#
+        );
+    }
+
+    /// The cells of the band below the insertion move down; those beside it
+    /// stay, and the inserted cells take the format of the cell above.
+    #[test]
+    fn inserted_cells_push_the_bands_cells_down_and_take_the_format_above() {
+        let rows = r#"<row r="1"><c r="B1" s="3"><v>9</v></c></row><row r="2" spans="1:3" ht="20" customHeight="1"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c></row><row r="3"><c r="B3"><v>4</v></c></row>"#;
+        assert_eq!(
+            shifted(rows, &[down(2, 2)], &[]).unwrap(),
+            concat!(
+                r#"<row r="1"><c r="B1" s="3"><v>9</v></c></row>"#,
+                r#"<row r="2" ht="20" customHeight="1"><c r="A2"><v>1</v></c><c r="B2" s="3"/><c r="C2"><v>3</v></c></row>"#,
+                r#"<row r="3"><c r="B3" s="3"/></row>"#,
+                r#"<row r="4"><c r="B4"><v>2</v></c></row>"#,
+                r#"<row r="5"><c r="B5"><v>4</v></c></row>"#,
+            )
+        );
+    }
+
+    /// Excel leaves a cell inserted below one in the default format unformatted.
+    #[test]
+    fn cells_inserted_below_the_default_format_take_none() {
+        let rows = r#"<row r="1"><c r="B1" s="0"><v>9</v></c></row><row r="2"><c r="B2"><v>2</v></c></row>"#;
+        assert_eq!(
+            shifted(rows, &[down(2, 1)], &[]).unwrap(),
+            concat!(
+                r#"<row r="1"><c r="B1" s="0"><v>9</v></c></row>"#,
+                r#"<row r="2"></row>"#,
+                r#"<row r="3"><c r="B3"><v>2</v></c></row>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn deleted_cells_are_filled_by_the_cells_below_in_the_band() {
+        let rows = r#"<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>4</v></c></row>"#;
+        assert_eq!(
+            shifted(rows, &[up(2, 1)], &[]).unwrap(),
+            concat!(
+                r#"<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>4</v></c></row>"#,
+                r#"<row r="3"><c r="A3"><v>3</v></c></row>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn cells_shifted_right_take_the_format_of_the_cell_to_their_left() {
+        let rows = r#"<row r="1"><c r="A1" s="2"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2"><c r="B2"><v>3</v></c></row>"#;
+        let right = operation(OperationKind::InsertColumns, 2, 1, Some((1, 1)));
+        assert_eq!(
+            shifted(rows, &[right], &[]).unwrap(),
+            concat!(
+                r#"<row r="1"><c r="A1" s="2"><v>1</v></c><c r="B1" s="2"/><c r="C1"><v>2</v></c></row>"#,
+                r#"<row r="2"><c r="B2"><v>3</v></c></row>"#,
+            )
+        );
+    }
+
+    /// Formulas name the cells where the band leaves them, their cached
+    /// results left for Excel to calculate; values written land in the
+    /// cells' final places.
+    #[test]
+    fn formulas_follow_the_shifted_cells_and_values_land_where_cells_end() {
+        let rows = r#"<row r="1"><c r="C1"><f>A2+B2</f><v>3</v></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row>"#;
+        assert_eq!(
+            shifted(
+                rows,
+                &[down(2, 1)],
+                &[((3, 2), json!(7)), ((2, 4), json!("x"))]
+            )
+            .unwrap(),
+            concat!(
+                r#"<row r="1"><c r="C1"><f>A2+B3</f></c></row>"#,
+                r#"<row r="2"><c r="A2"><v>1</v></c><c r="D2" t="inlineStr"><is><t xml:space="preserve">x</t></is></c></row>"#,
+                r#"<row r="3"><c r="B3" t="n"><v>7</v></c></row>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn inserting_then_deleting_the_same_cells_restores_the_rows() {
+        let rows = r#"<row r="1"><c r="B1" s="3"><v>9</v></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row><row r="3"><c r="B3"><v>4</v></c></row>"#;
+        assert_eq!(shifted(rows, &[down(2, 2), up(2, 2)], &[]).unwrap(), rows);
+    }
+
+    #[test]
+    fn cells_pushed_past_the_last_row_are_refused() {
+        let rows = r#"<row r="1048576"><c r="A1048576"><v>1</v></c></row>"#;
+        // A cell beside the band stays where it is.
+        assert!(shifted(rows, &[down(5, 1)], &[]).is_ok());
+        let rows = r#"<row r="1048576"><c r="B1048576"><v>1</v></c></row>"#;
+        let error = shifted(rows, &[down(5, 1)], &[]).unwrap_err().to_string();
+        assert!(error.contains("past the end of the sheet"), "{error}");
+        // Deleting cells above it makes room.
+        assert!(shifted(rows, &[up(1, 1), down(5, 1)], &[]).is_ok());
+    }
+
+    #[test]
+    fn columns_are_not_moved_on_a_sheet_whose_cells_shift_in_a_band() {
+        let rows = r#"<row r="1"><c r="B1"><v>1</v></c></row>"#;
+        let error = shifted(
+            rows,
+            &[
+                down(2, 1),
+                operation(OperationKind::MoveColumns { to: 3 }, 1, 1, None),
+            ],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("record them separately"), "{error}");
+    }
+
+    /// Whole rows inserted among shifted cells take the tag and the cell
+    /// formats of their style row, shown even when that row is hidden.
+    #[test]
+    fn whole_rows_inserted_take_their_style_rows_formats() {
+        let rows = r#"<row r="1" hidden="1" ht="5" customHeight="1"><c r="A1" s="4"/><c r="B1" s="5"><v>1</v></c></row><row r="2"><c r="B2"><v>2</v></c></row>"#;
+        let insert = StructuralOperation {
+            style_from: Some(1),
+            ..operation(OperationKind::InsertRows, 2, 1, None)
+        };
+        assert_eq!(
+            shifted(rows, &[down(1, 1), insert], &[]).unwrap(),
+            concat!(
+                r#"<row r="1" hidden="1" ht="5" customHeight="1"><c r="A1" s="4"/></row>"#,
+                r#"<row r="2" ht="5" customHeight="1"><c r="A2" s="4"/></row>"#,
+                r#"<row r="3"><c r="B3" s="5"><v>1</v></c></row>"#,
+                r#"<row r="4"><c r="B4"><v>2</v></c></row>"#,
+            )
+        );
+    }
+}

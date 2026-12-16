@@ -726,3 +726,404 @@ impl Workflow {
         Ok(next)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A partition owning `s1` and `s2` with `s3` as shared context.
+    fn partition() -> Value {
+        json!({"scope":{"sources":["s1","s2"],"context":["s3"]}})
+    }
+
+    fn claim(evidence: Value) -> Value {
+        json!({"key":"a","evidence":evidence,"condition":{"basis":"unspecified"},"value":{"kind":"text","text":"x"},
+            "classification":{"requirements":[],"related":[]}})
+    }
+
+    fn scoped_reply(items: Vec<Value>, exclusions: Vec<Value>) -> Value {
+        json!({"items":items,"exclusions":exclusions})
+    }
+
+    fn refusal(reply: &Value) -> String {
+        format!("{:#}", validate_scope(reply, &partition()).unwrap_err())
+    }
+
+    #[test]
+    fn a_packet_without_a_scope_takes_any_reply() {
+        let reply = scoped_reply(
+            vec![claim(json!(["s9"]))],
+            vec![json!({"evidence":"s8","reason":"Decoration"})],
+        );
+        assert!(validate_scope(&reply, &json!({"packet":"whole"})).is_ok());
+    }
+
+    #[test]
+    fn a_partition_item_needs_evidence_from_a_source_it_owns() {
+        let context_only = scoped_reply(vec![claim(json!(["s3"]))], vec![]);
+        assert!(refusal(&context_only).contains("needs evidence from an owned source"));
+        let none = scoped_reply(vec![claim(json!([]))], vec![]);
+        assert!(refusal(&none).contains("needs evidence from an owned source"));
+        // Context may back a claim that an owned source states.
+        let both = scoped_reply(
+            vec![claim(json!(["s2", {"source":"s3","quote":"header"}]))],
+            vec![],
+        );
+        assert!(validate_scope(&both, &partition()).is_ok());
+    }
+
+    #[test]
+    fn a_partition_may_cite_nothing_outside_its_sources_and_context() {
+        let outside = json!({"source":"s9","quote":"x"});
+        let mut cases = vec![];
+        cases.push(claim(json!(["s1", outside])));
+        let mut condition = claim(json!(["s1"]));
+        condition["condition"] = json!({"basis":"stated","text":"x","evidence":[outside]});
+        cases.push(condition);
+        for field in ["basis", "unit_basis", "semantics_basis"] {
+            let mut value = claim(json!(["s1"]));
+            value["value"][field] = outside.clone();
+            cases.push(value);
+        }
+        for item in cases {
+            let reply = scoped_reply(vec![item.clone()], vec![]);
+            assert!(
+                refusal(&reply).contains("cites source outside supplied context"),
+                "{item}"
+            );
+        }
+        let mut within = claim(json!(["s1"]));
+        within["condition"] = json!({"basis":"stated","text":"x","evidence":["s3"]});
+        within["value"]["basis"] = json!("s3");
+        assert!(validate_scope(&scoped_reply(vec![within], vec![]), &partition()).is_ok());
+    }
+
+    /// Shared context belongs to another partition, which disposes of it.
+    #[test]
+    fn a_partition_may_not_exclude_its_shared_context() {
+        let excluded = |evidence: Value| {
+            scoped_reply(
+                vec![],
+                vec![json!({"evidence":evidence,"reason":"Decoration"})],
+            )
+        };
+        assert!(
+            refusal(&excluded(json!("s3")))
+                .contains("shared context must not be excluded by this partition")
+        );
+        assert!(
+            refusal(&excluded(json!({"source":"s3","quote":"★"})))
+                .contains("shared context must not be excluded")
+        );
+        assert!(
+            validate_scope(&excluded(json!({"source":"s2","quote":"★"})), &partition()).is_ok()
+        );
+    }
+
+    /// Links wait for the linking stage, when every partition is assembled.
+    #[test]
+    fn a_partition_item_may_not_link_to_other_items() {
+        for field in ["requirements", "related"] {
+            let mut item = claim(json!(["s1"]));
+            item["classification"][field] = json!(["b"]);
+            assert!(
+                refusal(&scoped_reply(vec![item], vec![]))
+                    .contains("partition extraction cannot contain links"),
+                "{field}"
+            );
+        }
+    }
+
+    fn rows(sheets: &[(usize, usize)]) -> Value {
+        let mut rows = vec![];
+        for &(table, count) in sheets {
+            for _ in 0..count {
+                let n = rows.len() + 1;
+                rows.push(json!([
+                    format!("s{n}"),
+                    table,
+                    format!("A{n}"),
+                    "value",
+                    "text"
+                ]));
+            }
+        }
+        json!({"packet":"fixture","document":"doc",
+            "sources":{"tables":[{"sheet":"A"},{"sheet":"B"}],"rows":rows}})
+    }
+
+    fn names(values: &Value) -> BTreeSet<String> {
+        arr(values)
+            .unwrap()
+            .iter()
+            .map(|v| s(v).unwrap().to_owned())
+            .collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|&n| n.to_owned()).collect()
+    }
+
+    #[test]
+    fn declared_partitions_are_taken_as_they_are() {
+        let declared = vec![json!({"sources":["s2"],"context":[]})];
+        assert_eq!(
+            partitions(&rows(&[(0, 30)]), &declared, 0, 1, 1, &json!({})).unwrap(),
+            declared
+        );
+    }
+
+    /// Each partition holds one sheet's rows, and its context is the first
+    /// rows of the sheet and those just before it, never its own sources.
+    #[test]
+    fn partitions_keep_to_one_sheet_and_carry_the_rows_before_them_as_context() {
+        let packet = rows(&[(0, 10), (1, 3), (0, 1)]);
+        let regions = partitions(&packet, &[], 0, 4, usize::MAX, &json!({})).unwrap();
+        let sources: Vec<BTreeSet<String>> = regions.iter().map(|r| names(&r["sources"])).collect();
+        assert_eq!(
+            sources,
+            [
+                set(&["s1", "s2", "s3", "s4"]),
+                set(&["s5", "s6", "s7", "s8"]),
+                set(&["s9", "s10", "s14"]),
+                set(&["s11", "s12", "s13"]),
+            ]
+        );
+        assert_eq!(
+            names(&regions[0]["context"]),
+            set(&["s5", "s6", "s7", "s8"])
+        );
+        assert_eq!(
+            names(&regions[1]["context"]),
+            set(&["s1", "s2", "s3", "s4"])
+        );
+        assert_eq!(
+            names(&regions[2]["context"]),
+            set(&["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"])
+        );
+        assert_eq!(names(&regions[3]["context"]), BTreeSet::new());
+        for region in &regions {
+            assert!(names(&region["sources"]).is_disjoint(&names(&region["context"])));
+        }
+    }
+
+    #[test]
+    fn a_small_document_needs_no_partitions() {
+        assert!(
+            partitions(&rows(&[(0, 5), (1, 5)]), &[], 0, 10, usize::MAX, &json!({}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            partitions(&rows(&[(0, 5), (1, 5)]), &[], 0, 9, usize::MAX, &json!({}))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_table_index_cannot_be_partitioned() {
+        let mut packet = rows(&[(0, 3)]);
+        packet["sources"]["rows"][1][1] = json!("A");
+        assert!(partitions(&packet, &[], 0, 1, usize::MAX, &json!({})).is_err());
+    }
+
+    fn full_packet() -> Value {
+        json!({"packet":"full","document":"doc","sources":{"tables":[{"sheet":"A"},{"sheet":"B"}],
+            "rows":[["s1",0,"A1","value","one"],["s2",0,"A2","value","two"],["s3",1,"A1","value","three"]]}})
+    }
+
+    /// A run whose document `doc` is the full packet above, with a partition
+    /// task over `region`.
+    fn requesting(root: &Path, region: Value) -> (Workflow, Task, Value) {
+        let store = Store::open(root).unwrap();
+        let full = full_packet();
+        let scoped = scoped_packet(&full, &region, &json!({})).unwrap();
+        let task = serde_json::from_value(json!({"id":"t","stage":"extract","state":"pending",
+            "task":store.put(b"instructions").unwrap(),"document":"doc",
+            "packet":store.put_json(&scoped).unwrap(),"partition":0}))
+        .unwrap();
+        let flow = Workflow {
+            state: WorkflowState {
+                packets: json!({"doc":store.put_json(&full).unwrap()}),
+                ..WorkflowState::test_state()
+            },
+            store,
+            validation_cache: Default::default(),
+        };
+        (flow, task, scoped)
+    }
+
+    fn request(scoped: &Value, tables: Value) -> Value {
+        json!({"packet":scoped["packet"],"document":"doc","request_tables":tables,"reason":"Headers are on another sheet"})
+    }
+
+    #[test]
+    fn requested_tables_join_the_context_but_never_the_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, task, scoped) = requesting(temp.path(), json!({"sources":["s1"],"context":[]}));
+        let expanded = flow
+            .expand_extraction(&task, &request(&scoped, json!([0, 1])))
+            .unwrap();
+        assert_eq!(expanded.partition, Some(0));
+        assert_eq!(expanded.document.as_deref(), Some("doc"));
+        assert_eq!(expanded.state, TaskState::Pending);
+        let packet = flow.artifact(&expanded.packet).unwrap();
+        assert_eq!(packet["scope"]["sources"], json!(["s1"]));
+        assert_eq!(packet["scope"]["context"], json!(["s2", "s3"]));
+        assert_eq!(packet["sources"]["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(packet["parent_packet"], "full");
+        let text = String::from_utf8(flow.store.get(&expanded.task).unwrap()).unwrap();
+        assert!(text.contains(s(&packet["packet"]).unwrap()));
+    }
+
+    #[test]
+    fn a_context_request_must_add_rows_of_known_tables_to_the_current_packet() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, task, scoped) =
+            requesting(temp.path(), json!({"sources":["s1","s2"],"context":[]}));
+        for (reply, message) in [
+            (
+                request(&json!({"packet":"another"}), json!([1])),
+                "stale extraction context request",
+            ),
+            (
+                request(&scoped, json!([2])),
+                "unknown extraction context table",
+            ),
+            (
+                request(&scoped, json!([0])),
+                "requested context already supplied",
+            ),
+        ] {
+            let error = flow.expand_extraction(&task, &reply).unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_whole_document_task_cannot_ask_for_more_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, mut task, _) = requesting(temp.path(), json!({"sources":["s1"],"context":[]}));
+        task.packet = Some(flow.store.put_json(&full_packet()).unwrap());
+        let error = flow
+            .expand_extraction(&task, &request(&full_packet(), json!([1])))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("complete document already supplied"));
+    }
+
+    /// A run over a document of two sources with complete partition tasks
+    /// whose replies are `replies`.
+    fn partitioned(root: &Path, replies: &[Value]) -> (Workflow, Vec<Task>) {
+        let store = Store::open(root).unwrap();
+        let sources: Vec<Value> = ["enabled", "visible"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let location = format!("/sheets/0/cells/{i}/value");
+                json!({"id":hash(&crate::data::encoded(&json!(["doc", location]))),
+                    "document":"doc","location":location,"text":text,
+                    "context":{"sheet":"表","cell":format!("A{}", i + 1),"row":i + 1,"column":1,"number_format":"General"}})
+            })
+            .collect();
+        let input = json!({"schema_version":1,"structure_requirements":{"doc":[]},
+            "revisions":{"doc":"a".repeat(64)},"warnings":[],"sources":sources});
+        let typed: crate::specifications::Input = serde_json::from_value(input.clone()).unwrap();
+        let packet = crate::semantic::packet(&typed, "doc").unwrap();
+        let tasks = replies
+            .iter()
+            .enumerate()
+            .map(|(i, reply)| {
+                serde_json::from_value(json!({"id":format!("t{i}"),"stage":"extract","state":"complete",
+                    "task":"unused","document":"doc","partition":i,"reply":store.put_json(reply).unwrap()}))
+                .unwrap()
+            })
+            .collect();
+        let flow = Workflow {
+            state: WorkflowState {
+                input: store.put_json(&input).unwrap(),
+                packets: json!({"doc":store.put_json(&packet).unwrap()}),
+                ..WorkflowState::test_state()
+            },
+            store,
+            validation_cache: Default::default(),
+        };
+        (flow, tasks)
+    }
+
+    fn partition_reply(alias: &str, text: &str, module: &str, issue: &str) -> Value {
+        json!({"packet":"partition","document":"doc","modules":{"app":module},"exclusions":[],"open_issues":[issue],
+            "items":[{"key":"a","name":"a","section":"process","subject":"画面","property":"状態",
+                "condition":{"basis":"unspecified"},"value":{"kind":"text","text":text},
+                "statement":text,"evidence":[alias],
+                "classification":{"category":"specification","module":"app","requirements":[],"related":[]}}]})
+    }
+
+    /// Partitions choose their keys alone, so the same key from two of them
+    /// names two items.
+    #[test]
+    fn partition_replies_merge_under_keys_prefixed_by_their_partition() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, tasks) = partitioned(
+            temp.path(),
+            &[
+                partition_reply("s1", "enabled", "Application", "first"),
+                partition_reply("s2", "visible", "Application", "second"),
+            ],
+        );
+        let next = flow.extraction_candidate(&tasks).unwrap();
+        let merged = flow.store.json(s(&next["doc"]).unwrap()).unwrap();
+        let keys: Vec<&Value> = arr(&merged["items"])
+            .unwrap()
+            .iter()
+            .map(|i| &i["key"])
+            .collect();
+        assert_eq!(keys, [&json!("p0_a"), &json!("p1_a")]);
+        assert_eq!(
+            merged["packet"],
+            flow.store
+                .json(s(&flow.state.packets["doc"]).unwrap())
+                .unwrap()["packet"]
+        );
+        assert_eq!(merged["open_issues"], json!(["first", "second"]));
+        assert_eq!(merged["modules"], json!({"app":"Application"}));
+    }
+
+    #[test]
+    fn partitions_naming_one_module_differently_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, tasks) = partitioned(
+            temp.path(),
+            &[
+                partition_reply("s1", "enabled", "Application", "first"),
+                partition_reply("s2", "visible", "Another application", "second"),
+            ],
+        );
+        let error = flow.extraction_candidate(&tasks).unwrap_err();
+        assert!(format!("{error:#}").contains("module vocabulary conflict: app"));
+    }
+
+    /// Merged partitions are assessed as one reply: a source no partition
+    /// states or excludes is reported as uncovered.
+    #[test]
+    fn merged_partitions_report_a_source_none_of_them_disposes_of() {
+        let temp = tempfile::tempdir().unwrap();
+        let (flow, tasks) = partitioned(
+            temp.path(),
+            &[
+                partition_reply("s1", "enabled", "Application", "first"),
+                partition_reply("s1", "enabled", "Application", "second"),
+            ],
+        );
+        let next = flow.extraction_candidate(&tasks).unwrap();
+        let issues = flow.validate_replies(&next).unwrap();
+        assert!(
+            arr(&issues)
+                .unwrap()
+                .iter()
+                .any(|issue| issue["code"] == "uncovered_text"),
+            "{issues}"
+        );
+    }
+}

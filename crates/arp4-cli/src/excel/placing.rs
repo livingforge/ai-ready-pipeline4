@@ -282,23 +282,25 @@ fn replace_anchor(target: &str, placed: &str, number: &str, id: &str) -> Result<
         .root_element()
         .first_element_child()
         .context("anchor")?;
+    let markers = |node: Node<'_, '_>| {
+        node.tag_name().namespace() == Some(XDR)
+            && ["from", "to", "ext", "pos"].contains(&node.tag_name().name())
+    };
+    // The size of an anchor sized by its width and height, which the
+    // object's own extent takes too.
+    let size = new
+        .children()
+        .find(|n| n.has_tag_name((XDR, "ext")))
+        .and_then(|ext| Some((ext.attribute("cx")?, ext.attribute("cy")?)));
     // An anchor sized by its width and height is of another kind: it takes
     // the place of the target's, with the object the other edits wrote.
     if new.tag_name().name() != anchor.tag_name().name() {
-        let markers = |node: Node<'_, '_>| {
-            node.tag_name().namespace() == Some(XDR)
-                && ["from", "to", "ext", "pos"].contains(&node.tag_name().name())
-        };
         let opening = &placed[opening_range(placed, new)?];
         let placed_markers: String = new
             .children()
             .filter(|n| n.is_element() && markers(*n))
             .map(|n| &placed[n.range()])
             .collect();
-        let size = new
-            .children()
-            .find(|n| n.has_tag_name((XDR, "ext")))
-            .and_then(|ext| Some((ext.attribute("cx")?, ext.attribute("cy")?)));
         let mut kept = String::new();
         for object in anchor.children().filter(|n| n.is_element() && !markers(*n)) {
             let raw = &target[object.range()];
@@ -334,5 +336,522 @@ fn replace_anchor(target: &str, placed: &str, number: &str, id: &str) -> Result<
         };
         edits.push((old.range(), placed[marker.range()].to_owned()));
     }
+    if let Some(size) = size {
+        for object in anchor.children().filter(|n| n.is_element() && !markers(*n)) {
+            let raw = &target[object.range()];
+            let sized = with_extent(raw, object, size)?;
+            if sized != raw {
+                edits.push((object.range(), sized));
+            }
+        }
+    }
     splice(target, edits, "anchor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excel::test_workbook::Package;
+
+    const PART: &str = "xl/drawings/drawing1.xml";
+    const ID: &str = "xl/drawings/drawing1.xml#2";
+
+    fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    /// The marker `name` (`from`, `to`) at [column, column offset, row, row
+    /// offset].
+    fn marker(name: &str, [column, column_offset, row, row_offset]: [u64; 4]) -> String {
+        format!(
+            "<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>{column_offset}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{row_offset}</xdr:rowOff></xdr:{name}>"
+        )
+    }
+
+    /// A shape `id` stating its own extent.
+    fn shape(id: u32) -> String {
+        format!(
+            r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{id}" name="Shape {id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="100" cy="200"/></a:xfrm></xdr:spPr></xdr:sp>"#
+        )
+    }
+
+    fn two_cell(edit_as: &str, object: &str, from: [u64; 4], to: [u64; 4]) -> String {
+        let edit_as = if edit_as.is_empty() {
+            String::new()
+        } else {
+            format!(r#" editAs="{edit_as}""#)
+        };
+        format!(
+            "<xdr:twoCellAnchor{edit_as}>{}{}{object}<xdr:clientData/></xdr:twoCellAnchor>",
+            marker("from", from),
+            marker("to", to)
+        )
+    }
+
+    fn one_cell(object: &str, from: [u64; 4]) -> String {
+        format!(
+            r#"<xdr:oneCellAnchor>{}<xdr:ext cx="5" cy="6"/>{object}<xdr:clientData/></xdr:oneCellAnchor>"#,
+            marker("from", from)
+        )
+    }
+
+    fn drawing(body: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:r="{REL}">{body}</xdr:wsDr>"#
+        )
+    }
+
+    /// A group `id` of a shape `id + 1`, stating no extent of its own.
+    fn group(id: u32) -> String {
+        format!(
+            r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="{id}" name="Group {id}"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/>{}</xdr:grpSp>"#,
+            shape(id + 1)
+        )
+    }
+
+    fn placement() -> PlaceOperation {
+        PlaceOperation {
+            id: "place".into(),
+            sheet: "S".into(),
+            drawing: ID.into(),
+            from: None,
+            to: None,
+            offsets: None,
+            placement: None,
+            size: None,
+            preceding: 0,
+        }
+    }
+
+    /// An anchor as read back: its kind, placement, markers ([column,
+    /// column offset, row, row offset]) and extent, and the members after
+    /// the markers.
+    #[derive(Debug, PartialEq)]
+    struct Anchor {
+        kind: String,
+        edit_as: Option<String>,
+        from: Option<[u64; 4]>,
+        to: Option<[u64; 4]>,
+        ext: Option<[u64; 2]>,
+        members: Vec<String>,
+    }
+
+    fn anchor(drawing: &str, number: &str) -> Anchor {
+        let doc = xml(drawing.as_bytes()).unwrap();
+        let anchor = doc
+            .descendants()
+            .find(|n| n.has_tag_name((XDR, "cNvPr")) && n.attribute("id") == Some(number))
+            .unwrap_or_else(|| panic!("no object {number}"))
+            .ancestors()
+            .find(|n| n.tag_name().name().ends_with("Anchor"))
+            .unwrap();
+        let point = |name: &str| {
+            let marker = child_ns(anchor, XDR, name)?;
+            Some(["col", "colOff", "row", "rowOff"].map(|part| {
+                child_ns(marker, XDR, part)
+                    .and_then(|n| n.text())
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            }))
+        };
+        Anchor {
+            kind: anchor.tag_name().name().to_owned(),
+            edit_as: anchor.attribute("editAs").map(str::to_owned),
+            from: point("from"),
+            to: point("to"),
+            ext: child_ns(anchor, XDR, "ext")
+                .map(|ext| ["cx", "cy"].map(|name| ext.attribute(name).unwrap().parse().unwrap())),
+            members: anchor
+                .children()
+                .filter(Node::is_element)
+                .map(|n| n.tag_name().name().to_owned())
+                .collect(),
+        }
+    }
+
+    fn ids(drawing: &str) -> Vec<String> {
+        let doc = xml(drawing.as_bytes()).unwrap();
+        doc.descendants()
+            .filter(|n| n.has_tag_name((XDR, "cNvPr")))
+            .map(|n| n.attribute("id").unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn an_object_is_placed_by_its_own_anchor_not_inside_a_group() {
+        let (from, to) = ([1, 0, 1, 0], [3, 0, 4, 0]);
+        let text = drawing(
+            &[
+                two_cell("", &shape(2), from, to),
+                two_cell("", &group(3), from, to),
+            ]
+            .concat(),
+        );
+        let doc = xml(text.as_bytes()).unwrap();
+        assert!(
+            top_level_anchor(&doc, "2", ID)
+                .unwrap()
+                .has_tag_name((XDR, "twoCellAnchor"))
+        );
+        // A group is placed itself.
+        assert!(top_level_anchor(&doc, "3", "d#3").is_ok());
+        assert_eq!(
+            refusal(top_level_anchor(&doc, "4", "d#4")),
+            "drawing d#4 is inside a group; place the group, which its objects move and size with"
+        );
+        assert_eq!(
+            refusal(top_level_anchor(&doc, "9", "d#9")),
+            "drawing d#9 is missing"
+        );
+    }
+
+    /// Excel leaves out the placement that moves and sizes with the cells.
+    #[test]
+    fn a_placement_sets_how_a_two_cell_anchor_moves() {
+        let (from, to) = ([1, 0, 1, 0], [3, 0, 4, 0]);
+        let text = drawing(&two_cell("oneCell", &shape(2), from, to));
+        let mut operation = placement();
+        operation.placement = Some("absolute".into());
+        let placed = anchor(&place(&text, &operation).unwrap(), "2");
+        assert_eq!(placed.edit_as.as_deref(), Some("absolute"));
+        assert_eq!((placed.from, placed.to), (Some(from), Some(to)));
+        operation.placement = Some("twoCell".into());
+        assert_eq!(
+            anchor(&place(&text, &operation).unwrap(), "2").edit_as,
+            None
+        );
+        let error = refusal(place(&drawing(&one_cell(&shape(2), from)), &operation));
+        assert!(
+            error.contains("Excel sets the placement of a two-cell anchor"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn corners_placed_take_their_cells_and_offsets() {
+        let text = drawing(&two_cell("", &shape(2), [1, 10, 1, 10], [3, 10, 4, 10]));
+        let mut operation = placement();
+        operation.from = Some((3, 4));
+        operation.to = Some((5, 9));
+        operation.offsets = Some([(7, 8), (9, 10)]);
+        let placed = anchor(&place(&text, &operation).unwrap(), "2");
+        assert_eq!(
+            (placed.from, placed.to),
+            (Some([2, 7, 3, 8]), Some([4, 9, 8, 10]))
+        );
+        assert_eq!(placed.members, ["from", "to", "sp", "clientData"]);
+        // Without offsets, the corners are at the top left of their cells.
+        operation.offsets = None;
+        let placed = anchor(&place(&text, &operation).unwrap(), "2");
+        assert_eq!(
+            (placed.from, placed.to),
+            (Some([2, 0, 3, 0]), Some([4, 0, 8, 0]))
+        );
+        let error = refusal(place(
+            &drawing(&one_cell(&shape(2), [1, 0, 1, 0])),
+            &operation,
+        ));
+        assert!(
+            error.contains("place a two-cell anchor by its corners"),
+            "{error}"
+        );
+    }
+
+    /// Markers written into a drawing whose elements take no prefix take
+    /// none either.
+    #[test]
+    fn markers_placed_take_the_prefix_of_the_anchor() {
+        let text = format!(
+            r#"<wsDr xmlns="{XDR}" xmlns:a="{DRAWING}"><twoCellAnchor><from><col>1</col><colOff>0</colOff><row>1</row><rowOff>0</rowOff></from><to><col>3</col><colOff>0</colOff><row>4</row><rowOff>0</rowOff></to><sp><nvSpPr><cNvPr id="2" name="s"/><cNvSpPr/></nvSpPr><spPr/></sp><clientData/></twoCellAnchor></wsDr>"#
+        );
+        let mut operation = placement();
+        operation.from = Some((2, 2));
+        operation.to = Some((6, 7));
+        let placed = place(&text, &operation).unwrap();
+        assert!(!placed.contains("xdr:"), "{placed}");
+        let placed = anchor(&placed, "2");
+        assert_eq!(
+            (placed.from, placed.to),
+            (Some([1, 0, 1, 0]), Some([5, 0, 6, 0]))
+        );
+    }
+
+    /// Sized by its width and height, an object is anchored at its top
+    /// left cell, where it is unless the placement gives one.
+    #[test]
+    fn a_sized_object_becomes_a_one_cell_anchor_of_its_extent() {
+        let text = drawing(&two_cell(
+            "absolute",
+            &shape(2),
+            [1, 10, 1, 20],
+            [3, 0, 4, 0],
+        ));
+        let mut operation = placement();
+        operation.size = Some((10.0, 20.0));
+        let placed = place(&text, &operation).unwrap();
+        assert_eq!(
+            anchor(&placed, "2"),
+            Anchor {
+                kind: "oneCellAnchor".into(),
+                edit_as: None,
+                from: Some([1, 10, 1, 20]),
+                to: None,
+                ext: Some([127_000, 254_000]),
+                members: ["from", "ext", "sp", "clientData"]
+                    .map(str::to_owned)
+                    .into(),
+            }
+        );
+        operation.from = Some((5, 6));
+        operation.offsets = Some([(1, 2), (0, 0)]);
+        // Sized again, a one-cell anchor takes the extent in place of its own.
+        let again = anchor(&place(&placed, &operation).unwrap(), "2");
+        assert_eq!(again.from, Some([4, 1, 5, 2]));
+        assert_eq!(again.ext, Some([127_000, 254_000]));
+        assert_eq!(again.members, ["from", "ext", "sp", "clientData"]);
+        let absolute = drawing(&format!(
+            r#"<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="1" cy="1"/>{}<xdr:clientData/></xdr:absoluteAnchor>"#,
+            shape(2)
+        ));
+        let error = refusal(place(&absolute, &operation));
+        assert!(
+            error.contains("anchored to the sheet, not to a cell; size it in Excel"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_object_takes_the_extent_of_its_size_but_not_the_objects_of_its_group() {
+        let (from, to) = ([1, 0, 1, 0], [3, 0, 4, 0]);
+        let text = drawing(
+            &[
+                two_cell("", &shape(2), from, to),
+                two_cell("", &group(3), from, to),
+            ]
+            .concat(),
+        );
+        let doc = xml(text.as_bytes()).unwrap();
+        let object = |number: &str| {
+            doc.descendants()
+                .find(|n| n.has_tag_name((XDR, "cNvPr")) && n.attribute("id") == Some(number))
+                .and_then(|n| n.parent_element()?.parent_element())
+                .unwrap()
+        };
+        let sized = with_extent(&text[object("2").range()], object("2"), ("5", "6")).unwrap();
+        assert!(sized.contains(r#"<a:off x="10" y="20"/>"#), "{sized}");
+        assert!(
+            sized.contains(r#"cx="5""#) && sized.contains(r#"cy="6""#),
+            "{sized}"
+        );
+        assert!(!sized.contains(r#"cx="100""#), "{sized}");
+        let raw = &text[object("3").range()];
+        assert_eq!(with_extent(raw, object("3"), ("5", "6")).unwrap(), raw);
+    }
+
+    /// The other edits may have changed the object (here its name); the
+    /// placement gives the anchor's placement and markers only.
+    #[test]
+    fn an_anchor_placed_replaces_the_markers_written_and_keeps_the_object_written() {
+        let (from, to) = ([1, 0, 1, 0], [3, 0, 4, 0]);
+        let target = drawing(
+            &[
+                two_cell("oneCell", &shape(2).replace("Shape 2", "Renamed"), from, to),
+                two_cell("", &shape(5), from, to),
+            ]
+            .concat(),
+        );
+        let placed = drawing(&two_cell("absolute", &shape(2), [6, 1, 7, 2], [8, 3, 9, 4]));
+        let replaced = replace_anchor(&target, &placed, "2", ID).unwrap();
+        let moved = anchor(&replaced, "2");
+        assert_eq!(moved.edit_as.as_deref(), Some("absolute"));
+        assert_eq!(
+            (moved.from, moved.to),
+            (Some([6, 1, 7, 2]), Some([8, 3, 9, 4]))
+        );
+        assert!(replaced.contains(r#"name="Renamed""#), "{replaced}");
+        assert_eq!(anchor(&replaced, "5"), anchor(&target, "5"));
+        let placed = drawing(&two_cell("", &shape(2), from, to));
+        let replaced = replace_anchor(&target, &placed, "2", ID).unwrap();
+        assert_eq!(anchor(&replaced, "2").edit_as, None);
+    }
+
+    /// An anchor sized by its width and height is of another kind: it takes
+    /// the place of the one written, with the object written, whose own
+    /// extent takes the size.
+    #[test]
+    fn an_anchor_sized_takes_the_place_of_the_two_cell_anchor_written() {
+        let target = drawing(&two_cell("", &shape(2), [1, 0, 1, 0], [3, 0, 4, 0]));
+        let mut operation = placement();
+        operation.size = Some((10.0, 20.0));
+        let placed = place(&target, &operation).unwrap();
+        let replaced = replace_anchor(&target, &placed, "2", ID).unwrap();
+        assert_eq!(
+            anchor(&replaced, "2"),
+            Anchor {
+                kind: "oneCellAnchor".into(),
+                edit_as: None,
+                from: Some([1, 0, 1, 0]),
+                to: None,
+                ext: Some([127_000, 254_000]),
+                members: ["from", "ext", "sp", "clientData"]
+                    .map(str::to_owned)
+                    .into(),
+            }
+        );
+        let doc = xml(replaced.as_bytes()).unwrap();
+        let extent = doc
+            .descendants()
+            .find(|n| n.has_tag_name((DRAWING, "ext")))
+            .unwrap();
+        assert_eq!(
+            (extent.attribute("cx"), extent.attribute("cy")),
+            (Some("127000"), Some("254000"))
+        );
+    }
+
+    /// An object anchored to one cell and sized again keeps its anchor's
+    /// kind; its own extent takes the size as well as its anchor's.
+    #[test]
+    fn an_object_anchored_to_one_cell_sized_again_takes_the_size_itself() {
+        let target = drawing(&one_cell(&shape(2), [1, 0, 1, 0]));
+        let mut operation = placement();
+        operation.size = Some((10.0, 20.0));
+        let placed = place(&target, &operation).unwrap();
+        let replaced = replace_anchor(&target, &placed, "2", ID).unwrap();
+        assert_eq!(anchor(&replaced, "2").ext, Some([127_000, 254_000]));
+        let doc = xml(replaced.as_bytes()).unwrap();
+        let extent = doc
+            .descendants()
+            .find(|n| n.has_tag_name((DRAWING, "ext")))
+            .unwrap();
+        assert_eq!(
+            (extent.attribute("cx"), extent.attribute("cy")),
+            (Some("127000"), Some("254000"))
+        );
+    }
+
+    #[test]
+    fn an_anchor_removed_leaves_the_others() {
+        let (from, to) = ([1, 0, 1, 0], [3, 0, 4, 0]);
+        let target = drawing(
+            &[
+                two_cell("", &shape(2), from, to),
+                two_cell("", &shape(5), from, to),
+            ]
+            .concat(),
+        );
+        assert_eq!(ids(&remove_anchor(&target, "2", ID).unwrap()), ["5"]);
+        assert_eq!(
+            refusal(remove_anchor(&target, "9", "d#9")),
+            "drawing d#9 is missing"
+        );
+    }
+
+    fn operation(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
+        StructuralOperation {
+            id: "op".into(),
+            sheet: "S".into(),
+            kind,
+            at,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        }
+    }
+
+    /// A workbook of one sheet showing the drawing of the anchors `body`.
+    fn package(body: &str) -> Package {
+        Package::content(r#"<sheetData/><drawing r:id="d1"/>"#)
+            .part(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="d1" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#),
+            )
+            .part(PART, drawing(body))
+    }
+
+    /// The objects 2 and 5, and the workbook written to a file.
+    fn written() -> (Workbook, tempfile::TempDir, std::path::PathBuf) {
+        let package = package(
+            &[
+                two_cell("", &shape(2), [1, 10, 1, 10], [3, 10, 4, 10]),
+                two_cell("", &shape(5), [0, 0, 10, 0], [1, 0, 12, 0]),
+            ]
+            .concat(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        fs::write(&path, package.bytes()).unwrap();
+        (package.workbook(), dir, path)
+    }
+
+    fn drawing_of(path: &Path) -> String {
+        String::from_utf8(Workbook::open(path).unwrap().parts[PART].clone()).unwrap()
+    }
+
+    /// Corners placed are in the cells the operations before leave, and
+    /// the operations after move them by the anchor's placement.
+    #[test]
+    fn placements_write_the_anchor_into_the_workbook_the_other_edits_wrote() {
+        let (original, _dir, path) = written();
+        let before = drawing_of(&path);
+        let mut moved = placement();
+        moved.from = Some((3, 4));
+        moved.to = Some((5, 9));
+        let structural = [operation(OperationKind::InsertRows, 1, 2)];
+        let changed = apply_placements(&original, &path, &structural, &[moved]).unwrap();
+        assert_eq!(changed, [PART]);
+        assert!(!path.with_extension("placed.xlsx").exists());
+        let after = drawing_of(&path);
+        let placed = anchor(&after, "2");
+        assert_eq!(
+            (placed.from, placed.to),
+            (Some([2, 0, 5, 0]), Some([4, 0, 10, 0]))
+        );
+        // The other edits moved the other objects.
+        assert_eq!(anchor(&after, "5"), anchor(&before, "5"));
+    }
+
+    #[test]
+    fn an_object_a_later_deletion_takes_leaves_the_drawing_written() {
+        let (original, _dir, path) = written();
+        let mut moved = placement();
+        moved.from = Some((2, 3));
+        moved.to = Some((4, 6));
+        let structural = [operation(OperationKind::DeleteRows, 3, 3)];
+        let changed = apply_placements(&original, &path, &structural, &[moved]).unwrap();
+        assert_eq!(changed, [PART]);
+        assert_eq!(ids(&drawing_of(&path)), ["5"]);
+    }
+
+    #[test]
+    fn placing_nothing_or_what_changes_nothing_leaves_the_workbook() {
+        let (original, _dir, path) = written();
+        assert!(
+            apply_placements(&original, Path::new("missing.xlsx"), &[], &[])
+                .unwrap()
+                .is_empty()
+        );
+        let bytes = fs::read(&path).unwrap();
+        let mut same = placement();
+        same.placement = Some("twoCell".into());
+        assert!(
+            apply_placements(&original, &path, &[], &[same])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut missing = placement();
+        missing.drawing = format!("{PART}#9");
+        assert_eq!(
+            refusal(apply_placements(&original, &path, &[], &[missing])),
+            format!("drawing {PART}#9 is missing")
+        );
+    }
 }

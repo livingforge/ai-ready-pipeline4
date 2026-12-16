@@ -444,7 +444,7 @@ workflowの返信が検証で拒否された場合、`error.draft` は未受理�
 
 - check/statusの一覧は `items` に返す。
 - 通常diffは平坦な `items` を返し、比較の種類は `summary` のキーで示す。種類が複数ある場合だけ各項目に `comparison` を付ける。`--full` と保存ファイルは元の階層を維持し、`semantic_changes` もそちらにだけある。
-- 通常export計画の各配列は `items[].category/value` にまとめ、件数を `summary` に返す。`--full` と保存reportは元の配列を維持する。書き込み応答（`--out` あり）とapplyの `report` は件数の `summary`・`changed_parts`・`complete` などの書き戻し情報を返し、詳細は `.report.json` にある。
+- 通常export計画の各配列は `items[].category/value` にまとめ、件数を `summary` に返す。`--full` と保存reportは元の配列を維持する。書き込み応答（`--out` あり）とapplyの `report` は件数の `summary`・`complete` などの書き戻し情報を返し、詳細と変更した部品名（`changed_parts`）は `.report.json` と `--full` にある。
 - schemaの全体は `--full` の `schema` にある。通常は `--pointer properties/<名前>` で必要な制約だけを取得する（先頭の `/` は付けても省いてもよい。Git Bashは `/` で始まる引数をファイルパスに書き換えるので省く）。
 - `--format json` は既定なので省略できる。
 - import/adopt/applyの `proposal`・`document` はプロジェクトルートからの相対パス。exportの `output`・`report` は指定した `--out` のまま返す。

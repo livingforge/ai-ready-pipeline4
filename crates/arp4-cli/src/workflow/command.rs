@@ -585,3 +585,54 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
         WorkflowCommand::Init { .. } => unreachable!(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_file_is_read_without_its_byte_order_mark() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("reason.txt");
+        fs::write(&file, "\u{feff}原本で確認した\n").unwrap();
+        assert_eq!(
+            reason_input(Some("ignored".into()), Some(file), "default").unwrap(),
+            "原本で確認した\n"
+        );
+        assert_eq!(reason_input(None, None, "default").unwrap(), "default");
+        assert_eq!(
+            reason_input(Some("given".into()), None, "default").unwrap(),
+            "given"
+        );
+    }
+
+    #[test]
+    fn a_blank_or_unreadable_reason_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let blank = temp.path().join("blank.txt");
+        fs::write(&blank, "\u{feff} \n").unwrap();
+        assert!(reason_input(None, Some(blank), "default").is_err());
+        assert!(reason_input(Some("  ".into()), None, "default").is_err());
+        let invalid = temp.path().join("invalid.txt");
+        fs::write(&invalid, [0xff, 0xfe, 0x00]).unwrap();
+        let error = reason_input(None, Some(invalid), "default").unwrap_err();
+        assert!(format!("{error:#}").contains("cannot read UTF-8 reason file"));
+    }
+
+    /// The hash of the running program is kept by the run, so a later
+    /// command of the same program does not read the program again.
+    #[test]
+    fn the_program_hash_is_kept_and_read_back_without_the_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let binary = temp.path().join("program.bin");
+        fs::write(&binary, b"program bytes").unwrap();
+        let digest = binary_hash(&store, &binary).unwrap();
+        assert_eq!(digest, hash(b"program bytes"));
+        fs::remove_file(&binary).unwrap();
+        assert_eq!(binary_hash(&store, &binary).unwrap(), digest);
+        // Another program, as the cache sees it, is hashed again.
+        keep_binary_hash(&store, "another program", &digest);
+        assert!(binary_hash(&store, &binary).is_err());
+    }
+}
