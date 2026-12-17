@@ -3,9 +3,12 @@
 //! Office opens a copy in a disposable worker and saves it as Open XML: the
 //! macro-enabled format when the file holds macros, which the other would drop.
 
+use crate::data::Rejection;
+use crate::document_source::encryption::{Protection, protection};
 use crate::rights_management::Application;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{fs, path::Path};
 
 /// Seconds Office may take. A prompt it cannot show ends here.
@@ -75,6 +78,59 @@ struct Saved {
     macros: bool,
 }
 
+/// What the worker was doing when a conversion failed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    /// Starting the Office application.
+    Start,
+    Open,
+    Save,
+    /// Reading what Office saved.
+    Check,
+}
+
+/// What the worker leaves for the process that started it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Saved(Saved),
+    /// Its standard error says why.
+    Failed(Stage),
+}
+
+/// The refusal of a conversion that failed at `stage`.
+fn failed(stage: Stage, message: &str) -> anyhow::Error {
+    Rejection(json!({"code":"office_conversion_failed","stage":stage,"message":message})).into()
+}
+
+/// Checks that `bytes`, which the application `name` saved as .`format`, are
+/// an Open XML package. Office reports no failure when rights management or
+/// a program that encrypts files as they are saved made something else of it.
+fn check(bytes: &[u8], name: &str, format: &str) -> Result<()> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        return Ok(());
+    }
+    let opened = format!("{name} opened the file and saved it as .{format}, but");
+    let message = match protection(bytes) {
+        Some(Protection::RightsManagement) => format!(
+            "{opened} the copy is encrypted by IRM or a sensitivity label, which the original carries or Office puts on files it saves; with an account allowed to, save the file in {name} as .{format} without the protection and import that"
+        ),
+        Some(Protection::Password) => format!(
+            "{opened} the copy is encrypted with a password; save the file in {name} as .{format} without the password and import that"
+        ),
+        None if bytes.is_empty() => format!("{opened} the saved file is empty"),
+        None => {
+            let start: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02X}")).collect();
+            format!(
+                "{opened} the saved file is no Open XML file: it starts with {} in place of 50 4B 03 04. A program that encrypts files as they are saved may have changed it; save the file in {name} as .{format} where it does not, and import that",
+                start.join(" ")
+            )
+        }
+    };
+    Err(failed(Stage::Check, &message))
+}
+
 /// The Open XML package desktop Office saves of the binary Office file
 /// `original`, converted in a worker that uses `stage` for its files.
 /// `original` is not changed.
@@ -114,17 +170,45 @@ pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
                 "{name} did not finish converting the file within {TIMEOUT} seconds; it may be waiting for a password or a prompt. Open the file in {name} once, then convert again"
             )
         })?;
-    ensure!(
-        status.success(),
-        "{name} could not convert the file: {}",
-        String::from_utf8_lossy(&fs::read(&log)?).trim()
-    );
-    let saved: Saved = serde_json::from_slice(&fs::read(&result)?)?;
-    let bytes = fs::read(output.with_extension(&saved.format))?;
-    ensure!(
-        bytes.starts_with(b"PK\x03\x04"),
-        "{name} saved no Open XML file"
-    );
+    let outcome = fs::read(&result)
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?;
+    let saved = match outcome {
+        Some(Outcome::Saved(saved)) if status.success() => saved,
+        outcome => {
+            let stage = match outcome {
+                Some(Outcome::Failed(stage)) => stage,
+                _ => Stage::Start,
+            };
+            let doing = match stage {
+                Stage::Start => "start to convert",
+                Stage::Open => "open",
+                Stage::Save | Stage::Check => "save",
+            };
+            let why = fs::read(&log)?;
+            return Err(failed(
+                stage,
+                &format!(
+                    "{name} could not {doing} the file: {}",
+                    String::from_utf8_lossy(&why).trim()
+                ),
+            ));
+        }
+    };
+    let bytes = match fs::read(output.with_extension(&saved.format)) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(failed(
+                Stage::Check,
+                &format!(
+                    "{name} reported the file saved as .{}, but the saved file cannot be read: {error}",
+                    saved.format
+                ),
+            ));
+        }
+    };
+    check(&bytes, name, &saved.format)?;
     Ok(Converted {
         bytes,
         format: saved.format,
@@ -151,18 +235,24 @@ mod office {
             Application::PowerPoint => ("PowerPoint.Application", "powerpnt.exe"),
         };
         let (application, job) = isolated_application(prog_id, executable)?;
-        let outcome =
-            open(&application, request.application, &request.source, true).and_then(|document| {
+        let outcome = match open(&application, request.application, &request.source, true) {
+            Ok(document) => {
                 let outcome = save(&document, &request);
                 close(&document, request.application);
-                outcome
-            });
+                outcome.map_err(|error| (Stage::Save, error))
+            }
+            Err(error) => Err((Stage::Open, error)),
+        };
         // A stuck COM call is ended by the parent killing this worker, which
         // closes the job handle and its Office process.
         let _ = call(&application, "Quit", vec![]);
         drop(job);
-        fs::write(&request.result, serde_json::to_vec(&outcome?)?)?;
-        Ok(())
+        let (outcome, error) = match outcome {
+            Ok(saved) => (Outcome::Saved(saved), None),
+            Err((stage, error)) => (Outcome::Failed(stage), Some(error)),
+        };
+        fs::write(&request.result, serde_json::to_vec(&outcome)?)?;
+        error.map_or(Ok(()), Err)
     }
 
     /// Saves the open `document` as the Open XML format its macros call for.
@@ -209,6 +299,36 @@ mod office {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_that_is_no_package_is_told_by_what_it_is() {
+        use std::io::Write;
+        assert!(check(b"PK\x03\x04rest", "Excel", "xlsx").is_ok());
+        let encrypted = |streams: &[&str]| {
+            let mut file = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+            for name in streams {
+                let mut stream = file.create_stream(name).unwrap();
+                stream.write_all(b"sealed").unwrap();
+            }
+            file.into_inner().into_inner()
+        };
+        for (bytes, told) in [
+            (encrypted(&["/EncryptedPackage"]), "sensitivity label"),
+            (
+                encrypted(&["/EncryptedPackage", "/EncryptionInfo"]),
+                "with a password",
+            ),
+            (vec![], "is empty"),
+            (b"\x01\x02DLP".to_vec(), "starts with 01 02 44 4C 50"),
+        ] {
+            let error = check(&bytes, "Word", "docx").unwrap_err();
+            let payload = crate::data::rejection(&error).unwrap();
+            assert_eq!(payload["code"], "office_conversion_failed");
+            assert_eq!(payload["stage"], "check");
+            let message = payload["message"].as_str().unwrap();
+            assert!(message.contains(told), "{message}");
+        }
+    }
 
     #[test]
     fn macros_choose_the_macro_enabled_format() {

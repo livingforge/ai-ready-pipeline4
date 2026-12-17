@@ -607,6 +607,7 @@ impl Workbook {
                 "duplicate Excel ZIP members"
             );
         }
+        crate::document_source::tell_objects_apart(&mut parts)?;
         Ok(parts)
     }
     pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {

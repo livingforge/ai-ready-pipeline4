@@ -477,51 +477,13 @@ impl Store {
         }
         let review = self.kept_review(&current, proposal, &formation)?;
         let registry_entries = self.registry_entries_changed(&current, proposal)?;
-        let dest = current.clone();
-        fs::create_dir_all(dest.parent().unwrap())?;
-        let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-        let ready = stage.path().join("ready");
-        fs::create_dir(&ready)?;
-        for (name, path) in self.logical(proposal)? {
-            if ["proposal.json", "review.json"].contains(&name.as_str()) {
-                continue;
-            }
-            immutable(&under(&ready, &name)?, &fs::read(&path)?).with_context(|| {
-                format!(
-                    "copy {} of the proposal to adopt it in {}",
-                    path.display(),
-                    ready.display()
-                )
-            })?;
-        }
-        if let Some(review) = &review {
-            write(&ready.join("review.json"), review)?;
-        }
         ensure!(
             self.fingerprint(&current)? == plan["base"].as_str().map(str::to_owned)
                 && self.fingerprint(proposal)?.as_deref() == Some(fingerprint),
             "document changed during adoption"
         );
-        let backup = stage.path().join("previous");
-        if dest.exists() {
-            move_path(&dest, &backup, "set the adopted document aside")?;
-        }
-        if let Err(error) = move_path(&ready, &dest, "put the proposal in place of the document") {
-            if backup.exists()
-                && let Err(restore) = move_path(&backup, &dest, "put the adopted document back")
-            {
-                let recovery = stage.keep();
-                anyhow::bail!(
-                    "adoption failed: {error:#}; rollback failed: {restore:#}; recovery data: {}",
-                    recovery.display()
-                );
-            }
-            return Err(error);
-        }
-        // Only the adopted current document survives. Git owns its prior versions.
-        remove_folder(proposal, "remove the proposal").with_context(|| {
-            format!("{doc_id} was adopted, but what remains of its proposal is to be discarded")
-        })?;
+        let dest = current.clone();
+        self.put_in_place(proposal, &dest, review.as_ref())?;
         remove_empty_directories(proposal.parent().unwrap(), &self.arp);
         self.remove_views(doc_id, false)?;
         let mut adopted = json!({"document_id":doc_id,"document":dest});
@@ -536,6 +498,71 @@ impl Store {
             adopted["registry_entries"] = json!(registry_entries);
         }
         Ok(adopted)
+    }
+    /// Moves the folder `proposal` to `dest`, in place of the adopted document
+    /// there, with `review` as its review and without its proposal.json. Its
+    /// files are those import and record flushed to the disk: copied, each
+    /// would be flushed again, which took most of the time of an adoption.
+    /// When a step fails, the proposal and the adopted document are put back
+    /// as they were.
+    fn put_in_place(&self, proposal: &Path, dest: &Path, review: Option<&Value>) -> Result<()> {
+        let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
+        let ready = stage.path().join("ready");
+        // Written before anything moves: the steps after it only rename.
+        let kept = stage.path().join("review.json");
+        if let Some(review) = review {
+            write(&kept, review)?;
+        }
+        let mut steps = vec![(
+            proposal.to_owned(),
+            ready.clone(),
+            "take the proposal to adopt it",
+        )];
+        // Records of the proposal that are none of the document.
+        for name in ["proposal.json", "review.json"] {
+            if proposal.join(name).exists() {
+                steps.push((
+                    ready.join(name),
+                    stage.path().join(format!("proposal-{name}")),
+                    "set a record of the proposal aside",
+                ));
+            }
+        }
+        if review.is_some() {
+            steps.push((kept, ready.join("review.json"), "keep the review"));
+        }
+        if dest.exists() {
+            steps.push((
+                dest.to_owned(),
+                stage.path().join("previous"),
+                "set the adopted document aside",
+            ));
+        }
+        steps.push((
+            ready,
+            dest.to_owned(),
+            "put the proposal in place of the document",
+        ));
+        let parent = dest.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        for (done, (from, to, what)) in steps.iter().enumerate() {
+            let Err(error) = move_path(from, to, what) else {
+                continue;
+            };
+            for (from, to, what) in steps[..done].iter().rev() {
+                if let Err(restore) = move_path(to, from, &format!("undo: {what}")) {
+                    let recovery = stage.keep();
+                    anyhow::bail!(
+                        "adoption failed: {error:#}; rollback failed: {restore:#}; recovery data: {}",
+                        recovery.display()
+                    );
+                }
+            }
+            remove_empty_directories(parent, &self.arp);
+            return Err(error);
+        }
+        // Only the adopted current document survives. Git owns its prior versions.
+        Ok(())
     }
 }
 impl Store {
@@ -786,6 +813,61 @@ mod tests {
         assert!(error(store.adopt(BOOK)).contains("authority changed since import"));
         fs::write(project.original(BOOK), one_cell("一")).unwrap();
         assert_eq!(project.shown("S"), shown);
+    }
+
+    /// The adopted document takes the files of the proposal, and nothing of
+    /// the adoption is left beside it.
+    #[test]
+    fn an_adopted_proposal_leaves_only_the_document() {
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        project.import(BOOK, &one_cell("二"));
+        let store = &project.store;
+        let mut proposed = store.snapshot_files(BOOK, true).unwrap();
+        assert!(proposed.remove("proposal.json").is_some());
+        store.adopt(BOOK).unwrap();
+        let mut adopted = project.files();
+        assert!(adopted.remove("formation.json").is_some());
+        assert_eq!(adopted, proposed);
+        assert!(!store.arp.join("changes").exists());
+        assert!(!store.arp.join("work").exists());
+    }
+
+    /// An adoption Windows refuses, as another program holds a file open,
+    /// leaves the proposal and the adopted document as they were, whichever
+    /// of the two the file is of, and goes through once it is let go.
+    #[cfg(windows)]
+    #[test]
+    fn an_adoption_that_fails_puts_the_proposal_and_the_document_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        project.import(BOOK, &one_cell("二"));
+        let store = &project.store;
+        store
+            .record(BOOK, "model", "actor", &prompt(&project))
+            .unwrap();
+        let proposed = store.snapshot_files(BOOK, true).unwrap();
+        let adopted = project.files();
+        for (folder, step) in [
+            (store.proposal(BOOK).unwrap(), "take the proposal"),
+            (
+                store.document(BOOK).unwrap(),
+                "set the adopted document aside",
+            ),
+        ] {
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(folder.join("layout.yml"))
+                .unwrap();
+            let refused = error(store.adopt(BOOK));
+            assert!(refused.contains(step), "{refused}");
+            drop(held);
+            assert_eq!(store.snapshot_files(BOOK, true).unwrap(), proposed);
+            assert_eq!(project.files(), adopted);
+            assert!(!store.arp.join("work").exists());
+        }
+        store.adopt(BOOK).unwrap();
+        assert_eq!(project.shown("S"), ["A1=二"]);
     }
 
     #[test]

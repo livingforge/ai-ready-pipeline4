@@ -1356,14 +1356,24 @@ pub fn files(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     walk(root, root, &mut out)?;
     Ok(out)
 }
-pub fn identifier(id: &str) -> Result<()> {
+/// An ID that names no file, as that of a row or a column: the columns AUX,
+/// CON, NUL and PRN of a sheet are columns like any other.
+pub fn member_identifier(id: &str) -> Result<()> {
     static VALID: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").unwrap());
+    ensure!(VALID.is_match(id), "invalid ID: {id}");
+    Ok(())
+}
+/// An ID that may name a file, so no name Windows opens a device for.
+pub fn identifier(id: &str) -> Result<()> {
     static RESERVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$").unwrap()
     });
-    ensure!(VALID.is_match(id), "invalid ID: {id}");
-    ensure!(!RESERVED.is_match(id), "reserved ID: {id}");
+    member_identifier(id)?;
+    ensure!(
+        !RESERVED.is_match(id),
+        "reserved ID: {id} is the name of a Windows device; give another ID"
+    );
     Ok(())
 }
 

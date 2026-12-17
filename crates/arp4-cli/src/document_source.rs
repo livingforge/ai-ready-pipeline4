@@ -23,6 +23,7 @@ use std::{
 pub mod encryption;
 mod html;
 mod html_parse;
+mod object_ids;
 mod package;
 pub(crate) mod page_layout;
 mod pdf_alike;
@@ -38,6 +39,7 @@ mod word;
 mod word_fonts;
 
 pub use html::{BlockShape, BlockShapes};
+pub(crate) use object_ids::tell_apart as tell_objects_apart;
 pub(crate) use package::{office_archive, office_package, read_entry, uncompressed_size};
 pub use page_layout::Piece as PdfPiece;
 pub use slide_shapes::{
@@ -1327,6 +1329,7 @@ fn office_parts(raw: &[u8], include_binary: bool) -> Result<BTreeMap<String, Vec
         };
         ensure!(parts.insert(name, bytes).is_none(), "duplicate Office part");
     }
+    tell_objects_apart(&mut parts)?;
     Ok(parts)
 }
 

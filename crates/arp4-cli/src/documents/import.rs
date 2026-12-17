@@ -8,6 +8,36 @@ use encoding_rs::Encoding;
 use foldhash::HashSet;
 use std::io::Read as _;
 
+/// The entry of `failed` for the original `id`, which `error` kept from being
+/// imported or converted.
+fn failure(id: &str, error: &anyhow::Error) -> Value {
+    let Some(payload) = crate::data::rejection(error) else {
+        return json!({"document_id":id,"reason":format!("{error:#}")});
+    };
+    let mut record = json!({"document_id":id,"reason":payload["message"]});
+    for key in ["code", "stage", "candidates", "next_actions"] {
+        if let Some(value) = payload.get(key) {
+            record[key] = value.clone();
+        }
+    }
+    record
+}
+
+/// What `import` of one original returns, with a panic in it as an error:
+/// a defect one original meets does not keep the others from being imported.
+fn contained<T>(import: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(import)).unwrap_or_else(|panic| {
+        let told = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no message");
+        Err(Rejection(json!({"code":"internal_error",
+            "message":format!("ARP failed while reading the original: {told}. This is a defect of ARP, not of the file; report it with the place in ARP's source that standard error names")}))
+        .into())
+    })
+}
+
 /// Records written after import, which the proposal does not contain yet.
 const LATER_RECORDS: [&str; 3] = ["formation.json", "review.json", "prompt.txt"];
 
@@ -200,7 +230,7 @@ impl Store {
                         converted.push(record);
                     }
                     Err(error) => {
-                        failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                        failed.push(failure(&id, &error));
                         continue;
                     }
                 }
@@ -209,7 +239,7 @@ impl Store {
                 skipped.push(json!({"document_id":id,"reason":"unsupported format"}));
                 continue;
             }
-            match self.import_changed(&path, &id, force, unprotection) {
+            match contained(|| self.import_changed(&path, &id, force, unprotection)) {
                 Ok(Some(result)) => {
                     if let Some(record) = result.get("unprotected") {
                         let mut record = record.clone();
@@ -239,18 +269,7 @@ impl Store {
                         {
                             skipped.push(json!({"document_id":id,"reason":payload["message"]}));
                         }
-                        Some(payload) => {
-                            let mut record = json!({"document_id":id,"reason":payload["message"]});
-                            for key in ["code", "next_actions"] {
-                                if let Some(value) = payload.get(key) {
-                                    record[key] = value.clone();
-                                }
-                            }
-                            failed.push(record);
-                        }
-                        None => {
-                            failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
-                        }
+                        _ => failed.push(failure(&id, &error)),
                     },
                 },
             }
@@ -439,17 +458,7 @@ impl Store {
                 Ok(Some(record)) => converted.push(record),
                 Ok(None) => {}
                 Err(error) if named => return Err(error),
-                Err(error) => {
-                    let mut record = json!({"document_id":id,"reason":format!("{error:#}")});
-                    if let Some(payload) = crate::data::rejection(&error) {
-                        record["reason"] = payload["message"].clone();
-                        record["code"] = payload["code"].clone();
-                        if let Some(candidates) = payload.get("candidates") {
-                            record["candidates"] = candidates.clone();
-                        }
-                    }
-                    failed.push(record);
-                }
+                Err(error) => failed.push(failure(&id, &error)),
             }
         }
         if named && converted.is_empty() {
@@ -831,7 +840,7 @@ impl Store {
             converted = Some(record);
         }
         let unprotection = self.unprotection_at_import(unprotection)?;
-        let imported = self.import_changed(&source, &id, force, unprotection);
+        let imported = contained(|| self.import_changed(&source, &id, force, unprotection));
         let imported = match converted {
             Some(_) => imported.context("the original was converted, but its import failed")?,
             None => imported?,
@@ -1493,6 +1502,40 @@ pub(super) fn extension(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_an_import_is_the_failure_of_its_original_alone() {
+        let order = [2, 1];
+        let error = contained(|| Ok([0, 1, 2][order[0]..order[1]].len())).unwrap_err();
+        let record = failure("orders/a.xlsx", &error);
+        assert_eq!(record["document_id"], "orders/a.xlsx");
+        assert_eq!(record["code"], "internal_error");
+        let reason = record["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("slice index starts at 2 but ends at 1"),
+            "{reason}"
+        );
+        assert_eq!(contained(|| Ok(1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_failure_keeps_the_stage_and_the_code_of_its_refusal() {
+        let refused =
+            Rejection(json!({"code":"office_conversion_failed","stage":"save","message":"m"}));
+        assert_eq!(
+            failure("a.xls", &refused.into()),
+            json!({"document_id":"a.xls","reason":"m","code":"office_conversion_failed","stage":"save"})
+        );
+        assert_eq!(
+            failure("a.xls", &anyhow::anyhow!("plain")),
+            json!({"document_id":"a.xls","reason":"plain"})
+        );
+    }
 }
 
 #[cfg(test)]

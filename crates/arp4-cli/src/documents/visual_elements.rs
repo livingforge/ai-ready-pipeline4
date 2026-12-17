@@ -129,7 +129,12 @@ pub(super) fn refresh(
             if let Some(group) = drawing["group"].as_str() {
                 reference["parent"] = json!(elements::token("visual", &[group]));
             }
-            ensure!(visuals.get(&id).is_none(), "duplicate visual ID");
+            ensure!(
+                visuals.get(&id).is_none(),
+                "{} has two drawing objects with the ID {drawing_id}, the second named {}: give each a number of its own (cNvPr id), as saving the file again in Office does",
+                sheet["name"],
+                drawing["name"]
+            );
             visuals[&id] = reference;
         }
         for v in visuals.as_object().unwrap().values() {

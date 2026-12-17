@@ -2539,7 +2539,15 @@ fn grid(rows: &[Vec<Fragment>]) -> Option<Vec<Vec<[usize; 2]>>> {
             }
         });
         match found {
-            Some((id, Ok(beside))) => join(&mut columns, &mut held, &mut placed, beside, id),
+            Some((id, Ok(beside))) => {
+                join(&mut columns, &mut held, &mut placed, beside, id);
+                // A heading over the column is over the one it is now part of.
+                for side in heads.values_mut().flatten() {
+                    if *side == id {
+                        *side = beside;
+                    }
+                }
+            }
             Some((id, Err(between))) => {
                 heads.insert(id, between);
             }
@@ -2569,10 +2577,14 @@ fn grid(rows: &[Vec<Fragment>]) -> Option<Vec<Vec<[usize; 2]>>> {
         let mut spans: Vec<[usize; 2]> = Vec::with_capacity(row.len());
         for (text, at) in row.iter().zip(at) {
             let span = match at {
-                Some(id) => match heads.get(id) {
-                    Some([left, right]) => [index[*left], index[*right]],
-                    None => [index[*id], index[*id]],
-                },
+                // A heading over headings spans what those do.
+                Some(id) => [0, 1].map(|side| {
+                    let mut id = *id;
+                    while let Some(under) = heads.get(&id) {
+                        id = under[side];
+                    }
+                    index[id]
+                }),
                 None => {
                     let across: Vec<usize> = live
                         .iter()
@@ -2585,6 +2597,10 @@ fn grid(rows: &[Vec<Fragment>]) -> Option<Vec<Vec<[usize; 2]>>> {
                     [*across.first()?, *across.last()?]
                 }
             };
+            // Columns that joining others put in another order are none.
+            if span[0] > span[1] {
+                return None;
+            }
             // A text across every column is a line over or under a table.
             if span[0] != span[1] && span[1] - span[0] + 1 == live.len() {
                 return None;
@@ -6286,6 +6302,30 @@ more",
                 "3. third item of the list"
             ]
         );
+    }
+
+    #[test]
+    fn a_heading_spans_a_column_joined_to_the_one_beside_it() {
+        // "Both" stands over "Left" and "Right"; "Right" then stands above
+        // "ok" beside it, and is one column with it.
+        let shown = shown(&[
+            ("Code", 50.0, 100.0),
+            ("Both", 150.0, 100.0),
+            ("A-1", 50.0, 114.0),
+            ("Left", 110.0, 114.0),
+            ("Right", 190.0, 114.0),
+            ("A-2", 50.0, 128.0),
+            ("10", 110.0, 128.0),
+            ("ok", 230.0, 128.0),
+            ("A-3", 50.0, 142.0),
+            ("20", 110.0, 142.0),
+            ("ok", 230.0, 142.0),
+        ]);
+        let layout = layout(&shown, &[]);
+        assert_eq!(layout.merges, ["B1:C1"]);
+        let texts = texts(&layout, &shown);
+        assert!(texts.contains(&("C2".into(), "Right".into())), "{texts:?}");
+        assert!(texts.contains(&("C3".into(), "ok".into())), "{texts:?}");
     }
 
     #[test]

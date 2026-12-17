@@ -518,7 +518,7 @@ fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
     for item in array(stored)? {
         let item = string(item)?;
         if let Some((id, key)) = item.split_once('=') {
-            identifier(id)?;
+            member_identifier(id)?;
             ensure!(
                 numbered(key, rows).is_some(),
                 "layout key {key} names no position"
@@ -614,8 +614,8 @@ fn stored_tables(metadata: Vec<Meta>) -> Result<Value> {
                 let id = string(&id)?.to_owned();
                 let (row, column) = elements::cell_axes(&id)
                     .filter(|(row, column)| {
-                        identifier(row).is_ok()
-                            && identifier(column).is_ok()
+                        member_identifier(row).is_ok()
+                            && member_identifier(column).is_ok()
                             && elements::cell_id(row, column) == id
                     })
                     .with_context(|| format!("table cell {id} names no row and column"))?;
@@ -1194,7 +1194,7 @@ pub(super) fn check_axes(layout: &Layout) -> Result<()> {
             let mut positions = BTreeSet::new();
             let mut keys = BTreeSet::new();
             for (id, entry) in axis.iter() {
-                identifier(id)?;
+                member_identifier(id)?;
                 ensure!(keys.insert(entry.key.as_str()), "duplicate layout key");
                 let position = entry.position.context("layout position missing")?;
                 ensure!(positions.insert(position), "duplicate layout position");
