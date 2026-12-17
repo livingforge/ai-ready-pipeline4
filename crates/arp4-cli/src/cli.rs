@@ -2096,7 +2096,12 @@ pub(crate) enum DocumentCommand {
     /// becomes the macro-enabled format (.xlsm, .docm, .pptm), any other
     /// .xlsx, .docx or .pptx; a template stays a template. The document ID
     /// follows the new extension. Needs Windows and desktop Excel, Word or
-    /// PowerPoint.
+    /// PowerPoint. Office saves the file encrypted when the original carries
+    /// IRM or a sensitivity label, or a policy labels what it saves: such a
+    /// file is refused, unless --unprotect, or protected_originals of
+    /// .arp/config.yml set to unprotect, has Office remove the protection
+    /// with the signed-in account's rights (unprotected lists what was
+    /// removed).
     ///
     /// A text original (.txt, .md, .csv, .tsv) is written over in UTF-8 under
     /// the same name and document ID, CSV and TSV with a byte order mark,
@@ -2118,6 +2123,10 @@ pub(crate) enum DocumentCommand {
         /// The user who approved converting these originals.
         #[arg(long)]
         approved_by: String,
+        /// Remove IRM or sensitivity label protection from the Open XML files
+        /// Office saves. Only when the user approved removing it too.
+        #[arg(long)]
+        unprotect: bool,
         /// The encoding the text originals not in UTF-8 are written in, a
         /// WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le,
         /// utf-16be and others. Without it the encoding is found as above.

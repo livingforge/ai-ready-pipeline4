@@ -106,7 +106,7 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 - 原本への反映（`documents apply`）は、レビューの記録、確認者、理由、レイアウト確認済みの申告、内容と一致する最新の出力を要求します。出力が書き換えられていれば拒否します。
 - 設定で `apply_approval: person` を選んだプロジェクトでは、反映の前に人の承認（`documents approve`）も要求します。承認コマンドは端末で文書 ID の入力を求め、端末のないプロセス（エージェントのシェル）からは拒否します。承認はそのときの内容に結び付くので、承認後に編集すると無効になり、反映に使うと消えます。テスト: `apply_waits_for_a_persons_approval_where_the_project_asks_for_one`。
-- 保護の解除（`documents unprotect`）と形式の変換（`documents convert`）は、承認者の名前を要求します。
+- 保護の解除（`documents unprotect`）と形式の変換（`documents convert`）は、承認者の名前を要求します。変換で保存されたファイルが IRM・秘密度ラベルで暗号化されていれば、`--unprotect` か設定 `protected_originals: unprotect` がない限り、保護を解除せずに拒否します。テスト: `a_converted_file_stays_refused_until_removing_its_protection_is_approved`。
 - 正本台帳の承認は、実行者と理由を要求し、未解決の指摘があれば拒否します。承認後に根拠が変われば承認を取り消します。
 - テスト: `apply_writes_the_latest_export_as_it_was_written`、`cli_unprotects_with_passwords_from_standard_input_once_approved`、`issues_and_conflicts_require_explicit_resolution_before_approval`。
 

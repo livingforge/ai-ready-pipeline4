@@ -34,7 +34,7 @@ ARP では、AI エージェントが文書を読み、編集し、原本へ書�
 | レビューと表示確認なしに原本へ書き戻さない | `documents apply` は、レビューの記録と、確認者・理由・レイアウト確認済みの申告を必須にする |
 | 文書の外へ届く数式やリンクを書かない | 別のブックを読む数式、DDE、通信する関数、URL へのリンクを書く編集を、保存前に拒否する。設定で `external_references: allow` を選んだプロジェクトでは書ける |
 | 人の承認なしに原本へ書き戻さない（設定したプロジェクト） | 設定で `apply_approval: person` を選ぶと、`documents apply` は人の承認の記録を必須にする。承認（`documents approve`）は端末で文書 ID の入力を求め、端末のないプロセスからは拒否する。承認後に編集すると無効になる |
-| 承認者の名前なしに原本の保護を外さない | `documents unprotect` は `--approved-by` を必須にする。設定で `protected_originals: unprotect` を選んだプロジェクトでは、取り込み時に指定なしで外す |
+| 承認者の名前なしに原本の保護を外さない | `documents unprotect` は `--approved-by` を必須にする。設定で `protected_originals: unprotect` を選んだプロジェクトでは、取り込み時に指定なしで外す。旧形式の Office 文書の変換（`documents convert`）で保存されたファイルの保護は、`--unprotect` かこの設定があるときだけ外す（テスト: `a_converted_file_stays_refused_until_removing_its_protection_is_approved`） |
 | 範囲外の返信を受け付けない | workflow の返信は段階ごとの契約で検証し、根拠は割り当てた出典、修正は許可した項目に限る |
 | 内容が変わったらレビューを引き継がない | レビューは内容のハッシュに結び付く。内容が変われば失効する |
 | 誰が何を変えたかが残る | 文書・構造解釈・workflow の実行・台帳を変えるコマンドを操作ログに記録する。すべての記録にセッションの ID を付け、workflow のコマンドには実行の番号も付ける。記録を書けなかったコマンドは終了コード 3 で知らせる |

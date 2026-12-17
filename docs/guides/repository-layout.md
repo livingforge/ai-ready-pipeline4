@@ -232,7 +232,7 @@ sourcesには、同じ文書の版違いが並ぶことがあります（`基本
 protected_originals: unprotect   # 既定は skip
 ```
 
-バイナリ形式のOffice文書（`.xls` / `.xlsb` / `.xlt` / `.doc` / `.dot` / `.ppt` / `.pot` / `.pps`）の扱いは `binary_originals` で決めます。既定の `skip` では、importはこれらを取り込まず原本も変えません（フォルダの取り込みでは `skipped` に挙げ、直接指定するとエラーにします）。利用者が承認した原本だけ `documents convert --approved-by <承認者>` でOpen XML形式に変換してから取り込みます。`convert` にすると、importがデスクトップ版Office（Windows）で同じ変換を行ってから取り込みます。変換後のファイルは同じ名前で拡張子だけが変わり（マクロを含むファイルは `.xlsm` / `.docm` / `.pptm`）、元のバイナリ形式のファイルは残りません。利用者が判断して設定し、Agentには書き換えさせません。
+バイナリ形式のOffice文書（`.xls` / `.xlsb` / `.xlt` / `.doc` / `.dot` / `.ppt` / `.pot` / `.pps`）の扱いは `binary_originals` で決めます。既定の `skip` では、importはこれらを取り込まず原本も変えません（フォルダの取り込みでは `skipped` に挙げ、直接指定するとエラーにします）。利用者が承認した原本だけ `documents convert --approved-by <承認者>` でOpen XML形式に変換してから取り込みます。`convert` にすると、importがデスクトップ版Office（Windows）で同じ変換を行ってから取り込みます。変換後のファイルは同じ名前で拡張子だけが変わり（マクロを含むファイルは `.xlsm` / `.docm` / `.pptm`）、元のバイナリ形式のファイルは残りません。変換後のファイルがIRM・秘密度ラベルで暗号化される環境では、`protected_originals: unprotect` も設定した場合だけ保護を解除して取り込み、それ以外は変換をエラーにします。利用者が判断して設定し、Agentには書き換えさせません。
 
 ```yaml
 # .arp/config.yml

@@ -466,7 +466,7 @@ Convert originals in a format import does not read to one it reads.
 
 Convert an original that import does not read for its format, or every one below a folder: a binary Office original to Open XML, a text original in another encoding than UTF-8 to UTF-8; import then reads it. Run only after the user approved converting these originals: the converted file takes the original's place and the original is not kept.
 
-A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is saved as Open XML by desktop Office under the same name. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint.
+A binary Office original (.xls, .xlsb, .xlt, .doc, .dot, .ppt, .pot, .pps) is saved as Open XML by desktop Office under the same name. A file that holds macros (a VBA project or an Excel 4.0 macro sheet) becomes the macro-enabled format (.xlsm, .docm, .pptm), any other .xlsx, .docx or .pptx; a template stays a template. The document ID follows the new extension. Needs Windows and desktop Excel, Word or PowerPoint. Office saves the file encrypted when the original carries IRM or a sensitivity label, or a policy labels what it saves: such a file is refused, unless --unprotect, or protected_originals of .arp/config.yml set to unprotect, has Office remove the protection with the signed-in account's rights (unprotected lists what was removed).
 
 A text original (.txt, .md, .csv, .tsv) is written over in UTF-8 under the same name and document ID, CSV and TSV with a byte order mark, which Excel needs to read them in UTF-8. It is read in --encoding when given, else in the encoding its byte order mark names (UTF-16), else in the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text in. Bytes are never replaced: an original that holds bytes the encoding does not define is refused (encoding_unknown), and one that reads in more than one is refused with each candidate encoding and the first lines it reads (encoding_ambiguous). Each converted original lists its encoding and first lines (sample) to show the user. Originals in UTF-8 are left alone.
 
@@ -488,14 +488,17 @@ Options:
       --root <ROOT>
 
 
-      --encoding <ENCODING>
-          The encoding the text originals not in UTF-8 are written in, a WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le, utf-16be and others. Without it the encoding is found as above
-
       --include-hashes
           Include the verification hashes replies leave out (content, original)
 
       --limit <LIMIT>
           Items per page: 20 by default (a reading's page holds as many as fit), at most 100
+
+      --unprotect
+          Remove IRM or sensitivity label protection from the Open XML files Office saves. Only when the user approved removing it too
+
+      --encoding <ENCODING>
+          The encoding the text originals not in UTF-8 are written in, a WHATWG label: shift_jis (cp932), euc-jp, iso-2022-jp, utf-16le, utf-16be and others. Without it the encoding is found as above
 
       --offset <OFFSET>
           Zero-based offset of the page: page.next_offset of the page before

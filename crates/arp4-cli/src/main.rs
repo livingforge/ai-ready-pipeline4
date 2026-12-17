@@ -873,6 +873,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 DocumentCommand::Convert {
                     source,
                     approved_by,
+                    unprotect,
                     encoding,
                 } => {
                     ensure!(
@@ -883,7 +884,11 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         .as_deref()
                         .map(arp4_cli::text_conversion::encoding)
                         .transpose()?;
-                    let mut result = store.convert(&source, encoding)?;
+                    let unprotection = (unprotect
+                        || store.protected_originals()?
+                            == arp4_cli::project::ProtectedOriginals::Unprotect)
+                        .then(arp4_cli::documents::Unprotection::default);
+                    let mut result = store.convert(&source, encoding, unprotection.as_ref())?;
                     result["approved_by"] = json!(approved_by);
                     result["state"] = json!(if array(&result["converted"])?.is_empty() {
                         "unchanged"

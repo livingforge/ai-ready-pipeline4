@@ -88,6 +88,8 @@ enum Stage {
     Save,
     /// Reading what Office saved.
     Check,
+    /// Removing the rights management protection of what Office saved.
+    Unprotect,
 }
 
 /// What the worker leaves for the process that started it.
@@ -104,8 +106,32 @@ fn failed(stage: Stage, message: &str) -> anyhow::Error {
     Rejection(json!({"code":"office_conversion_failed","stage":stage,"message":message})).into()
 }
 
+/// The refusal of a conversion whose Open XML file, of the extension `format`,
+/// Office saved encrypted by IRM or a sensitivity label, which nobody let ARP
+/// remove.
+pub(crate) fn protected(format: &str) -> anyhow::Error {
+    failed(
+        Stage::Check,
+        &format!(
+            "Office opened the file and saved it as .{format}, but the copy is encrypted by IRM or a sensitivity label, which the original carries or Office puts on files it saves; with the user's approval of removing the protection too, convert it with documents convert --unprotect (import removes it where protected_originals of .arp/config.yml is unprotect)"
+        ),
+    )
+}
+
+/// The refusal of a conversion whose Open XML file, of the extension `format`,
+/// kept its rights management protection because of `error`.
+pub(crate) fn still_protected(format: &str, error: &anyhow::Error) -> anyhow::Error {
+    failed(
+        Stage::Unprotect,
+        &format!(
+            "Office saved the file as .{format} encrypted by IRM or a sensitivity label, and the protection could not be removed: {error:#}"
+        ),
+    )
+}
+
 /// Checks that `bytes`, which the application `name` saved as .`format`, are
-/// an Open XML package. Office reports no failure when rights management or
+/// an Open XML package, or one encrypted by rights management, whose
+/// protection the caller removes or refuses. Office reports no failure when
 /// a program that encrypts files as they are saved made something else of it.
 fn check(bytes: &[u8], name: &str, format: &str) -> Result<()> {
     if bytes.starts_with(b"PK\x03\x04") {
@@ -113,9 +139,7 @@ fn check(bytes: &[u8], name: &str, format: &str) -> Result<()> {
     }
     let opened = format!("{name} opened the file and saved it as .{format}, but");
     let message = match protection(bytes) {
-        Some(Protection::RightsManagement) => format!(
-            "{opened} the copy is encrypted by IRM or a sensitivity label, which the original carries or Office puts on files it saves; with an account allowed to, save the file in {name} as .{format} without the protection and import that"
-        ),
+        Some(Protection::RightsManagement) => return Ok(()),
         Some(Protection::Password) => format!(
             "{opened} the copy is encrypted with a password; save the file in {name} as .{format} without the password and import that"
         ),
@@ -133,7 +157,8 @@ fn check(bytes: &[u8], name: &str, format: &str) -> Result<()> {
 
 /// The Open XML package desktop Office saves of the binary Office file
 /// `original`, converted in a worker that uses `stage` for its files.
-/// `original` is not changed.
+/// `original` is not changed. The package may be encrypted by rights
+/// management, as Office saves what the original or a label policy protects.
 pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
     let format = original
         .extension()
@@ -184,7 +209,7 @@ pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
             let doing = match stage {
                 Stage::Start => "start to convert",
                 Stage::Open => "open",
-                Stage::Save | Stage::Check => "save",
+                Stage::Save | Stage::Check | Stage::Unprotect => "save",
             };
             let why = fs::read(&log)?;
             return Err(failed(
@@ -312,8 +337,9 @@ mod tests {
             }
             file.into_inner().into_inner()
         };
+        // The caller removes rights management protection or refuses it.
+        assert!(check(&encrypted(&["/EncryptedPackage"]), "Word", "docx").is_ok());
         for (bytes, told) in [
-            (encrypted(&["/EncryptedPackage"]), "sensitivity label"),
             (
                 encrypted(&["/EncryptedPackage", "/EncryptionInfo"]),
                 "with a password",

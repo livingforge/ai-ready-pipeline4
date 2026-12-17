@@ -222,7 +222,12 @@ impl Store {
                     skipped.push(json!({"document_id":id,"reason":format!("binary Office format; save as {replacement}, or convert it with documents convert once the user approves")}));
                     continue;
                 }
-                match self.convert_original(&path, &id, crate::office_conversion::convert) {
+                match self.convert_original(
+                    &path,
+                    &id,
+                    crate::office_conversion::convert,
+                    unprotection,
+                ) {
                     Ok((saved, record)) => {
                         id = string(&record["document_id"])?.to_owned();
                         ext = extension(&saved);
@@ -428,9 +433,22 @@ impl Store {
     /// characters than ASCII (`sample`). Below a folder, the originals that
     /// could not be converted are listed under `failed`, with the `code` and
     /// the `candidates` of an encoding not found unambiguously; they stay as
-    /// they were.
-    pub fn convert(&self, source: &Path, encoding: Option<&'static Encoding>) -> Result<Value> {
-        self.convert_with(source, crate::office_conversion::convert, encoding)
+    /// they were. An Open XML file Office saves encrypted by IRM or a
+    /// sensitivity label is unprotected with `unprotection`, and the original
+    /// then lists what was removed under `unprotected`; without it the
+    /// conversion is refused.
+    pub fn convert(
+        &self,
+        source: &Path,
+        encoding: Option<&'static Encoding>,
+        unprotection: Option<&Unprotection>,
+    ) -> Result<Value> {
+        self.convert_with(
+            source,
+            crate::office_conversion::convert,
+            encoding,
+            unprotection,
+        )
     }
 
     /// [`Self::convert`] with `converter` in place of desktop Office.
@@ -439,6 +457,7 @@ impl Store {
         source: &Path,
         converter: Converter,
         encoding: Option<&'static Encoding>,
+        unprotection: Option<&Unprotection>,
     ) -> Result<Value> {
         let (path, id) = self.resolve(source)?;
         let named = path.is_file();
@@ -447,7 +466,7 @@ impl Store {
         for (path, id) in self.originals_at(Some(source))? {
             let format = extension(&path);
             let outcome = if crate::document_source::binary_office_replacement(&format).is_some() {
-                self.convert_original(&path, &id, converter)
+                self.convert_original(&path, &id, converter, unprotection)
                     .map(|(_, record)| Some(record))
             } else if crate::text_conversion::is_text(&format) {
                 self.convert_text(&path, &id, encoding)
@@ -502,17 +521,38 @@ impl Store {
 
     /// Saves the binary Office original at `path`, of the ID `id`, as Open
     /// XML beside it and deletes it. Returns the path of the Open XML file
-    /// and the record of the conversion. Nothing changes when the conversion
-    /// fails or a file already has the Open XML file's name.
+    /// and the record of the conversion. Rights management protection on the
+    /// Open XML file is removed with `unprotection`, and refused without it.
+    /// Nothing changes when the conversion fails or a file already has the
+    /// Open XML file's name.
     fn convert_original(
         &self,
         path: &Path,
         id: &str,
         converter: Converter,
+        unprotection: Option<&Unprotection>,
     ) -> Result<(PathBuf, Value)> {
         let raw = fs::read(path)?;
         let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-        let converted = converter(path, stage.path())?;
+        let mut converted = converter(path, stage.path())?;
+        let mut unprotected = None;
+        if encryption::protection(&converted.bytes) == Some(Protection::RightsManagement) {
+            let format = &converted.format;
+            let Some(unprotection) = unprotection else {
+                return Err(crate::office_conversion::protected(format));
+            };
+            // Apart from the files the conversion left in its stage.
+            let work = stage.path().join("unprotect");
+            fs::create_dir(&work)?;
+            let copy = stage.path().join(format!("encrypted.{format}"));
+            fs::write(&copy, &converted.bytes)?;
+            let plain = (unprotection.rights_management)(&copy, &work)
+                .map_err(|error| crate::office_conversion::still_protected(format, &error))?;
+            converted.bytes = plain.bytes;
+            unprotected = Some(
+                json!({"protection":Protection::RightsManagement.name(),"removed":plain.removed}),
+            );
+        }
         // Only a package ARP opens takes the place of the original.
         if let Err(error) = crate::document_source::office_package(&converted.bytes) {
             bail!("the converted file is not an Open XML package: {error:#}");
@@ -535,10 +575,11 @@ impl Store {
         fs::remove_file(path).with_context(|| {
             format!("{target_id} was saved, but {id} could not be deleted; delete it")
         })?;
-        Ok((
-            target,
-            json!({"document_id":target_id,"from":id,"format":converted.format,"macros":converted.macros}),
-        ))
+        let mut record = json!({"document_id":target_id,"from":id,"format":converted.format,"macros":converted.macros});
+        if let Some(unprotected) = unprotected {
+            record["unprotected"] = unprotected;
+        }
+        Ok((target, record))
     }
 
     /// The import that starts a project with no document and no proposal
@@ -829,17 +870,21 @@ impl Store {
         let (mut source, mut id) = self.resolve(source)?;
         ensure!(source.is_file(), "import a file or use a folder: {id}");
         self.ensure_included(&id)?;
+        let unprotection = self.unprotection_at_import(unprotection)?;
         let mut converted = None;
         if crate::document_source::binary_office_replacement(&extension(&source)).is_some()
             && self.binary_originals()? == BinaryOriginals::Convert
         {
-            let (saved, record) =
-                self.convert_original(&source, &id, crate::office_conversion::convert)?;
+            let (saved, record) = self.convert_original(
+                &source,
+                &id,
+                crate::office_conversion::convert,
+                unprotection,
+            )?;
             id = string(&record["document_id"])?.to_owned();
             source = saved;
             converted = Some(record);
         }
-        let unprotection = self.unprotection_at_import(unprotection)?;
         let imported = contained(|| self.import_changed(&source, &id, force, unprotection));
         let imported = match converted {
             Some(_) => imported.context("the original was converted, but its import failed")?,
