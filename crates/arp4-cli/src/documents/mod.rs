@@ -830,6 +830,49 @@ impl Store {
     pub fn fingerprint(&self, dir: &Path) -> Result<Option<String>> {
         Ok(self.file_hashes(dir)?.map(|files| fingerprint_of(&files)))
     }
+    /// Whether the hash `key` of `record`, a formation, review or proposal of
+    /// the document in `dir`, names its content, whose fingerprint is `content`
+    /// with the files in `planned`. A document moved while it held edits the
+    /// record is not of keeps the record as it was, with the ID the record
+    /// names it by: with the edits taken back, it holds what the record names
+    /// but for that ID.
+    fn names_content(
+        &self,
+        dir: &Path,
+        record: &Value,
+        key: &str,
+        content: &str,
+        planned: &Planned,
+    ) -> Result<bool> {
+        if record[key] == content {
+            return Ok(true);
+        }
+        let Some(earlier) = record.get("moved_from") else {
+            return Ok(false);
+        };
+        let id = string(&earlier["document_id"])?;
+        let mut planned = planned.clone();
+        let path = dir.join("document.yml");
+        let mut meta = read_planned("document.yml", &path, &planned, "document")?;
+        meta["document_id"] = json!(id);
+        meta["source"]["path"] = json!(self.source_path(id)?);
+        planned.insert("document.yml".into(), Some(serialized(&path, &meta)?));
+        // The review of the structure interpretation binds the ID too.
+        if let Some(review) = earlier.get("structure_review") {
+            let path = dir.join("mappings.yml");
+            let mut mappings = read_planned("mappings.yml", &path, &planned, "mappings")?;
+            if let Some(hash) = mappings.pointer_mut("/interpretation/review/content_hash") {
+                *hash = review.clone();
+                planned.insert(
+                    "mappings.yml".into(),
+                    Some(stored_mappings(&path, &mappings)?),
+                );
+            }
+        }
+        Ok(self
+            .file_hashes_with(dir, &planned)?
+            .is_some_and(|files| record[key] == fingerprint_of(&files).as_str()))
+    }
     /// The hash of each fingerprinted file, with line endings normalized in text files.
     /// Records written by ARP are canonical, so a record's hash is also the hash of
     /// its canonical encoding.

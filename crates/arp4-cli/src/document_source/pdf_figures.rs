@@ -873,16 +873,30 @@ fn name(n: usize) -> String {
 /// outlines, and the fewest of them along one line.
 const OUTLINED_LETTERS: usize = 40;
 const OUTLINED_LINE: usize = 6;
+/// How many outlines a letter is drawn with, about: one or two of a Latin
+/// letter, three or more of a kanji.
+const LETTER_OUTLINES: usize = 3;
+/// The share of the small shapes of a page from which those of one size are
+/// the marks of a chart rather than letters.
+const ONE_SIZE: f64 = 0.2;
 
 /// Whether `paths` draw text as the outlines of its letters, as a page does
 /// whose text was made outlines before it was saved: many small filled
 /// shapes, most of what the page paints, that stand along lines, level or
-/// upright. Such a page holds no text to read; its letters are read from
-/// the page as it shows.
-fn written_in_outlines(paths: &[PdfPath]) -> bool {
+/// upright. The letters of such a page are read from the page as it shows.
+///
+/// `written` is how many characters the page holds as text. A page that
+/// holds some (its number, a header set when it was printed) is written in
+/// outlines when those are fewer than the letters drawn. As a chart with few
+/// labels is many small shapes along lines too, boxes (the cells of a heat
+/// map) and shapes of one size over and over (the marks of a plot) are then
+/// not taken for letters.
+fn written_in_outlines(paths: &[PdfPath], written: usize) -> bool {
     // The box of each filled closed shape as small as a letter, and how
     // many shapes the page paints.
     let mut letters: Vec<[f64; 4]> = vec![];
+    // The size, in tenths of a point, of those that are no boxes.
+    let mut sizes: BTreeMap<[i64; 2], usize> = BTreeMap::new();
     let mut shapes = 0;
     for path in paths {
         for (points, closed, curved) in super::page_layout::subpaths(&path.outline) {
@@ -901,11 +915,26 @@ fn written_in_outlines(paths: &[PdfPath]) -> bool {
                 && wide.max(high) <= 48.0
             {
                 letters.push(b);
+                let boxed = !curved
+                    && points.iter().all(|(x, y)| {
+                        (x - b[0]).min(b[2] - x) <= 0.05 && (y - b[1]).min(b[3] - y) <= 0.05
+                    });
+                if !boxed {
+                    let size = [wide, high].map(|side| (10.0 * side).round() as i64);
+                    *sizes.entry(size).or_default() += 1;
+                }
             }
         }
     }
     if letters.len() < OUTLINED_LETTERS || 2 * letters.len() < shapes {
         return false;
+    }
+    if written > 0 {
+        let most = ONE_SIZE * letters.len() as f64;
+        let drawn: usize = sizes.values().filter(|n| (**n as f64) < most).sum();
+        if drawn < OUTLINED_LETTERS || drawn <= LETTER_OUTLINES * written {
+            return false;
+        }
     }
     // Letters along a line end at one level (or, in an upright line, stand
     // about one middle).
@@ -937,8 +966,8 @@ fn written_in_outlines(paths: &[PdfPath]) -> bool {
 /// with the pages that draw it alike in the same place. The figures left
 /// out for their shape by `limits` are counted in `images.slender`.
 ///
-/// Gives the pages written in outlines ([`written_in_outlines`]) that hold
-/// no text: their letters are no figures, and none is made of them.
+/// Gives the pages written in outlines ([`written_in_outlines`]): their
+/// letters are no figures, and none is made of them.
 pub(super) fn read(
     doc: &Pdf,
     images: &mut ImageAssets,
@@ -967,15 +996,23 @@ pub(super) fn read(
         let (content, _) = super::pdf_content(&raw)?;
         let patterns = super::pdf_pattern_colors(doc, id);
         let paths = super::pdf_paths(doc, id, &content, turn, [x0, y1], &patterns);
-        let letters = written_in_outlines(&paths);
+        let letters = written_in_outlines(&paths, 0);
         if !letters && !drawn(&paths, x1 - x0, y1 - y0, !placements.is_empty()) {
             continue;
         }
         let tags = tags.get_or_insert_with(|| super::pdf_tags::read(doc));
         let page = super::pdf_page(doc, id, &mut fonts, tags, placements)?;
-        if letters && page.texts.iter().all(|text| text.trim().is_empty()) {
-            outlined.push(number);
-            continue;
+        if letters {
+            let written = page
+                .texts
+                .iter()
+                .flat_map(|text| text.chars())
+                .filter(|c| !c.is_whitespace())
+                .count();
+            if written_in_outlines(&page.paths, written) {
+                outlined.push(number);
+                continue;
+            }
         }
         let (pictures, slender) = figures(&page, &files, limits);
         if slender > 0 {
@@ -1060,8 +1097,8 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(written_in_outlines(&lines(true)));
-        assert!(written_in_outlines(&lines(false)));
+        assert!(written_in_outlines(&lines(true), 0));
+        assert!(written_in_outlines(&lines(false), 0));
         let scattered: Vec<PdfPath> = (0..48)
             .map(|n| {
                 letter(
@@ -1070,13 +1107,129 @@ mod tests {
                 )
             })
             .collect();
-        assert!(!written_in_outlines(&scattered));
+        assert!(!written_in_outlines(&scattered, 0));
         let mut figure = vec![
             filled(100.0, 100.0, 120.0, 60.0),
             filled(300.0, 100.0, 120.0, 60.0),
         ];
         figure.push(stroked((220.0, 130.0), (300.0, 130.0)));
-        assert!(!written_in_outlines(&figure));
+        assert!(!written_in_outlines(&figure, 0));
+    }
+
+    /// Outlines of letters of many sizes along lines, `count` of them.
+    fn outlined_text(count: usize) -> Vec<PdfPath> {
+        (0..count)
+            .map(|n| {
+                let (x, y) = (
+                    60.0 + 12.0 * (n % 40) as f64,
+                    100.0 + 16.0 * (n / 40) as f64,
+                );
+                let (right, top) = (
+                    x + 3.0 + 0.3 * (n % 23) as f64,
+                    y - 4.0 - 0.4 * (n % 11) as f64,
+                );
+                path(
+                    &format!("M{x},{y}L{right},{y}C{right},{top} {x},{top} {x},{top}Z"),
+                    Some("000000"),
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    /// A page written in outlines that holds a little text is one still; one
+    /// that holds more text than it draws letters is not, nor is a chart of
+    /// boxes or of marks of one size beside its few labels.
+    #[test]
+    fn a_page_written_in_outlines_may_hold_a_little_text() {
+        let page = outlined_text(300);
+        assert!(written_in_outlines(&page, 0));
+        assert!(written_in_outlines(&page, 1));
+        assert!(written_in_outlines(&page, 40));
+        assert!(!written_in_outlines(&page, 100));
+        assert!(!written_in_outlines(&page, 600));
+        let cells: Vec<PdfPath> = (0..300)
+            .map(|n| {
+                filled(
+                    60.0 + 14.0 * (n % 30) as f64,
+                    100.0 + 14.0 * (n / 30) as f64,
+                    12.0,
+                    12.0,
+                )
+            })
+            .collect();
+        assert!(!written_in_outlines(&cells, 10));
+        let marks: Vec<PdfPath> = (0..300)
+            .map(|n| {
+                letter(
+                    60.0 + 14.0 * (n % 30) as f64,
+                    100.0 + 14.0 * (n / 30) as f64,
+                )
+            })
+            .collect();
+        assert!(!written_in_outlines(&marks, 10));
+    }
+
+    /// Reads the figures of a page drawing 300 letters as outlines and
+    /// writing `text` as text: the pages written in outlines, and how many
+    /// figures are made.
+    fn read_outlined(text: &str) -> (Vec<u32>, usize) {
+        use lopdf::{Object, Stream, dictionary};
+        let mut content = String::new();
+        for n in 0..300 {
+            let (x, y) = (
+                60.0 + 12.0 * (n % 40) as f64,
+                700.0 - 12.0 * (n / 40) as f64,
+            );
+            let (right, top) = (
+                x + 3.0 + 0.3 * (n % 23) as f64,
+                y + 4.0 + 0.4 * (n % 11) as f64,
+            );
+            let _ = writeln!(
+                content,
+                "{x} {y} m {right} {y} l {right} {top} {x} {top} {x} {top} c h f"
+            );
+        }
+        let _ = writeln!(content, "BT /F1 9 Tf 60 400 Td ({text}) Tj ET");
+        let mut doc = Pdf::with_version("1.5");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut images = ImageAssets::default();
+        let outlined = read(
+            &doc,
+            &mut images,
+            Default::default(),
+            &AssetLimits::default(),
+        )
+        .unwrap();
+        (outlined, images.files.len())
+    }
+
+    /// A page number beside letters drawn as outlines does not make figures
+    /// of the letters.
+    #[test]
+    fn the_letters_of_a_page_with_a_page_number_are_no_figures() {
+        assert_eq!(read_outlined(""), (vec![1], 0));
+        assert_eq!(read_outlined("Page 1 / 10"), (vec![1], 0));
+        let (outlined, figures) = read_outlined(&"text ".repeat(60));
+        assert!(outlined.is_empty() && figures > 0);
     }
 
     /// A page 600 by 800 painting `paths`, whose sheet has `tables`.

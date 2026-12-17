@@ -2293,6 +2293,42 @@ pub(super) enum Correspondence<'a> {
 /// The reason the history gives for the operations alignment found.
 const ALIGNED: &str = "aligned with the version before";
 
+/// The refusal to import a changed original of the document or proposal in
+/// `dir` over its `pending` operations, whose rows and columns the new
+/// extraction must not be guessed to have, with the commands that take the
+/// operations back, the last first.
+fn pending_operations(dir: &Path, pending: &[Value]) -> Result<anyhow::Error> {
+    let meta = read(&dir.join("document.yml"), Some("document"))?;
+    let document = super::command_word(string(&meta["document_id"])?);
+    let proposal = if dir.join("proposal.json").is_file() {
+        " --proposal"
+    } else {
+        ""
+    };
+    let ids: Vec<&str> = pending
+        .iter()
+        .map(|operation| string(&operation["id"]))
+        .collect::<Result<_>>()?;
+    let mut next: Vec<String> = ids
+        .iter()
+        .rev()
+        .map(|id| {
+            format!(
+                "arp4 documents operations remove {document}{proposal} --id {}",
+                super::command_word(id)
+            )
+        })
+        .collect();
+    next.push(format!(
+        "arp4 documents import {} --adopt",
+        super::command_word(string(&meta["source"]["path"])?)
+    ));
+    Ok(super::Rejection(json!({"code":"pending_operations",
+        "message":format!("the original changed while operations {} are recorded on the document and not written to it, and where their rows and columns are in the changed original must not be guessed. Either put back the original they were recorded on and apply them, or take them back (the last first), import the original as it is now, and record again those still wanted; documents operations list {document}{proposal} shows what they do", ids.join(", ")),
+        "operations":ids,"next_actions":next}))
+    .into())
+}
+
 pub(super) fn reimport(
     dir: &Path,
     extraction: &Extraction,
@@ -2306,10 +2342,10 @@ pub(super) fn reimport(
     let mut layout = load(dir, &before, &Planned::new())?;
     if !trusted {
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
-        ensure!(
-            array(&mappings["operations"])?.is_empty(),
-            "ambiguous correspondence: apply recorded operations before reimport; pending identities must not be guessed"
-        );
+        let pending = array(&mappings["operations"])?;
+        if !pending.is_empty() {
+            return Err(pending_operations(dir, pending)?);
+        }
     }
     if trusted {
         let mappings = read_mappings(&dir.join("mappings.yml"))?;

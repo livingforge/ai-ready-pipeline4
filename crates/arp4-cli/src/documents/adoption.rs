@@ -137,6 +137,13 @@ impl Store {
                 if let Some(error) = row.get("error") {
                     skip["error"] = error.clone();
                 }
+                // As import --adopt says why it left a proposal.
+                if matches!(batch, Batch::Adopt)
+                    && row["state"] == "needs_record"
+                    && let Ok(Some(reason)) = self.kept_from_proposal(&id)
+                {
+                    skip["reason"] = json!(reason);
+                }
                 skipped.push(skip);
                 continue;
             }
@@ -235,11 +242,55 @@ impl Store {
         }
         let (f, _) = self.formation(&dir)?;
         Ok(
-            if formed_by_arp(&f) && self.fingerprint(&dir)?.as_deref() == f["content"].as_str() {
+            if formed_by_arp(&f)
+                && self.fingerprint(&dir)?.is_some_and(|content| {
+                    self.names_content(&dir, &f, "content", &content, &Planned::new())
+                        .unwrap_or(false)
+                })
+            {
                 None
             } else {
                 Some("edited")
             },
+        )
+    }
+    /// Why the proposal of `id`, not recorded and holding what import
+    /// extracted, is not adopted as extracted: what the adopted document keeps
+    /// (see [`Self::kept_from_import`]). None for a proposal that is recorded
+    /// or was changed, or that is adopted as extracted.
+    pub fn kept_from_proposal(&self, id: &str) -> Result<Option<&'static str>> {
+        let dir = self.proposal(id)?;
+        let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
+        let Some(content) = self.fingerprint(&dir)? else {
+            return Ok(None);
+        };
+        if dir.join("formation.json").exists()
+            || !self.names_content(&dir, &plan, "extracted", &content, &Planned::new())?
+        {
+            return Ok(None);
+        }
+        self.kept_from_import(id)
+    }
+    /// What adopting the proposal of `id` takes when the adopted document
+    /// keeps its work from it for `reason`: what it tells and the commands.
+    pub fn adoption_over_work(id: &str, reason: &str) -> (String, [String; 3]) {
+        let word = command_word(id);
+        let work = if reason == "reviewed" {
+            "has a review, of what it holds with any edits not written to its original"
+        } else {
+            "holds edits not written to its original, or content someone formed"
+        };
+        (
+            format!(
+                "The adopted document of {id} {work}, which adopting the proposal replaces: see what changes with documents diff, ask the user whether the original as it is now takes its place, then record and adopt the proposal and make again the edits still wanted. To keep the document instead, documents discard drops the proposal, and the original it was made from is put back."
+            ),
+            [
+                format!("arp4 documents diff {word} --proposal"),
+                format!(
+                    "arp4 documents record {word} --model <model> --actor <actor> --prompt <file>"
+                ),
+                format!("arp4 documents adopt {word}"),
+            ],
         )
     }
     /// Adopts the proposal import just made of `id` as it is, recorded as formed
@@ -338,6 +389,14 @@ impl Store {
         if self.holds_as_extracted(id, &proposal, &plan, &result.fingerprint)? {
             return self.adopt_import(id);
         }
+        if let Some(reason) = self.kept_from_proposal(id)? {
+            let (message, next) = Self::adoption_over_work(id, reason);
+            return Err(
+                Rejection(json!({"code":"adopted_document_kept","message":message,
+                "not_adopted":reason,"next_actions":next}))
+                .into(),
+            );
+        }
         // What apply or supersede extracted holds no edits to review: status
         // lists it adopted as extracted, and so does the reply.
         let extracted = self
@@ -378,7 +437,7 @@ impl Store {
         content: &str,
     ) -> Result<bool> {
         Ok(!dir.join("formation.json").exists()
-            && plan["extracted"] == content
+            && self.names_content(dir, plan, "extracted", content, &Planned::new())?
             && self.kept_from_import(id)?.is_none())
     }
     /// Adopts `proposal`, whose `plan` is its proposal.json, on what its
@@ -394,7 +453,8 @@ impl Store {
     ) -> Result<Value> {
         let (f, formation) = self.formation(proposal)?;
         ensure!(
-            plan["document_id"] == *document_id && f["content"] == fingerprint,
+            plan["document_id"] == *document_id
+                && self.names_content(proposal, &f, "content", fingerprint, &Planned::new())?,
             "proposal changed after record; record again"
         );
         let doc_id = string(&plan["document_id"])?;

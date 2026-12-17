@@ -106,12 +106,9 @@ impl Store {
         if base.is_some_and(|base| base != inspected.fingerprint) {
             return Err(base_changed(&inspected));
         }
-        if !inspected.source_current {
-            return Err(rejection(
-                "source_changed",
-                "the original changed or is missing; re-import it before editing operations",
-            ));
-        }
+        // An operation is taken back on the extraction the document was made
+        // of, so an original changed since does not keep it: import takes
+        // that original only once no operation is pending.
         let extraction = &inspected.extraction;
         let mappings_path = dir.join("mappings.yml");
         let mut mappings = read_mappings(&mappings_path)?;
@@ -300,7 +297,7 @@ impl Store {
         }
         // The interpretation of the extraction, which places cells that come
         // back in the tables they were in.
-        let interpreted = match self.interpretation(&inspected)? {
+        let interpreted = match self.recorded_interpretation(&inspected)? {
             Some((structure, _)) => Some(elements::interpreted_groups(
                 &layout,
                 extraction,
@@ -327,6 +324,8 @@ impl Store {
                     .clone();
                 let mut content = self.read_content(&dir, &file, extraction)?;
                 let rows = kind.ends_with("_rows");
+                // The IDs of the cells that come back.
+                let mut returned: Vec<String> = vec![];
                 if kind.starts_with("insert_") {
                     let prefix = format!("{operation}-");
                     let inserted = |key: &str| {
@@ -529,21 +528,30 @@ impl Store {
                             Some(elements::cell_id(&identity(0, row)?, &identity(1, column)?))
                         })
                         .collect();
-                    if let Some(classified) = interpreted.as_ref().and_then(|c| c.get(&page)) {
-                        let groups = match page_groups.entry(page.clone()) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(elements::metadata_groups(&layout_sheet.metadata)?)
-                            }
-                        };
-                        elements::restore_groups(groups, classified, &ids);
-                    }
+                    returned = ids;
                     restored.push(Restored {
                         file: file.clone(),
                         sheet: sheet.to_owned(),
                         page: page.clone(),
                         slots: Some(slots),
                     });
+                }
+                if let Some(classified) = interpreted.as_ref().and_then(|c| c.get(&page)) {
+                    let mut groups = elements::metadata_groups(&layout.sheet(&page)?.metadata)?;
+                    // The operation may have cost the cells it left their
+                    // headings, as a heading row deleted or a column inserted
+                    // across it does: they are again what the interpretation
+                    // makes them. Cells shifted are no longer where it has
+                    // them, and keep the tables carried with them.
+                    let shifted = remaining.iter().any(|o| {
+                        o["sheet"] == sheet
+                            && matches!(o["kind"].as_str(), Some("insert_cells" | "delete_cells"))
+                    });
+                    if !shifted {
+                        returned.extend(groups.iter().map(|(id, _)| id.to_string()));
+                    }
+                    elements::restore_groups(&mut groups, classified, &returned);
+                    page_groups.insert(page.clone(), groups);
                 }
                 pages.insert(file, content);
             }
@@ -1375,8 +1383,23 @@ mod tests {
         let unknown = refused(take_back(&project, "none"));
         assert_eq!(unknown["code"], "operation_not_found");
         assert_eq!(unknown["operations"], json!(["new"]));
-        fs::write(project.original(BOOK), b"changed").unwrap();
-        assert_eq!(code(take_back(&project, "new")), "source_changed");
         assert!(project.files() == before);
+    }
+
+    #[test]
+    fn an_operation_is_taken_back_when_the_original_changed() {
+        let project = Project::orders();
+        let before = project.files();
+        for original in [Some(b"changed"), None] {
+            let kept = fs::read(project.original(BOOK)).unwrap();
+            project.insert_rows("new", after("2"), 1).unwrap();
+            match original {
+                Some(bytes) => fs::write(project.original(BOOK), bytes).unwrap(),
+                None => fs::remove_file(project.original(BOOK)).unwrap(),
+            }
+            take_back(&project, "new").unwrap();
+            assert!(project.files() == before);
+            fs::write(project.original(BOOK), kept).unwrap();
+        }
     }
 }

@@ -156,7 +156,7 @@ impl Store {
             // As with_default_entries leaves them: the entries are its own.
             mappings["entries"] = json!([]);
             let (extraction, original) = with_added_sheets(extraction, &mappings["operations"])?;
-            let reviewed = self.reviewed(&metadata, dir, &fp)?;
+            let reviewed = self.reviewed(&metadata, dir, &fp, planned)?;
             if require_reviewed && !reviewed {
                 return Err(not_reviewed());
             }
@@ -366,7 +366,7 @@ impl Store {
                 );
             }
         }
-        let reviewed = self.reviewed(&metadata, dir, &fp)?;
+        let reviewed = self.reviewed(&metadata, dir, &fp, planned)?;
         if require_reviewed && !reviewed {
             return Err(not_reviewed());
         }
@@ -425,13 +425,19 @@ impl Store {
     /// Whether the review of the document in `dir`, whose management folder
     /// is `metadata`, is of its content as `fingerprint` names it. A review
     /// another version of ARP recorded has lapsed.
-    fn reviewed(&self, metadata: &Path, dir: &Path, fingerprint: &str) -> Result<bool> {
+    fn reviewed(
+        &self,
+        metadata: &Path,
+        dir: &Path,
+        fingerprint: &str,
+        planned: &Planned,
+    ) -> Result<bool> {
         let Some(r) = reading::recorded_review(&metadata.join("review.json"))? else {
             return Ok(false);
         };
         let (_, key) = self.formation(dir)?;
         ensure!(r["formation"] == key, "review/formation identity mismatch");
-        Ok(r["content"] == fingerprint)
+        self.names_content(dir, &r, "content", fingerprint, planned)
     }
     /// Where what an inspection found of the files `fingerprint` names is kept:
     /// valid for this program and the shared settings it read them with.
@@ -577,11 +583,27 @@ impl Store {
         &self,
         inspected: &Inspection,
     ) -> Result<Option<(crate::document_structure::Structure, Value)>> {
-        if !inspected.source_current || !structure_format(&inspected.meta)? {
+        if !inspected.source_current {
             return Ok(None);
         }
+        self.recorded_interpretation(inspected)
+    }
+    /// [`Store::interpretation`] of the original the document was made from,
+    /// whether or not that original has changed since.
+    pub(super) fn recorded_interpretation(
+        &self,
+        inspected: &Inspection,
+    ) -> Result<Option<(crate::document_structure::Structure, Value)>> {
+        if !structure_format(&inspected.meta)? {
+            return Ok(None);
+        }
+        let replay = if inspected.source_current {
+            crate::document_structure::replay_verified_corrections
+        } else {
+            crate::document_structure::replay_earlier_corrections
+        };
         // Inspection verified the extraction against this key.
-        crate::document_structure::replay_verified_corrections(
+        replay(
             &self.root,
             &inspected.mappings["interpretation"],
             inspected.original_extraction(),
@@ -861,7 +883,10 @@ impl Store {
             let formation = self.management(dir)?.join("formation.json");
             let (recorded, extracted) = if formation.exists() {
                 let (f, _) = self.formation(dir)?;
-                (f["content"] == r.fingerprint, adoption::formed_by_arp(&f))
+                (
+                    self.names_content(dir, &f, "content", &r.fingerprint, &Planned::new())?,
+                    adoption::formed_by_arp(&f),
+                )
             } else {
                 ensure!(is_proposal, "formation missing from adopted document");
                 (false, false)

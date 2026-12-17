@@ -51,6 +51,7 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 - **`spec structure render` の `--image` を省略できるようにしました。** 省略すると `evidence/<文書ID>/<領域ID>.png` に描き、応答の `image_path` がそのパスです。構造解釈の担当 Agent はパスを決めずに描きます（プロジェクトの外の一時フォルダを指定して拒否されることがありました）。
 - **`spec structure` のコマンドが文書IDを受け付けるようにしました。** `spec structure read <文書ID>`（`check`・`edit`・`render`・`region`・`review` も同じ）は、その文書の抽出結果と、`documents structure-read` が `.arp/work/structure/<文書ID>.yml` に書いた作業ビューを対象にします。ビューがなければ `structure_view_missing` で `documents structure-read` を案内します。`--extraction`・`--structure` は、別の場所のビューや単独の抽出結果を指すときに使います。`documents structure-save` も `--input` を省くとこのビューを保存します。構造解釈の担当 Agent は文書IDで作業し、原本のファイルを展開して読まないことを定義に明記しました。
 
+- **文字の大半が輪郭（アウトライン）で描かれたPDFのページを、ページ番号やヘッダーだけがフォントの文字で入っていても、ページの画像からOCRで読むようにしました。** これまではフォントの文字が1つでもあると、輪郭の文字を図（`figure-001.svg` など）として保存し、本文を読み取れませんでした。取り込み済みの文書は `documents import <PDF> --force` で読み直せます。
 - Excel・Word・PowerPoint・PDF・HTML・テキスト（TXT・Markdown・CSV・TSV）を取り込み、原本の位置つきで保存します。
 - 取り込んだ文書を横断して検索します（日本語の分かち書き、BM25、原本上の位置）。
 - **`documents view` の Excel の表示で、描かれない・形の違うものを直しました。** 1周する円弧を使ったユーザー設定の図形が描かれず、4段の矢印のアイコンセットの3段目（右上向き）が横向きの矢印になっていました。
@@ -59,6 +60,11 @@ ARP4 の版ごとの変更と、版の扱い方をまとめます。利用者に
 
 ### 編集と書き戻し
 
+- **見出し行の削除や、見出し付きの列の挿入を `documents operations remove` で取り消すと、表の見出しも戻るようにしました。** これまでは値だけが戻り、本文の表の記録のキーが見出し（`品目` など）ではなく列名（`A` など）のまま残っていました。
+- **レビューの後に編集を取り消した文書を `documents move` すると、文書が検証に失敗して編集もレビューもできなくなる（`review/formation identity mismatch`）のを直しました。**
+- **原本が外部で変わった（または見つからない）文書でも、未反映の操作を `documents operations remove` で取り消せるようにしました。** これまでは `import` が「操作を反映してから」、取り消しが「import してから」と互いを案内し、原本を元に戻すほかに進めませんでした。`import` の拒否は `pending_operations` になり、取り消しから取り込みまでのコマンドを `next_actions` に返します。
+- **採用済み文書に編集やレビューが残っているとき、`import` と `documents adopt` がその理由と次の手順を返すようにしました。** これまでは `import` が拒否される `adopt` を案内し、`adopt` は候補が変更されたという違う理由を返していました。`adopt` の拒否は `adopted_document_kept` になり、差分の確認から採用までのコマンドを返します。
+- **編集した文書を `documents move` した後に編集を取り消すと、移動しない場合と同じ状態（`adopted_as_extracted`・`reviewed`）に戻るようにしました。** これまでは編集が残っていなくても `needs_review` になっていました。
 - **`documents drawings place --width --height` を、既に1つのセルに固定した（大きさを保つ）図形に使ったとき、図形自身の大きさが変わらず、アンカーの大きさとずれていたのを直しました。** 図形自身の大きさも指定した値になります。
 - **`documents format --row-height` が、範囲の中でファイルにまだない行（セルを一度も書いていない行）の直後に既にある行が続くと `overlapping row height edits` で失敗していたのを直しました。** 範囲のすべての行に高さを付けます。
 - **`documents table convert` が、見出しに `&` や `<` を含む列の名前を `Q&amp;A` のように書いていたのを直しました。** 表の列名は見出しのセルと同じ `Q&A` になります。

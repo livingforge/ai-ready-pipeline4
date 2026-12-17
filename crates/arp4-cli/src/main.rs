@@ -641,10 +641,30 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         let mut proposals = !array(&result["imported"])?.is_empty();
                         // The proposals nobody forms are adopted as extracted,
                         // to read, edit and write back.
-                        let adopt_next = (!adopt && proposals).then(|| {
-                            let target = if scope.is_empty() { "--all" } else { &scope };
-                            json!([format!("arp4 documents adopt {target}")])
-                        });
+                        // Those whose adopted document keeps work are not
+                        // taken by it: what changes is shown first.
+                        let adopt_next = if !adopt && proposals {
+                            let imported = array(&result["imported"])?;
+                            let mut kept = vec![];
+                            for id in imported {
+                                let id = string(id)?;
+                                if store.kept_from_proposal(id)?.is_some() {
+                                    kept.push(format!(
+                                        "arp4 documents diff {} --proposal",
+                                        command_word(id)
+                                    ));
+                                }
+                            }
+                            let mut next = vec![];
+                            if kept.len() < imported.len() {
+                                let target = if scope.is_empty() { "--all" } else { &scope };
+                                next.push(format!("arp4 documents adopt {target}"));
+                            }
+                            next.extend(kept);
+                            Some(json!(next))
+                        } else {
+                            None
+                        };
                         if adopt {
                             let mut adopted = vec![];
                             let mut reviews_kept = vec![];
@@ -742,11 +762,24 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             }
                             // A proposal nobody forms is adopted as extracted,
                             // to read, edit and write back.
-                            if !adopt {
-                                result["next_actions"] = json!([format!(
-                                    "arp4 documents adopt {}",
-                                    string(&result["document_id"])?
-                                )]);
+                            // One whose adopted document keeps work is not.
+                            let id = string(&result["document_id"])?.to_owned();
+                            let kept = if result["state"] == "needs_record" {
+                                store.kept_from_proposal(&id)?
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = kept {
+                                let (detail, next) = Store::adoption_over_work(&id, reason);
+                                // What import says of versions comes first.
+                                result["detail"] = json!(match result["detail"].as_str() {
+                                    Some(earlier) => format!("{earlier} {detail}"),
+                                    None => detail,
+                                });
+                                result["next_actions"] = json!(next);
+                            } else if !adopt {
+                                result["next_actions"] =
+                                    json!([format!("arp4 documents adopt {id}")]);
                             }
                             if !output.full && result.get("structure").is_some() {
                                 summarize_carried(&mut result["structure"]);
@@ -3583,6 +3616,43 @@ fn edit_report(
                 "arp4 documents export {id} --reviewer <your-own-name> --out"
             )]
         });
+    }
+    // An operation is taken back though the original changed: the export is
+    // refused until that original is imported, once no operation is pending.
+    if result["state"] == "written"
+        && let Some(changed) = result["check"]["blockers"].as_array().and_then(|blockers| {
+            ["source_missing", "source_changed"]
+                .into_iter()
+                .find(|blocker| blockers.contains(&json!(blocker)))
+        })
+    {
+        let word = command_word(id);
+        let flag = if proposal { " --proposal" } else { "" };
+        let last = store
+            .operations(id, proposal)?
+            .last()
+            .and_then(|operation| operation["id"].as_str().map(command_word));
+        if changed == "source_missing" {
+            result["detail"] = json!(
+                "Written as shown. The original is missing: put it back before exporting or editing."
+            );
+            result.as_object_mut().unwrap().remove("next_actions");
+        } else if let Some(last) = last {
+            result["detail"] = json!(
+                "Written as shown. The original changed since it was imported: take back the operations still recorded, the last first, then import it."
+            );
+            result["next_actions"] = json!([format!(
+                "arp4 documents operations remove {word}{flag} --id {last}"
+            )]);
+        } else {
+            result["detail"] = json!(
+                "Written as shown. The original changed since it was imported: import it, then record again the operations still wanted."
+            );
+            result["next_actions"] = json!([format!(
+                "arp4 documents import {} --adopt",
+                command_word(&store.source_path(id)?)
+            )]);
+        }
     }
     // What the next value edit is based on, which agents otherwise read
     // check or the document again for, or sent the base the edit made old.

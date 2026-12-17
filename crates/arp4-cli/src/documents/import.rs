@@ -239,7 +239,16 @@ impl Store {
                         {
                             skipped.push(json!({"document_id":id,"reason":payload["message"]}));
                         }
-                        _ => {
+                        Some(payload) => {
+                            let mut record = json!({"document_id":id,"reason":payload["message"]});
+                            for key in ["code", "next_actions"] {
+                                if let Some(value) = payload.get(key) {
+                                    record[key] = value.clone();
+                                }
+                            }
+                            failed.push(record);
+                        }
+                        None => {
                             failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
                         }
                     },

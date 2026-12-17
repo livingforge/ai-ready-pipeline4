@@ -130,9 +130,11 @@ impl Store {
             return Ok(None);
         };
         let (_, formation) = self.formation(dir)?;
-        let content = self.fingerprint(dir)?;
+        let Some(content) = self.fingerprint(dir)? else {
+            return Ok(None);
+        };
         Ok((review["formation"] == formation.as_str()
-            && review["content"].as_str() == content.as_deref())
+            && self.names_content(dir, &review, "content", &content, &Planned::new())?)
         .then_some(review))
     }
 

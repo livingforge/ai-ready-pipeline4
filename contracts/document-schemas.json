@@ -11918,6 +11918,25 @@
         "minLength": 1,
         "type": "string"
       },
+      "moved_from": {
+        "additionalProperties": false,
+        "description": "文書の移動（documents move）の前のID。content がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。content はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。",
+        "properties": {
+          "document_id": {
+            "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$",
+            "type": "string"
+          },
+          "structure_review": {
+            "description": "移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
       "prompt_sha256": {
         "pattern": "^[a-f0-9]{64}$",
         "type": "string"
@@ -15017,6 +15036,25 @@
         "pattern": "^[a-f0-9]{64}$",
         "type": "string"
       },
+      "moved_from": {
+        "additionalProperties": false,
+        "description": "文書の移動（documents move）の前のID。extracted がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。extracted はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。",
+        "properties": {
+          "document_id": {
+            "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$",
+            "type": "string"
+          },
+          "structure_review": {
+            "description": "移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
       "schema_version": {
         "const": "1"
       }
@@ -15077,6 +15115,25 @@
       "formation": {
         "pattern": "^[a-f0-9]{64}$",
         "type": "string"
+      },
+      "moved_from": {
+        "additionalProperties": false,
+        "description": "文書の移動（documents move）の前のID。content がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。content はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。",
+        "properties": {
+          "document_id": {
+            "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$",
+            "type": "string"
+          },
+          "structure_review": {
+            "description": "移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
       },
       "reading": {
         "description": "The hash of what the reviewed content reads as, without the versions and stored forms of its records. Adopting a proposal that reads the same, such as a re-import of an unchanged original by a version that stores documents otherwise, keeps the review.",

@@ -2485,6 +2485,9 @@
 | <code>/properties/by</code> | <code>{"description":"The content is what ARP extracted from the original, adopted without forming: by import as imported, by apply as re-extracted after writing back a confirmed export, by supersede as the later version a document carried from the earlier one takes. No actor, model or prompt.","enum":["import","apply","supersede"]}</code> |
 | <code>/properties/content</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/model</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/moved_from</code> | <code>{"additionalProperties":false,"description":"文書の移動（documents move）の前のID。content がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。content はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。","required":["document_id"],"type":"object"}</code> |
+| <code>/properties/moved_from/properties/document_id</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
+| <code>/properties/moved_from/properties/structure_review</code> | <code>{"description":"移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/prompt_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 | <code>/oneOf/0</code> | <code>{"required":["actor","model","prompt_sha256"]}</code> |
@@ -3053,6 +3056,9 @@
 | <code>/properties/base</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":["string","null"]}</code> |
 | <code>/properties/document_id</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
 | <code>/properties/extracted</code> | <code>{"description":"importが抽出したままの候補の内容の指紋。候補の内容がこれと同じ（誰も変更していない）なら、recordせずにadoptで抽出したまま採用できる。","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+| <code>/properties/moved_from</code> | <code>{"additionalProperties":false,"description":"文書の移動（documents move）の前のID。extracted がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。extracted はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。","required":["document_id"],"type":"object"}</code> |
+| <code>/properties/moved_from/properties/document_id</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
+| <code>/properties/moved_from/properties/structure_review</code> | <code>{"description":"移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 
 ## review
@@ -3062,6 +3068,9 @@
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","content","reading","reviewer","formation"],"type":"object"}</code> |
 | <code>/properties/content</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/formation</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
+| <code>/properties/moved_from</code> | <code>{"additionalProperties":false,"description":"文書の移動（documents move）の前のID。content がその時点の本文ではなく、まだ取り消せる編集の前の本文を指したまま移動した場合だけ持つ。content はこのIDの文書としての本文の指紋で、編集を取り消した本文をこのIDに読み替えて照合する。","required":["document_id"],"type":"object"}</code> |
+| <code>/properties/moved_from/properties/document_id</code> | <code>{"pattern":"^[^/\\\\:*?\"&lt;&gt;&#124;]+(/[^/\\\\:*?\"&lt;&gt;&#124;]+)*$","type":"string"}</code> |
+| <code>/properties/moved_from/properties/structure_review</code> | <code>{"description":"移動前のIDで記録された構造解釈のレビューのcontent_hash。移動で書き直した場合だけ持つ。","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/reading</code> | <code>{"description":"The hash of what the reviewed content reads as, without the versions and stored forms of its records. Adopting a proposal that reads the same, such as a re-import of an unchanged original by a version that stores documents otherwise, keeps the review.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/reviewer</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"2"}</code> |

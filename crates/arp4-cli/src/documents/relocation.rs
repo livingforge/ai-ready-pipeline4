@@ -315,7 +315,13 @@ impl Store {
                     .fingerprint(&dir)?
                     .with_context(|| format!("{area}/{id} has no document.yml"))?;
                 let formed = dir.join("formation.json").is_file()
-                    && self.formation(&dir)?.0["content"] == fingerprint;
+                    && self.names_content(
+                        &dir,
+                        &self.formation(&dir)?.0,
+                        "content",
+                        &fingerprint,
+                        &Planned::new(),
+                    )?;
                 let mappings = read_mappings(&dir.join("mappings.yml"))?;
                 let structure_review = mappings["interpretation"]["review"]["content_hash"]
                     .as_str()
@@ -496,20 +502,66 @@ impl Store {
             kept.from,
             self.source_path(&kept.to)?
         );
+        // What the records say of the content as it was, read before it is
+        // renamed.
+        let formation = dir
+            .join("formation.json")
+            .is_file()
+            .then(|| self.formation(&dir))
+            .transpose()?;
+        let review = super::reading::recorded_review(&dir.join("review.json"))?.filter(|review| {
+            formation
+                .as_ref()
+                .is_some_and(|(_, key)| review["formation"] == key.as_str())
+        });
+        let extracted = kept.area == "changes"
+            && self.names_content(
+                &dir,
+                &read(&dir.join("proposal.json"), Some("proposal"))?,
+                "extracted",
+                &kept.fingerprint,
+                &Planned::new(),
+            )?;
         let path = dir.join("document.yml");
         let mut meta = read(&path, Some("document"))?;
         meta["document_id"] = json!(kept.to);
         meta["source"]["path"] = json!(self.source_path(&kept.to)?);
         journal.write(&path, &serialized(&path, &meta)?)?;
+        let mut result = json!({"from":kept.from,"to":kept.to});
+        if kept.area == "changes" {
+            result["proposal"] = json!(true);
+        }
+        let mut rebound = None;
+        if let Some(earlier) = &kept.structure_review {
+            let structure = self.rebind_structure(journal, kept, &dir, earlier)?;
+            rebound = (structure == "kept").then_some(earlier);
+            result["structure_review"] = json!(structure);
+        }
+        let fingerprint = self.fingerprint(&dir)?.context("document.yml missing")?;
+        // A record of the content as it is names it under its new ID. One of
+        // the content before edits the document still holds stays as it is,
+        // with the ID it is of, as the edits may be taken back.
+        let rename = |record: &mut Value, key: &str, current: bool| {
+            if current {
+                record[key] = json!(fingerprint);
+            }
+            let earlier = record["moved_from"]["document_id"].as_str();
+            if current || earlier == Some(kept.to.as_str()) {
+                if let Some(record) = record.as_object_mut() {
+                    record.remove("moved_from");
+                }
+            } else if earlier.is_none() {
+                record["moved_from"] = json!({"document_id":kept.from});
+                if let Some(hash) = rebound {
+                    record["moved_from"]["structure_review"] = json!(hash);
+                }
+            }
+        };
         if kept.area == "changes" {
             let path = dir.join("proposal.json");
             let mut proposal = read(&path, Some("proposal"))?;
             proposal["document_id"] = json!(kept.to);
-            // A proposal holding what import extracted still does under its
-            // new ID, whose document.yml names it.
-            if proposal["extracted"] == kept.fingerprint.as_str() {
-                proposal["extracted"] = json!(self.fingerprint(&dir)?);
-            }
+            rename(&mut proposal, "extracted", extracted);
             if kept.based {
                 proposal["base"] = json!(
                     adopted
@@ -519,34 +571,23 @@ impl Store {
             }
             journal.write(&path, &serialized(&path, &proposal)?)?;
         }
-        let mut result = json!({"from":kept.from,"to":kept.to});
-        if kept.area == "changes" {
-            result["proposal"] = json!(true);
-        }
-        if let Some(earlier) = &kept.structure_review {
-            result["structure_review"] =
-                json!(self.rebind_structure(journal, kept, &dir, earlier)?);
-        }
-        let fingerprint = self.fingerprint(&dir)?.context("document.yml missing")?;
-        if kept.formed {
+        if let Some((mut formation, _)) = formation {
+            rename(&mut formation, "content", kept.formed);
             let path = dir.join("formation.json");
-            let mut formation = read(&path, Some("formation"))?;
-            formation["content"] = json!(fingerprint);
             journal.write(&path, &serialized(&path, &formation)?)?;
         }
-        if kept.reviewed {
-            let path = dir.join("review.json");
-            let mut review = read(&path, Some("review"))?;
-            review["content"] = json!(fingerprint);
+        if let Some(mut review) = review {
+            rename(&mut review, "content", kept.reviewed);
             review["formation"] = json!(self.formation(&dir)?.1);
+            let path = dir.join("review.json");
             journal.write(&path, &serialized(&path, &review)?)?;
-            ensure!(
-                self.current_review(&dir)?.is_some(),
-                "the review of {} did not follow it to {}",
-                kept.from,
-                kept.to
-            );
         }
+        ensure!(
+            !kept.reviewed || self.current_review(&dir)?.is_some(),
+            "the review of {} did not follow it to {}",
+            kept.from,
+            kept.to
+        );
         result["reviewed"] = json!(kept.reviewed);
         result["fingerprint"] = json!(fingerprint);
         Ok(result)
