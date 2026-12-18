@@ -418,7 +418,14 @@ pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
     }
     ensure_lines(
         &under(&root, ".arp/.gitignore")?,
-        &["/work/", "/cache/", "/view/", "/approvals/", "/local.yml"],
+        &[
+            "/work/",
+            "/cache/",
+            "/view/",
+            "/approvals/",
+            "/local.yml",
+            LOCK_FILES,
+        ],
     )?;
     // Agents asked about the documents searched these files themselves,
     // without the skill: the folder tells them what reads it. A README the
@@ -478,12 +485,65 @@ fn defaults(schema: &Value) -> Option<Value> {
 }
 
 /// Appends the lines a file lacks, keeping what the user already wrote.
+/// The line of `.arp/.gitignore` that keeps the lock files out of Git.
+const LOCK_FILES: &str = "/*.lock";
+
+/// Takes the lock at `path` for this process until the returned file is
+/// closed, or fails with `busy` while another process holds it.
+///
+/// The lock is the operating system's lock on the open file, not the file
+/// being there: when a process ends, however it ends, the system gives the
+/// lock up, so a lock file left behind, or one checked out from Git, holds
+/// nothing. The file is kept: a process that deleted it could let a second
+/// process lock a new file while a third still held the old one. The lock
+/// files of `.arp/` are kept out of Git, in projects made before too; see
+/// [`remove_lock`] for a project that no longer uses `.arp/`.
+pub fn lock(path: &Path, busy: &str) -> Result<fs::File> {
+    let folder = path.parent().context("lock file has no folder")?;
+    fs::create_dir_all(folder)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => anyhow::bail!("{busy}"),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    if folder.file_name() == Some(".arp".as_ref()) {
+        ensure_lines(&folder.join(".gitignore"), &[LOCK_FILES])?;
+    }
+    Ok(file)
+}
+
+/// Removes the lock file at `path` that `file` holds the lock of, and the
+/// `.gitignore` beside it if [`lock`] wrote it and it holds nothing else,
+/// then gives the lock up: for a run that leaves nothing else of ARP in its
+/// folder, which the caller then removes. The file is removed while held, so
+/// a run that opens it after finds no file and makes a new one; only a run
+/// that opened it in the instant before could lock the removed file.
+pub fn remove_lock(file: fs::File, path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(folder) = path.parent() {
+        let ignore = folder.join(".gitignore");
+        if fs::read(&ignore).is_ok_and(|text| text == format!("{LOCK_FILES}\n").as_bytes()) {
+            let _ = fs::remove_file(ignore);
+        }
+    }
+    drop(file);
+}
+
+/// Appends to the file at `path` each of `lines` it does not have, writing
+/// it only when one is missing.
 pub(crate) fn ensure_lines(path: &Path, lines: &[&str]) -> Result<()> {
     let mut contents = if path.exists() {
         fs::read_to_string(path)?
     } else {
         String::new()
     };
+    let before = contents.len();
     for line in lines {
         if !contents.lines().any(|existing| existing == *line) {
             if !contents.is_empty() && !contents.ends_with('\n') {
@@ -492,6 +552,9 @@ pub(crate) fn ensure_lines(path: &Path, lines: &[&str]) -> Result<()> {
             contents.push_str(line);
             contents.push('\n');
         }
+    }
+    if contents.len() == before {
+        return Ok(());
     }
     crate::data::replace(path, contents.as_bytes())
 }

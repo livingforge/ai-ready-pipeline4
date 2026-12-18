@@ -94,11 +94,11 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 - 編集は、読み取った内容のハッシュ（`base`）と原本の SHA-256 を要求に含めます。現在と合わなければ `base_changed`・`source_changed` で拒否します。
 - 書き戻しは、反映の直前と直後にも原本を確かめます。反映後の再取り込みに失敗したら、原本を元に戻します。
-- 更新系のコマンドはロックファイルで排他します。workflow は OS のロックを使います。
+- 更新系のコマンドは、ロックファイルに対する OS のロックで排他します。プロセスが強制終了しても OS がロックを解くので、残ったロックファイルや Git から取り出したロックファイルで更新が止まることはありません。
 - 保存は、同じフォルダーの一時ファイルへ書いて同期し、rename で置き換えます。
-- テスト: `typed_values_check_base_type_old_value_and_leave_original_untouched`、`row_edits_refuse_mistakes_without_writing`、`external_source_change_is_preserved_then_reimported_and_applied`、`structure_edit_cli_exposes_revision_and_honors_document_lock`。
+- テスト: `typed_values_check_base_type_old_value_and_leave_original_untouched`、`row_edits_refuse_mistakes_without_writing`、`external_source_change_is_preserved_then_reimported_and_applied`、`structure_edit_cli_exposes_revision_and_honors_document_lock`、`a_lock_file_left_behind_stops_no_update_and_git_ignores_lock_files`、`a_save_while_another_holds_the_lock_is_refused_and_leaves_the_lock`、`a_running_installation_holds_off_another`。
 
-**残る危険:** 文書のロックは目印のファイルです。コマンドが異常終了するとロックが残り、手で消すまで更新できません。
+**残る危険:** 実行中にロックファイルを削除すると、次のコマンドが新しいファイルでロックを取り、2つの更新が同時に走ります。ロックは待たずに拒否するので、同時に始めたコマンドの片方は失敗します。
 
 ### 6. 承認の偽装
 

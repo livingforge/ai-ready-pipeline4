@@ -112,20 +112,10 @@ pub fn update(root: &Path, change: Change, additional: Vec<spec::Input>) -> Resu
 fn write(r: &Registry, out: &Path) -> Result<()> {
     let parent = out.parent().context("registry has no parent")?;
     fs::create_dir_all(parent)?;
-    let lock_path = parent.join("registry.lock");
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .context("registry update already running")?;
-    struct Lock(std::path::PathBuf, Option<fs::File>);
-    impl Drop for Lock {
-        fn drop(&mut self) {
-            drop(self.1.take());
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let _lock = Lock(lock_path, Some(lock));
+    let _lock = crate::project::lock(
+        &parent.join("registry.lock"),
+        "registry update already running; retry after it finishes; do not delete the lock file",
+    )?;
     if out.exists() {
         // The manifest names the registry and its files; the registry was
         // validated when it was read to be changed.
@@ -224,6 +214,12 @@ mod tests {
             .collect()
     }
 
+    /// What a save leaves beside the registry: its lock file, no longer
+    /// held, and no staging folder.
+    fn beside() -> BTreeSet<String> {
+        BTreeSet::from(["registry".to_owned(), "registry.lock".to_owned()])
+    }
+
     #[test]
     fn a_saved_registry_loads_as_the_same_records_from_one_file_each() {
         let r = with_authored();
@@ -260,8 +256,7 @@ mod tests {
         // Each file holds the canonical encoding the manifest fingerprints.
         let record = fs::read(root.join("records/REQ-000001.json")).unwrap();
         assert_eq!(hash(&record), r.manifest.records["REQ-000001"]);
-        // Neither the lock nor the staging folder is left beside it.
-        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+        assert_eq!(names(dir.path()), beside());
     }
 
     #[test]
@@ -296,18 +291,33 @@ mod tests {
             "{error}"
         );
         assert_eq!(contents(&root), before);
-        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+        assert_eq!(names(dir.path()), beside());
     }
 
     #[test]
     fn a_save_while_another_holds_the_lock_is_refused_and_leaves_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("registry.lock");
-        fs::write(&lock, b"").unwrap();
+        let lock = fs::File::create(dir.path().join("registry.lock")).unwrap();
+        lock.lock().unwrap();
         let error = message(save(&fixture(), &dir.path().join("registry")));
         assert!(error.contains("registry update already running"), "{error}");
-        assert!(lock.exists());
         assert!(!dir.path().join("registry").exists());
+        // The lock is still the other's.
+        let probe = fs::File::open(dir.path().join("registry.lock")).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    /// A lock file left by an update that was killed, or checked out from
+    /// Git, holds nothing.
+    #[test]
+    fn a_lock_file_no_process_holds_does_not_stop_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("registry.lock"), b"left behind").unwrap();
+        save(&fixture(), &dir.path().join("registry")).unwrap();
+        assert_eq!(names(dir.path()), beside());
     }
 
     #[test]
@@ -331,7 +341,7 @@ mod tests {
             fs::read(root.join("records/SPEC-000001.json")).unwrap(),
             bytes(&r.entries["SPEC-000001"]).unwrap()
         );
-        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+        assert_eq!(names(dir.path()), beside());
     }
 
     #[test]
@@ -349,7 +359,7 @@ mod tests {
         let c = change(&r, json!({"entries":[dangling]}));
         assert!(message(update(&root, c, vec![])).contains("dangling relationship"));
         assert_eq!(contents(&root), before);
-        assert_eq!(names(dir.path()), BTreeSet::from(["registry".to_owned()]));
+        assert_eq!(names(dir.path()), beside());
     }
 
     /// The manifest names the files to read: a name that is no record ID,

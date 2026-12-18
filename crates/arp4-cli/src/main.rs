@@ -25,15 +25,13 @@ use response::{Output, omit_hashes};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
-struct Lock {
-    path: PathBuf,
-    file: Option<fs::File>,
-}
-impl Drop for Lock {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
+/// Takes the lock of the commands that change the documents of the project
+/// at `root`, held until the file is closed.
+fn documents_lock(root: &std::path::Path) -> Result<fs::File> {
+    arp4_cli::project::lock(
+        &under(root, ".arp/rust-documents.lock")?,
+        "another document operation is running in this project; retry after it finishes; do not delete the lock file",
+    )
 }
 fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
     let output = cli.output;
@@ -227,19 +225,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             let mutate = operation_log::changes_documents(&command)
                 || matches!(command, DocumentCommand::SearchRefresh { .. });
             let _lock = if mutate {
-                let path = under(&root, ".arp/rust-documents.lock")?;
-                fs::create_dir_all(path.parent().unwrap())?;
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .context(
-                        "another Rust document operation is running (or stale lock remains)",
-                    )?;
-                Some(Lock {
-                    path,
-                    file: Some(file),
-                })
+                Some(documents_lock(&root)?)
             } else {
                 None
             };

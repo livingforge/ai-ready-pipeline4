@@ -14,19 +14,7 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                     | StructureCommand::Review { .. }
                     | StructureCommand::Edit { .. }
             ) {
-                let path = under(&root, ".arp/rust-documents.lock")?;
-                fs::create_dir_all(path.parent().unwrap())?;
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .context(
-                        "another Rust document operation is running (or stale lock remains)",
-                    )?;
-                Some(Lock {
-                    path,
-                    file: Some(file),
-                })
+                Some(documents_lock(&root)?)
             } else {
                 None
             };

@@ -237,17 +237,6 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-struct Lock {
-    path: PathBuf,
-    file: Option<fs::File>,
-}
-impl Drop for Lock {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// What bringing the skills of a project in step with this build changes,
 /// or changed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -515,21 +504,19 @@ fn run(
         return Ok(planned.sync);
     }
     let lock_path = checked(&root, LOCK)?;
-    fs::create_dir_all(lock_path.parent().unwrap())?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .context("cannot acquire skill installation lock; another installation may be running")?;
-    let lock = Lock {
-        path: lock_path,
-        file: Some(file),
-    };
+    let lock = crate::project::lock(
+        &lock_path,
+        "another skill installation is running in this project; retry after it finishes; do not delete the lock file",
+    )?;
     // Planned again under the lock: another run may have changed the files.
     let outcome = plan(&root, assets, added, agents, shell)
         .and_then(|planned| apply(&root, &planned.changes).map(|()| planned.sync));
-    drop(lock);
-    crate::data::remove_empty_directories(&root.join(".arp"), &root);
+    // A project left with no skills and no record keeps nothing in .arp/
+    // for them, nor the lock.
+    if !root.join(RECORD).exists() {
+        crate::project::remove_lock(lock, &lock_path);
+        crate::data::remove_empty_directories(&root.join(".arp"), &root);
+    }
     outcome
 }
 
@@ -740,8 +727,19 @@ mod tests {
             let record: Value =
                 serde_json::from_slice(&fs::read(root.join(RECORD)).unwrap()).unwrap();
             crate::data::validate("skills-record", &record).unwrap();
-            assert!(!root.join(LOCK).exists());
+            assert_free(root);
         }
+    }
+
+    /// The lock file of the installation at `root` is there, held by no
+    /// process, and kept out of Git.
+    fn assert_free(root: &Path) {
+        let lock = fs::File::open(root.join(LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(
+            fs::read(root.join(".arp/.gitignore")).unwrap(),
+            b"/*.lock\n"
+        );
     }
 
     #[test]
@@ -783,13 +781,26 @@ mod tests {
     fn a_running_installation_holds_off_another() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        put(root, LOCK, b"another installer");
-        assert!(run(root, &assets(), &[Host::Github], &[], None, true).is_err());
-        assert_eq!(fs::read(root.join(LOCK)).unwrap(), b"another installer");
+        put(root, LOCK, b"");
+        let other = fs::File::open(root.join(LOCK)).unwrap();
+        other.lock().unwrap();
+        let error = run(root, &assets(), &[Host::Github], &[], None, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another skill installation is running"),
+            "{error}"
+        );
         assert!(!root.join(".github").exists());
         // Telling what would change takes no lock.
         let planned = run(root, &assets(), &[Host::Github], &[], None, false).unwrap();
         assert_eq!(planned.written, [SKILL]);
+        // Once the other installation ends, however it ends, its lock file
+        // holds nothing.
+        drop(other);
+        let synced = run(root, &assets(), &[Host::Github], &[], None, true).unwrap();
+        assert_eq!(synced.written, [SKILL]);
+        assert_free(root);
     }
 
     #[test]

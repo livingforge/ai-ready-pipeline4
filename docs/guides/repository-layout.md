@@ -33,7 +33,10 @@ repository/
       .gitattributes                ブランチ間で両方の行を残して併合する（merge=union）
     cache/                          出力・閲覧用文書（Git対象外）
     work/                           実行状態・一時処理（Git対象外）
+    *.lock                          更新の排他に使うロック（rust-documents.lock・skills.lock・registry.lock。Git対象外）
 ```
+
+ロックは OS のファイルロックで、ファイルがあることではなく、実行中のプロセスがそのファイルを開いてロックしていることで排他します。プロセスがどう終わっても（強制終了でも）OS がロックを解くので、ファイルが残っていても次のコマンドは止まりません。ファイルは消さずに残します。`.arp/.gitignore` の `/*.lock` でGitから外します。この行は `documents init` が書き、以前に作ったプロジェクトでも、ロックを取る最初の更新で追加します。以前の版でロックファイルをコミットしてしまった場合は、`git rm --cached .arp/*.lock` で管理から外します。
 
 文書本文の正本は元のOffice等のファイルです。ARPはそのコピーを保存しません。文書IDはsourcesフォルダからの原本の相対パス（拡張子込み）で、`.arp/documents/` と `.arp/changes/` は原本のフォルダ構造をそのまま映します。フォルダ名やファイル名に識別用のハッシュは付けません。原本ハッシュは `document.yml` の中で変更検出に使います。`extraction.json`・`layout.yml`・本文・`mappings.yml` は原本ハッシュを持たないため（構造解釈の修正記録があればその対象の版だけを持つ）、内容を変えずに保存し直した原本を再importしても、変わるのは `document.yml` の原本ハッシュと成形記録（`formation.json`）の内容ハッシュの2行だけです。
 
