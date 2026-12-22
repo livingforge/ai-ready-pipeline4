@@ -453,8 +453,8 @@ mod tests {
         let text = markdown(
             &document(json!([
                 {"text":"見出し\n2行目"},
-                {"table":{"title":"明細","notes":["単位: 円"],"columns":["区分","商品","金額"],"rows":[
-                    {"区分":"A","children":[{"商品":"x|y","金額":"=B2*C2"},{"商品":"z","金額":3}]}]}},
+                {"table":{"title":"明細","notes":["単位: 円"],"columns":{"A":"区分","B":"商品","C":"金額"},"rows":[
+                    {"A":"A","children":[{"B":"x|y","C":"=B2*C2"},{"B":"z","C":3}]}]}},
                 {"blank":null},
                 {"formula":"=SUM(A1:A2)"},
                 {"drawing":null},

@@ -2283,8 +2283,9 @@ pub(super) fn complete(sheet: &LayoutSheet, metadata: &mut [Meta]) -> Result<()>
 }
 
 /// The version of content pages: tables as the trees of their records and
-/// categories, with the text written against each as its title and notes.
-pub(crate) const CONTENT_VERSION: &str = "10";
+/// categories, with the text written against each as its title and notes,
+/// their records keyed by the names of their columns.
+pub(crate) const CONTENT_VERSION: &str = "11";
 
 /// The YAML of the content `page` of `layout` as a file holds it, each
 /// diagram written together, as [`crate::document_body::yaml`] orders it.
@@ -2312,11 +2313,12 @@ pub(super) fn content_bytes(page: &Encoded, layout: &Layout) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Stores [`content_bytes`] at `path`, written as they are made.
-pub(super) fn write_page(path: &Path, page: &Encoded, layout: &Layout) -> Result<()> {
+/// Stores [`content_bytes`] at `path`, written as they are made. Returns the
+/// hash the fingerprint of the document takes of the file.
+pub(super) fn write_page(path: &Path, page: &Encoded, layout: &Layout) -> Result<String> {
     let sheet = layout.sheet(string(&page.fields["page_id"])?)?;
     let diagrams = super::diagrams::of(sheet)?;
-    crate::data::replace_streamed(path, |out| {
+    crate::data::replace_streamed_hashed(path, super::hashed_as_text(path), |out| {
         crate::document_body::encoded_yaml_to(page, &sheet.metadata, &diagrams, out)
     })
 }
@@ -2960,7 +2962,7 @@ pub(super) fn decode(page: &Value, layout: &Layout) -> Result<Value> {
 pub(super) fn decode_grid(page: Content, layout: &Layout) -> Result<GridPage> {
     ensure!(
         page.fields["schema_version"] == CONTENT_VERSION,
-        "Document content must use the tree of table records; re-import the original"
+        "Document content was written by another version of ARP; re-import the original with documents import --force"
     );
     let typed = layout.sheet(string(&page.fields["page_id"])?)?;
     // The body is read beside its metadata rather than joined into a copy,
@@ -3012,7 +3014,7 @@ pub(super) fn read_grid(text: &str, layout: &Layout) -> Option<GridPage> {
 fn ensure_version(fields: &serde_json::Map<String, Value>) -> Result<()> {
     ensure!(
         fields.get("schema_version") == Some(&json!(CONTENT_VERSION)),
-        "Document content must use the tree of table records; re-import the original"
+        "Document content was written by another version of ARP; re-import the original with documents import --force"
     );
     Ok(())
 }

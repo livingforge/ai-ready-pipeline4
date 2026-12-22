@@ -1,9 +1,11 @@
-//! Bodies and their value-free layout metadata. A table body is the tree of
-//! its records: each record a node keyed by the headings over its columns,
-//! under the record whose names head it or the category over it, a node of
-//! its own holding cells of its first record. Positions in the tree and keys are
-//! editing slots, not identities: moving values by hand is an ordinary value
-//! edit, and the tree's shape and keys follow from the metadata.
+//! Bodies and their value-free layout metadata. A table body is its headings,
+//! each by the column it stands in, and the tree of its records: each record
+//! a node keyed by the names of its columns, under the record whose names head
+//! it or the category over it, a node of its own holding cells of its first
+//! record. A node is written on one line where it is short. Positions in the
+//! tree and keys are editing slots, not identities: moving values by hand is
+//! an ordinary value edit, and the tree's shape and keys follow from the
+//! metadata.
 use crate::data::{YamlNode, YamlReader, array, string};
 use crate::documents::{Description, Meta, MetaCell};
 use anyhow::{Context, Result, bail, ensure};
@@ -41,6 +43,11 @@ const BLANK_RECORDS: &str = "blank_records";
 const RESERVED: [&str; 4] = [MARKS, CHILDREN, FILL_DOWN, BLANK_RECORDS];
 /// The value of a blank cell under a category, which no node shows.
 static BLANK: Value = Value::Null;
+/// The longest node written on one line, in characters, about: a record of a
+/// wide table, its keys the names of columns, is read at a glance there, and
+/// one longer than this is written a value a line. Real workbooks wrote all
+/// but a few of their records within it.
+const FLOW_WIDTH: usize = 400;
 
 /// Something for each cell of a table, by the place of its record among the
 /// table's records and its place in the record: a large table has a cell for
@@ -334,120 +341,134 @@ impl<'a> Table<'a> {
         })
     }
 
-    /// The place of each cell whose value a heading takes, by its ID: the
-    /// cells the `label` of a cell or the table's `labels` name.
-    fn label_places(&self) -> Result<HashMap<&'a str, (usize, usize)>> {
-        let mut named: foldhash::HashSet<&str> = self.element.labels().map(|(_, id)| id).collect();
-        for row in self.rows {
-            named.extend(row.cells.iter().filter_map(|cell| cell["label"].as_str()));
-        }
-        let mut places = HashMap::with_capacity_and_hasher(named.len(), Default::default());
-        for (i, row) in self.rows.iter().enumerate() {
-            for (j, cell) in row.cells.iter().enumerate() {
-                let id = cell.id()?;
-                if named.contains(id) {
-                    places.insert(id, (i, j));
-                }
-            }
-        }
-        Ok(places)
-    }
-
-    /// The key of each cell of the tree that is no mark, by its place: the text
-    /// of the heading the cell's own `label` names, or else the one the
-    /// table's `labels` give its column, or the column's name for a column
-    /// without one or with an empty heading. A heading
-    /// shared by columns two of which hold cells of one record, or naming a
-    /// member of a node, is followed by the column's name, as `備考(L)`.
-    /// `value_at` gives the current value of a heading cell by its place.
+    /// The key of each cell of the tree that is no mark, by its place: the
+    /// name of its column, as `B`, which no two cells of a record share. A
+    /// key names the column rather than the heading over it, which a wide
+    /// table repeated in each of its records; the table's `columns` give the
+    /// headings. A cell whose own `label` names another heading than its
+    /// column's, as a physical name under a logical one stacked in a column,
+    /// is keyed by its column's name and the text of that heading, as
+    /// `C(物理名)`; `value_at` gives the current value of a heading cell by
+    /// its place.
     fn keys<'v>(
         &self,
         value_at: impl Fn(usize, usize) -> Option<&'v Value>,
     ) -> Result<PerCell<Rc<str>>> {
-        let places = self.label_places()?;
-        let value_of = |id: &str| {
-            let &(i, j) = places.get(id)?;
-            value_at(i, j)
-        };
-        // The heading a cell takes its key from: its own, as a physical name
-        // under a logical one in a column, or its column's.
-        let heading = |cell: &'a MetaCell| -> Result<Option<&'a str>> {
-            let column = cell.column()?;
-            Ok(cell["label"]
-                .as_str()
-                .or_else(|| self.element.label(column)))
-        };
-        let mut texts: HashMap<Option<&str>, Option<String>> = HashMap::default();
-        // Whether a column's cells take a heading's text, and whether one of
-        // them names a member of a node.
-        let mut headed: BTreeSet<&str> = BTreeSet::new();
-        let mut qualified: BTreeSet<&str> = BTreeSet::new();
-        for record in self.headings..self.records {
-            for cell in self.cells(record)?.iter().filter(|c| keyed(c)) {
-                let column = cell.column()?;
-                let head = heading(cell)?;
-                let text = texts
-                    .entry(head)
-                    .or_insert_with(|| head.and_then(&value_of).and_then(label_text));
-                if text.is_some() {
-                    headed.insert(column);
-                }
-                if text.as_deref().is_some_and(|text| RESERVED.contains(&text)) {
-                    qualified.insert(column);
-                }
-            }
-        }
-        // The key of the cells of a column under a heading, made once for
-        // all of them: a long table has many records.
-        let mut made: HashMap<(Option<&'a str>, &'a str, bool), Rc<str>> = HashMap::default();
-        let mut key_of = |cell: &'a MetaCell, qualified: bool| -> Result<Rc<str>> {
-            let column = cell.column()?;
-            let head = heading(cell)?;
-            if let Some(key) = made.get(&(head, column, qualified)) {
-                return Ok(key.clone());
-            }
-            let name = column_name(column);
-            let key: Rc<str> = match &texts[&head] {
-                Some(text) if qualified => format!("{text}({name})"),
-                Some(text) => text.clone(),
-                None => name,
-            }
-            .into();
-            made.insert((head, column, qualified), key.clone());
-            Ok(key)
-        };
-        loop {
-            let mut clashing = BTreeSet::new();
-            for record in self.headings..self.records {
-                let mut seen: HashMap<Rc<str>, &str> = HashMap::default();
-                for cell in self.cells(record)?.iter().filter(|c| keyed(c)) {
-                    let column = cell.column()?;
-                    let k = key_of(cell, qualified.contains(column))?;
-                    if let Some(other) = seen.insert(k, column) {
-                        ensure!(other != column, "two cells of a record in one column");
-                        clashing.extend([other, column]);
+        // The place of each heading a cell's own label names.
+        let named: foldhash::HashSet<&str> = self
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .filter_map(|cell| cell["label"].as_str())
+            .collect();
+        let mut places: HashMap<&str, (usize, usize)> = HashMap::default();
+        if !named.is_empty() {
+            for (i, row) in self.rows.iter().enumerate() {
+                for (j, cell) in row.cells.iter().enumerate() {
+                    let id = cell.id()?;
+                    if named.contains(id) {
+                        places.insert(id, (i, j));
                     }
                 }
             }
-            let before = qualified.len();
-            qualified.extend(clashing.iter().filter(|c| headed.contains(*c)));
-            if clashing.is_empty() {
-                break;
-            }
-            ensure!(
-                qualified.len() > before,
-                "columns {} cannot be told apart by their headings",
-                clashing.iter().copied().collect::<Vec<_>>().join(", ")
-            );
         }
+        // The key of each column under each heading, made once: a long
+        // table has many records.
+        let mut made: HashMap<(&'a str, Option<&'a str>), Rc<str>> = HashMap::default();
         let mut keys = PerCell::new(self.rows);
         for record in self.headings..self.records {
+            let mut seen: foldhash::HashSet<&str> = Default::default();
             for (j, cell) in self.cells(record)?.iter().enumerate() {
-                if keyed(cell) {
-                    let column = cell.column()?;
-                    keys.set(record, j, key_of(cell, qualified.contains(column))?);
+                if !keyed(cell) {
+                    continue;
                 }
+                let column = cell.column()?;
+                ensure!(seen.insert(column), "two cells of a record in one column");
+                let label = cell["label"]
+                    .as_str()
+                    .filter(|label| Some(*label) != self.element.label(column));
+                let key = match made.get(&(column, label)) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let name = column_name(column);
+                        let text = label
+                            .and_then(|label| places.get(label))
+                            .and_then(|&(i, j)| value_at(i, j))
+                            .and_then(label_text);
+                        let key: Rc<str> = match text {
+                            Some(text) => format!("{name}({text})"),
+                            None => name,
+                        }
+                        .into();
+                        ensure!(
+                            !RESERVED.contains(&&*key),
+                            "column {key} is named as a member of a node"
+                        );
+                        made.insert((column, label), key.clone());
+                        key
+                    }
+                };
+                keys.set(record, j, key);
             }
+        }
+        Ok(keys)
+    }
+
+    /// The key of each cell of each heading record, by its place in its
+    /// record: the name of its column, or the names of the first and the last
+    /// of the columns it heads, as `B:C`, where it heads several following
+    /// each other: those the table's `labels` give it, as a heading merged
+    /// over two columns a record holds cells of both of, and those it spans,
+    /// as a heading over the headings of a lower heading record.
+    fn heading_keys(&self) -> Result<Vec<Vec<String>>> {
+        let columns = self.element.columns().unwrap_or_default();
+        let order: HashMap<&str, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| (&**column, at))
+            .collect();
+        let mut labelled: HashMap<&str, Vec<usize>> = HashMap::default();
+        for (column, label) in self.element.labels() {
+            if let Some(&at) = order.get(column) {
+                labelled.entry(label).or_default().push(at);
+            }
+        }
+        let mut keys = Vec::with_capacity(self.headings);
+        for record in 0..self.headings {
+            let mut seen: foldhash::HashSet<&str> = Default::default();
+            let mut record_keys = vec![];
+            for cell in self.cells(record)? {
+                let column = cell.column()?;
+                ensure!(
+                    seen.insert(column),
+                    "two cells of a heading record in one column"
+                );
+                let name = column_name(column);
+                let Some(&own) = order.get(column) else {
+                    record_keys.push(name);
+                    continue;
+                };
+                let mut held = labelled.get(cell.id()?).cloned().unwrap_or_default();
+                let span = cell
+                    .get("column_span")
+                    .and_then(Value::as_u64)
+                    .map_or(1, |span| usize::try_from(span).unwrap_or(1));
+                held.extend((own..own.saturating_add(span)).take_while(|&at| at < columns.len()));
+                held.push(own);
+                held.sort_unstable();
+                held.dedup();
+                let (first, last) = (held[0], held[held.len() - 1]);
+                record_keys.push(if last > first && last - first + 1 == held.len() {
+                    format!(
+                        "{}:{}",
+                        column_name(&columns[first]),
+                        column_name(&columns[last])
+                    )
+                } else {
+                    name
+                });
+            }
+            keys.push(record_keys);
         }
         Ok(keys)
     }
@@ -497,7 +518,7 @@ fn keyed(cell: &MetaCell) -> bool {
     !is_mark(cell) && cell.get("category").is_none()
 }
 
-/// The text of a heading as a key: its words separated by single spaces, or
+/// The text of a heading in a key: its words separated by single spaces, or
 /// none for an empty heading.
 fn label_text(value: &Value) -> Option<String> {
     let text = match value {
@@ -612,21 +633,13 @@ pub(crate) fn split_encoded(elements: Vec<Meta>) -> Result<(EncodedBody, Vec<Met
 
 /// Whether the tree of the table `e` with the cell `values` is one the
 /// content contract takes as it is made: each cell holds a text, number,
-/// boolean or null, and no key is a member a node has of its own.
+/// boolean or null.
 fn plain_table(e: &Meta, values: &PerCell<Value>) -> Result<bool> {
-    if values
+    Table::of(e)?.keys(|i, j| values.get(i, j))?;
+    Ok(values
         .items
         .iter()
-        .any(|value| value.as_ref().is_none_or(|value| !scalar(value)))
-    {
-        return Ok(false);
-    }
-    let keys = Table::of(e)?.keys(|i, j| values.get(i, j))?;
-    Ok(keys
-        .items
-        .iter()
-        .flatten()
-        .all(|key| !RESERVED.contains(&&**key)))
+        .all(|value| value.as_ref().is_some_and(scalar)))
 }
 
 /// A page as encoding makes it, to be written: its members besides its
@@ -994,12 +1007,13 @@ pub(crate) fn table_reading(
 }
 
 /// The body of the table `element` of the metadata holding `values` by the
-/// places of its cells: the values of its headings as `columns`, one list for
-/// one heading record and a list of lists for more, and its tree as `rows`.
-/// The values are moved into the body.
+/// places of its cells: the values of its headings as `columns`, a map of them
+/// by [`Table::heading_keys`] for one heading record and a list of maps for
+/// more, and its tree as `rows`. The values are moved into the body.
 fn table_body(element: &Meta, mut values: PerCell<Value>) -> Result<Value> {
     let table = Table::of(element)?;
     let keys = table.keys(|i, j| values.get(i, j))?;
+    let heading_keys = table.heading_keys()?;
     let mut value = |record: usize, j: usize, cell: &MetaCell| -> Result<Value> {
         values
             .take(record, j)
@@ -1007,23 +1021,23 @@ fn table_body(element: &Meta, mut values: PerCell<Value>) -> Result<Value> {
     };
     let mut body = serde_json::Map::new();
     let mut headings = vec![];
-    for record in 0..table.headings {
-        headings.push(
-            table
-                .cells(record)?
-                .iter()
-                .enumerate()
-                .map(|(j, cell)| value(record, j, cell))
-                .collect::<Result<Vec<_>>>()?,
-        );
+    for (record, keys) in heading_keys.iter().enumerate() {
+        let mut heading = serde_json::Map::new();
+        for ((j, cell), key) in table.cells(record)?.iter().enumerate().zip(keys) {
+            heading.insert(key.clone(), value(record, j, cell)?);
+        }
+        headings.push(Value::Object(heading));
     }
     match headings.len() {
         0 => {}
         1 => {
-            body.insert("columns".into(), json!(headings.pop()));
+            body.insert(
+                "columns".into(),
+                headings.pop().expect("one heading record"),
+            );
         }
         _ => {
-            body.insert("columns".into(), json!(headings));
+            body.insert("columns".into(), Value::Array(headings));
         }
     }
     if let Some(record) = table.title {
@@ -1161,7 +1175,7 @@ fn table_values<V: Body>(element: &Meta, value: V) -> Result<PerCell<V>> {
                         V::made(Value::String(formula))?
                     }
                     None => node.take(key).with_context(|| {
-                        format!("{at} has no {key}; keys follow the headings, edit values only")
+                        format!("{at} has no {key}; keys name the columns; edit values only")
                     })?,
                 };
                 values.set(record, j, value);
@@ -1217,7 +1231,7 @@ fn table_values<V: Body>(element: &Meta, value: V) -> Result<PerCell<V>> {
                         && !expected.contains_key(k.as_str())
                 })
             {
-                bail!("{at} has unknown key {key}; keys follow the headings, edit values only");
+                bail!("{at} has unknown key {key}; keys name the columns; edit values only");
             }
         }
         filling.end()?;
@@ -1256,25 +1270,26 @@ fn set_descriptions<V: Body>(
 }
 
 /// Gives the cells of the heading records of `table` the values of the
-/// `columns` of its body: one list for one heading record, and a list of
-/// lists for more.
+/// `columns` of its body: a map of them by [`Table::heading_keys`] for one
+/// heading record, and a list of maps for more.
 fn set_headings<V: Body>(table: &Table, values: &mut PerCell<V>, columns: Option<V>) -> Result<()> {
     let changed = || "table headings changed; use structure-save to change headings";
-    let heading_rows: Vec<Vec<V>> = match table.headings {
+    let records: Vec<V> = match table.headings {
         0 => vec![],
-        1 => vec![columns.and_then(V::items).context(changed())?],
+        1 => vec![columns.context(changed())?],
         n => {
-            let rows = columns.and_then(V::items).context(changed())?;
-            ensure!(rows.len() == n, changed());
-            rows.into_iter()
-                .map(|r| r.items().context(changed()))
-                .collect::<Result<_>>()?
+            let records = columns.and_then(V::items).context(changed())?;
+            ensure!(records.len() == n, changed());
+            records
         }
     };
-    for (record, row) in heading_rows.into_iter().enumerate() {
-        let cells = table.cells(record)?;
-        ensure!(row.len() == cells.len(), changed());
-        for (j, value) in (0..cells.len()).zip(row) {
+    for (record, (mut heading, keys)) in records.into_iter().zip(table.heading_keys()?).enumerate()
+    {
+        // Each key once, as a map has it: as many members as keys are the keys.
+        let members = heading.value().as_object().context(changed())?.len();
+        ensure!(members == keys.len(), changed());
+        for (j, key) in keys.iter().enumerate() {
+            let value = heading.take(key).context(changed())?;
             ensure!(scalar(value.value()), changed());
             values.set(record, j, value);
         }
@@ -2238,6 +2253,8 @@ impl Values<'_> {
 struct CellsBody<'a> {
     table: Table<'a>,
     keys: PerCell<Rc<str>>,
+    /// The keys of the cells of each heading record.
+    heading_keys: Vec<Vec<String>>,
     values: Values<'a>,
     /// The keys in the order they are written first.
     listed: Vec<String>,
@@ -2263,16 +2280,45 @@ impl<'a> CellsBody<'a> {
     fn new(element: &'a Meta, values: Values<'a>) -> Result<Self> {
         let table = Table::of(element)?;
         let keys = table.keys(|i, j| values.get(i, j))?;
+        let heading_keys = table.heading_keys()?;
         let order = table.key_order(&keys)?;
         let fills = Fills::of(&table, &keys, &values)?;
         Ok(Self {
             table,
             keys,
+            heading_keys,
             values,
             order: order.iter().cloned().collect(),
             listed: order,
             fills,
         })
+    }
+
+    /// The heading record `record`: the value of each of its cells by its key.
+    fn heading(&self, record: usize) -> Result<Heading<'_>> {
+        let keys = &self.heading_keys[record];
+        let values = (0..keys.len())
+            .map(|j| {
+                self.values
+                    .get(record, j)
+                    .context("table heading value missing")
+            })
+            .collect::<Result<_>>()?;
+        Ok(Heading(keys, values))
+    }
+}
+
+/// A heading record as its table writes it: the value of each of its cells by
+/// its key, a value a line, in the order of its cells.
+struct Heading<'a>(&'a [String], Vec<&'a Value>);
+
+impl Serialize for Heading<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0.iter().zip(&self.1) {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
     }
 }
 
@@ -2448,12 +2494,9 @@ impl Serialize for CellsBody<'_> {
                 .get(record, j)
                 .ok_or_else(|| serde::ser::Error::custom("table cell value missing"))
         };
-        let heading = |record: usize| -> std::result::Result<Vec<&Value>, S::Error> {
-            let cells = self
-                .table
-                .cells(record)
-                .map_err(serde::ser::Error::custom)?;
-            (0..cells.len()).map(|j| value(record, j)).collect()
+        let heading = |record: usize| {
+            self.heading(record)
+                .map_err(<S::Error as serde::ser::Error>::custom)
         };
         // Its title and notes come before its headings, as a reader reads
         // them before the table.
@@ -2528,13 +2571,14 @@ impl Serialize for BlankRecords {
 /// A node of a [`CellsBody`], as [`table_body`] makes it: its values in the
 /// order of the table's columns, but those filled down from a node before
 /// it, then the counts of the formulas it fills down, its marks and its
-/// children.
+/// children. Written on one line, as `{A: 1, B: 受注}`, where it heads no
+/// node, holds no text of several lines and is [`FLOW_WIDTH`] long at most.
 struct CellNode<'a>(&'a CellsBody<'a>, Slot);
 
 impl Serialize for CellNode<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let CellNode(body, slot) = *self;
-        let error = serde::ser::Error::custom;
+        let error = <S::Error as serde::ser::Error>::custom;
         let mut entries: Vec<(&str, &Value, Option<u32>)> = vec![];
         let mut marks = vec![];
         for (record, j, _) in body.table.node_cells(slot).map_err(error)? {
@@ -2575,23 +2619,89 @@ impl Serialize for CellNode<'_> {
         let fills: Vec<(&str, u32)> = ordered()
             .filter_map(|(key, _, count)| Some((key, count?)))
             .collect();
-        let children = body.table.under(slot);
-        let len = unique.len()
-            + usize::from(!fills.is_empty())
-            + usize::from(!marks.is_empty())
-            + usize::from(!children.is_empty());
+        let node = NodeMembers {
+            body,
+            values: ordered().map(|(key, value, _)| (key, value)).collect(),
+            fills,
+            marks,
+            children: body.table.under(slot),
+        };
+        if node.on_one_line() {
+            serde_saphyr::FlowMap(&node).serialize(s)
+        } else {
+            node.serialize(s)
+        }
+    }
+}
+
+/// The members of a [`CellNode`].
+struct NodeMembers<'a> {
+    body: &'a CellsBody<'a>,
+    values: Vec<(&'a str, &'a Value)>,
+    fills: Vec<(&'a str, u32)>,
+    marks: Vec<&'a Value>,
+    children: &'a [Slot],
+}
+
+impl NodeMembers<'_> {
+    /// Whether the node is written on one line: it heads no node, holds no
+    /// text of several lines, and is [`FLOW_WIDTH`] long at most, each member
+    /// counted as its key, its value and four characters around them.
+    fn on_one_line(&self) -> bool {
+        /// The length of a value as written, about, or none for a text of
+        /// several lines.
+        fn width(value: &Value) -> Option<usize> {
+            Some(match value {
+                Value::String(text) if text.contains(['\n', '\r']) => return None,
+                Value::String(text) => text.chars().count(),
+                Value::Number(number) => number.to_string().len(),
+                Value::Bool(_) => 5,
+                _ => 4,
+            })
+        }
+        if !self.children.is_empty() {
+            return false;
+        }
+        let mut length = 0;
+        for (key, value) in &self.values {
+            let Some(value) = width(value) else {
+                return false;
+            };
+            length += key.chars().count() + value + 4;
+        }
+        for value in &self.marks {
+            let Some(value) = width(value) else {
+                return false;
+            };
+            length += value + 2;
+        }
+        length += self
+            .fills
+            .iter()
+            .map(|(key, count)| key.len() + count.to_string().len() + 4)
+            .sum::<usize>();
+        length <= FLOW_WIDTH
+    }
+}
+
+impl Serialize for NodeMembers<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let len = self.values.len()
+            + usize::from(!self.fills.is_empty())
+            + usize::from(!self.marks.is_empty())
+            + usize::from(!self.children.is_empty());
         let mut map = s.serialize_map(Some(len))?;
-        for (key, value, _) in ordered() {
+        for (key, value) in &self.values {
             map.serialize_entry(key, value)?;
         }
-        if !fills.is_empty() {
-            map.serialize_entry(FILL_DOWN, &FillCounts(&fills))?;
+        if !self.fills.is_empty() {
+            map.serialize_entry(FILL_DOWN, &FillCounts(&self.fills))?;
         }
-        if !marks.is_empty() {
-            map.serialize_entry(MARKS, &marks)?;
+        if !self.marks.is_empty() {
+            map.serialize_entry(MARKS, &self.marks)?;
         }
-        if !children.is_empty() {
-            map.serialize_entry(CHILDREN, &CellNodes(body, children))?;
+        if !self.children.is_empty() {
+            map.serialize_entry(CHILDREN, &CellNodes(self.body, self.children))?;
         }
         map.end()
     }
@@ -2670,11 +2780,11 @@ mod tests {
                 .map(|r| (r.id.clone(), r))
                 .collect();
         assert!(read["h1"].heading && read["h1"].key.is_none());
-        assert_eq!(read["y"].key.as_deref(), Some("画面"));
+        assert_eq!(read["y"].key.as_deref(), Some("b"));
         // A node is named by the cells heading others that the nodes above
         // do not hold.
-        assert_eq!(read["y"].nodes, vec!["機能: 受注"]);
-        assert_eq!(read["z"].nodes, vec!["機能: 受注", "画面: 詳細"]);
+        assert_eq!(read["y"].nodes, vec!["a: 受注"]);
+        assert_eq!(read["z"].nodes, vec!["a: 受注", "b: 詳細"]);
         assert!(read["m"].mark && read["m"].key.is_none());
     }
 
@@ -2686,9 +2796,10 @@ mod tests {
             {"id":"r2","cells":[{"id":"empty","column":"a","value":null},{"id":"flag","column":"b","value":false},{"id":"f","column":"c","formula":"=1+2"}]}
         ]}]);
         let (mut body, metadata) = split_json(elements.clone()).unwrap();
+        // The heading merged over a and b is keyed by both.
         assert_eq!(
             body,
-            json!([{"table":{"columns":["Merged header","=1+2"],"rows":[{"Merged header":null,"b":false,"=1+2":"=1+2"}]}}])
+            json!([{"table":{"columns":{"a:b":"Merged header","c":"=1+2"},"rows":[{"a":null,"b":false,"c":"=1+2"}]}}])
         );
         assert!(
             !serde_json::to_string(&metadata)
@@ -2696,17 +2807,30 @@ mod tests {
                 .contains("Merged header")
         );
         assert_eq!(join_json(&body, &metadata).unwrap(), elements);
-        // A heading names the key of its column: changing one renames it.
-        body[0]["table"]["columns"][0] = json!("A");
-        body[0]["table"]["rows"][0] = json!({"A":2.5,"b":false,"=1+2":"=3+4"});
+        // A heading is a value: changing it renames no key.
+        body[0]["table"]["columns"]["a:b"] = json!("A");
+        body[0]["table"]["rows"][0] = json!({"a":2.5,"b":false,"c":"=3+4"});
         let edited = join_json(&body, &metadata).unwrap();
         assert_eq!(edited[0]["rows"][0]["cells"][0]["value"], "A");
         assert_eq!(edited[0]["rows"][1]["cells"][0]["value"], 2.5);
         assert_eq!(edited[0]["rows"][1]["cells"][2]["formula"], "=3+4");
-        body[0]["table"]["rows"][0]["Merged header"] = json!(1);
-        assert!(join_json(&body, &metadata).is_err());
-        body[0]["table"]["rows"][0] = json!({"A":2.5,"b":false,"=1+2":12});
-        assert!(join_json(&body, &metadata).is_err());
+        let mut refused = body.clone();
+        refused[0]["table"]["rows"][0]["Merged header"] = json!(1);
+        assert!(join_json(&refused, &metadata).is_err());
+        let mut refused = body.clone();
+        refused[0]["table"]["rows"][0] = json!({"a":2.5,"b":false,"c":12});
+        assert!(join_json(&refused, &metadata).is_err());
+        // A heading is keyed as the body gives it, each key once.
+        for columns in [
+            json!({"a":"A","c":"=1+2"}),
+            json!({"a:b":"A","c":"=1+2","d":1}),
+            json!({"a:b":"A"}),
+            json!(["A", "=1+2"]),
+        ] {
+            let mut refused = body.clone();
+            refused[0]["table"]["columns"] = columns;
+            assert!(join_json(&refused, &metadata).is_err());
+        }
     }
 
     #[test]
@@ -2727,18 +2851,20 @@ mod tests {
             {"id":"r6","cells":[cell("B6","B","Y"),cell("C6","C","/")]}
         ]}]);
         let (body, metadata) = split_json(elements.clone()).unwrap();
+        // C1 heads C, D and E, and is keyed by them.
         assert_eq!(
             body[0]["table"],
-            json!({"columns":["マシン名","フォルダ構成"],"rows":[
-                {"マシン名":"X","フォルダ構成":"/","children":[
-                    {"マシン名":"X","フォルダ構成":"xxx","marks":["+"],"children":[
-                        {"マシン名":"X","フォルダ構成":"yyy","marks":["+"]},
-                        {"マシン名":"X","フォルダ構成":"zzz"}]}]},
-                {"マシン名":"Y","フォルダ構成":"/"}]})
+            json!({"columns":{"B":"マシン名","C:E":"フォルダ構成"},"rows":[
+                {"B":"X","C":"/","children":[
+                    {"B":"X","D":"xxx","marks":["+"],"children":[
+                        {"B":"X","E":"yyy","marks":["+"]},
+                        {"B":"X","E":"zzz"}]}]},
+                {"B":"Y","C":"/"}]})
         );
         assert_eq!(join_json(&body, &metadata).unwrap(), elements);
-        let page = json!({"elements":body,"page_id":"p","schema_version":"10","title":"t"});
-        // Values in the order of the columns, then marks, then children.
+        let page = json!({"elements":body,"page_id":"p","schema_version":"11","title":"t"});
+        // Values in the order of the columns, then marks, then children; a
+        // node heading none on one line.
         let typed = crate::documents::metadata_from(metadata.clone()).unwrap();
         let text = String::from_utf8(yaml(&page, &typed, &Diagrams::default()).unwrap()).unwrap();
         assert_eq!(
@@ -2746,27 +2872,22 @@ mod tests {
             r#"elements:
 - table:
     columns:
-    - マシン名
-    - フォルダ構成
+      B: マシン名
+      "C:E": フォルダ構成
     rows:
-    - マシン名: X
-      フォルダ構成: /
+    - B: X
+      C: /
       children:
-      - マシン名: X
-        フォルダ構成: xxx
+      - B: X
+        D: xxx
         marks:
         - +
         children:
-        - マシン名: X
-          フォルダ構成: yyy
-          marks:
-          - +
-        - マシン名: X
-          フォルダ構成: zzz
-    - マシン名: "Y"
-      フォルダ構成: /
+        - {B: X, E: yyy, marks: [+]}
+        - {B: X, E: zzz}
+    - {B: "Y", C: /}
 page_id: p
-schema_version: "10"
+schema_version: "11"
 title: t
 "#
         );
@@ -2814,7 +2935,7 @@ title: t
         let elements = json!([{"id":"t","type":"table","headings":1,
             "labels":labels,"columns":ids,"rows":rows}]);
         let (body, metadata) = split_json(elements).unwrap();
-        let page = json!({"elements":body,"page_id":"p","schema_version":"10","title":"t"});
+        let page = json!({"elements":body,"page_id":"p","schema_version":"11","title":"t"});
         let typed = crate::documents::metadata_from(metadata).unwrap();
         let text = String::from_utf8(yaml(&page, &typed, &Diagrams::default()).unwrap()).unwrap();
         (body, typed, text)
@@ -2872,28 +2993,19 @@ title: t
             r#"elements:
 - table:
     columns:
-    - "No"
-    - 数
-    - 倍
+      A: "No"
+      B: 数
+      C: 倍
     rows:
-    - "No": =ROW()-1
-      数: 2
-      倍: =B2*2
-      fill_down:
-        "No": 7
-        倍: 3
-    - 数: 3
-    - 数: 4
-    - 数: 5
-      倍: =B5*3
-    - 数: 6
-      倍: =B6*2
-      fill_down:
-        倍: 3
-    - 数: 7
-    - 数: 8
+    - {A: =ROW()-1, B: 2, C: =B2*2, fill_down: {A: 7, C: 3}}
+    - {B: 3}
+    - {B: 4}
+    - {B: 5, C: =B5*3}
+    - {B: 6, C: =B6*2, fill_down: {C: 3}}
+    - {B: 7}
+    - {B: 8}
 page_id: p
-schema_version: "10"
+schema_version: "11"
 title: t
 "#
         );
@@ -2901,18 +3013,23 @@ title: t
             read_written(&text, &typed).unwrap(),
             cell_values(&body, &typed)
         );
+        // Written a value a line, the page reads alike.
+        let block = text.replace("    - {B: 5, C: =B5*3}\n", "    - B: 5\n      C: =B5*3\n");
+        assert_eq!(
+            read_written(&block, &typed).unwrap(),
+            cell_values(&body, &typed)
+        );
         let refused = [
             // A node a formula is filled down over writes it.
-            text.replace("    - 数: 4\n", "    - 数: 4\n      倍: =B4*2\n"),
+            text.replace("    - {B: 4}\n", "    - {B: 4, C: =B4*2}\n"),
             // A fill runs past the last record.
-            text.replace("\"No\": 7", "\"No\": 8"),
+            text.replace("{A: 7, C: 3}", "{A: 8, C: 3}"),
             // A fill names a cell of no formula.
-            text.replace(
-                "        倍: 3\n    - 数: 3",
-                "        倍: 3\n        数: 3\n    - 数: 3",
-            ),
+            text.replace("{A: 7, C: 3}", "{A: 7, B: 3, C: 3}"),
             // A fill counts fewer than two records.
-            text.replace("\"No\": 7", "\"No\": 1"),
+            text.replace("{A: 7, C: 3}", "{A: 1, C: 3}"),
+            // A heading keyed by another column than its own.
+            text.replace("      B: 数\n", "      D: 数\n"),
         ];
         for text in refused {
             assert!(read_written(&text, &typed).is_err(), "{text}");
@@ -2939,20 +3056,17 @@ title: t
             r#"elements:
 - table:
     columns:
-    - "No"
-    - 名
+      A: "No"
+      B: 名
     rows:
-    - "No": =ROW()-1
-      名: n2
-      fill_down:
-        "No": 11
+    - {A: =ROW()-1, B: n2, fill_down: {A: 11}}
     - blank_records: 2
-    - 名: n5
+    - {B: n5}
     - blank_records: 3
-    - 名: n9
+    - {B: n9}
     - blank_records: 3
 page_id: p
-schema_version: "10"
+schema_version: "11"
 title: t
 "#
         );
@@ -2976,7 +3090,7 @@ title: t
             text.replace("blank_records: 2", "blank_records: 1"),
             text.replace(
                 "    - blank_records: 2\n",
-                "    - blank_records: 2\n      名: x\n",
+                "    - blank_records: 2\n      B: x\n",
             ),
         ];
         for text in refused {
@@ -2985,7 +3099,62 @@ title: t
     }
 
     #[test]
-    fn clashing_or_missing_headings_take_the_column_name() {
+    fn long_records_and_texts_of_several_lines_are_written_a_value_a_line() {
+        let long = "長".repeat(FLOW_WIDTH);
+        let rows = vec![
+            json!({"id":"r1","cells":[cell(1, "A", json!("名")), cell(1, "B", json!("数"))]}),
+            json!({"id":"r2","cells":[cell(2, "A", json!(long)), cell(2, "B", json!(1))]}),
+            json!({"id":"r3","cells":[cell(3, "A", json!("1行目\n2行目")), cell(3, "B", json!(2))]}),
+            json!({"id":"r4","cells":[cell(4, "A", json!("短い")), cell(4, "B", json!(3))]}),
+        ];
+        let (body, typed, text) = written(rows, &["A", "B"]);
+        // The long text is written as any long text is, its record a value
+        // a line.
+        assert!(
+            !text.contains("{A: 長") && text.contains("\n      B: 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    - A: |-\n        1行目\n        2行目\n      B: 2\n"),
+            "{text}"
+        );
+        assert!(text.contains("    - {A: 短い, B: 3}\n"), "{text}");
+        assert_eq!(
+            read_written(&text, &typed).unwrap(),
+            cell_values(&body, &typed)
+        );
+    }
+
+    #[test]
+    fn a_value_under_a_heading_stacked_in_its_column_is_keyed_by_that_heading() {
+        // 物理名 is stacked under 論理名 in C, each record written on two
+        // rows, the second under 物理名.
+        let elements = json!([{"id":"t","type":"table","headings":2,
+            "labels":{"column_B":"B1","column_C":"C1"},
+            "columns":[{"id":"column_B"},{"id":"column_C"}],"rows":[
+            {"id":"r1","cells":[{"id":"B1","column":"column_B","value":"No"},{"id":"C1","column":"column_C","value":"論理名"}]},
+            {"id":"r2","cells":[{"id":"C2","column":"column_C","value":"物理名"}]},
+            {"id":"r3","cells":[{"id":"B3","column":"column_B","value":1},{"id":"C3","column":"column_C","value":"受注番号"}]},
+            {"id":"r4","cells":[{"id":"C4","column":"column_C","label":"C2","value":"ORDER_NO"}]}
+        ]}]);
+        let (mut body, metadata) = split_json(elements.clone()).unwrap();
+        assert_eq!(
+            body[0]["table"],
+            json!({"columns":[{"B":"No","C":"論理名"},{"C":"物理名"}],
+                "rows":[{"B":1,"C":"受注番号"},{"C(物理名)":"ORDER_NO"}]})
+        );
+        assert_eq!(join_json(&body, &metadata).unwrap(), elements);
+        // The heading names the key: changing one changes it.
+        body[0]["table"]["columns"][1]["C"] = json!("物理名称");
+        assert!(join_json(&body, &metadata).is_err());
+        body[0]["table"]["rows"][1] = json!({"C(物理名称)":"ORDER_NO"});
+        let edited = join_json(&body, &metadata).unwrap();
+        assert_eq!(edited[0]["rows"][1]["cells"][0]["value"], "物理名称");
+        assert_eq!(edited[0]["rows"][3]["cells"][0]["value"], "ORDER_NO");
+    }
+
+    #[test]
+    fn records_are_keyed_by_the_names_of_columns_whatever_heads_them() {
         // Two columns headed 備考 hold cells of one record; D has no heading.
         let elements = json!([{"id":"t","type":"table","headings":1,
             "labels":{"column_B":"B1","column_C":"C1"},
@@ -2995,8 +3164,8 @@ title: t
         ]}]);
         let (body, metadata) = split_json(elements.clone()).unwrap();
         assert_eq!(
-            body[0]["table"]["rows"],
-            json!([{"備考(B)":1,"備考(C)":2,"D":3}])
+            body[0]["table"],
+            json!({"columns":{"B":"備考","C":"備考"},"rows":[{"B":1,"C":2,"D":3}]})
         );
         assert_eq!(join_json(&body, &metadata).unwrap(), elements);
     }

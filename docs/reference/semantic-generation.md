@@ -25,7 +25,7 @@
 Word・PPTX・PDF、および表・画像・図表候補のあるExcelは、先に [構造解釈とレビュー](../guides/document-structure.md) を完了し、captureへ `--root` と `--document <文書ID>` を指定します。以下は構造解釈が不要な入力の例です。
 
 ```powershell
-arp4 spec capture --extraction extraction-a.json extraction-b.json --out input.json
+arp4 spec capture --extraction .arp/documents/doc-a .arp/documents/doc-b --out input.json
 arp4 spec semantic packet --input input.json --document doc-a --out tasks/extract-a.md
 arp4 spec semantic packet --input input.json --document doc-b --out tasks/extract-b.md
 ```

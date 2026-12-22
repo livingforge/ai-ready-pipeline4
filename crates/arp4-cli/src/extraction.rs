@@ -38,7 +38,7 @@ use anyhow::{Context, Result, bail, ensure};
 use foldhash::HashMap;
 use serde_json::{Map, Value, json};
 use std::ops::{Index, IndexMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod cells;
 use cells::CellsBuilder;
@@ -1912,6 +1912,50 @@ pub fn write_stored(extraction: &Extraction, path: &Path) -> Result<String> {
     data::write_hashed_lazy_lines(path, form.lazy(extraction), LINES)
 }
 
+/// Puts the stored extraction just written at `staged`, whose bytes hash to
+/// `key`, in `store` under that key, and returns its file there. A file
+/// already holding those bytes is kept as it is, with its time of change: the
+/// documents sharing it are not read as changed.
+pub fn share(staged: &Path, store: &Path, key: &str) -> Result<PathBuf> {
+    let path = file_in(store, key)?;
+    if path.is_file() && data::hash_file(&path, false)? == key {
+        std::fs::remove_file(staged)?;
+    } else {
+        std::fs::create_dir_all(store)?;
+        data::move_path(staged, &path, "store the extraction")?;
+    }
+    Ok(path)
+}
+
+/// Removes from `store` every file but those of `kept`, the keys the
+/// documents and proposals of the project record, and the store itself
+/// when it holds none. Returns how many files it removed.
+pub fn sweep(store: &Path, kept: &std::collections::BTreeSet<String>) -> Result<usize> {
+    if !store.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(store)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let key = name.to_string_lossy();
+        if key
+            .strip_suffix(".json")
+            .is_some_and(|key| kept.contains(key))
+        {
+            continue;
+        }
+        if entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    if let Some(project) = store.parent() {
+        data::remove_empty_directories(store, project);
+    }
+    Ok(removed)
+}
+
 /// The hash of the bytes stored for `extraction`: the key a document records.
 pub fn hash(extraction: &Extraction) -> Result<String> {
     let form = stored_form(extraction)?;
@@ -1925,11 +1969,100 @@ fn expanded(mut extraction: Value) -> Result<Extraction> {
     Extraction::from_stored(extraction)
 }
 
-/// Reads and validates a stored extraction, with the original it was made
-/// from as the `document.yml` beside it records.
-pub fn read(path: &Path) -> Result<Extraction> {
-    let mut extraction = read_text(path, &read_file(path)?)?;
-    attach_source(path, &mut extraction)?;
+/// The folder of a project folder (`.arp`) that holds the stored extractions,
+/// each in a file named by the hash of its bytes. The documents and the
+/// proposals whose `document.yml` records that hash share the file: originals
+/// with the same content, such as copies in several folders, store their
+/// extraction once.
+pub const STORE: &str = "extractions";
+
+/// The areas of a project folder whose folders hold documents: the adopted
+/// ones, the proposals and those being made.
+const AREAS: [&str; 3] = ["documents", "changes", "work"];
+
+/// The folder of the stored extractions of the project the document folder
+/// `dir` is in: [`STORE`] of the nearest `.arp` folder above it that holds
+/// it in one of its areas. A folder of the original's path named `.arp` is
+/// not such a folder.
+pub fn store_of(dir: &Path) -> Result<PathBuf> {
+    let mut below = None;
+    for folder in dir.ancestors() {
+        if folder.file_name() == Some(".arp".as_ref())
+            && below.is_some_and(|area: &std::ffi::OsStr| AREAS.iter().any(|a| area == *a))
+        {
+            return Ok(folder.join(STORE));
+        }
+        below = folder.file_name();
+    }
+    bail!(
+        "{} is not the folder of a document or of a proposal in a project (.arp/documents/<ID> or .arp/changes/<ID>)",
+        dir.display()
+    )
+}
+
+/// The file of `store` holding the extraction whose stored bytes hash to
+/// `key`.
+pub fn file_in(store: &Path, key: &str) -> Result<PathBuf> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "extraction key is not a SHA-256 hash: {key}"
+    );
+    Ok(store.join(format!("{key}.json")))
+}
+
+/// The `document.yml` of the document folder `dir` and the file holding its
+/// stored extraction, which that record names by its hash.
+fn located(dir: &Path) -> Result<(PathBuf, Value)> {
+    let record = dir.join("document.yml");
+    if !record.is_file() && dir.file_name() == Some("extraction.json".as_ref()) {
+        bail!(
+            "{} names a file: an extraction is named by the folder of its document, {}",
+            dir.display(),
+            dir.parent().unwrap_or(dir).display()
+        );
+    }
+    let meta = data::read(&record, Some("document"))
+        .with_context(|| format!("{} holds no document.yml", dir.display()))?;
+    let key = meta["extraction"]
+        .as_str()
+        .with_context(|| format!("{} names no extraction", record.display()))?;
+    // A folder a command names from elsewhere is found from the root.
+    let path = match store_of(dir) {
+        Ok(store) => file_in(&store, key)?,
+        Err(error) => match data::canonicalize(dir) {
+            Ok(whole) if whole != dir => file_in(&store_of(&whole)?, key)?,
+            _ => return Err(error),
+        },
+    };
+    // Told apart from an extraction gone missing; the file is not read.
+    ensure!(
+        path.is_file() || !dir.join("extraction.json").is_file(),
+        "{} keeps its extraction in its own folder, as an earlier build stored it; run arp4 upgrade --apply",
+        dir.display()
+    );
+    Ok((path, meta))
+}
+
+/// The file holding the stored extraction of the document folder `dir`.
+pub fn file_of(dir: &Path) -> Result<PathBuf> {
+    Ok(located(dir)?.0)
+}
+
+fn read_stored_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "read {}: the stored extraction a document names is missing; re-import the original with documents import --force",
+            path.display()
+        )
+    })
+}
+
+/// Reads and validates the stored extraction of the document folder `dir`,
+/// with the document and the original its `document.yml` records.
+pub fn read(dir: &Path) -> Result<Extraction> {
+    let (path, meta) = located(dir)?;
+    let mut extraction = read_text(&path, &read_stored_file(&path)?)?;
+    attach(&mut extraction, &meta);
     expanded(extraction)
 }
 
@@ -1939,9 +2072,10 @@ pub fn read(path: &Path) -> Result<Extraction> {
 /// JSON first, a large extraction took several times their memory. Its
 /// contract is checked a part at a time on the stored form they give, and its
 /// bytes against that form as it is encoded.
-pub fn read_record(path: &Path) -> Result<Extraction> {
-    let text = read_file(path)?;
-    let extraction = typed_record(path, &text)?;
+pub fn read_record(dir: &Path) -> Result<Extraction> {
+    let (path, meta) = located(dir)?;
+    let text = read_stored_file(&path)?;
+    let extraction = typed_record(&path, &text, &meta)?;
     let form = stored_form(&extraction)?;
     form.check(&extraction)?;
     ensure!(
@@ -1956,8 +2090,30 @@ pub fn read_record(path: &Path) -> Result<Extraction> {
 /// program found valid: its contract and form are not checked again, and its
 /// cells are made typed as they are read rather than read as JSON first,
 /// which took several times the memory of the typed cells.
-pub fn read_known_record(path: &Path) -> Result<Extraction> {
-    typed_record(path, &read_file(path)?)
+pub fn read_known_record(dir: &Path) -> Result<Extraction> {
+    let (path, meta) = located(dir)?;
+    typed_record(&path, &read_stored_file(&path)?, &meta)
+}
+
+/// For a test: the folder of a document of a project in `root` whose stored
+/// extraction is `bytes`, kept among the extractions of that project, and
+/// whose `document.yml` records the `document_id` and `source` of `meta`.
+#[cfg(test)]
+pub(crate) fn document_folder(root: &Path, bytes: &[u8], meta: &Value) -> PathBuf {
+    let key = data::hash(bytes);
+    let store = root.join(".arp").join(STORE);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(file_in(&store, &key).unwrap(), bytes).unwrap();
+    let dir = root
+        .join(".arp/documents")
+        .join(meta["document_id"].as_str().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    data::write(
+        &dir.join("document.yml"),
+        &json!({"schema_version":"1","document_id":meta["document_id"],"source":meta["source"],"extraction":key}),
+    )
+    .unwrap();
+    dir
 }
 
 /// What a sheet stored before font tables lacks, as a message of [`known`].
@@ -1965,7 +2121,7 @@ const FONTS_IN_CELLS: &str = "keeps fonts in every cell, the format before font 
 
 /// The stored extraction `text` of the record at `path`, its cells typed as
 /// they are read, with its document and original in place.
-fn typed_record(path: &Path, text: &str) -> Result<Extraction> {
+fn typed_record(path: &Path, text: &str, meta: &Value) -> Result<Extraction> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let (mut fields, mut sheets) =
         serde::Deserializer::deserialize_map(&mut deserializer, known::Stored).map_err(
@@ -1992,7 +2148,7 @@ fn typed_record(path: &Path, text: &str) -> Result<Extraction> {
             .map(|sheet| std::mem::take(&mut sheet.fields))
             .collect(),
     );
-    attach_source(path, &mut fields)?;
+    attach(&mut fields, meta);
     expand(&mut fields)?;
     let Some(Value::Array(members)) = fields
         .as_object_mut()
@@ -2190,19 +2346,6 @@ fn attach(extraction: &mut Value, meta: &Value) {
     extraction[SOURCE] = meta[SOURCE].clone();
 }
 
-/// Puts in place the document and the original of the stored extraction at
-/// `path`: the `document_id` and `source` of the `document.yml` beside it.
-fn attach_source(path: &Path, extraction: &mut Value) -> Result<()> {
-    let meta = data::read(&path.with_file_name("document.yml"), Some("document"))
-        .with_context(|| format!("{} has no document.yml beside it", path.display()))?;
-    attach(extraction, &meta);
-    Ok(())
-}
-
-fn read_file(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
-}
-
 /// The version of the stored extraction this program writes and reads.
 pub(crate) const SCHEMA_VERSION: &str = "7";
 
@@ -2336,13 +2479,11 @@ mod tests {
         let bytes = stored(extraction).unwrap();
         assert_eq!(hash(extraction).unwrap(), data::hash(&bytes));
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extraction.json");
-        std::fs::write(&path, &bytes).unwrap();
-        data::write(
-            &dir.path().join("document.yml"),
-            &json!({"schema_version":"1","document_id":extraction["document_id"],"source":extraction["source"],"extraction":data::hash(&bytes)}),
-        )
-        .unwrap();
+        let path = document_folder(
+            dir.path(),
+            &bytes,
+            &json!({"document_id":extraction["document_id"],"source":extraction["source"]}),
+        );
         assert_eq!(&read_record(&path).unwrap(), extraction);
         assert_eq!(&read_known_record(&path).unwrap(), extraction);
         assert_eq!(&read(&path).unwrap(), extraction);
@@ -2740,19 +2881,17 @@ y\"
         // Schema 2 kept each print setting's XML as one string, which this
         // version's form reads as a list: its version, not its form, refuses it.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extraction.json");
         let stored = json!({"parser":"arp4-rust/1.0.0-alpha.1;word-blocks/1;ocr=auto-images","schema_version":"2",
             "print_settings":[{"component":"sectPr","parts":["word/document.xml"],"xml":"<w:sectPr/>"}],
             "sheets":[{"name":"document","part":"word/document.xml","state":"visible","merges":[],"tables":[],
                 "fonts":[{"latin":"A","size":10}],"styles":[{"bold":false,"border":0,"fill":0}],
                 "cells":[{"address":"A1","font":0,"id":"text-1","number_format":"","style":0,"type":"string","value":"題"}]}]});
         let bytes = serde_json::to_vec_pretty(&stored).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        data::write(
-            &dir.path().join("document.yml"),
-            &json!({"schema_version":"1","document_id":"spec.docx","source":{"path":"docs/spec.docx","sha256":"0".repeat(64)},"extraction":data::hash(&bytes)}),
-        )
-        .unwrap();
+        let path = document_folder(
+            dir.path(),
+            &bytes,
+            &json!({"document_id":"spec.docx","source":{"path":"docs/spec.docx","sha256":"0".repeat(64)}}),
+        );
         for error in [read_record(&path).unwrap_err(), read(&path).unwrap_err()] {
             let message = error.to_string();
             assert!(message.contains("extraction schema 2, not 7"), "{message}");

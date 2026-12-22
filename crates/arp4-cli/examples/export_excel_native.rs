@@ -20,17 +20,21 @@ fn main() -> Result<()> {
     fs::copy(source, &destination)?;
     let store = Store::init(&root, "sources")?;
     let imported = store.import(&destination)?;
-    let extraction = extraction::read(
-        &PathBuf::from(imported["proposal"].as_str().context("proposal")?).join("extraction.json"),
-    )?;
+    let extraction = extraction::read(&PathBuf::from(
+        imported["proposal"].as_str().context("proposal")?,
+    ))?;
     let structure = document_structure::initialize(&root, &extraction)?.to_value();
     let proposal = PathBuf::from(imported["proposal"].as_str().context("proposal")?);
     fs::create_dir_all(root.join("assets"))?;
     for asset in extraction["assets"].as_array().context("assets")? {
         let name = asset["path"].as_str().context("asset path")?;
-        fs::copy(
-            proposal.join("assets").join(name),
+        // As the picture: a metafile is kept compressed.
+        fs::write(
             root.join("assets").join(name),
+            arp4_cli::asset_files::read_stored(&arp4_cli::asset_files::file(
+                &proposal.join("assets"),
+                name,
+            ))?,
         )?;
     }
     data::write(&root.join("extraction.json"), &extraction.to_value())?;

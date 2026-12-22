@@ -2,7 +2,7 @@
 
 入力の固定化（capture）、原文の出力、workflowを使わない明示的な意味抽出・レビュー・採番・check・render。
 
-- `spec capture --extraction <パース結果JSON>... --out <入力JSON>` で入力を固定化する。入力は候補または `.arp/documents/<文書ID>/extraction.json`。
+- `spec capture --extraction <文書のフォルダ>... --out <入力JSON>` で入力を固定化する。入力は文書のフォルダで、候補は `.arp/changes/<文書ID>`、採用済みは `.arp/documents/<文書ID>`（`extraction.json` というファイルはない）。
 - `spec sources --input <入力JSON> --out <原文.md>` でシート・セル順の全文を読む。大きい入力は `--document <文書ID>` で分割する。
 - 新規生成は `spec semantic packet --input <入力> --document <ID> --out <タスク>` で文書別の全文・表情報・短い出典参照と意味判断契約を受け取る。解釈・分類・条件・数量・引用・関連・検証方法だけを返信し、コード・引用位置・正式ID・完全モデルを作らない。`spec semantic assemble --input <入力> --reply <返信>... --actor <担当> --out <フォルダー>` がモデル・分類・初回採番計画・診断を構築する。未処理範囲の自動除外は禁止。数量の未対応表現は診断を報告し、Agent自身が検証器の文法を探索するループを回さない。
 - `spec semantic review-packet --input <入力> --model <モデル> --catalog <分類> [--document <ID>] --out <タスク>` で文書別の独立した原文レビューと、document未指定の文書間レビューを実施する。実施した確認だけ返信する。`review-apply` はpacket一致を検証し、部分レビューと未解決指摘も保存する。保存成功は最終受理ではない。`workflow init` と `review-apply` の `--review-plan` で理由付きの監査対象外出典を指定できる。省略時は保存済みの計画を引き継ぎ、計画のない新規モデルでは全出典を監査する。全体レビューと計画上の必須監査、修正対象の指摘の解消が最終受理条件となる。`finalize` はレビュー済みモデルと分類、初回採番計画から永続ID・台帳・分類参照を構築する。承認はしない。各コマンドの引数は `arp4 spec semantic <コマンド> --help` で確かめる。review-packetを使わずにモデルを作るときだけ `spec prompt` / `spec schema` の完全モデル契約を使う。

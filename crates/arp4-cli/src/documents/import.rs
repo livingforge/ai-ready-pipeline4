@@ -754,16 +754,17 @@ impl Store {
             return Ok(None);
         }
         let Some(record) = unprotected else {
-            let result = self.import_original_with_bytes(path, id, None, Some(raw), earlier)?;
-            if self.reproduces_adopted(id)? {
+            let imported = self.import_original_with_bytes(path, id, None, Some(raw), earlier)?;
+            if imported.as_adopted {
                 self.discard(id)?;
                 return Ok(None);
             }
-            return Ok(Some(result));
+            return Ok(Some(imported.result));
         };
         let mut result = self
             .import_original_with_bytes(path, id, None, Some(raw), earlier)
-            .context("the encryption was removed from the original, but its import failed")?;
+            .context("the encryption was removed from the original, but its import failed")?
+            .result;
         result["unprotected"] = record;
         Ok(Some(result))
     }
@@ -779,7 +780,7 @@ impl Store {
                 read(&dir.join("document.yml"), Some("document"))?;
                 read(&dir.join("layout.yml"), Some("document-layout"))?;
                 read_mappings(&dir.join("mappings.yml"))?;
-                crate::extraction::read_record(&dir.join("extraction.json"))?;
+                crate::extraction::read_record(&dir)?;
                 if dir.join("content").is_dir() {
                     for page in fs::read_dir(dir.join("content"))? {
                         read(&page?.path(), Some("content"))?;
@@ -792,14 +793,6 @@ impl Store {
             }
         }
         Ok(None)
-    }
-
-    /// Whether the proposal of `id` holds what its adopted document holds, so
-    /// there is nothing to record or adopt.
-    fn reproduces_adopted(&self, id: &str) -> Result<bool> {
-        let current = self.document(id)?;
-        Ok(current.join("document.yml").is_file()
-            && self.fingerprint(&current)? == self.fingerprint(&self.proposal_path(id)?)?)
     }
 
     /// Removes the encryption of the original at `path`, whose bytes are `raw`,
@@ -916,7 +909,9 @@ impl Store {
         id: &str,
         carry: Option<&Carry>,
     ) -> Result<Value> {
-        self.import_original_with_bytes(source, id, carry, None, None)
+        Ok(self
+            .import_original_with_bytes(source, id, carry, None, None)?
+            .result)
     }
 
     /// [`Store::import_original`] of the original's bytes `raw`, when read
@@ -929,7 +924,7 @@ impl Store {
         carry: Option<&Carry>,
         raw: Option<Vec<u8>>,
         earlier: Option<String>,
-    ) -> Result<Value> {
+    ) -> Result<Imported> {
         self.import_original_as(source, id, carry, raw, earlier, false)
     }
 
@@ -939,7 +934,9 @@ impl Store {
     /// the values of the two finds, where an original edited outside ARP is
     /// taken only when its grid is the same.
     pub(super) fn import_version(&self, source: &Path, id: &str) -> Result<Value> {
-        self.import_original_as(source, id, None, None, None, true)
+        Ok(self
+            .import_original_as(source, id, None, None, None, true)?
+            .result)
     }
 
     /// [`Self::import_original_with_bytes`], of a later `version` of the
@@ -952,7 +949,7 @@ impl Store {
         raw: Option<Vec<u8>>,
         earlier: Option<String>,
         version: bool,
-    ) -> Result<Value> {
+    ) -> Result<Imported> {
         document_id(id)?;
         let ext = extension(source);
         if let Some(replacement) = crate::document_source::binary_office_replacement(&ext) {
@@ -1072,15 +1069,24 @@ impl Store {
         // Encoded once, in the stored form: the record is these bytes and its
         // key is their hash. Written as they are encoded, as they are as large
         // as the extraction, several times it for a text document, and
-        // nothing reads them again.
-        let extraction_hash =
-            crate::extraction::write_stored(&extraction, &ready.join("extraction.json"))?;
+        // nothing reads them again. They are kept once for every document of
+        // an original with this content: put under their hash among the
+        // extractions of the project, where one already there is left as it
+        // is. Should the import fail from here on, the file no document
+        // names is removed with the others when the command ends.
+        let staged = stage.path().join("extraction.json");
+        let extraction_hash = crate::extraction::write_stored(&extraction, &staged)?;
+        crate::extraction::share(
+            &staged,
+            &under(&self.arp, crate::extraction::STORE)?,
+            &extraction_hash,
+        )?;
         // The rows and columns of a later version the user named, found by
         // aligning its values with those of the version before; the IDs of
         // the operations are of this version alone.
         let succession =
             (version && identity::is_excel(&extraction) && carry.is_none()).then(|| {
-                let before = crate::extraction::read_record(&current.join("extraction.json"))?;
+                let before = crate::extraction::read_record(&current)?;
                 let mut operations =
                     crate::document_structure::align_operations(&before, &extraction)?;
                 for operation in &mut operations {
@@ -1220,17 +1226,40 @@ impl Store {
             visual_elements::read(&mut layout, &extraction, &interpretation)?;
             classified
         };
+        // The hash the fingerprint takes of each file of the proposal, by its
+        // name in it, taken of the bytes written: a file read back just after
+        // it is written is slow to open on Windows.
+        let mut written = BTreeMap::new();
+        // The encoding of the extraction escapes every control character: it
+        // holds no CR, and its hash as a text is the hash of its bytes.
+        written.insert("extraction.json".to_owned(), extraction_hash.clone());
         if !assets.is_empty() {
             fs::create_dir(ready.join("assets"))?;
             for (name, bytes) in &assets {
-                fs::write(ready.join("assets").join(name), bytes)?;
+                // A metafile is kept compressed; it is named and hashed as
+                // the picture it keeps.
+                let path = ready.join("assets").join(name);
+                fs::write(
+                    crate::asset_files::file(&ready.join("assets"), name),
+                    crate::asset_files::stored(name, bytes)?,
+                )?;
+                written.insert(
+                    format!("assets/{name}"),
+                    crate::data::hash_normalized(bytes, hashed_as_text(&path))?,
+                );
             }
         }
         let base = self.fingerprint(&current)?;
-        write(
-            &ready.join("document.yml"),
+        let document = ready.join("document.yml");
+        let bytes = serialized(
+            &document,
             &json!({"schema_version":"1","document_id":id,"source":info,"extraction":extraction_hash}),
         )?;
+        replace(&document, &bytes)?;
+        written.insert(
+            "document.yml".to_owned(),
+            crate::data::hash_normalized(&bytes, true)?,
+        );
         for (i, sheet) in extraction.sheets.iter().enumerate() {
             let page = format!("sheet-{}", i + 1);
             let note = json!(note);
@@ -1244,32 +1273,41 @@ impl Store {
                 "the grid import makes of {page} is the one of its initial page"
             );
             let body = elements::encode_grid(grid, &mut layout, classified.remove(&page))?;
-            elements::write_page(
-                &ready
-                    .join("content")
-                    .join(excel::filename(string(&sheet["name"])?)),
-                &body,
-                &layout,
-            )?;
+            let name = excel::filename(string(&sheet["name"])?);
+            let hash = elements::write_page(&ready.join("content").join(&name), &body, &layout)?;
+            written.insert(format!("content/{name}"), hash);
         }
-        replace(
-            &ready.join("layout.yml"),
-            &identity::stored(layout, &extraction)?,
-        )?;
+        let bytes = identity::stored(layout, &extraction)?;
+        replace(&ready.join("layout.yml"), &bytes)?;
+        written.insert(
+            "layout.yml".to_owned(),
+            crate::data::hash_normalized(&bytes, true)?,
+        );
         // The per-cell entries follow from the extraction; inspection derives them.
         let mappings_path = ready.join("mappings.yml");
-        replace(
+        let bytes = stored_mappings(
             &mappings_path,
-            &stored_mappings(
-                &mappings_path,
-                &json!({"schema_version":"1","interpretation":interpretation}),
-            )?,
+            &json!({"schema_version":"1","interpretation":interpretation}),
         )?;
+        replace(&mappings_path, &bytes)?;
+        written.insert(
+            "mappings.yml".to_owned(),
+            crate::data::hash_normalized(&bytes, true)?,
+        );
         // The content as extracted, which an adopt of the proposal nobody
         // changed takes as it is, with no record.
-        let extracted = self
-            .fingerprint(&ready)?
-            .context("an imported proposal has a document.yml")?;
+        let extracted = fingerprint_of(
+            &written
+                .into_iter()
+                .map(|(name, hash)| (name, json!(hash)))
+                .collect(),
+        );
+        debug_assert_eq!(
+            Some(&extracted),
+            self.fingerprint(&ready)?.as_ref(),
+            "the files of the proposal are hashed as written as they are read back"
+        );
+        let as_adopted = base.as_ref() == Some(&extracted);
         write(
             &ready.join("proposal.json"),
             &json!({"schema_version":"1","document_id":id,"base":base,"extracted":extracted}),
@@ -1322,8 +1360,16 @@ impl Store {
         if let Some(reason) = earlier {
             result["discarded_records"] = json!(reason);
         }
-        Ok(result)
+        Ok(Imported { result, as_adopted })
     }
+}
+
+/// What import made of an original: the `result` telling of its proposal,
+/// and whether the proposal holds what the adopted document holds
+/// (`as_adopted`), so there is nothing to record or adopt.
+struct Imported {
+    result: Value,
+    as_adopted: bool,
 }
 
 /// The grid page of `page` that import makes of the extraction `sheet`: its
@@ -1495,7 +1541,7 @@ impl Store {
     fn aligned(&self, current: &Path, journal: &Value, extraction: &Extraction) -> Result<Carry> {
         let meta = read(&current.join("document.yml"), Some("document"))?;
         let key = string(&meta["extraction"])?;
-        let before = crate::extraction::read_record(&current.join("extraction.json"))?;
+        let before = crate::extraction::read_record(current)?;
         ensure!(
             crate::extraction::hash(&before)? == key,
             "extraction integrity failure"

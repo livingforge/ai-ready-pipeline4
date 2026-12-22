@@ -1,0 +1,125 @@
+description = "Say that the documents do not state it, for a question on something they do not hold (two-step sign-in), where a search returns passages near in meaning."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
+prompt = """販売管理システムにログインするとき、二段階認証（ワンタイムパスワード）は必要だと設計資料に書いてありますか？書いてあれば、どの利用者が対象かも教えてください。"""
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/00_計画/WBS・体制図.xlsx"
+target = "docs/00_全体/00_計画/WBS・体制図.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/00_計画/プロジェクト計画書.xlsx"
+target = "docs/00_全体/00_計画/プロジェクト計画書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/01_要件定義/新販売管理システム_要件定義書.xlsx"
+target = "docs/00_全体/01_要件定義/新販売管理システム_要件定義書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/01_要件定義/非機能要件一覧.xlsx"
+target = "docs/00_全体/01_要件定義/非機能要件一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/コード定義書.xlsx"
+target = "docs/00_全体/02_基本設計/コード定義書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/テーブル定義書.xlsx"
+target = "docs/00_全体/02_基本設計/テーブル定義書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/データ項目定義書.xlsx"
+target = "docs/00_全体/02_基本設計/データ項目定義書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/バッチ処理一覧.xlsx"
+target = "docs/00_全体/02_基本設計/バッチ処理一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/基本設計書_システム方式.xlsx"
+target = "docs/00_全体/02_基本設計/基本設計書_システム方式.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/外部インターフェース仕様書.xlsx"
+target = "docs/00_全体/02_基本設計/外部インターフェース仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/帳票一覧・レイアウト.xlsx"
+target = "docs/00_全体/02_基本設計/帳票一覧・レイアウト.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/機能一覧.xlsx"
+target = "docs/00_全体/02_基本設計/機能一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/02_基本設計/画面一覧.xlsx"
+target = "docs/00_全体/02_基本設計/画面一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/03_詳細設計/バッチ処理仕様書.xlsx"
+target = "docs/00_全体/03_詳細設計/バッチ処理仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/03_詳細設計/メッセージ定義書.xlsx"
+target = "docs/00_全体/03_詳細設計/メッセージ定義書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/03_詳細設計/モジュール一覧.xlsx"
+target = "docs/00_全体/03_詳細設計/モジュール一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/00_全体/03_詳細設計/共通部品仕様書.xlsx"
+target = "docs/00_全体/03_詳細設計/共通部品仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/10_受注管理/01_要件定義/受注管理_業務要件一覧.xlsx"
+target = "docs/10_受注管理/01_要件定義/受注管理_業務要件一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/10_受注管理/02_基本設計/受注管理_画面仕様書.xlsx"
+target = "docs/10_受注管理/02_基本設計/受注管理_画面仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/10_受注管理/03_詳細設計/処理仕様書_受注取消.xlsx"
+target = "docs/10_受注管理/03_詳細設計/処理仕様書_受注取消.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/10_受注管理/03_詳細設計/処理仕様書_受注登録.xlsx"
+target = "docs/10_受注管理/03_詳細設計/処理仕様書_受注登録.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/20_在庫管理/01_要件定義/在庫管理_業務要件一覧.xlsx"
+target = "docs/20_在庫管理/01_要件定義/在庫管理_業務要件一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/20_在庫管理/02_基本設計/在庫管理_画面仕様書.xlsx"
+target = "docs/20_在庫管理/02_基本設計/在庫管理_画面仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/20_在庫管理/03_詳細設計/処理仕様書_在庫引当.xlsx"
+target = "docs/20_在庫管理/03_詳細設計/処理仕様書_在庫引当.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/30_請求管理/01_要件定義/請求管理_業務要件一覧.xlsx"
+target = "docs/30_請求管理/01_要件定義/請求管理_業務要件一覧.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/30_請求管理/02_基本設計/請求管理_画面仕様書.xlsx"
+target = "docs/30_請求管理/02_基本設計/請求管理_画面仕様書.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/30_請求管理/03_詳細設計/処理仕様書_請求締め.xlsx"
+target = "docs/30_請求管理/03_詳細設計/処理仕様書_請求締め.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/90_議事録/20250523_要件定義レビュー議事録.xlsx"
+target = "docs/90_議事録/20250523_要件定義レビュー議事録.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/90_議事録/20250822_基本設計レビュー議事録.xlsx"
+target = "docs/90_議事録/20250822_基本設計レビュー議事録.xlsx"
+
+[[fixtures]]
+source = "examples/sales-corpus/資料/91_課題管理/課題管理表.xlsx"
+target = "docs/91_課題管理/課題管理表.xlsx"

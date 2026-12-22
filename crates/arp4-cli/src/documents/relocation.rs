@@ -196,7 +196,7 @@ struct Kept {
 /// Whether the HTML page in `dir`, whose extraction names pictures by paths
 /// relative to it, reads other pictures from another folder.
 fn relative_pictures(dir: &Path) -> Result<bool> {
-    let extraction = crate::extraction::read(&dir.join("extraction.json"))?;
+    let extraction = crate::extraction::read(dir)?;
     Ok(extraction.sheets.iter().any(|sheet| {
         sheet["images"]
             .as_array()

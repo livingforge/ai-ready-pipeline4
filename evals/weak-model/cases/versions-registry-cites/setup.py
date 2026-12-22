@@ -21,7 +21,7 @@ def setup(run):
 
         bundle = str(work / "bundle.json")
         captured = run.arp4("spec", "capture", "--extraction",
-                            f".arp/documents/{EARLIER}/extraction.json", "--root", ".",
+                            f".arp/documents/{EARLIER}", "--root", ".",
                             "--out", bundle)
         sources = json.loads(Path(bundle).read_text(encoding="utf-8"))["sources"]
         items, exclusions, plan = [], [], {}

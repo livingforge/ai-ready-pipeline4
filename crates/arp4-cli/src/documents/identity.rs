@@ -2338,7 +2338,7 @@ pub(super) fn reimport(
         return initial(extraction);
     }
     let trusted = matches!(correspondence, Correspondence::Applied);
-    let before = crate::extraction::read_record(&dir.join("extraction.json"))?;
+    let before = crate::extraction::read_record(dir)?;
     let mut layout = load(dir, &before, &Planned::new())?;
     if !trusted {
         let mappings = read_mappings(&dir.join("mappings.yml"))?;

@@ -42,7 +42,7 @@ pub enum Block {
     Text(String),
     Formula(String),
     Table(Table),
-    Picture(Picture),
+    Picture(Box<Picture>),
     Diagram(Diagram),
     Checkbox(Checkbox),
     /// A chart or a drawing, of which the content holds no value.
@@ -54,15 +54,14 @@ pub enum Block {
 pub struct Table {
     pub title: Option<String>,
     pub notes: Vec<String>,
-    /// The heading records as the content writes them, upper first: the
-    /// columns of a table of one heading record are named by it.
-    pub headings: Vec<Vec<Value>>,
-    /// What heads each column: the key the records give its values, or
+    /// The heading records as the content writes them, upper first: each
+    /// heading by its key, the name of the column it stands in or of the
+    /// first and the last of those it is over (`B:C`), in the order of the
+    /// columns.
+    pub headings: Vec<Vec<(String, Value)>>,
+    /// The name of each column, the key the records give its values, or
     /// nothing over the marks of a record.
     pub columns: Vec<String>,
-    /// Where the heading of each column stands in the heading records;
-    /// none for a column no heading is over.
-    pub heading_of: Vec<Option<usize>>,
     pub rows: Vec<Row>,
 }
 
@@ -252,7 +251,7 @@ pub(crate) fn page(label: String, hidden: bool, content: Content) -> Result<Page
         .flatten()
     {
         if let Some(read) = visual.get("image").or(visual.get("diagram")) {
-            blocks.push(Block::Picture(picture(read)));
+            blocks.push(Block::Picture(Box::new(picture(read))));
         }
     }
     Ok(Page {
@@ -269,7 +268,7 @@ fn block(element: BodyElement) -> Result<Block> {
         "formula" => Block::Formula(plain(&value)),
         "table" => Block::Table(table(value)?),
         "blank" => Block::Blank,
-        "image" if value.is_object() => Block::Picture(picture(&value)),
+        "image" if value.is_object() => Block::Picture(Box::new(picture(&value))),
         "image" => Block::Object("image"),
         "chart" => Block::Object("chart"),
         "drawing" => Block::Object("drawing"),
@@ -375,9 +374,6 @@ fn picture(read: &Value) -> Picture {
     }
 }
 
-/// The members a node of a table has of its own, which name no column.
-const RESERVED: [&str; 4] = ["marks", "children", "fill_down", "blank_records"];
-
 /// A node of a table's tree with what its list gives it: each node of
 /// `blank_records` as the empty nodes it stands for, and the formulas
 /// filled down over a node in their places.
@@ -411,7 +407,7 @@ fn nodes(list: &Value) -> Result<Vec<Node>> {
                         "marks" => node.marks = value.as_array().cloned().unwrap_or_default(),
                         "children" => node.children = nodes(value)?,
                         "fill_down" | "blank_records" => {}
-                        _ => node.values.push((key.clone(), value.clone())),
+                        _ => node.values.push((column_of(key).to_owned(), value.clone())),
                     }
                 }
             }
@@ -421,8 +417,10 @@ fn nodes(list: &Value) -> Result<Vec<Node>> {
                     i64::try_from(*distance)?,
                     0,
                 )?;
-                node.values
-                    .push((key.clone(), Value::String(format!("={filled}"))));
+                node.values.push((
+                    column_of(key).to_owned(),
+                    Value::String(format!("={filled}")),
+                ));
             }
             if blank == 0
                 && let Some(started) = members.get("fill_down").and_then(Value::as_object)
@@ -451,91 +449,31 @@ fn column_named(name: &str) -> bool {
     !name.is_empty() && name.len() <= 3 && name.bytes().all(|b| b.is_ascii_uppercase())
 }
 
-/// The keys of a table in the order of its columns, each with the place of
-/// its heading in `lowest`, the texts of the last heading record. A node
-/// holds its keys in no order, so the order is that of the headings: a key
-/// is the text of its heading, that text followed by the name of its column
-/// (`備考(L)`) where columns share a heading, or the name of a column whose
-/// heading is empty, and keys told by the names of columns stand in the
-/// order of those. A heading no record gives a value keeps its column, and
-/// a key no heading accounts for follows the others.
-fn column_keys(
-    lowest: &[String],
-    used: &std::collections::BTreeSet<&str>,
-) -> (Vec<String>, Vec<Option<usize>>) {
-    let by_column = |a: &&str, b: &&str| (a.len(), *a).cmp(&(b.len(), *b));
-    let mut slots: Vec<Option<String>> = vec![None; lowest.len()];
-    let mut placed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for (at, text) in lowest.iter().enumerate() {
-        if text.is_empty() || slots[at].is_some() || lowest[..at].contains(text) {
-            continue;
-        }
-        let places: Vec<usize> = (at..lowest.len()).filter(|i| lowest[*i] == *text).collect();
-        // The keys of the heading: its text, then the text with the names
-        // of the columns sharing it, in their order.
-        let mut named: Vec<&str> = used
-            .iter()
-            .copied()
-            .filter(|key| {
-                key.strip_prefix(text.as_str())
-                    .and_then(|rest| rest.strip_prefix('('))
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .is_some_and(column_named)
-            })
-            .filter(|key| !lowest.iter().any(|other| other == key))
-            .collect();
-        named.sort_by(|a, b| {
-            by_column(
-                &&a[text.len() + 1..a.len() - 1],
-                &&b[text.len() + 1..b.len() - 1],
-            )
-        });
-        let mut keys: Vec<&str> = vec![];
-        if used.contains(text.as_str()) || named.is_empty() {
-            keys.push(text.as_str());
-        }
-        keys.extend(named);
-        for (place, key) in places.into_iter().zip(keys) {
-            slots[place] = Some(key.to_owned());
-            placed.insert(used.get(key).copied().unwrap_or(""));
-        }
-    }
-    // The columns named by themselves under the headings left empty.
-    let mut unnamed: Vec<&str> = used
-        .iter()
-        .copied()
-        .filter(|key| !placed.contains(key) && column_named(key))
-        .collect();
-    unnamed.sort_by(by_column);
-    let empty: Vec<usize> = (0..lowest.len())
-        .filter(|at| lowest[*at].is_empty() && slots[*at].is_none())
-        .collect();
-    for (place, key) in empty.into_iter().zip(&unnamed) {
-        slots[place] = Some((*key).to_owned());
-        placed.insert(key);
-    }
-    let mut keys = vec![];
-    let mut heading_of = vec![];
-    for (at, slot) in slots.into_iter().enumerate() {
-        if let Some(key) = slot.filter(|key| !RESERVED.contains(&key.as_str())) {
-            keys.push(key);
-            heading_of.push(Some(at));
-        }
-    }
-    let mut others: Vec<&str> = used
-        .iter()
-        .copied()
-        .filter(|key| !placed.contains(key))
-        .collect();
-    others.sort_by(|a, b| match (column_named(a), column_named(b)) {
-        (true, true) => by_column(a, b),
-        (a_named, b_named) => b_named.cmp(&a_named).then(a.cmp(b)),
-    });
-    for key in others {
-        keys.push(key.to_owned());
-        heading_of.push(None);
-    }
-    (keys, heading_of)
+/// The column a key of a record names: the key, or the name of the column
+/// before the heading of a value stacked under another in it (`C(物理名)`).
+fn column_of(key: &str) -> &str {
+    key.strip_suffix(')')
+        .and_then(|rest| rest.split_once('('))
+        .map(|(column, _)| column)
+        .filter(|column| column_named(column))
+        .unwrap_or(key)
+}
+
+/// The order of the names of columns: `B` before `AA`.
+fn by_column(a: &str, b: &str) -> std::cmp::Ordering {
+    (a.len(), a).cmp(&(b.len(), b))
+}
+
+/// The first and the last column the key of a heading names: `B:C`, or `B`
+/// for a heading over its own column alone.
+fn heading_span(key: &str) -> (&str, &str) {
+    key.split_once(':').unwrap_or((key, key))
+}
+
+/// Whether the heading of `key` is over the column named `column`.
+fn heading_over(key: &str, column: &str) -> bool {
+    let (first, last) = heading_span(key);
+    by_column(first, column).is_le() && by_column(column, last).is_le()
 }
 
 /// The table the table body `body` gives: its tree laid out as rows, each
@@ -546,16 +484,21 @@ fn column_keys(
 /// before the first of their own, as a name merged down the records it
 /// heads.
 fn table(body: Value) -> Result<Table> {
-    let headings: Vec<Vec<Value>> = match body.get("columns") {
-        Some(Value::Array(columns))
-            if columns.iter().all(Value::is_array) && !columns.is_empty() =>
-        {
-            columns
-                .iter()
-                .map(|record| record.as_array().cloned().unwrap_or_default())
-                .collect()
-        }
-        Some(Value::Array(columns)) => vec![columns.clone()],
+    let record = |heading: &serde_json::Map<String, Value>| {
+        let mut heading: Vec<(String, Value)> = heading
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        heading.sort_by(|a, b| by_column(heading_span(&a.0).0, heading_span(&b.0).0));
+        heading
+    };
+    let headings: Vec<Vec<(String, Value)>> = match body.get("columns") {
+        Some(Value::Object(heading)) => vec![record(heading)],
+        Some(Value::Array(records)) => records
+            .iter()
+            .filter_map(Value::as_object)
+            .map(record)
+            .collect(),
         _ => vec![],
     };
     let tree = nodes(&body["rows"])?;
@@ -567,8 +510,20 @@ fn table(body: Value) -> Result<Table> {
         }
     }
     collect(&tree, &mut used);
-    let lowest: Vec<String> = headings.last().into_iter().flatten().map(plain).collect();
-    let (keys, heading_of) = column_keys(&lowest, &used);
+    // The columns: those the records give values, and the column of each
+    // heading of the last heading record over none of them, which keeps its
+    // place; in the order of their names, any other key after them.
+    let mut keys: Vec<String> = used.iter().map(|key| (*key).to_owned()).collect();
+    for (key, _) in headings.last().into_iter().flatten() {
+        if !used.iter().any(|column| heading_over(key, column)) {
+            keys.push(heading_span(key).0.to_owned());
+        }
+    }
+    keys.sort_by(|a, b| match (column_named(a), column_named(b)) {
+        (true, true) => by_column(a, b),
+        (a_named, b_named) => b_named.cmp(&a_named).then(a.cmp(b)),
+    });
+    keys.dedup();
     let marks = {
         fn most(list: &[Node]) -> usize {
             list.iter()
@@ -688,8 +643,6 @@ fn table(body: Value) -> Result<Table> {
     }
     let mut columns = keys;
     columns.resize(width, String::new());
-    let mut heading_of = heading_of;
-    heading_of.resize(width, None);
     ensure!(
         rows.iter().all(|row| row.cells.len() == columns.len()),
         "table rows must be as wide as the columns"
@@ -705,7 +658,6 @@ fn table(body: Value) -> Result<Table> {
             .collect(),
         headings,
         columns,
-        heading_of,
         rows,
     })
 }
@@ -717,32 +669,68 @@ impl Table {
         (!self.headings.is_empty()).then(|| self.headers())
     }
 
-    /// The text over each column: the key of its values, after the upper
-    /// headings over it in a table of several heading records
-    /// (`4月 / 売上`); an upper heading left empty is the one before it, as
-    /// a heading merged over columns is written once.
+    /// The text over each column: the heading over it in the lowest heading
+    /// record with one, followed by the name of the column where several
+    /// columns have that text (`備考(B)`), after the upper headings over it
+    /// in a table of several heading records (`4月 / 売上`); an upper heading
+    /// over none is the one before it, as a heading merged over columns is
+    /// written once. A column no heading is over is named by its name.
     pub fn headers(&self) -> Vec<String> {
-        let upper = &self.headings[..self.headings.len().saturating_sub(1)];
+        let text_over = |record: &[(String, Value)], column: &str| -> Option<String> {
+            record
+                .iter()
+                .find(|(key, _)| heading_over(key, column))
+                .map(|(_, value)| plain(value))
+                .filter(|text| !text.is_empty())
+        };
+        // The heading of each column and the heading record it is in.
+        let own: Vec<Option<(usize, String)>> = self
+            .columns
+            .iter()
+            .map(|column| {
+                if column.is_empty() {
+                    return None;
+                }
+                (0..self.headings.len())
+                    .rev()
+                    .find_map(|at| Some((at, text_over(&self.headings[at], column)?)))
+            })
+            .collect();
         self.columns
             .iter()
-            .zip(&self.heading_of)
-            .map(|(column, at)| {
-                let Some(at) = *at else {
+            .zip(&own)
+            .map(|(column, own_heading)| {
+                let Some((at, text)) = own_heading else {
                     return column.clone();
                 };
                 let mut parts: Vec<String> = vec![];
-                for record in upper {
-                    let text = (0..=at.min(record.len().saturating_sub(1)))
-                        .rev()
-                        .filter_map(|i| record.get(i))
-                        .map(plain)
-                        .find(|text| !text.is_empty())
-                        .unwrap_or_default();
-                    if !text.is_empty() && parts.last() != Some(&text) && text != *column {
-                        parts.push(text);
+                for record in &self.headings[..*at] {
+                    let over = text_over(record, column).or_else(|| {
+                        record
+                            .iter()
+                            .rev()
+                            .find(|(key, _)| by_column(heading_span(key).0, column).is_le())
+                            .map(|(_, value)| plain(value))
+                            .filter(|text| !text.is_empty())
+                    });
+                    if let Some(over) = over
+                        && parts.last() != Some(&over)
+                        && over != *text
+                    {
+                        parts.push(over);
                     }
                 }
-                parts.push(column.clone());
+                let shared = own
+                    .iter()
+                    .flatten()
+                    .filter(|(_, other)| other == text)
+                    .count()
+                    > 1;
+                parts.push(if shared {
+                    format!("{text}({column})")
+                } else {
+                    text.clone()
+                });
                 parts.join(" / ")
             })
             .collect()
@@ -822,10 +810,11 @@ mod tests {
 
     #[test]
     fn a_category_is_repeated_over_the_records_it_heads() {
-        let table = table_of(json!({"columns":["区分","項目名","型"],"rows":[
-            {"区分":"ヘッダ","children":[{"項目名":"得意先コード","型":"CHAR(5)"},{"項目名":"得意先名"}]},
-            {"区分":"明細","children":[{"項目名":"数量","型":"NUMBER(7)"}]}]}));
-        assert_eq!(table.columns, ["区分", "項目名", "型"]);
+        let table = table_of(json!({"columns":{"A":"区分","B":"項目名","C":"型"},"rows":[
+            {"A":"ヘッダ","children":[{"B":"得意先コード","C":"CHAR(5)"},{"B":"得意先名"}]},
+            {"A":"明細","children":[{"B":"数量","C":"NUMBER(7)"}]}]}));
+        assert_eq!(table.columns, ["A", "B", "C"]);
+        assert_eq!(table.headers(), ["区分", "項目名", "型"]);
         assert_eq!(
             texts(&table),
             [
@@ -840,9 +829,11 @@ mod tests {
 
     #[test]
     fn a_record_under_a_name_merged_down_repeats_it() {
-        let table = table_of(json!({"columns":["ID","相手先","方向","周期"],"rows":[
-            {"ID":"IF001","相手先":"EDI","方向":"受信","周期":"15分","children":[{"方向":"送信"}]},
-            {"ID":"IF002","相手先":"物流","方向":"送信","周期":"日次"}]}));
+        let table = table_of(
+            json!({"columns":{"A":"ID","B":"相手先","C":"方向","D":"周期"},"rows":[
+            {"A":"IF001","B":"EDI","C":"受信","D":"15分","children":[{"C":"送信"}]},
+            {"A":"IF002","B":"物流","C":"送信","D":"日次"}]}),
+        );
         assert_eq!(
             texts(&table),
             [
@@ -863,9 +854,10 @@ mod tests {
 
     #[test]
     fn a_record_heading_others_is_a_row_followed_by_theirs() {
-        let table = table_of(json!({"columns":["作業","工数"],"rows":[
-            {"作業":"設計","工数":10,"children":[{"作業":"基本設計","工数":4,"marks":["+"]}]}]}));
-        assert_eq!(table.columns, ["作業", "工数", ""]);
+        let table = table_of(json!({"columns":{"A":"作業","B":"工数"},"rows":[
+            {"A":"設計","B":10,"children":[{"A":"基本設計","B":4,"marks":["+"]}]}]}));
+        assert_eq!(table.columns, ["A", "B", ""]);
+        assert_eq!(table.headers(), ["作業", "工数", ""]);
         assert_eq!(texts(&table), [["設計", "10", ""], ["基本設計", "4", "+"]]);
         assert_eq!(
             table.rows.iter().map(|row| row.depth).collect::<Vec<_>>(),
@@ -875,9 +867,9 @@ mod tests {
 
     #[test]
     fn formulas_filled_down_and_blank_records_are_written_out() {
-        let table = table_of(json!({"columns":["数量","金額"],"rows":[
-            {"数量":1,"金額":"=A2*$B$1","fill_down":{"金額":4}},
-            {"数量":2},
+        let table = table_of(json!({"columns":{"A":"数量","B":"金額"},"rows":[
+            {"A":1,"B":"=A2*$B$1","fill_down":{"B":4}},
+            {"A":2},
             {"blank_records":2}]}));
         assert_eq!(
             texts(&table),
@@ -892,19 +884,46 @@ mod tests {
     }
 
     #[test]
-    fn keys_no_heading_names_stand_beside_the_key_before_them() {
-        let table = table_of(json!({"columns":["備考","名前","備考",null,"空"],"rows":[
-            {"備考(A)":"a","名前":"n","備考(C)":"c","D":"d","AA":"z","その他":"o"}]}));
-        assert_eq!(
-            table.columns,
-            ["備考(A)", "名前", "備考(C)", "D", "空", "AA", "その他"]
+    fn columns_stand_in_the_order_of_their_names_under_the_headings_over_them() {
+        // Two columns headed 備考, D headed by nothing, E by a heading no
+        // record gives a value, AA by none.
+        let table = table_of(
+            json!({"columns":{"A":"備考","B":"名前","C":"備考","D":null,"E":"空"},
+            "rows":[{"AA":"z","A":"a","B":"n","C":"c","D":"d"}]}),
         );
-        assert_eq!(texts(&table), [["a", "n", "c", "d", "", "z", "o"]]);
+        assert_eq!(table.columns, ["A", "B", "C", "D", "E", "AA"]);
+        assert_eq!(
+            table.headers(),
+            ["備考(A)", "名前", "備考(C)", "D", "空", "AA"]
+        );
+        assert_eq!(texts(&table), [["a", "n", "c", "d", "", "z"]]);
+        // A heading over two columns heads each.
+        let merged = table_of(json!({"columns":{"B:C":"データ項目ID","D":"データ項目"},
+            "rows":[{"B":"003","C":"00001","D":"市区町村コード"}]}));
+        assert_eq!(
+            merged.headers(),
+            ["データ項目ID(B)", "データ項目ID(C)", "データ項目"]
+        );
+        // An upper heading is over the columns it spans, or else over those
+        // after it up to the next.
         let upper = table_of(
-            json!({"columns":[["4月",null,"5月"],["売上","原価","計"]],"rows":[
-            {"売上":1,"原価":2,"計":3}]}),
+            json!({"columns":[{"A:B":"4月","C":"5月"},{"A":"売上","B":"原価","C":"計"}],
+            "rows":[{"A":1,"B":2,"C":3}]}),
         );
         assert_eq!(upper.headers(), ["4月 / 売上", "4月 / 原価", "5月 / 計"]);
+        let unspanned = table_of(
+            json!({"columns":[{"A":"4月","C":"5月"},{"A":"売上","B":"原価","C":"計"}],
+            "rows":[{"A":1,"B":2,"C":3}]}),
+        );
+        assert_eq!(unspanned.headers(), upper.headers());
+        // A value under a heading stacked in its column is of that column,
+        // which the lower heading heads; a column headed only above is
+        // headed by that.
+        let stacked = table_of(json!({"columns":[{"B":"No","C":"論理名"},{"C":"物理名"}],
+            "rows":[{"B":1,"C":"受注番号"},{"C(物理名)":"ORDER_NO"}]}));
+        assert_eq!(stacked.columns, ["B", "C"]);
+        assert_eq!(texts(&stacked), [["1", "受注番号"], ["", "ORDER_NO"]]);
+        assert_eq!(stacked.headers(), ["No", "論理名 / 物理名"]);
     }
 
     #[test]
@@ -963,7 +982,7 @@ mod tests {
             pages: vec![Page {
                 label: "図".to_owned(),
                 hidden: false,
-                blocks: vec![Block::Picture(read), Block::Diagram(diagram)],
+                blocks: vec![Block::Picture(Box::new(read)), Block::Diagram(diagram)],
             }],
         }
     }
@@ -1199,7 +1218,7 @@ mod tests {
         assert_eq!(read.lines[0].line, "A → B");
         assert_eq!(read.tables, [vec![vec!["a", "b"], vec!["c"]]]);
         let mut document = pictured("a.png");
-        document.pages[0].blocks = vec![Block::Picture(read)];
+        document.pages[0].blocks = vec![Block::Picture(Box::new(read))];
         let written = markdown(&document, None);
         assert!(
             written.contains("| a | b |\n|---|---|\n| c |  |\n"),

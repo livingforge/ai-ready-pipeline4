@@ -8,12 +8,19 @@ pub struct SearchTimings {
     pub integrity: Duration,
     pub index_update: Duration,
     pub sql: Duration,
+    /// Loading the search model and giving texts their vectors.
+    pub embedding: Duration,
     pub response: Duration,
 }
 
 impl SearchTimings {
     pub fn report(&self, total: Duration) -> serde_json::Value {
-        let measured = self.setup + self.integrity + self.index_update + self.sql + self.response;
+        let measured = self.setup
+            + self.integrity
+            + self.index_update
+            + self.sql
+            + self.embedding
+            + self.response;
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         serde_json::json!({
             "kind": "document-search-profile",
@@ -21,6 +28,7 @@ impl SearchTimings {
             "integrity_ms": ms(self.integrity),
             "index_update_ms": ms(self.index_update),
             "sql_ms": ms(self.sql),
+            "embedding_ms": ms(self.embedding),
             "response_ms": ms(self.response),
             "other_ms": ms(total.saturating_sub(measured)),
             "total_ms": ms(total)

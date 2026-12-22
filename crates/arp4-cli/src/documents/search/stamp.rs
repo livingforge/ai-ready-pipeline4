@@ -2,7 +2,19 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-pub(super) type Stamp = (String, References);
+/// What a refresh finds of a document's files.
+pub(super) struct Stamp {
+    /// The hash of every file a refresh reads for the document: another
+    /// means that the document changed.
+    pub files: String,
+    pub references: References,
+    /// The hash of the same files without what places the document: its ID
+    /// and the path of its original in `document.yml`, `formation.json`,
+    /// which hashes the structure with them, and the original, which tells
+    /// only whether the document is current. Documents of the same name
+    /// whose files hash alike in this way have the same passages.
+    pub content: String,
+}
 pub(in crate::documents) const READ_BUFFER_SIZE: usize = 64 * 1024;
 
 fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<String> {
@@ -49,8 +61,11 @@ mod tests {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct References {
     descriptor: String,
-    source: String,
+    pub source: String,
     images: Vec<String>,
+    /// The hash of `document.yml` without the document's ID and the path of
+    /// its original.
+    placeless: String,
 }
 
 impl Store {
@@ -114,6 +129,11 @@ impl Store {
         for (name, path) in self.logical(dir)? {
             hashes.insert(name, hash_file(&path, buffer)?);
         }
+        // The extraction the document names, which is no file of its folder.
+        hashes.insert(
+            "extraction.json".into(),
+            hash_file(&crate::extraction::file_of(dir)?, buffer)?,
+        );
         let descriptor = hash(&encoded(&json!([
             hashes.get("document.yml"),
             hashes.get("mappings.yml")
@@ -121,11 +141,19 @@ impl Store {
         let references = if let Some(previous) = previous.filter(|r| r.descriptor == descriptor) {
             previous
         } else {
-            let meta = read(&dir.join("document.yml"), Some("document"))?;
+            let mut meta = read(&dir.join("document.yml"), Some("document"))?;
             let mappings = read(&dir.join("mappings.yml"), None)?;
+            let source = string(&meta["source"]["path"])?.to_owned();
+            if let Some(meta) = meta.as_object_mut() {
+                meta.remove("document_id");
+            }
+            if let Some(source) = meta.get_mut("source").and_then(Value::as_object_mut) {
+                source.remove("path");
+            }
             References {
                 descriptor,
-                source: string(&meta["source"]["path"])?.into(),
+                placeless: hash(&encoded(&meta)),
+                source,
                 images: mappings["interpretation"]["regions"]
                     .as_array()
                     .into_iter()
@@ -148,7 +176,16 @@ impl Store {
                 hash_file(&under(&self.root, image)?, buffer)?,
             );
         }
-        Ok((hash(&encoded(&json!(hashes))), references))
+        let files = hash(&encoded(&json!(hashes)));
+        for placed in ["document.yml", "formation.json", "@original"] {
+            hashes.remove(placed);
+        }
+        hashes.insert("@document".into(), references.placeless.clone());
+        Ok(Stamp {
+            files,
+            content: hash(&encoded(&json!(hashes))),
+            references,
+        })
     }
 }
 
@@ -214,6 +251,14 @@ impl Store {
                 }
             }
             level = next;
+        }
+        // The extractions the documents name, which they share: one listing.
+        let extractions = under(&self.arp, crate::extraction::STORE)?;
+        if extractions.is_dir() {
+            for (path, meta) in entries(&extractions)? {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                listing.push(listed(format!("@extraction/{name}"), &meta));
+            }
         }
         // The originals, by the folder each is in: one listing a folder. Their
         // paths are joined, not checked a component at a time as `under`

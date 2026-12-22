@@ -433,13 +433,21 @@ impl Store {
                 || name == "mappings.yml"
                 || name == "document.yml"
                 || name == "layout.yml"
-                || name == "extraction.json"
             {
                 out.insert(name, DiffFile::Text(fs::read_to_string(&path)?));
-            } else if name.starts_with("assets/") {
-                out.insert(name, DiffFile::Hash(hash(&fs::read(path)?)));
+            } else if let Some(kept) = name.strip_prefix("assets/") {
+                // Named and hashed as the picture, however it is kept.
+                out.insert(
+                    format!("assets/{}", crate::asset_files::name_of(kept)),
+                    DiffFile::Hash(hash(&crate::asset_files::read_stored(&path)?)),
+                );
             }
         }
+        // The extraction the document names, among those of the project.
+        out.insert(
+            "extraction.json".into(),
+            DiffFile::Text(fs::read_to_string(crate::extraction::file_of(dir)?)?),
+        );
         Ok(out)
     }
     pub fn diff(&self, proposal: Option<&str>, document: Option<&str>) -> Result<Value> {
@@ -506,14 +514,32 @@ impl Store {
                     || name == "mappings.yml"
                     || name == "document.yml"
                     || name == "layout.yml"
-                    || name == "extraction.json"
                 {
                     let raw = git(&["show", &format!("HEAD:{path}")])?;
                     before.insert(name.to_owned(), DiffFile::Text(String::from_utf8(raw)?));
-                } else if name.starts_with("assets/") {
+                } else if let Some(kept) = name.strip_prefix("assets/") {
                     let raw = git(&["show", &format!("HEAD:{path}")])?;
-                    before.insert(name.to_owned(), DiffFile::Hash(hash(&raw)));
+                    before.insert(
+                        format!("assets/{}", crate::asset_files::name_of(kept)),
+                        DiffFile::Hash(hash(&crate::asset_files::picture(kept, raw)?)),
+                    );
                 }
+            }
+            // The extraction the committed document named, among those
+            // committed with it.
+            if let Some(DiffFile::Text(meta)) = before.get("document.yml") {
+                let meta = parse(meta, false)?;
+                let store = under(&self.arp, crate::extraction::STORE)?;
+                let file = crate::extraction::file_in(&store, string(&meta["extraction"])?)?;
+                let file = file
+                    .strip_prefix(&self.root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let raw = git(&["show", &format!("HEAD:./{file}")])?;
+                before.insert(
+                    "extraction.json".to_owned(),
+                    DiffFile::Text(String::from_utf8(raw)?),
+                );
             }
             let after = self.diff_files(Some(&current))?;
             let changes = compare_files(&before, &after)?;

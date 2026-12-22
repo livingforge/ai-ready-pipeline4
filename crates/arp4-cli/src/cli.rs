@@ -64,7 +64,7 @@ pub(crate) fn command() -> clap::Command {
             .arg(
                 clap::Arg::new("document")
                     .value_name("DOCUMENT")
-                    .help("Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)"),
+                    .help("Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)"),
             )
             .arg(
                 clap::Arg::new("proposal")
@@ -239,8 +239,10 @@ pub(crate) enum SpecCommand {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Capture parser extraction JSON files as a fixed input bundle.
+    /// Capture the extractions of documents as a fixed input bundle.
     Capture {
+        /// The folder of each document, which names its extraction:
+        /// .arp/documents/<ID>, or .arp/changes/<ID> for a proposal.
         #[arg(long, required = true, num_args = 1..)]
         extraction: Vec<PathBuf>,
         /// Reviewed documents whose canonical structure corrections should be captured.
@@ -2466,9 +2468,9 @@ pub(crate) enum DocumentCommand {
     /// and the part of each sheet.
     ///
     /// With --out, the extraction is written to a file as the extraction-view
-    /// contract describes: as extraction.json stores it, one cell per line,
-    /// with each font and style written out where extraction.json has its
-    /// index.
+    /// contract describes: as the stored extraction holds it, one cell per
+    /// line, with each font and style written out where the stored one has
+    /// its index.
     ExtractionRead {
         document: String,
         /// The new file to write the extraction to.

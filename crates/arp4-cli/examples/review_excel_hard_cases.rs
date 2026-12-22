@@ -175,7 +175,7 @@ fn main() -> Result<()> {
     let store = Store::init(&root, "docs")?;
     let imported = store.import(&path)?;
     let proposal = PathBuf::from(imported["proposal"].as_str().context("proposal")?);
-    let extraction = arp4_cli::extraction::read(&proposal.join("extraction.json"))?;
+    let extraction = arp4_cli::extraction::read(&proposal)?;
     let structure = document_structure::initialize(&root, &extraction)?.to_value();
     let Source::Excel(book) = Source::open(&path)? else {
         anyhow::bail!("not a workbook");

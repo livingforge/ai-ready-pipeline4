@@ -90,12 +90,11 @@ use std::{
     sync::Arc,
 };
 
-const RECORDS: [&str; 7] = [
+const RECORDS: [&str; 6] = [
     "document.yml",
     "mappings.yml",
     "formation.json",
     "review.json",
-    "extraction.json",
     "prompt.txt",
     "layout.yml",
 ];
@@ -457,10 +456,11 @@ impl Store {
         Ok(report)
     }
 
-    /// The extraction of the document, or of its proposal, from the project
-    /// root: the file `spec structure` reads beside a structure view.
+    /// The folder of the document, or of its proposal, from the project
+    /// root: what `spec structure` names the extraction by beside a
+    /// structure view.
     pub fn extraction_file(&self, id: &str, proposal: bool) -> Result<String> {
-        let path = self.structure_dir(id, proposal)?.join("extraction.json");
+        let path = self.structure_dir(id, proposal)?;
         let relative = path.strip_prefix(&self.root).unwrap_or(&path);
         Ok(relative.to_string_lossy().replace('\\', "/"))
     }
@@ -606,6 +606,26 @@ impl Store {
         }
         out.sort();
         Ok(out)
+    }
+    /// Removes the stored extractions no document and no proposal names any
+    /// longer, as after one is removed, discarded or imported anew: the
+    /// files of `.arp/extractions/` but those whose hash a `document.yml`
+    /// records. Nothing is removed unless every one of them is read.
+    /// Returns how many files it removed.
+    pub fn sweep_extractions(&self) -> Result<usize> {
+        let store = under(&self.arp, crate::extraction::STORE)?;
+        if !store.is_dir() {
+            return Ok(0);
+        }
+        let mut kept = BTreeSet::new();
+        for area in ["documents", "changes"] {
+            let base = under(&self.arp, area)?;
+            for id in self.ids(area, None)? {
+                let meta = read(&under(&base, &id)?.join("document.yml"), None)?;
+                kept.insert(string(&meta["extraction"])?.to_owned());
+            }
+        }
+        crate::extraction::sweep(&store, &kept)
     }
     pub fn document(&self, id: &str) -> Result<PathBuf> {
         self.entry("documents", id)
@@ -916,15 +936,43 @@ impl Store {
             {
                 continue;
             }
-            // A text is hashed with each CRLF as LF; a file a part at a time.
-            let text = ["md", "yml", "yaml", "json"]
-                .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""));
+            // A picture kept compressed is named and hashed as the picture:
+            // how it is kept is not what the document holds.
+            if let Some(picture) = name
+                .strip_prefix("assets/")
+                .map(crate::asset_files::name_of)
+                .filter(|picture| name.len() != "assets/".len() + picture.len())
+            {
+                let kept = match planned.get(&name) {
+                    Some(Some(bytes)) => bytes.clone(),
+                    _ => fs::read(&path)?,
+                };
+                let bytes = crate::asset_files::picture(&name, kept)?;
+                map.insert(
+                    format!("assets/{picture}"),
+                    json!(crate::data::hash_normalized(&bytes, false)?),
+                );
+                continue;
+            }
+            // A file a part at a time.
+            let text = hashed_as_text(&path);
             let hashed = match planned.get(&name) {
                 Some(Some(bytes)) => crate::data::hash_normalized(bytes, text)?,
                 _ => crate::data::hash_file(&path, text)?,
             };
             map.insert(name, json!(hashed));
         }
+        // The extraction is no file of the folder: the documents of originals
+        // with the same content share one, which each names by its hash. It
+        // is hashed as the file it was, so that what the fingerprint names
+        // is the same.
+        map.insert(
+            "extraction.json".to_owned(),
+            json!(crate::data::hash_file(
+                &crate::extraction::file_of(&self.management(dir)?)?,
+                true
+            )?),
+        );
         Ok(Some(map))
     }
 }
@@ -958,7 +1006,7 @@ pub fn command_word(word: &str) -> String {
 /// stored form leaves out in place.
 pub fn read_layout(path: &Path) -> Result<Value> {
     let dir = path.parent().context("layout has no document directory")?;
-    let extraction = crate::extraction::read_record(&dir.join("extraction.json"))?;
+    let extraction = crate::extraction::read_record(dir)?;
     Ok(identity::load(dir, &extraction, &Planned::new())?.to_value())
 }
 
@@ -966,7 +1014,7 @@ pub fn read_layout(path: &Path) -> Result<Value> {
 /// its stored form.
 pub fn write_layout(path: &Path, layout: Value) -> Result<()> {
     let dir = path.parent().context("layout has no document directory")?;
-    let extraction = crate::extraction::read_record(&dir.join("extraction.json"))?;
+    let extraction = crate::extraction::read_record(dir)?;
     replace(
         path,
         &identity::stored(Layout::from_value(layout)?, &extraction)?,
@@ -1565,6 +1613,12 @@ fn check_elements(
 
 fn fingerprint_of(files: &serde_json::Map<String, Value>) -> String {
     hash(&encoded(&Value::Object(files.clone())))
+}
+
+/// Whether the file at `path` of a document is hashed for its fingerprint
+/// as a text, with each CRLF as LF.
+fn hashed_as_text(path: &Path) -> bool {
+    ["md", "yml", "yaml", "json"].contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""))
 }
 
 #[cfg(test)]

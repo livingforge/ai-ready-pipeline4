@@ -4,7 +4,7 @@ setup = [
     ["skills", "install", "--agent", "claude", "--custom-agents", "spec"],
     ["documents", "init"],
     ["documents", "import", "docs/order-spec.txt", "--adopt"],
-    ["spec", "capture", "--extraction", ".arp/documents/order-spec.txt/extraction.json", "--out", ".arp/work/order-input.json"],
+    ["spec", "capture", "--extraction", ".arp/documents/order-spec.txt", "--out", ".arp/work/order-input.json"],
     ["spec", "workflow", "--root", ".", "--run-id", "order", "init", "--input", ".arp/work/order-input.json"],
 ]
 timeout_seconds = 2400

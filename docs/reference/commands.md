@@ -1057,7 +1057,7 @@ Read the cells of a document, each with its address and value.
 
 Without --out, a page of the cells is returned, each in the cells of its sheet as [address, value], with a third member for what else the cell holds (formula, number_format, and a font or style of its own: the sheet gives those most of its cells have once, as cell_font and cell_style). A formula's cached result is its value. A page holds as many cells as fit in the reply, or --limit of them; page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A drawing gives its cells (at) and the shapes a connector joins (connects). --full gives each cell as an object with its ID, each drawing's anchor, transform and font, the print settings and the part of each sheet.
 
-With --out, the extraction is written to a file as the extraction-view contract describes: as extraction.json stores it, one cell per line, with each font and style written out where extraction.json has its index.
+With --out, the extraction is written to a file as the extraction-view contract describes: as the stored extraction holds it, one cell per line, with each font and style written out where the stored one has its index.
 
 Usage: arp4 documents extraction-read [OPTIONS] <DOCUMENT>
 
@@ -5906,7 +5906,7 @@ Commands:
   assign-ids  Assign persistent sequential IDs using an explicit identity plan
   sources     Write complete source text in document/sheet/cell order
   schema      Save the full JSON Schema for extraction output
-  capture     Capture parser extraction JSON files as a fixed input bundle
+  capture     Capture the extractions of documents as a fixed input bundle
   prompt      Write the extraction and independent review instructions
   check       Check a specification model against its input: contradictions, ranges left out and reviews missing
   render      Write the design document of a checked specification model as Markdown; --draft writes one with what is unresolved
@@ -7232,13 +7232,13 @@ Options:
 ## `arp4 spec capture`
 
 ```text
-Capture parser extraction JSON files as a fixed input bundle
+Capture the extractions of documents as a fixed input bundle
 
 Usage: arp4 spec capture [OPTIONS] --extraction <EXTRACTION>... --out <OUT>
 
 Options:
       --extraction <EXTRACTION>...
-
+          The folder of each document, which names its extraction: .arp/documents/<ID>, or .arp/changes/<ID> for a proposal
 
       --full
           Return every detail, unpaged (spec workflow pages instead)
@@ -7397,7 +7397,7 @@ Usage: arp4 spec structure render [OPTIONS] --element <ELEMENT> [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>
@@ -7486,7 +7486,7 @@ Usage: arp4 spec structure check [OPTIONS] [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>
@@ -7530,7 +7530,7 @@ Usage: arp4 spec structure read [OPTIONS] [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>
@@ -7580,7 +7580,7 @@ Usage: arp4 spec structure edit [OPTIONS] --input <INPUT> [DOCUMENT]
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>
@@ -7628,7 +7628,7 @@ Usage: arp4 spec structure region [OPTIONS] --element <ELEMENT> --image <IMAGE> 
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>
@@ -7687,7 +7687,7 @@ Usage: arp4 spec structure review [OPTIONS] --decision <DECISION> --actor <ACTOR
 
 Arguments:
   [DOCUMENT]
-          Document ID, in place of --extraction and --structure: the document's extraction and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
+          Document ID, in place of --extraction and --structure: the document's folder, which names its extraction (.arp/documents/<ID>, or .arp/changes/<ID> for a proposal), and the view documents structure-read wrote for it (.arp/work/structure/<ID>.yml)
 
 Options:
       --extraction <EXTRACTION>

@@ -22,7 +22,8 @@ const KEPT: usize = 32;
 
 /// A hit as ranked, without its passage: what the response tells of its
 /// rank. `score` is none for a search by format alone; `group_hits` is the
-/// size of the heading group of a hit that matched its headings only.
+/// size of the heading group of a hit that matched its headings only, or
+/// the passages of the document of a hit whose `folder`s alone matched.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Ranked {
     pub id: i64,
@@ -31,11 +32,12 @@ pub(super) struct Ranked {
     pub phrase: bool,
     pub heading: bool,
     pub group_hits: Option<u32>,
+    pub folder: bool,
 }
 
 impl Ranked {
     /// A hit from the first columns of a ranking query: passage ID, score,
-    /// exact, phrase, heading, headed and group hits.
+    /// exact, phrase, heading, headed, group hits and folder.
     pub fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
@@ -48,6 +50,7 @@ impl Ranked {
             } else {
                 None
             },
+            folder: row.get(7)?,
         })
     }
 
@@ -59,7 +62,8 @@ impl Ranked {
             | u8::from(self.exact) << 1
             | u8::from(self.phrase) << 2
             | u8::from(self.heading) << 3
-            | u8::from(self.group_hits.is_some()) << 4;
+            | u8::from(self.group_hits.is_some()) << 4
+            | u8::from(self.folder) << 5;
         bytes.extend([flags, 0, 0, 0]);
     }
 
@@ -72,6 +76,7 @@ impl Ranked {
             phrase: flag(2),
             heading: flag(3),
             group_hits: flag(4).then(|| u32::from_le_bytes(record[16..20].try_into().unwrap())),
+            folder: flag(5),
         }
     }
 }
@@ -164,6 +169,7 @@ mod tests {
                 phrase: id % 5 == 0,
                 heading: id % 7 == 0,
                 group_hits: (id % 11 == 0).then_some(id as u32),
+                folder: id % 22 == 0,
             })
             .collect();
         let key = key("revision", 1);

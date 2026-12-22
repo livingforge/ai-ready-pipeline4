@@ -13,8 +13,8 @@ Agentは整理YAMLと正規の修正記録、抽出JSONを直接編集せず、�
 readで取得したelementの完全な項目を修正し、編集要求のelements.upsertへ入れます。readが返すelementと編集要求のelement（契約の `edit_element`）は同じ形です。セルは原本の値（`value`・`formula`・`number_format`・`font`・`style` など。`documents extraction-read --full` と同じ表し方）と解釈（`role`・`headers`・`text_state`・`id`）を1か所に持ち、解釈の項目は既定値のとき書きません。`role` の既定は表で `data`、本文で `text`、`text_state` の既定は `read`、`id` の既定は `s<シート番号>-<番地>`（シート番号は文書のシートの並びで1から。例 `s2-B5`）です。見出し・`parent.context`・`unresolved` がセルを指すIDは、この既定のIDです。`headers` を書かないセルの見出しは、要素内のセルの役割から決まります。`data` のセルは同じ列の `column_header`（上から）と同じ行の `row_header`（左から）、`row_header` のセルは同じ列の `column_header`、その他のセルは見出しなしです。これと異なる見出しだけを `headers` にIDで書きます（見出しがない場合は `[]`）。編集要求で `headers` を省いたセルは、その要求が与える役割から見出しが決まるので、役割を変えると周りのセルの見出しも追従します。原本の値の項目は編集要求に残していても読み飛ばされ、変更できません。要素の一部のセルだけを変える場合は `elements.patch` に、要素の `id` と変えるセル（番地ごとに、readが返した形）を書きます。要素の他のセルとメンバーは保たれ、要素全体をそのセルだけ変えてupsertした場合と同じ結果になります。要素にない番地は拒否されるので、セルの追加・削除はupsertで行います。全項目を書いた要求も受け付け、保存される整理YAMLは常に全項目を持ちます。upsertはIDが存在すればその項目全体を置き換え、存在しなければ追加します。表の分割・統合は、元のIDをremoveへ、置き換えるelementをupsertへまとめます。図形関係とOCR補正はvisualsのupsertで記録します。画像の中の表のセルだけを直す場合は `visuals.patch` を使います（下記「画像の表のセルを直す」）。変更しない項目は要求へ含める必要がありません。画像領域はrender・region、レビューはreviewで記録します。
 
 ```powershell
-arp4 spec structure edit --extraction extraction.json --structure interpretations/document.yml --input edits.json --dry-run
-arp4 spec structure edit --extraction extraction.json --structure interpretations/document.yml --input edits.json
+arp4 spec structure edit --extraction .arp/documents/document.xlsx --structure interpretations/document.yml --input edits.json --dry-run
+arp4 spec structure edit --extraction .arp/documents/document.xlsx --structure interpretations/document.yml --input edits.json
 ```
 
 CLIは原本・抽出の版、画像証拠、セルの所属、見出し・説明・グラフの参照を変更後の全体で検証します。失敗時はビューを変更せず、対象のセルのIDを添えた理由を返します。成功時は差分 `changes` と新しいrevisionを返します。追加・削除した項目は `before`・`after` に項目の全体、変更した項目は違いだけで、`changed` に変わったメンバーの変更前後、`cells` に変わったセルの番地と変更前後（追加・削除したセルは片側が `null`）、`headers_followed` に、役割の変更に伴って見出しが変わった他のセルの番地を持ちます。check・read・editの `unresolved` は未解決の状態ごとに、役割が未割当のセル（`cells`）、読取のない図・画像（`visuals`）、未読のセル（`elements` の要素ごと）のIDを並べます。dry-runは保存しません。内容が変わればレビューをpendingへ戻し、同じ内容の再設定なら既存レビューを保持します。版が変わった要求は拒否するので再readして組み立て直します。CLIの構造更新は文書更新と同じ排他ロックを使います。ビューを編集・レビューした後は、既存のdocuments structure-saveで本文・位置対応・修正記録へまとめて反映します。
@@ -177,7 +177,7 @@ OCR結果とLLM補正結果は構造解釈の参考情報であり、原本か�
 
 まず各シートの `drawings` を読みます。図形の文字・形状・位置・明示された接続先・線の矢じりと線種（`head_end`・`tail_end`・`dash`）を簡潔に返し、空の任意項目は省きます。位置は `position` のセル（`from`・`to`）と必要なEMUオフセットで示します。位置と大きさは `box`（左・上・幅・高さ。ポイント単位）で、グループは自分の `box` とメンバーに与える座標系 `child_box` を持ちます。グループの中の図形はグループと同じセルに固定されるためセルを繰り返さず、グループの `child_box` の座標系での `box` を持ちます。グループの外の図形はセルが位置と大きさを示すので `box` を持ちません。回転は `rot`（時計回りの度）、反転は `flip`（`h`・`v`・`hv`）です。読み取れない変換は原本のまま `transform` に入ります。接続先IDだけで意味上の指揮命令・処理順序までは断定しません。本文の `diagram` は接続の記録がない線の端を近接から推定して注記するため、その端は画像で確かめてから `graph` に記録します。詳細な原本情報は抽出JSONに保持し、整理YAMLへ転記する必要はありません。
 
-埋め込み画像はimportで保存されたファイルをそのまま使用します。ExcelとPPTXではファイル名を文書内の初出順に `image-001.png` のように付け、同じ内容の画像は共有します。Wordでは `word/media/` の画像部品ごとに部品名順の連番を付けます。SHA-256は抽出JSONに検証用として保持します。readは抽出JSONと同じディレクトリの `assets/` にあるファイルのハッシュを検証し、絶対パスを返します。`drawings` の `image_id` を `image_paths` の `id` と対応させ、`path` を画像閲覧機能で開きます。`image_paths` はハッシュを表示せず、配置ごとの `source` を返します（シートと位置は同じ `source` の図形が持ちます）。`--sheet` で読んだ場合は、そのシートの画像とシートに属さない画像だけを返します。同じ画像を複数箇所に配置した場合、IDとパスは共通で、sourceは配置ごとに異なります。登録済み領域の画像IDは `region-<領域ID>` です。画像IDはこの文書の読取結果内の識別子で、再取り込みをまたぐ識別や根拠の参照には使いません。visualのevidenceには、そのvisualのsourcesにある画像のsource参照を指定します。撮影し直したり、画像のためだけにregionを作ったりする必要はありません。抽出JSONを移動する場合はassetsも一緒に保持します。形式によって画像閲覧機能が対応しない場合は、表示できる形式へ変換したPNGをregionに登録します。シートを持たないvisual（Wordの画像や、DrawingMLにないExcelの画像 `asset-N`）では `--range` を省きます（下記）。
+埋め込み画像はimportで保存されたファイルをそのまま使用します。ExcelとPPTXではファイル名を文書内の初出順に `image-001.png` のように付け、同じ内容の画像は共有します。Wordでは `word/media/` の画像部品ごとに部品名順の連番を付けます。SHA-256は抽出JSONに検証用として保持します。readは文書のフォルダの `assets/` にあるファイルのハッシュを検証し、絶対パスを返します。EMF・WMF は圧縮して `<名前>.gz` で保存しているので、そのまま開く画像ではありません（ハッシュは圧縮前のバイトで検証します）。`drawings` の `image_id` を `image_paths` の `id` と対応させ、`path` を画像閲覧機能で開きます。`image_paths` はハッシュを表示せず、配置ごとの `source` を返します（シートと位置は同じ `source` の図形が持ちます）。`--sheet` で読んだ場合は、そのシートの画像とシートに属さない画像だけを返します。同じ画像を複数箇所に配置した場合、IDとパスは共通で、sourceは配置ごとに異なります。登録済み領域の画像IDは `region-<領域ID>` です。画像IDはこの文書の読取結果内の識別子で、再取り込みをまたぐ識別や根拠の参照には使いません。visualのevidenceには、そのvisualのsourcesにある画像のsource参照を指定します。撮影し直したり、画像のためだけにregionを作ったりする必要はありません。抽出JSONを移動する場合はassetsも一緒に保持します。形式によって画像閲覧機能が対応しない場合は、表示できる形式へ変換したPNGをregionに登録します。シートを持たないvisual（Wordの画像や、DrawingMLにないExcelの画像 `asset-N`）では `--range` を省きます（下記）。
 
 図形の組合せや画像内の関係を整理できる場合は、visualに任意の `graph` を追加します。nodesは対象、edgesはfromからtoへの関係です。edgesの `label` は、画像や図形が線に示す文字だけを記録し、文字のない線では省きます（関係に名前を付けて補いません）。ノード・関係のsourcesは、そのvisualの原本参照またはevidenceを指します。図形から読み取った関係と画像から解釈した関係はreadingに根拠を記録します。visionは実際の画像閲覧とvisualのevidenceを必要とします。OCRの文字列だけから線の接続や階層を推測しません。関係の循環や自己参照は図の内容として許し、存在しないノードや別visualの出典参照は拒否します。
 
@@ -201,7 +201,7 @@ graph:
 
 ```powershell
 arp4 documents structure-read order.xlsx --root C:/project --out C:/project/interpretations/order.yml
-arp4 spec structure --root C:/project check --extraction C:/project/.arp/documents/order.xlsx/extraction.json --structure C:/project/interpretations/order.yml
+arp4 spec structure --root C:/project check --extraction C:/project/.arp/documents/order.xlsx --structure C:/project/interpretations/order.yml
 ```
 
 初期状態では、Excelテーブル定義とセル配置から推定した表が `kind: table` の要素になり、各セルに推定のroleとheadersが付きます。表に入らないセルはシートごとの `kind: text` 要素（`sheet-N`）に `role: unassigned` で入ります。`text_state` は値か数式があれば `read`、なければ `empty` です。推定は確定した分類ではありません。Agentまたは人が原本を読み、まとまりに応じてelementsを分割・統合し、kind・role・headers・text_state・readingを編集します。セル値は複製せず、sheetとaddressで原本の抽出セルを参照します。抽出済みセルは数式・注記を含め、ちょうど一つのelementへ所属させます。未収録の座標は確認済みの空欄とはみなしません。
@@ -217,7 +217,7 @@ arp4 spec structure --root C:/project check --extraction C:/project/.arp/documen
 複雑な表は `render` でExcelの指定範囲をPNGへ描画し、画像領域と原本・画像のハッシュを一度に登録できます。Windowsとデスクトップ版Microsoft Excelが必要です。原本を読み取り専用で開き、Excelの描画結果を別の一時ブック経由で出力します。原本は保存せず、前後のハッシュも確認します。
 
 ```powershell
-arp4 spec structure --root C:/project render --extraction C:/project/.arp/documents/order.xlsx/extraction.json --structure C:/project/interpretations/order.yml --element sheet-1 --id sheet-view --image evidence/order-sheet.png --range A1:H30
+arp4 spec structure --root C:/project render --extraction C:/project/.arp/documents/order.xlsx --structure C:/project/interpretations/order.yml --element sheet-1 --id sheet-view --image evidence/order-sheet.png --range A1:H30
 ```
 
 対象シートは指定したelementまたはvisualのsheetから決まります。`--range` を省略すると、elementはシートのUsedRange、visualは参照図形のセルアンカーを囲む範囲を使います。oneCellAnchor・absoluteAnchorなどセル範囲を確定できないvisualではrangeを明示します。回転・はみ出しや周囲の説明がある場合も、必要な範囲を明示して確認します。画像を自動縮小して読めなくすることはせず、8192px/辺または3200万画素の上限を超える範囲は拒否します。上限は、描画の前に空のグラフを1回書き出して測った、そのPCでExcelが1ポイントに使うピクセル数（表示倍率100%で4/3、150%で2）で判定し、`rendering.pixels_per_point` に返します。上限を超えた範囲は `render_budget_exceeded` で拒否し、列幅と行高から求めた、それぞれ上限内に収まるセル範囲を `tiles` に行ごとに返します。各範囲を異なるidとimageで描画すると、全体を縮小せずに確認でき、各画像は実際の範囲つきのregionとして証跡に残ります。100枚を超える範囲（シート全体など）は `tiles` を空にして `tiles_needed` に必要枚数を返すので、図のあるセル範囲に絞ってから描画します。1行・1列だけで上限を超える場合は `tiles_needed` が0です。非表示シートは表示状態を変更せず拒否します。UsedRangeの外の図形や画像まで必要なら、それを含むセル範囲を明示してください。これは範囲の描画であり、埋め込み画像ファイルを個別に抽出する機能ではありません。
@@ -231,8 +231,8 @@ ExcelのCopyPictureを使うため、**実行時にWindowsのクリップボー�
 外部で取得した原本由来PNGを使う場合は、次のregionコマンドで登録します。生成AIの画像を証拠として使いません。
 
 ```powershell
-arp4 spec structure --root C:/project region --extraction C:/project/.arp/documents/order.xlsx/extraction.json --structure C:/project/interpretations/order.yml --element sheet-1 --id sheet-view --image evidence/order-sheet.png --range A1:H30 --bbox 0,0,1,1
-arp4 spec structure --root C:/project read --extraction C:/project/.arp/documents/order.xlsx/extraction.json --structure C:/project/interpretations/order.yml
+arp4 spec structure --root C:/project region --extraction C:/project/.arp/documents/order.xlsx --structure C:/project/interpretations/order.yml --element sheet-1 --id sheet-view --image evidence/order-sheet.png --range A1:H30 --bbox 0,0,1,1
+arp4 spec structure --root C:/project read --extraction C:/project/.arp/documents/order.xlsx --structure C:/project/interpretations/order.yml
 ```
 
 `range` と `bbox` は同じ領域を指します。bboxは渡す画像全体を基準にしたx,y,width,height（0〜1）です。切り抜きPNGを渡すなら、そのPNG内の座標を指定します。regionコマンドは画像のハッシュと現在の原本ハッシュを登録し、指定elementのevidenceへ追加します。画像は `.arp/work/` や `.arp/cache/` に置かず、原本・整理YAMLとともに保持してください。
@@ -248,7 +248,7 @@ arp4 spec structure --root C:/project read --extraction C:/project/.arp/document
 セルは、原文が読めたread、空欄を確認したempty、確認したが読めなかったunreadable、未確認のnot_examinedを区別します。数式のあるセルや原文が存在するセルをemptyにできません。画像だけに存在するOCR文字列を原文として追加する契約はなく、既存の引用を画像説明に置き換えません。
 
 ```powershell
-arp4 spec structure --root C:/project review --extraction C:/project/.arp/documents/order.xlsx/extraction.json --structure C:/project/interpretations/order.yml --decision accepted --actor reviewer --reason "原本・画像とセル、見出し、注記の対応を確認"
+arp4 spec structure --root C:/project review --extraction C:/project/.arp/documents/order.xlsx --structure C:/project/interpretations/order.yml --decision accepted --actor reviewer --reason "原本・画像とセル、見出し、注記の対応を確認"
 ```
 
 reviewは実際に確認した人・Agentが実施記録を保存する操作です。機械検証の成功だけでレビュー済みにしません。accepted/rejectedは整理全体の内容ハッシュに結び付きます。未確認・読取不能・未割当のroleが残るacceptedは拒否します。kind・headers・画像参照・readingなどを変更すると以前のレビューは失効します。rejectedの記録は保存できますがcaptureには使えません。
@@ -258,7 +258,7 @@ reviewは実際に確認した人・Agentが実施記録を保存する操作で
 ```powershell
 arp4 documents structure-save order.xlsx --root C:/project --input C:/project/interpretations/order.yml
 arp4 documents review order.xlsx --root C:/project --reviewer reviewer
-arp4 spec capture --root C:/project --extraction C:/project/.arp/documents/order.xlsx/extraction.json --document order.xlsx --out C:/project/.arp/cache/order-input.json
+arp4 spec capture --root C:/project --extraction C:/project/.arp/documents/order.xlsx --document order.xlsx --out C:/project/.arp/cache/order-input.json
 ```
 
 現在の原本・抽出結果・画像のハッシュと、文書モデル内のacceptedレビューを検証します。原文の文字列・出典ID・セル位置を変更せず、派生した整理結果を入力に保存し、抽出・独立レビューpacketの `sources.tables[].structure` にシートごとに渡します。構造変更でもpacketが変わるため、workflowへ新しいinputをupdateすると再抽出・再レビュー対象になります。構造の承認と、要件・仕様の意味レビューは別です。
@@ -304,7 +304,7 @@ arp4 spec capture --root C:/project --extraction C:/project/.arp/documents/order
 
 ```powershell
 arp4 documents structure-read order.xlsx --proposal --root C:/project --out C:/project/.arp/work/structure/order.xlsx.yml
-arp4 spec structure --root C:/project review --extraction C:/project/.arp/changes/order.xlsx/extraction.json --structure C:/project/.arp/work/structure/order.xlsx.yml --decision accepted --actor reviewer --reason "Checked the moved and changed elements"
+arp4 spec structure --root C:/project review --extraction C:/project/.arp/changes/order.xlsx --structure C:/project/.arp/work/structure/order.xlsx.yml --decision accepted --actor reviewer --reason "Checked the moved and changed elements"
 arp4 documents structure-save order.xlsx --proposal --root C:/project --input C:/project/.arp/work/structure/order.xlsx.yml
 ```
 

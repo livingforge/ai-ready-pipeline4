@@ -15,14 +15,16 @@ repository/
     .gitignore
     .gitattributes                  改行を変換させない（* -text）
     documents/<文書ID>/             文書IDは原本のsourcesからの相対パス（例: xxx/yyy/仕様.xlsx/）
-      document.yml                  原本の相対パス・ハッシュ（この文書の記録で唯一の原本ハッシュ）
-      extraction.json               原本の抽出結果（documents extraction-read で読む。原本のパス・ハッシュは持たない）
+      document.yml                  原本の相対パス・ハッシュ（この文書の記録で唯一の原本ハッシュ）と、抽出結果のハッシュ
       content/*.yml                 AIが参照・編集する内容
       layout.yml                    本文要素と原本位置の対応（documents elements-read で読む）
       mappings.yml                  構造操作・構造修正と、既定と異なる原本位置への対応
       formation.json・prompt.txt    成形時の判断記録
       review.json                   現在内容のレビュー
+      assets/                       原本から取り出した画像。EMF・WMF は圧縮して `<名前>.gz` で置く
     changes/<文書ID>/               取込・再取込候補。文書ごとに1つで、採用時に削除
+    extractions/<ハッシュ>.json      原本の抽出結果（documents extraction-read で読む。原本のパス・ハッシュは持たない）。
+                                    内容が同じ原本の文書・候補は1つのファイルを共有する
     registry/
       registry.json                 現在状態・ID・現在の変更理由
       records/*.json                要件・仕様・関連・受入条件
@@ -38,7 +40,7 @@ repository/
 
 ロックは OS のファイルロックで、ファイルがあることではなく、実行中のプロセスがそのファイルを開いてロックしていることで排他します。プロセスがどう終わっても（強制終了でも）OS がロックを解くので、ファイルが残っていても次のコマンドは止まりません。ファイルは消さずに残します。`.arp/.gitignore` の `/*.lock` でGitから外します。この行は `documents init` が書き、以前に作ったプロジェクトでも、ロックを取る最初の更新で追加します。以前の版でロックファイルをコミットしてしまった場合は、`git rm --cached .arp/*.lock` で管理から外します。
 
-文書本文の正本は元のOffice等のファイルです。ARPはそのコピーを保存しません。文書IDはsourcesフォルダからの原本の相対パス（拡張子込み）で、`.arp/documents/` と `.arp/changes/` は原本のフォルダ構造をそのまま映します。フォルダ名やファイル名に識別用のハッシュは付けません。原本ハッシュは `document.yml` の中で変更検出に使います。`extraction.json`・`layout.yml`・本文・`mappings.yml` は原本ハッシュを持たないため（構造解釈の修正記録があればその対象の版だけを持つ）、内容を変えずに保存し直した原本を再importしても、変わるのは `document.yml` の原本ハッシュと成形記録（`formation.json`）の内容ハッシュの2行だけです。
+文書本文の正本は元のOffice等のファイルです。ARPはそのコピーを保存しません。文書IDはsourcesフォルダからの原本の相対パス（拡張子込み）で、`.arp/documents/` と `.arp/changes/` は原本のフォルダ構造をそのまま映します。フォルダ名やファイル名に識別用のハッシュは付けません。原本ハッシュは `document.yml` の中で変更検出に使います。抽出結果・`layout.yml`・本文・`mappings.yml` は原本ハッシュを持たないため（構造解釈の修正記録があればその対象の版だけを持つ）、内容を変えずに保存し直した原本を再importしても、変わるのは `document.yml` の原本ハッシュと成形記録（`formation.json`）の内容ハッシュの2行だけです。
 
 ### 原本の移動・リネーム・削除
 

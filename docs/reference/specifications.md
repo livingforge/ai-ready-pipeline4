@@ -10,17 +10,17 @@ Rust CLI の `spec` はパース結果を固定化し、Agentが抽出したメ�
 
 ## 実行手順
 
-まず `documents import` で Excel等の対応文書（UTF-8の `.txt` / `.md` / `.csv` / `.tsv` も可）を取り込みます。候補ディレクトリの `extraction.json`、または採用後の `.arp/documents/<文書ID>/extraction.json` が入力です。複数文書を同時に capture して横断的に比較します。同じ文書の更新では同じdocument_idを維持し、過去版はGitで確認します。1回のcaptureへ同じIDの異なる版を混在させないでください。
+まず `documents import` で Excel等の対応文書（UTF-8の `.txt` / `.md` / `.csv` / `.tsv` も可）を取り込みます。入力は文書のフォルダで指定します。候補は `.arp/changes/<文書ID>`、採用後は `.arp/documents/<文書ID>` です（抽出結果そのものは `.arp/extractions/` にあり、フォルダの `document.yml` が指します）。複数文書を同時に capture して横断的に比較します。同じ文書の更新では同じdocument_idを維持し、過去版はGitで確認します。1回のcaptureへ同じIDの異なる版を混在させないでください。
 
 Office・PDFの構造解釈の必須条件と準備は [構造解釈](../guides/document-structure.md) を参照してください。必須資料は、読取完了・acceptedレビュー済みの構造解釈を持つ文書を `--root` と `--document <文書ID>` で指定します。以下の省略形は構造解釈が不要な入力用です。
 
 ```powershell
-arp4 spec capture --extraction path/to/extraction-a.json path/to/extraction-b.json --out input.json
+arp4 spec capture --extraction .arp/documents/doc-a .arp/documents/doc-b --out input.json
 arp4 spec sources --input input.json --out sources.md
 # 大きな入力は --document <文書ID> を付けて文書ごとに全文を読む
 arp4 spec prompt --out extraction-prompt.md
 arp4 spec schema --out model-schema.json
-# エージェントに input.json、元の extraction、プロンプト、スキーマを渡して model.yml を作成
+# エージェントに input.json、プロンプト、スキーマを渡して model.yml を作成（元の抽出結果は documents extraction-read <文書ID> で読む）
 arp4 spec check --input input.json --model model.yml --out check.json
 arp4 spec render --input input.json --model model.yml --out design.md
 # 未完了でもレビュー用の草稿を出す場合

@@ -102,7 +102,19 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
         }
         Command::Upgrade { root, apply } => {
             let synced = arp4_cli::skills::upgrade(&root, apply)?;
-            let changes = !synced.written.is_empty() || !synced.removed.is_empty();
+            // How the documents are kept: moved while no command writes them.
+            let stored = {
+                let project = arp4_cli::data::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                let _lock = if apply && project.join(".arp/config.yml").is_file() {
+                    Some(documents_lock(&project)?)
+                } else {
+                    None
+                };
+                arp4_cli::upgrade_documents(&project, apply)?
+            };
+            let changes = !synced.written.is_empty()
+                || !synced.removed.is_empty()
+                || stored != arp4_cli::StoredDocuments::default();
             let mut result = json!({
                 "state": match (changes, apply) {
                     (false, _) => "current",
@@ -112,6 +124,12 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 "root": root,
                 "skills": synced.report(),
             });
+            if stored != arp4_cli::StoredDocuments::default() {
+                result["documents"] = json!({
+                    "extractions_shared": stored.extractions.len(),
+                    "pictures_compressed": stored.pictures.len(),
+                });
+            }
             if changes && !apply {
                 result["next_actions"] = json!(["arp4 upgrade --apply"]);
             }
@@ -229,6 +247,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             } else {
                 None
             };
+            // Dropped before the lock: what the command leaves no document
+            // naming is removed while no other command writes.
+            let _swept = mutate.then(|| UnnamedExtractions(root.clone()));
             if let DocumentCommand::Init { sources } = command {
                 Store::init(&root, &sources)?;
                 output.emit(json!({"state":"initialized","root":root}), true);
@@ -314,9 +335,8 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     let mut responses = Vec::with_capacity(query.len());
                     let mut tables = response::SearchTables::default();
                     let mut ok = true;
-                    for (text, found) in query.iter().zip(batch.results) {
-                        let mut items = found.items;
-                        for item in &mut items {
+                    let shown = |items: &mut Vec<Value>| {
+                        for item in items {
                             strip_search_hashes(item);
                             if output.full {
                                 round_search_score(item);
@@ -329,6 +349,10 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             }
                             compact_table_columns(item);
                         }
+                    };
+                    for (text, found) in query.iter().zip(batch.results) {
+                        let mut items = found.items;
+                        shown(&mut items);
                         let mut result = pager.page_search(items, &mut tables);
                         let returned = result["page"]["returned"].as_u64().unwrap() as usize;
                         result["page"]["total"] = json!(found.total);
@@ -340,6 +364,26 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                                 Value::Null
                             };
                         result["revision"] = json!(found.revision);
+                        if let Some(mut near) = found.near {
+                            shown(&mut near.items);
+                            let parts: Vec<Value> = near
+                                .parts
+                                .iter()
+                                .map(|(text, hits)| json!({"text":text,"hits":hits}))
+                                .collect();
+                            result["near"] = json!({
+                                "detail": "No passage holds the whole query. parts: each part of it searched alone. items: the first passages holding some part, not hits; near.parts names the parts each holds.",
+                                "parts": parts,
+                                "items": pager.page_search(near.items, &mut tables)["items"].take(),
+                            });
+                        }
+                        if let Some(mut similar) = found.similar {
+                            shown(&mut similar.items);
+                            result["similar"] = json!({
+                                "detail": "No passage holds the query. items: the passages nearest it in meaning, not hits; similarity tells how near (1 at most). There are some for any query, also when the documents say nothing of it: read them before taking one as the answer.",
+                                "items": pager.page_search(similar.items, &mut tables)["items"].take(),
+                            });
+                        }
                         if output.full {
                             result["query_terms"] = json!(found.query_terms);
                         }
@@ -1434,6 +1478,18 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Removes, when it is dropped, the stored extractions of the project at
+/// its root that no document names any longer: after a command that
+/// changes documents, however it ends. An extraction left behind takes
+/// room and breaks nothing, so a failure to remove is not told.
+struct UnnamedExtractions(PathBuf);
+
+impl Drop for UnnamedExtractions {
+    fn drop(&mut self) {
+        let _ = Store::open(&self.0).and_then(|store| store.sweep_extractions());
+    }
 }
 
 /// Whether `command` imports an original, or a folder of them, below

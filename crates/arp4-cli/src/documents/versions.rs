@@ -836,7 +836,7 @@ mod tests {
                 "- text: |-\n",
                 "    | a | b |\n",
                 "page_id: sheet-1\n",
-                "schema_version: \"10\"\n",
+                "schema_version: \"11\"\n",
                 "title: text\n",
             )),
             [

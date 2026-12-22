@@ -215,15 +215,20 @@ fn main() -> Result<()> {
             fs::copy(corpus.join(filename), &source)?;
             let id = format!("book-{}", i + 1);
             let imported = store.import(&source)?;
-            // The stored extraction and the document.yml that names its
-            // original, as the import keeps them.
+            // The stored extraction and the document.yml that names it and
+            // its original, kept as the import keeps them in a project.
             let proposal = PathBuf::from(imported["proposal"].as_str().context("proposal path")?);
-            let kept = root.join("extractions").join(&id);
+            let kept = root.join("kept/.arp/documents").join(&id);
             fs::create_dir_all(&kept)?;
-            for name in ["extraction.json", "document.yml"] {
-                fs::copy(proposal.join(name), kept.join(name))?;
-            }
-            let extraction = arp4_cli::extraction::read(&kept.join("extraction.json"))?;
+            fs::copy(proposal.join("document.yml"), kept.join("document.yml"))?;
+            let stored = arp4_cli::extraction::file_of(&proposal)?;
+            let store = root.join("kept/.arp").join(arp4_cli::extraction::STORE);
+            fs::create_dir_all(&store)?;
+            fs::copy(
+                &stored,
+                store.join(stored.file_name().context("extraction name")?),
+            )?;
+            let extraction = arp4_cli::extraction::read(&kept)?;
             let structure = document_structure::initialize(&root, &extraction)?.to_value();
             data::write(
                 &root.join("baseline").join(format!("{id}.json")),
@@ -241,9 +246,7 @@ fn main() -> Result<()> {
     let mut checks = vec![];
     for (i, book) in array(&gold["books"]).iter().enumerate() {
         let id = format!("book-{}", i + 1);
-        let extraction = arp4_cli::extraction::read(
-            &root.join("extractions").join(&id).join("extraction.json"),
-        )?;
+        let extraction = arp4_cli::extraction::read(&root.join("kept/.arp/documents").join(&id))?;
         let structure = data::read(&interpretations.join(format!("{id}.json")), None)?;
         checks.push(document_structure::validate(
             &root,

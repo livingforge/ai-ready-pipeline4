@@ -232,11 +232,9 @@ mod tests {
     use std::path::Path;
 
     /// Writes the extraction of `document` with `sheets` (and `extra`
-    /// members) and its document.yml into a folder of `root`, returning
-    /// the extraction's path.
+    /// members) among those of a project in `root` and its document.yml
+    /// into the folder of the document, returning that folder.
     fn extraction(root: &Path, document: &str, sheets: Value, extra: Value) -> PathBuf {
-        let folder = root.join(document);
-        std::fs::create_dir_all(&folder).unwrap();
         let source = json!({"path":format!("{document}.xlsx"),"sha256":"a".repeat(64)});
         let mut value = json!({"schema_version":"7","document_id":document,"source":source,
             "parser":"test","sheets":sheets,"findings":[],"assets":[]});
@@ -245,17 +243,11 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let typed = Extraction::from_value(value).unwrap();
-        let path = folder.join("extraction.json");
-        std::fs::write(&path, crate::extraction::stored(&typed).unwrap()).unwrap();
-        std::fs::write(
-            folder.join("document.yml"),
-            encoded(
-                &json!({"schema_version":"1","document_id":document,"source":source,
-                "extraction":crate::extraction::hash(&typed).unwrap()}),
-            ),
+        crate::extraction::document_folder(
+            root,
+            &crate::extraction::stored(&typed).unwrap(),
+            &json!({"document_id":document,"source":source}),
         )
-        .unwrap();
-        path
     }
 
     fn sheet(name: &str, cells: Value) -> Value {

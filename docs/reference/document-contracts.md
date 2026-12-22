@@ -33,7 +33,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 10). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns and each other record as a node under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. Shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (its text or tables, the lines joining its shapes and the shapes holding others, marks, text struck through, chart values) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"All source formats use document elements (version 11). A table is the tree of its records, with the text the structure interpretation sets against it alone as its title and notes: its heading records as columns, their cells by the names of the columns they stand in, and each other record as a node keyed by the names of the columns of its cells, under the record whose names head it, or under a category: the cells of the first record of a group that head the records of the group, shown as a node of their own. A node is written on one line where it heads no node, holds no text of several lines and is short. Identities, table topology and source bindings live only in document-layout. Drawings joined by lines, grouped or enclosed by a shape are written as one diagram element at the place of the first of their elements, with the texts of their shapes and lines in it. A check box no line joins is written as one checkbox element, with its label, its saved state and the cell it is linked to. Shapes a group or a shape around them holds are written as one diagram without lines. A picture is written with what is read of it: the text and arrangement the import read off it (its text or tables, the lines joining its shapes and the shapes holding others, marks, text struck through, chart values) with what the structure interpretation changed in place. These readings follow the picture and the interpretation and are not edited in the page.","required":["schema_version","page_id","title","elements"],"type":"object"}</code> |
 | <code>/properties/elements</code> | <code>{"type":"array"}</code> |
 | <code>/properties/elements/items</code> | <code>{}</code> |
 | <code>/properties/elements/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["text"],"type":"object"}</code> |
@@ -42,12 +42,10 @@
 | <code>/properties/elements/items/oneOf/1/properties/formula</code> | <code>{"type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/2</code> | <code>{"additionalProperties":false,"required":["table"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table</code> | <code>{"additionalProperties":false,"required":["rows"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns</code> | <code>{"description":"見出しの記録のセルの値。見出しの記録が1つなら値のリスト、複数なら記録ごとのリスト。見出しの値を変えると、その見出しを使うキーも変わる"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/0</code> | <code>{"type":"array"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/0/items</code> | <code>{"type":["string","number","boolean","null"]}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1</code> | <code>{"type":"array"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1/items</code> | <code>{"type":"array"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1/items/items</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns</code> | <code>{"description":"見出しの記録のセルの値を、セルのある列の名前をキーにしたマップ。見出しの記録が1つならマップ、複数なら上の記録から順にマップのリスト。見出しが続く複数の列にかかる（結合した見出しなど）ときは、キーを最初と最後の列の名前で「B:C」と書く。rows のノードのキー（列の名前）の見出しは、その列を含むキーの値。値は編集でき、元のセルへ書き戻す"}</code> |
+| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/0</code> | <code>{"$ref":"#/$defs/heading"}</code> |
+| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1</code> | <code>{"minItems":2,"type":"array"}</code> |
+| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1/items</code> | <code>{"$ref":"#/$defs/heading"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/notes</code> | <code>{"description":"注記。構造解釈がこの表だけに結び付けた文字のうち表題以外のもの（表題の右の単位、表の右隣の記録の行の注記、表の直下の注記）。上から、左から順。値は編集でき、元のセルへ書き戻す","minItems":1,"type":"array"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/notes/items</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/rows</code> | <code>{"description":"見出し以外の記録の木","type":"array"}</code> |
@@ -92,7 +90,7 @@
 | <code>/properties/elements/items/oneOf/8/properties/checkbox/properties/linked_cell</code> | <code>{"description":"リンク先セル。同じシートのセルは未適用の行列操作後の番地、ほかのシートのセルや名前は原本の表記","type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/8/properties/checkbox/properties/text</code> | <code>{"description":"チェックボックスのラベル。編集できるのはこの値だけ","type":["string","number","boolean","null"]}</code> |
 | <code>/properties/page_id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"10"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"11"}</code> |
 | <code>/properties/title</code> | <code>{"type":"string"}</code> |
 | <code>/properties/visuals</code> | <code>{"description":"このページの要素として置かれない画像（Word・PDF・HTMLの画像、図形に配置されていないExcelの画像など）の読み取り内容と、シートの図形のまとまりの解釈。本文では編集できない","minItems":1,"type":"array"}</code> |
 | <code>/properties/visuals/items</code> | <code>{}</code> |
@@ -112,7 +110,9 @@
 | <code>/$defs/diagram_reading/properties/graph/properties/nodes</code> | <code>{"description":"どの関係にも現れないノードの label","minItems":1,"type":"array"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/nodes/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/diagram_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
-| <code>/$defs/node</code> | <code>{"description":"表の1記録、または区分。記録のキーは列の見出しの文字（見出しのない列、見出しが空の列は列名。1つの記録で同じ見出しの列が2つあるときは「見出し(列名)」）。区分は、縦に結合するか先頭の記録の行だけに書いて複数の記録の見出しとなるセルで、記録と同じ規則のキーでその値を持ち、範囲の記録を children に持つ。区分のセルは先頭の記録のノードに置かず、区分の下の空のセルはどのノードにも置かない。値はセルの値で、キーと木の形は編集しない","type":"object"}</code> |
+| <code>/$defs/heading</code> | <code>{"description":"見出しの記録1つ。キーはセルのある列の名前、続く複数の列にかかる見出しは最初と最後の列の名前を「:」でつないだもの（B:C）","type":"object"}</code> |
+| <code>/$defs/heading/additionalProperties</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/$defs/node</code> | <code>{"description":"表の1記録、または区分。記録のキーはセルのある列の名前（A、B など）で、その列の見出しは表の columns でその列を含むキーの値。1列に積んだ見出しの下段（論理名の下の物理名など）の下の値は、列の名前にその見出しの文字を添えたキー（C(物理名)）で持つ。区分は、縦に結合するか先頭の記録の行だけに書いて複数の記録の見出しとなるセルで、記録と同じ規則のキーでその値を持ち、範囲の記録を children に持つ。区分のセルは先頭の記録のノードに置かず、区分の下の空のセルはどのノードにも置かない。値はセルの値で、キーと木の形は編集しない。children を持たず、複数行の文字を持たない短いノードは1行（{A: 1, B: 受注}）で書く","type":"object"}</code> |
 | <code>/$defs/node/properties/blank_records</code> | <code>{"description":"何も書かないノード（値が上のノードの fill_down の数式だけの記録など）が同じ並びで続く数。このメンバーだけを持つノードは、その数の空のノード {} を表す。2ノード以上続くときに使う","minimum":2,"type":"integer"}</code> |
 | <code>/$defs/node/properties/children</code> | <code>{"description":"この記録の名前が見出しとなる記録。区分では、範囲の記録と内側の区分","minItems":1,"type":"array"}</code> |
 | <code>/$defs/node/properties/children/items</code> | <code>{"$ref":"#/$defs/node"}</code> |
@@ -1937,7 +1937,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"documents extraction-read の出力。extraction.json と同じ形で1セル1行に書き、文書ID・原本・注意事項の全文・画像を加え、フォントと書式は番号の代わりに中身を書く。シートは多くのセルが持つフォント・書式を cell_font・cell_style に1回だけ書き、セルはそれと異なるときだけ font・style を持つ（持たないセルは null）。数式の最後の計算結果は value で、別には書かない","required":["schema_version","document_id","source","parser","sheets","findings","assets"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"documents extraction-read の出力。保存された抽出結果（.arp/extractions/&lt;ハッシュ&gt;.json）と同じ形で1セル1行に書き、文書ID・原本・注意事項の全文・画像を加え、フォントと書式は番号の代わりに中身を書く。シートは多くのセルが持つフォント・書式を cell_font・cell_style に1回だけ書き、セルはそれと異なるときだけ font・style を持つ（持たないセルは null）。数式の最後の計算結果は value で、別には書かない","required":["schema_version","document_id","source","parser","sheets","findings","assets"],"type":"object"}</code> |
 | <code>/properties/assets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/assets/items</code> | <code>{"additionalProperties":false,"required":["path","sha256"],"type":"object"}</code> |
 | <code>/properties/assets/items/properties/ocr</code> | <code>{"additionalProperties":false,"required":["status","text","reason"],"type":"object"}</code> |
@@ -2151,7 +2151,7 @@
 | <code>/properties/sheets/items/properties/cells/items/properties/formula</code> | <code>{"description":"数式のないセルでは保存しない","type":["string","null"]}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/id</code> | <code>{"description":"原本の形式から決まるID（Excelはシート番号とアドレスの c-&lt;シート番号&gt;-&lt;アドレス&gt;、区切りテキストのフィールドはレコードと列の record-&lt;レコード&gt;-column-&lt;列&gt;、ほかの形式はページの n 番目のセルの text-&lt;n&gt;）は保存しない","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/number_format</code> | <code>{"description":"原本の形式の既定（Excelは General、ほかの形式は空文字）は保存しない","type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position</code> | <code>{"additionalProperties":false,"description":"テキスト原本での位置。extraction.json が省く項目も含めてすべて書く","required":["kind","headings","line_start","line_end","byte_start","byte_end","columns"],"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/position</code> | <code>{"additionalProperties":false,"description":"テキスト原本での位置。保存された抽出結果が省く項目も含めてすべて書く","required":["kind","headings","line_start","line_end","byte_start","byte_end","columns"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/properties/byte_end</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/properties/byte_start</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/position/properties/column</code> | <code>{"minimum":1,"type":"integer"}</code> |
@@ -2421,7 +2421,7 @@
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/formula</code> | <code>{"type":["string","null"]}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/number_format</code> | <code>{"type":"string"}</code> |
-| <code>/properties/slide_layouts/items/properties/cells/items/properties/position</code> | <code>{"additionalProperties":false,"description":"テキスト原本での位置。extraction.json が省く項目も含めてすべて書く","required":["kind","headings","line_start","line_end","byte_start","byte_end","columns"],"type":"object"}</code> |
+| <code>/properties/slide_layouts/items/properties/cells/items/properties/position</code> | <code>{"additionalProperties":false,"description":"テキスト原本での位置。保存された抽出結果が省く項目も含めてすべて書く","required":["kind","headings","line_start","line_end","byte_start","byte_end","columns"],"type":"object"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/byte_end</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/byte_start</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/column</code> | <code>{"minimum":1,"type":"integer"}</code> |
@@ -3128,7 +3128,7 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"dependentRequired":{"formulas":["table"],"row":["table"],"row_context":["table"],"table":["row","values"],"unread":["table"],"values":["table"]},"description":"Fragment stored in the search index. CLI search responses omit extraction_sha256, including with --full. Source pointers are relative to extraction.json; offsets are Unicode scalar offsets in the displayed extracted text, not original file bytes.","required":["document_id","source_path","extraction_sha256","kind","title","text","sources","structure_reviewed"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"dependentRequired":{"formulas":["table"],"row":["table"],"row_context":["table"],"table":["row","values"],"unread":["table"],"values":["table"]},"description":"Fragment stored in the search index. CLI search responses omit extraction_sha256, including with --full. Source pointers are relative to the stored extraction (.arp/extractions/&lt;extraction_sha256&gt;.json); offsets are Unicode scalar offsets in the displayed extracted text, not original file bytes.","required":["document_id","source_path","extraction_sha256","kind","title","text","sources","structure_reviewed"],"type":"object"}</code> |
 | <code>/properties/below</code> | <code>{"description":"On a short line alone on its row, such as a heading: what the line right under it says, up to 200 characters, cells joined by ' &#124; '. Shown with the hit; not searched.","minLength":1,"type":"string"}</code> |
 | <code>/properties/document_id</code> | <code>{"type":"string"}</code> |
 | <code>/properties/extraction_sha256</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
@@ -3205,7 +3205,8 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Disjoint wall-clock milliseconds emitted to stderr by documents search --profile after stdout. Batch timings cover all queries against one saved index snapshot. total_ms starts immediately before Store::search_many, excluding CLI startup, argument parsing and project opening; response_ms includes payload decoding, CLI formatting and stdout emission. other_ms covers unassigned internal overhead. Timings exclude emitting this diagnostic record.","required":["kind","setup_ms","integrity_ms","index_update_ms","sql_ms","response_ms","other_ms","total_ms"],"type":"object"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Disjoint wall-clock milliseconds emitted to stderr by documents search --profile after stdout. Batch timings cover all queries against one saved index snapshot. total_ms starts immediately before Store::search_many, excluding CLI startup, argument parsing and project opening; response_ms includes payload decoding, CLI formatting and stdout emission. other_ms covers unassigned internal overhead. Timings exclude emitting this diagnostic record.","required":["kind","setup_ms","integrity_ms","index_update_ms","sql_ms","embedding_ms","response_ms","other_ms","total_ms"],"type":"object"}</code> |
+| <code>/properties/embedding_ms</code> | <code>{"description":"Loading the search model and giving the query its vector, for a query no passage holds; 0 where the model is not beside the executable.","minimum":0,"type":"number"}</code> |
 | <code>/properties/index_update_ms</code> | <code>{"description":"Read-only transaction completion; search does not update the index.","minimum":0,"type":"number"}</code> |
 | <code>/properties/integrity_ms</code> | <code>{"description":"Saved index metadata reads and revision calculation; canonical files are not checked by search.","minimum":0,"type":"number"}</code> |
 | <code>/properties/kind</code> | <code>{"const":"document-search-profile"}</code> |

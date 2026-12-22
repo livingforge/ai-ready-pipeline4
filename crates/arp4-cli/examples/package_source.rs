@@ -41,6 +41,7 @@ const COVERED: &[&str] = &[
     "docs/guides",
     "docs/reference",
     "third-party/ppocr",
+    "third-party/ruri-v3-30m",
     "third-party/sudachidict",
     "third-party/unihan",
 ];
@@ -62,6 +63,9 @@ const EXCLUDED: &[&str] = &[
     "CLAUDE.md",
     // Samples and the corpora the measuring tools read.
     "examples/",
+    // The judged questions that score the search. Every document they are
+    // judged in is one of those samples, so they score nothing without them.
+    "evals/search-quality/",
     // How ARP itself is developed and verified: the reasons for the design,
     // the test and release plans, and the records of measurements and
     // evaluations. The distribution carries what a user or a reader of the

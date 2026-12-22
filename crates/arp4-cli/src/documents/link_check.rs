@@ -99,7 +99,7 @@ impl Store {
                 );
                 continue;
             }
-            let extraction = crate::extraction::read(&dir.join("extraction.json"))?;
+            let extraction = crate::extraction::read(&dir)?;
             let sheet = extraction
                 .sheets
                 .first()

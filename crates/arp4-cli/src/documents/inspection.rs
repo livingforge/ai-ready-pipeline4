@@ -109,11 +109,10 @@ impl Store {
             files["extraction.json"] == ext_key,
             "extraction integrity failure"
         );
-        let extraction_path = metadata.join("extraction.json");
         let extraction = if known.is_some() {
-            crate::extraction::read_known_record(&extraction_path)?
+            crate::extraction::read_known_record(&metadata)?
         } else {
-            crate::extraction::read_record(&extraction_path)?
+            crate::extraction::read_record(&metadata)?
         };
         // Read once for the axes and the layout, which each read it.
         let stored_layout = identity::read_stored(dir, planned)?;
@@ -357,9 +356,12 @@ impl Store {
         if validate {
             for asset in array(&extraction["assets"])? {
                 ensure!(
-                    hash(&fs::read(under(
+                    hash(&crate::asset_files::read_stored(&under(
                         dir,
-                        &format!("assets/{}", string(&asset["path"])?)
+                        &format!(
+                            "assets/{}",
+                            crate::asset_files::stored_name(string(&asset["path"])?)
+                        )
                     )?)?)
                         == asset["sha256"],
                     "asset evidence changed"

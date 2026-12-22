@@ -23,7 +23,7 @@ impl Store {
         let mut written: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let ids = self.ids("documents", None)?;
         for id in &ids {
-            let extraction = crate::extraction::read(&self.document(id)?.join("extraction.json"))?;
+            let extraction = crate::extraction::read(&self.document(id)?)?;
             let mut here: BTreeMap<String, usize> = BTreeMap::new();
             for sheet in &extraction.sheets {
                 let text = crate::ocr::known_text(&[sheet.to_value()]);

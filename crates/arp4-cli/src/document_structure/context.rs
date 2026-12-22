@@ -122,15 +122,19 @@ pub(super) fn assets(
     ext: &Extraction,
 ) -> Result<BTreeMap<String, (PathBuf, String)>> {
     let extraction_path = crate::data::canonicalize(extraction_path)?;
-    let parent = extraction_path
-        .parent()
-        .context("extraction directory missing")?;
+    // The extraction is named by the folder of its document, which holds
+    // the pictures.
+    let parent = extraction_path.as_path();
     let mut assets = BTreeMap::new();
     for asset in array(&ext["assets"])? {
         let name = string(&asset["path"])?;
-        let path = under(parent, &format!("assets/{name}"))?;
+        // A metafile is kept compressed: its file is not one to open.
+        let path = under(
+            parent,
+            &format!("assets/{}", crate::asset_files::stored_name(name)),
+        )?;
         ensure!(
-            hash(&fs::read(&path)?) == asset["sha256"],
+            hash(&crate::asset_files::read_stored(&path)?) == asset["sha256"],
             "imported image hash mismatch: {name}"
         );
         ensure!(
@@ -582,12 +586,12 @@ mod tests {
     #[test]
     fn compact_context_keeps_explicit_connections_and_group_transforms() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extraction.json");
+        // The folder of the document, which names its extraction.
+        let path = dir.path().to_owned();
         let value = json!({"assets":[],"sheets":[{"name":"S","cells":[],"drawings":[
             {"id":"drawing#1","kind":"group","anchor":{"kind":"absoluteAnchor","pos":{"x":"10","y":"20"},"ext":{"cx":"100","cy":"200"}},"transform":{"chOff":{"x":"1","y":"2"}}},
             {"id":"drawing#2","kind":"connector","group":"drawing#1","anchor":{"kind":"twoCellAnchor","from":{"col":2,"row":4,"colOff":200},"to":{"col":6,"row":8}},"connections":[{"end":"stCxn","target":"drawing#3","site":"0","basis":"explicit"},{"end":"endCxn","target":"drawing#4","site":"1","basis":"explicit"}],"tail_end":"triangle","dash":"dash"}
         ]}]});
-        write(&path, &value).unwrap();
         let ext = crate::extraction::sample(value);
         let mut report = json!({});
         read(
@@ -626,7 +630,8 @@ mod tests {
     #[test]
     fn a_large_document_lists_its_sheets_to_read_one_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extraction.json");
+        // The folder of the document, which names its extraction.
+        let path = dir.path().to_owned();
         let cells = |count: usize| -> Vec<Value> {
             (1..=count)
                 .map(|row| json!({"address":format!("A{row}"),"type":"string","value":"受注明細の記載".repeat(6)}))
@@ -639,7 +644,6 @@ mod tests {
                 {"id":"d#2","kind":"shape","anchor":{"kind":"twoCellAnchor","from":{"col":1,"row":1},"to":{"col":3,"row":4}},
                     "transform":{"off":{"x":"1","y":"2"},"ext":{"cx":"3","cy":"4"},"rot":"5400000"}}]},
             {"name":"小","cells":cells(2),"drawings":[]}]});
-        write(&path, &value).unwrap();
         let ext = crate::extraction::sample(value);
         let element = |id: &str, sheet: &str, number: usize, count: usize| {
             json!({"id":id,"kind":"text","sheet":sheet,"evidence":[],
@@ -734,7 +738,8 @@ mod tests {
     #[test]
     fn a_large_sheet_lists_its_elements_and_is_read_a_range_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extraction.json");
+        // The folder of the document, which names its extraction.
+        let path = dir.path().to_owned();
         let mut cells = vec![];
         for row in 1..=400 {
             for column in ["A", "B"] {
@@ -754,7 +759,6 @@ mod tests {
             {"id":"d#2","kind":"shape","group":"d#1","anchor":anchor(9),"transform":member},
             {"id":"d#3","kind":"shape","anchor":anchor(300),"transform":emu(1, 2, 3, 4)},
             {"id":"d#4","kind":"shape","anchor":{"kind":"absoluteAnchor","pos":{"x":"1","y":"2"},"ext":{"cx":"3","cy":"4"}}}]}]});
-        write(&path, &value).unwrap();
         let ext = crate::extraction::sample(value);
         let cell = |column: &str, row: usize, role: &str| {
             json!({"id":format!("s1-{column}{row}"),"address":format!("{column}{row}"),

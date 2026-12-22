@@ -35,13 +35,14 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Disjoint wall-clock milliseconds emitted to stderr by documents search --profile after stdout. Batch timings cover all queries against one saved index snapshot. total_ms starts immediately before Store::search_many, excluding CLI startup, argument parsing and project opening; response_ms includes payload decoding, CLI formatting and stdout emission. other_ms covers unassigned internal overhead. Timings exclude emitting this diagnostic record.",
     "type": "object", "additionalProperties": false,
-    "required": ["kind", "setup_ms", "integrity_ms", "index_update_ms", "sql_ms", "response_ms", "other_ms", "total_ms"],
+    "required": ["kind", "setup_ms", "integrity_ms", "index_update_ms", "sql_ms", "embedding_ms", "response_ms", "other_ms", "total_ms"],
     "properties": {
       "kind": {"const": "document-search-profile"},
       "setup_ms": {"type": "number", "minimum": 0, "description": "Query analysis and read-only database opening."},
       "integrity_ms": {"type": "number", "minimum": 0, "description": "Saved index metadata reads and revision calculation; canonical files are not checked by search."},
       "index_update_ms": {"type": "number", "minimum": 0, "description": "Read-only transaction completion; search does not update the index."},
       "sql_ms": {"type": "number", "minimum": 0, "description": "Result count, SQL preparation, ranking, deduplication ordering and stepping the result cursor; for a page after the first, reading or saving its ranking and reading its passages."},
+      "embedding_ms": {"type": "number", "minimum": 0, "description": "Loading the search model and giving the query its vector, for a query no passage holds; 0 where the model is not beside the executable."},
       "response_ms": {"type": "number", "minimum": 0},
       "other_ms": {"type": "number", "minimum": 0},
       "total_ms": {"type": "number", "minimum": 0}
@@ -93,7 +94,7 @@
   },
   "search-passage": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "Fragment stored in the search index. CLI search responses omit extraction_sha256, including with --full. Source pointers are relative to extraction.json; offsets are Unicode scalar offsets in the displayed extracted text, not original file bytes.",
+    "description": "Fragment stored in the search index. CLI search responses omit extraction_sha256, including with --full. Source pointers are relative to the stored extraction (.arp/extractions/<extraction_sha256>.json); offsets are Unicode scalar offsets in the displayed extracted text, not original file bytes.",
     "type": "object", "additionalProperties": false,
     "required": ["document_id", "source_path", "extraction_sha256", "kind", "title", "text", "sources", "structure_reviewed"],
     "properties": {

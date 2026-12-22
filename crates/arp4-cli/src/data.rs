@@ -1052,6 +1052,86 @@ fn replace_buffered(
         Ok(())
     })
 }
+/// [`replace_streamed`], returning the hash [`hash_file`] takes of the file,
+/// as a text when `text`, taken of the bytes as they are written: a file
+/// opened again just after it is written is slow to read on Windows.
+pub fn replace_streamed_hashed(
+    path: &Path,
+    text: bool,
+    fill: impl FnOnce(&mut std::io::BufWriter<HashingWriter<&mut fs::File>>) -> Result<()>,
+) -> Result<String> {
+    let mut digest = None;
+    replace_with(path, true, |file| {
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, HashingWriter::new(file, text));
+        fill(&mut out)?;
+        let hashing = out.into_inner().map_err(|error| error.into_error())?;
+        digest = Some(hashing.finish()?);
+        Ok(())
+    })?;
+    digest.context("file not written")
+}
+
+/// A writer passing what it is given on to another, taking the hash
+/// [`hash_file`] takes of it as it goes, [`HASH_PART`] bytes at a time as
+/// [`hash_read`] takes them.
+pub struct HashingWriter<W: Write> {
+    inner: W,
+    digest: Normalized,
+    /// What is given but not yet hashed, a character a part ended within
+    /// first.
+    pending: Vec<u8>,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W, text: bool) -> Self {
+        Self {
+            inner,
+            digest: Normalized::new(text),
+            pending: Vec::with_capacity(HASH_PART + 3),
+        }
+    }
+
+    fn take(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let room = HASH_PART.saturating_sub(self.pending.len()).max(1);
+            let (part, rest) = bytes.split_at(bytes.len().min(room));
+            self.pending.extend_from_slice(part);
+            bytes = rest;
+            if self.pending.len() >= HASH_PART {
+                self.hash_pending()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hashes what is pending but a character it ends within.
+    fn hash_pending(&mut self) -> Result<()> {
+        let held = self.digest.feed(&self.pending)?;
+        let len = self.pending.len();
+        self.pending.copy_within(len - held..len, 0);
+        self.pending.truncate(held);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String> {
+        self.hash_pending()?;
+        let held = self.pending.len();
+        self.digest.finish(held)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.take(&bytes[..written])
+            .map_err(std::io::Error::other)?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 /// The bytes [`write`] stores for `value` at `path`: canonical JSON or YAML.
 pub fn serialized(path: &Path, value: &Value) -> Result<Vec<u8>> {
     Ok(if path.extension().is_some_and(|s| s == "json") {
@@ -1717,6 +1797,42 @@ mod tests {
             hash_file(&path, true).unwrap(),
             whole(&large, true).unwrap()
         );
+    }
+
+    /// The hash a file is written with is the one it is read back with,
+    /// however the writes split its characters and CRLFs, and a text that is
+    /// not UTF-8 is refused as reading it back refuses it.
+    #[test]
+    fn a_file_is_hashed_as_written_as_it_is_read_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.yml");
+        // A unit of 5 bytes puts the ends of the parts hashed within a
+        // character and between a CR and its LF.
+        let large = "\u{3042}\r\n".repeat(HASH_PART * 2 / 5 + 3).into_bytes();
+        let texts: [&[u8]; 5] = [b"", b"a\r\nb\r", &large, b"a\xff\r\n", b"\xe3\x81"];
+        for bytes in texts {
+            for text in [true, false] {
+                for piece in [1, 4, 7, HASH_PART + 1] {
+                    let written = replace_streamed_hashed(&path, text, |out| {
+                        for part in bytes.chunks(piece) {
+                            out.write_all(part)?;
+                        }
+                        Ok(())
+                    });
+                    match written {
+                        Ok(hash) => {
+                            assert_eq!(fs::read(&path).unwrap(), bytes);
+                            assert_eq!(hash, hash_file(&path, text).unwrap(), "{text} {piece}");
+                        }
+                        // The file is not written.
+                        Err(_) => assert!(
+                            text && hash_normalized(bytes, text).is_err(),
+                            "{text} {piece}"
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     #[test]

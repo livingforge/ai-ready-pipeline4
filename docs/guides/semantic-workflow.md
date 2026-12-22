@@ -130,7 +130,7 @@ arp4 spec workflow --run-id experiment status
 
 Markdown・テキストの参照資料（ADR、運用手順など）は `init --reference docs/adr/0008.md ...` で渡し、`update --reference` で差し替えます。参照資料は抽出の出典にはならず、レビュー・修正タスクが `read --pointer references` で読み、矛盾や用語の判断根拠として `ref:<パス>` で引用します。レビュータスクの `context.references` にも本文が入ります。
 
-Markdown・テキスト・CSV・TSV自体から要件・仕様を抽出する場合は、`documents import` で正式な原本として取り込み、そのextraction.jsonを `spec capture` に渡します。packetの各行の `position` には種類・見出し・原本の行/バイト範囲を保持します。再取込候補のdiffで出典の対応と再レビュー対象を確認できます。[文書操作](documents.md)を参照してください。
+Markdown・テキスト・CSV・TSV自体から要件・仕様を抽出する場合は、`documents import` で正式な原本として取り込み、その文書のフォルダ（`.arp/documents/<文書ID>`）を `spec capture --extraction` に渡します。packetの各行の `position` には種類・見出し・原本の行/バイト範囲を保持します。再取込候補のdiffで出典の対応と再レビュー対象を確認できます。[文書操作](documents.md)を参照してください。
 
 既存の抽出返信がある場合は `init --reply a.reply.json b.reply.json` で取り込めます。現在のCLIが作るpacketと一致する返信だけが使えます。入力データや原本はコピーの変更ではなく、内容ハッシュで固定します。CLIバイナリの変更も検出し、別バージョンの検証結果を混ぜません。バイナリの内容ハッシュはrunの `status-cache/binary.json` に保存し、実行ファイルの版・パス・サイズ・更新時刻のどれかが変わったときだけ計算し直します。これらを保ったまま中身だけ差し替えたバイナリは検出できません。
 
