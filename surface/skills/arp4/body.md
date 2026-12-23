@@ -23,6 +23,7 @@
 | 既存workflowの再開（`spec workflow --root <root> --run-id <run-id> status --summary` から）・抽出・レビュー・修正 | [進行管理](references/orchestration.md) |
 | カスタムAgentなしでworkflowのタスクを読んで返信する担当 | [タスクの読取と返信](references/task-replies.md) |
 | 採番済みの要件・仕様の更新・承認 | [正本の継続保守](references/registry.md) |
+| arp4の更新（実行ファイルの置き換え、更新後に文書が `invalid` になった） | [arp4の更新](references/upgrade.md) |
 | CLI応答のページ送り・省略・状態の読み方で迷った | [CLI応答の読み方](references/responses.md) |
 
 ## 実行ファイル
@@ -31,7 +32,7 @@
 
 - 存在確認（`ls`・`Test-Path`・`which`・`--version`）をせず、最初のコマンドを打つ。見つからずに失敗したときだけ以後PATHの `arp4` を使う（`|| arp4` の予備は書かない）。両方なければ利用者に導入（ルートに置くかPATHを通す）を頼む。
 - 前の応答を見なくても書けるコマンドは1回の呼び出しに続けて書く。前が失敗したら止めるつなぎ方: {{run: arp4 <1つ目> && arp4 <2つ目>}}。
-- 作業の途中で実行ファイルを切り替えない。ルートの実行ファイルを置き換えるのは頼まれたときだけ。置き換えた後や応答に `skills_outdated` があるときは、`arp4 upgrade` の変更（`written`・`removed`）を利用者に示して了承を得てから `arp4 upgrade --apply` を打ち、スキルを読み込み直す。
+- 作業の途中で実行ファイルを切り替えない。ルートの実行ファイルを置き換えるのは頼まれたときだけで、置き換える前に [arp4の更新](references/upgrade.md) を読む（未反映の編集を先に片付ける）。置き換えた後や応答に `skills_outdated` があるときは、`arp4 upgrade` の変更（`written`・`removed`）を利用者に示して了承を得てから `arp4 upgrade --apply` を打ち、スキルを読み込み直す。
 
 ## 基本の流れ
 
