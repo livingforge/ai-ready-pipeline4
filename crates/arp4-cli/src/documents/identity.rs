@@ -46,8 +46,7 @@ pub(super) fn stored(mut layout: Layout, extraction: &Extraction) -> Result<Vec<
             .context("layout must be an object")?
             .remove("history");
     }
-    let mut sheets = serde_json::Map::new();
-    for (page, mut typed) in typed {
+    let stored_sheet = |(page, mut typed): (String, LayoutSheet)| -> Result<(String, Value)> {
         // Compared below with what the stored form reads back as.
         let current = cfg!(debug_assertions).then(|| typed.clone());
         let inherited = inherited_fonts(&typed, extraction, &operations)?;
@@ -159,9 +158,14 @@ pub(super) fn stored(mut layout: Layout, extraction: &Extraction) -> Result<Vec<
                         || value.as_array().is_some_and(Vec::is_empty)))
             });
         }
-        sheets.insert(page, sheet);
-    }
-    layout["sheets"] = Value::Object(sheets);
+        Ok((page, sheet))
+    };
+    let sheets = crate::data::shared_out(
+        typed.into_iter().collect(),
+        |(_, sheet)| sheet.rows.iter().count(),
+        stored_sheet,
+    );
+    layout["sheets"] = Value::Object(sheets.into_iter().collect::<Result<_>>()?);
     serialized(Path::new("layout.yml"), &layout)
 }
 

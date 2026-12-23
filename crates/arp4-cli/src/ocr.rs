@@ -32,6 +32,31 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
+/// Has the models made ready ([`model::ahead`]) for the first of `pictures`
+/// they are to read: none where `engine` does without them, and where the
+/// folder `kept` holds what was read of each before.
+pub fn ahead<'a>(
+    pictures: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>,
+    engine: Engine,
+    kept: &Path,
+) {
+    if engine == Engine::Windows {
+        return;
+    }
+    if let Some((_, bytes)) = pictures
+        .into_iter()
+        .find(|(name, bytes)| by_models(name, bytes) && !kept::holds(kept, bytes))
+    {
+        model::ahead(crate::picture::png_size(bytes).or_else(|| crate::picture::jpeg_size(bytes)));
+    }
+}
+
+/// Whether the models read the picture: not one that says what it writes, an
+/// SVG picture or a metafile.
+fn by_models(name: &str, bytes: &[u8]) -> bool {
+    crate::asset_files::kept(name) && !svg(name, bytes)
+}
+
 pub fn recognize(name: &str, bytes: &[u8]) -> Value {
     if svg(name, bytes) {
         return svg_reading(bytes);
@@ -3357,6 +3382,15 @@ mod tests {
             }
         }
         (width, height, pixels)
+    }
+
+    #[test]
+    fn the_models_read_no_picture_that_says_what_it_writes() {
+        assert!(super::by_models("image-001.png", b"\x89PNG"));
+        assert!(super::by_models("image-001.jpg", b"\xff\xd8"));
+        assert!(!super::by_models("image-001.emf", &[1, 0, 0, 0]));
+        assert!(!super::by_models("image-001.wmf", &[]));
+        assert!(!super::by_models("image-001.svg", b"<svg/>"));
     }
 
     #[test]

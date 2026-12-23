@@ -4043,9 +4043,9 @@ enum Against {
 }
 
 /// Takes from `leftovers` the text written against the tables of the sheet,
-/// those of `output` from `sheet_start`, but the cells `apart`, such as those
-/// a merge hides, into text elements of their own that
-/// the tables they explain list as descriptions. Text merged across all the
+/// those of `output`, but the cells `apart`, such as those a merge hides,
+/// into text elements of their own that the tables they explain list as
+/// descriptions. Text merged across all the
 /// columns of a table, directly or one row above it, explains it, as a title
 /// over tables side by side. Text both above one table and under another is the title of
 /// the table under it.
@@ -4054,12 +4054,11 @@ fn describe(
     apart: &BTreeSet<usize>,
     leftovers: &mut Vec<usize>,
     output: &mut Vec<Element>,
-    sheet_start: usize,
     sheet_index: usize,
 ) -> Result<()> {
     let by_address: HashMap<&str, &Cell<'_>> =
         cells.iter().map(|c| (c.source.address(), c)).collect();
-    let tables: Vec<(usize, Extent)> = (sheet_start..output.len())
+    let tables: Vec<(usize, Extent)> = (0..output.len())
         .filter(|&e| output[e]["kind"] == "table" && output[e].get("parent").is_none())
         .filter_map(|e| {
             let placed: Vec<_> = output[e]
@@ -4162,7 +4161,7 @@ fn describe(
     let mut texts: Vec<_> = explaining.into_iter().collect();
     texts.sort_by_key(|(_, members)| members.iter().map(|&i| (cells[i].top, cells[i].left)).min());
     let mut descriptions: BTreeMap<usize, Vec<(Against, String)>> = BTreeMap::new();
-    let sheet = output[sheet_start]["sheet"].clone();
+    let sheet = output[0]["sheet"].clone();
     for (k, ((place, explained), mut members)) in texts.into_iter().enumerate() {
         members.sort_by_key(|&i| (cells[i].top, cells[i].left));
         let id = format!("sheet-{}-text-{}", sheet_index + 1, k + 1);
@@ -4206,609 +4205,651 @@ fn describe(
 }
 
 pub(super) fn elements(extraction: &Extraction) -> Result<Vec<Element>> {
+    let sheets: Vec<_> = extraction.sheets.iter().enumerate().collect();
+    let read = crate::data::shared_out(
+        sheets,
+        |(_, sheet)| sheet.cells.len(),
+        |(sheet_index, sheet)| sheet_elements(sheet_index, sheet),
+    );
     let mut output = vec![];
-    for (sheet_index, sheet) in extraction.sheets.iter().enumerate() {
-        let sheet_start = output.len();
-        let mut spans = BTreeMap::new();
-        for m in array(&sheet["merges"])? {
-            let (a, b) = string(m)?.split_once(':').context("invalid merge")?;
-            spans.insert(a, coordinate(b)?);
-        }
-        let mut cells = vec![];
-        for c in &sheet.cells {
-            let (left, top) = coordinate(c.address())?;
-            let (right, bottom) = spans.get(c.address()).copied().unwrap_or((left, top));
-            cells.push(Cell {
-                source: c,
-                style: crate::extraction::style(sheet, c)?,
-                left,
-                top,
-                right,
-                bottom,
-            });
-        }
-        cells.sort_by_key(|c| (c.top, c.left));
-        // A cell a merge hides is not shown, whatever it holds (such as a
-        // calculation kept under a merged heading): it joins no table, where
-        // it would read as a record or a heading, and is left unassigned.
-        let mut hidden = BTreeSet::new();
-        if !spans.is_empty() {
-            let merges = crate::excel::Merges::new(&sheet["merges"])?;
-            for (i, cell) in cells.iter().enumerate() {
-                if merges.hiding_at(cell.left, cell.top).is_some() {
-                    hidden.insert(i);
-                }
-            }
-        }
-        let mut assigned = hidden.clone();
-        let mut groups: Vec<Candidate> = vec![];
-        // What the parts of a drawn table leave out of them.
-        let mut parted: Vec<usize> = vec![];
-        // Explicit table boundaries have precedence over layout heuristics. A
-        // table nested in another claims its cells first; the outer table
-        // keeps the rest of its range.
-        if let Some(tables) = sheet.lists.get("tables") {
-            let tables: Vec<Value> = tables.items().collect();
-            let tables = &tables;
-            let mut rows: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
-            if !tables.is_empty() {
-                for (i, cell) in cells.iter().enumerate() {
-                    if !hidden.contains(&i) {
-                        rows.entry(cell.top).or_default().push((cell.left, i));
-                    }
-                }
-            }
-            let within = |row: &[(u32, usize)], first: u32, last: u32| -> Vec<usize> {
-                let start = row.partition_point(|(column, _)| *column < first);
-                let end = row.partition_point(|(column, _)| *column <= last);
-                row[start..end].iter().map(|(_, i)| *i).collect()
-            };
-            let parents = explicit_parents(tables)?;
-            let ancestors = |mut table: usize| {
-                let mut chain = vec![];
-                while let Some(parent) = parents[table] {
-                    chain.push(parent);
-                    table = parent;
-                }
-                chain
-            };
-            let mut order: Vec<usize> = (0..tables.len()).collect();
-            order.sort_by_key(|&t| std::cmp::Reverse(ancestors(t).len()));
-            let mut owner: HashMap<usize, usize> = HashMap::default();
-            let mut found = vec![];
-            for t in order {
-                let bounds = range(string(&tables[t]["range"])?)?;
-                let mut indices = vec![];
-                for i in rows
-                    .range(bounds.0.1..=bounds.1.1)
-                    .flat_map(|(_, row)| within(row, bounds.0.0, bounds.1.0))
-                {
-                    match owner.get(&i) {
-                        None => {
-                            owner.insert(i, t);
-                            indices.push(i);
-                        }
-                        Some(&inner) => ensure!(
-                            ancestors(inner).contains(&t),
-                            "overlapping table definitions"
-                        ),
-                    }
-                }
-                assigned.extend(indices.iter().copied());
-                found.push((
-                    t,
-                    indices,
-                    bounds,
-                    tables[t]["header_rows"].as_u64().map(|rows| rows as u32),
-                ));
-            }
-            found.sort_by_key(|(t, ..)| *t);
-            // Keys for the tables one drawn table is parted into, past
-            // those of the tables the source draws.
-            let mut parted_base = tables.len();
-            for (t, mut indices, bounds, stated) in found {
-                // Rows of labels and values ruled over the header of a list,
-                // as a table's name and storage over its columns, are drawn
-                // as one table with it where the source rules them together:
-                // they are parted as those of a sheet are ([`refine`]).
-                if stated.is_none() && parents[t].is_none() && !parents.contains(&Some(t)) {
-                    let mut view: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
-                    view.sort_by_key(|c| (c.top, c.left));
-                    if view
-                        .first()
-                        .is_some_and(|first| frame_row(&row(&view, first.top)))
-                    {
-                        let parts =
-                            refine(&cells, &Boxes::new(vec![]), indices.clone(), &mut parted)?;
-                        if parts.len() > 1 {
-                            let count = parts.len();
-                            for (offset, (group, parent)) in parts.into_iter().enumerate() {
-                                groups.push(Candidate {
-                                    key: parted_base + offset,
-                                    group,
-                                    explicit: None,
-                                    parent: parent.map(|p| parted_base + p),
-                                });
-                            }
-                            parted_base += count;
-                            continue;
-                        }
-                    }
-                }
-                // The source tells the header rows, or leaves them to be read
-                // from the table's own cells.
-                let mut header_rows = match stated {
-                    Some(rows) => rows,
-                    None => {
-                        let mut group: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
-                        group.sort_by_key(|c| (c.top, c.left));
-                        let heights = tables[t]["row_heights"].as_array();
-                        assumed_header_rows(
-                            &group,
-                            (bounds.0.0, bounds.0.1, bounds.1.0, bounds.1.1),
-                            heights
-                                .and_then(|h| h.first())
-                                .and_then(Value::as_u64)
-                                .unwrap_or(1) as u32,
-                            heights.map_or(bounds.1.1 - bounds.0.1 + 1, |h| h.len() as u32),
-                        )
-                    }
-                };
-                let mut header_top = bounds.0.1;
-                // Group headers written directly above an outermost table:
-                // bold cells within its columns, at least one merged across several.
-                if header_rows > 0
-                    && parents[t].is_none()
-                    && let Some(row) = header_top.checked_sub(1).and_then(|top| rows.get(&top))
-                {
-                    let above: Vec<_> = within(row, bounds.0.0, bounds.1.0)
-                        .into_iter()
-                        .filter(|i| !assigned.contains(i))
-                        .collect();
-                    let cell = |i: &usize| &cells[*i];
-                    if above.iter().all(|i| {
-                        let c = cell(i);
-                        c.bold() && c.nonempty() && c.bottom == c.top && c.right <= bounds.1.0
-                    }) && above.iter().any(|i| cell(i).right > cell(i).left)
-                    {
-                        assigned.extend(above.iter().copied());
-                        indices.extend(above);
-                        header_top -= 1;
-                        header_rows += 1;
-                    }
-                }
-                indices.sort_by_key(|&i| (cells[i].top, cells[i].left));
-                groups.push(Candidate {
-                    key: t,
-                    group: indices,
-                    explicit: Some((header_top, header_rows)),
-                    parent: parents[t],
-                });
-            }
-        }
-        let mut leftovers = side_annotations(&cells, &assigned);
-        leftovers.extend(parted);
-        leftovers.extend(hidden.iter().copied());
-        assigned.extend(leftovers.iter().copied());
-        let prose = prose_bullets(&cells, &assigned);
-        leftovers.extend(prose);
-        assigned.extend(leftovers.iter().copied());
-        // An empty merged range is one box; other ranges list single cells.
-        let merged: HashSet<&str> = array(&sheet["merges"])?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let mut boxes = vec![];
-        for r in array(sheet.fields.get("bordered_blanks").unwrap_or(&json!([])))? {
-            let ((left, top), (right, bottom)) = range(string(r)?)?;
-            if merged.contains(string(r)?) {
-                boxes.push(((left, top, right, bottom), true));
-            } else {
-                for y in top..=bottom {
-                    for x in left..=right {
-                        boxes.push(((x, y, x, y), false));
-                    }
-                }
-            }
-        }
-        let free: Vec<_> = (0..cells.len()).filter(|i| !assigned.contains(i)).collect();
-        let boxes = fields(&cells, &free, &boxes);
-        let (mut remaining, exhausted) = components(&cells, &boxes, &assigned);
-        if exhausted {
-            leftovers.extend(remaining.into_iter().flatten());
-        } else {
-            attach_captions(&cells, &mut remaining);
-            attach_headers(&cells, &mut remaining);
-            join_columns(&cells, &mut remaining);
-            let boxes = Boxes::new(boxes);
-            // Keys past every key so far: those of the groups added last.
-            let mut base = groups.iter().map(|c| c.key + 1).max().unwrap_or(0);
-            for group in remaining.into_iter().filter(|g| !g.is_empty()) {
-                let found = refine(&cells, &boxes, group, &mut leftovers)?;
-                let count = found.len();
-                for (offset, (table, parent)) in found.into_iter().enumerate() {
-                    groups.push(Candidate {
-                        key: base + offset,
-                        group: table,
-                        explicit: None,
-                        parent: parent.map(|p| base + p),
-                    });
-                }
-                base += count;
-            }
-        }
-        groups.retain(|candidate| !candidate.group.is_empty());
-        groups.sort_by_key(|candidate| {
-            candidate
-                .group
-                .iter()
-                .map(|i| (cells[*i].top, cells[*i].left))
-                .min()
-                .unwrap()
-        });
-        // The keys of the candidates a table is nested in. Only candidates
-        // with no parent and holding no table are joined below, so joining
-        // them leaves this as it is.
-        let holding: HashSet<usize> = groups.iter().filter_map(|c| c.parent).collect();
-        let nested = |c: &Candidate| c.parent.is_some() || holding.contains(&c.key);
-        let in_order = |group: &mut Group| group.sort_by_key(|&i| (cells[i].top, cells[i].left));
-        // A short blank band can be a page or writing break inside one table.
-        // Join when the two bands occupy the same horizontal extent, nothing
-        // is written between them, and the
-        // lower one repeats the upper one's leaf headers, as a table goes on
-        // under its header written again, or when numbered record keys
-        // continue exactly. This also tolerates changed logical column widths
-        // in the lower band. Nested tables keep their place.
-        let view = |ids: &[usize]| -> Vec<_> {
-            let mut v: Vec<_> = ids.iter().map(|&i| &cells[i]).collect();
-            v.sort_by_key(|c| (c.top, c.left));
-            v
-        };
-        let shape = |group: &[usize]| {
-            let extent = bounds(&cells, group);
-            (extent, record_series(&view(group), extent.0))
-        };
-        // The extent and record series of the last band, once read, and
-        // whether its cells are in order. A band joining it lies below every
-        // cell of it in the same columns, so the joined band's cells in order
-        // are its own followed by those of the band joining it, and its keys
-        // are those of the lower band, run on from the upper band's first
-        // when they continue them: both are kept rather than read again from
-        // the whole band. So are its headers, once read, where no cell below
-        // the band changes them ([`steady_header`]).
-        type Band = (Extent, Option<Series>, bool, Option<Headers>);
-        let mut last: Option<Band> = None;
-        let mut bands: Vec<Candidate> = Vec::with_capacity(groups.len());
-        for b in std::mem::take(&mut groups) {
-            let Some(a) = bands.last_mut() else {
-                bands.push(b);
-                continue;
-            };
-            if a.explicit.is_some() || b.explicit.is_some() || nested(a) || nested(&b) {
-                bands.push(b);
-                last = None;
-                continue;
-            }
-            let (a_extent, a_series, a_sorted, mut a_headers) = match last.take() {
-                Some(known) => known,
-                None => {
-                    let (extent, series) = shape(&a.group);
-                    (extent, series, false, None)
-                }
-            };
-            let (b_extent, b_series) = shape(&b.group);
-            let (al, _, ar, ab) = a_extent;
-            let (bl, bt, br, _) = b_extent;
-            let continued = match (&a_series, &b_series) {
-                (Some((ap, aw, _, last_key)), Some((bp, bw, first, _))) => {
-                    ap == bp && aw == bw && last_key.checked_add(1) == Some(*first)
-                }
-                _ => false,
-            };
-            // Nothing written between them within their columns, such as the
-            // title of the lower band.
-            let between = || {
-                let start = cells.partition_point(|c| c.top <= ab);
-                let end = cells.partition_point(|c| c.top < bt);
-                cells[start..end]
-                    .iter()
-                    .any(|c| c.nonempty() && c.right >= al && c.left <= ar)
-            };
-            let same_table = al == bl
-                && ar == br
-                && bt > ab
-                && bt - ab <= 5
-                && !between()
-                && {
-                    let later = view(&b.group);
-                    let later_layout = layout(&later, None)?;
-                    !(later_layout.caption
-                        && later
-                            .iter()
-                            .any(|c| c.top == later_layout.top && c.nonempty()))
-                }
-                && {
-                    // Read the upper band's headers only when the lower has
-                    // some or its keys continue.
-                    let b_headers = leaf_signature(&cells, &b.group, None)?;
-                    if b_headers.is_empty() {
-                        continued
-                    } else {
-                        let a_headers = match &mut a_headers {
-                            Some(known) => known,
-                            unread => unread.insert(leaf_signature(&cells, &a.group, None)?),
-                        };
-                        *a_headers == b_headers
-                            || (continued
-                                && (a_headers.is_empty()
-                                    || (a_headers.len() == b_headers.len()
-                                        && a_headers
-                                            .iter()
-                                            .zip(&b_headers)
-                                            .all(|(first, second)| first.1 == second.1))))
-                    }
-                };
-            if same_table {
-                let mut next = b.group;
-                if !a_sorted {
-                    in_order(&mut a.group);
-                }
-                in_order(&mut next);
-                let series = match (a_series, b_series) {
-                    (Some((prefix, width, first, _)), Some((.., b_last))) if continued => {
-                        Some((prefix, width, first, b_last))
-                    }
-                    (_, lower) => lower,
-                };
-                let joined = (
-                    al.min(bl),
-                    a_extent.1.min(bt),
-                    ar.max(br),
-                    ab.max(b_extent.3),
-                );
-                // The band before this one joined it holds its first cells.
-                let headers = a_headers.filter(|_| steady_header(&cells, &a.group));
-                a.group.extend(next);
-                last = Some((joined, series, true, headers));
-            } else {
-                bands.push(b);
-                last = Some((b_extent, b_series, false, None));
-            }
-        }
-        groups = bands;
-        // A blank line inside a hierarchy parts it in two. The lower part goes
-        // on under the upper one when it starts deeper than the upper part's
-        // top level, or at that level with no heading of its own, as the
-        // next top-level name, within its width, and the two read as one
-        // hierarchy.
-        let free = |c: &Candidate| c.explicit.is_none() && !nested(c);
-        // The column spans of the cells over each row, made when first needed.
-        let mut spans: Option<HashMap<u32, Vec<(u32, u32)>>> = None;
-        // The extent of the last part, kept as parts join it.
-        let mut last: Option<Extent> = None;
-        let mut parts: Vec<Candidate> = Vec::with_capacity(groups.len());
-        for b in std::mem::take(&mut groups) {
-            let (bl, bt, br, bb) = bounds(&cells, &b.group);
-            let Some(a) = parts.last_mut() else {
-                last = Some((bl, bt, br, bb));
-                parts.push(b);
-                continue;
-            };
-            let (al, at, ar, ab) = last.expect("the extent of the last part");
-            let gap = ab + 1;
-            let mut joined = None;
-            // A next top-level name heads records written across columns, as
-            // notes written down the first column do not.
-            let sibling = || {
-                bl == al
-                    && b.group
-                        .iter()
-                        .all(|&i| !cells[i].bold() && cells[i].fill() == 0)
-                    && b.group
-                        .iter()
-                        .map(|&i| cells[i].left)
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                        >= 2
-            };
-            if free(a) && free(&b) && bt == gap + 1 && (bl > al || sibling()) && br <= ar {
-                let spans = spans.get_or_insert_with(|| {
-                    let mut spans: HashMap<u32, Vec<(u32, u32)>> = HashMap::default();
-                    for c in &cells {
-                        for y in c.top..=c.bottom {
-                            spans.entry(y).or_default().push((c.left, c.right));
-                        }
-                    }
-                    spans
-                });
-                let blank = !spans.get(&gap).is_some_and(|line| {
-                    line.iter().any(|&(left, right)| left <= ar && right >= al)
-                });
-                if blank {
-                    let mut group = [a.group.as_slice(), b.group.as_slice()].concat();
-                    in_order(&mut group);
-                    if outline::outline(&cells, &group, sheet_index).is_some() {
-                        joined = Some(group);
-                    }
-                }
-            }
-            if let Some(group) = joined {
-                a.group = group;
-                last = Some((al.min(bl), at.min(bt), ar.max(br), ab.max(bb)));
-            } else {
-                last = Some((bl, bt, br, bb));
-                parts.push(b);
-            }
-        }
-        groups = parts;
-        attach_stepped_labels(&cells, &mut groups)?;
-        type PrecedingTable = (
-            (u32, u32, u32, u32),
-            Vec<((u32, u32), String)>,
-            String,
-            bool,
-        );
-        let mut preceding: Option<PrecedingTable> = None;
-        // Output index of each interpreted candidate, by key.
-        let mut interpreted_tables: HashMap<usize, usize> = HashMap::default();
-        let mut nested = vec![];
-        // Attaching labels may have dropped candidates nested in others.
-        let holding: HashSet<usize> = groups.iter().filter_map(|c| c.parent).collect();
-        for candidate in &groups {
-            let (indices, explicit) = (&candidate.group, candidate.explicit);
-            let free = explicit.is_none()
-                && candidate.parent.is_none()
-                && !holding.contains(&candidate.key);
-            // Records grouped by labels merged down column by column under
-            // their headings are a table, though the records start further
-            // right where a label is merged down over them, and a value
-            // merged down over several records leaves its column sparse.
-            let grouped = || -> Result<bool> {
-                let mut group: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
-                group.sort_by_key(|c| (c.top, c.left));
-                let layout = layout(&group, explicit)?;
-                Ok(layout.header.is_some_and(|(_, last)| {
-                    merged_levels(&group, layout.header, &|c| c.top > last, layout.left).is_some()
-                }))
-            };
-            let hierarchy = (free && !grouped()?)
-                .then(|| outline::outline(&cells, indices, sheet_index))
-                .flatten();
-            // Names stepped down one column, by indent, leading spaces or
-            // branch marks, are an outline of text rather than a table: no
-            // column beside them holds what they name.
-            if hierarchy.is_some() && {
-                let (left, _, right, _) = bounds(&cells, indices);
-                indices.iter().all(|&i| cells[i].span() == (left, right))
-            } {
-                leftovers.extend(indices);
-                preceding = None;
-                continue;
-            }
-            let stepped = hierarchy.is_some();
-            let competing = hierarchy.as_ref().and_then(|h| h.competing.clone());
-            let interpreted = match hierarchy {
-                Some(hierarchy) => Some(hierarchy.cells),
-                None => interpret(&cells, indices, explicit, sheet_index)?,
-            };
-            let Some(interpreted) = interpreted else {
-                leftovers.extend(indices);
-                preceding = None;
-                continue;
-            };
-            let rectangle = bounds(&cells, indices);
-            let signature = if explicit.is_none() {
-                leaf_signature(&cells, indices, explicit)?
-            } else {
-                vec![]
-            };
-            let id = format!("sheet-{}-table-{}", sheet_index + 1, output.len() + 1);
-            // The cells give the range; the reason leaves it out, so moving the
-            // table does not change its reading.
-            let mut reason = format!(
-                "{}. Header links are layout hypotheses requiring review.",
-                if explicit.is_some() {
-                    "Explicit table boundary from the source"
-                } else if candidate.parent.is_some() {
-                    "Labels and records written within the records of another table, beside its merged cells"
-                } else if stepped {
-                    "A hierarchy of names stepped across columns, indented, numbered by level or merged down; each name heads the deeper names after it"
-                } else {
-                    "Adjacent cell regions with repeated row fields; headers set apart by bold text or fill, and aligned row labels"
-                }
-            );
-            if explicit.is_none()
-                && signature.len() >= 2
-                && let Some((above, headings, previous_id, true)) = &preceding
-                && (above.0, above.2) == (rectangle.0, rectangle.2)
-                && above.3.checked_add(2) == Some(rectangle.1)
-                && *headings == signature
-            {
-                reason.push_str(&format!(" Possible continuation of {previous_id}: matching leaf headers after one blank row; confirm whether these are one table or two."));
-            }
-            if let Some(competing) = competing {
-                reason.push(' ');
-                reason.push_str(&competing);
-            }
-            preceding = Some((rectangle, signature, id.clone(), explicit.is_none()));
-            let element = Element::new(
-                json!({"id":id,"kind":"table","sheet":sheet["name"],"evidence":[],
-                    "reading":{"method":"parser","actor":"arp4","reason":reason}}),
-                interpreted,
-            );
-            if let Some(parent) = candidate.parent {
-                nested.push((output.len(), parent, rectangle));
-            }
-            interpreted_tables.insert(candidate.key, output.len());
-            output.push(element);
-        }
-        // A table whose parent was not read as a table stands on its own.
-        let by_address: HashMap<&str, &Cell<'_>> =
-            cells.iter().map(|c| (c.source.address(), c)).collect();
-        let mut contexts = vec![];
-        {
-            // Each parent's cells are read once for all the tables nested in it.
-            let mut parents: HashMap<usize, Members<'_, '_, '_>> = HashMap::default();
-            for (child, parent, rectangle) in nested {
-                if let Some(&parent) = interpreted_tables.get(&parent) {
-                    let members = match parents.entry(parent) {
-                        std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(Members::new(&by_address, &output[parent])?)
-                        }
-                    };
-                    contexts.push((child, parent, members.context(rectangle)));
-                }
-            }
-        }
-        for (child, parent, context) in contexts {
-            output[child]["parent"] = json!({"element":output[parent]["id"],"context":context});
-        }
-        // The paragraphs of a drawing on a slide are its text, no table's.
-        let mut drawn = hidden.clone();
-        let paragraphs: HashSet<&str> = sheet
-            .fields
-            .get("drawings")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .flat_map(|drawing| drawing["paragraphs"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .collect();
-        if !paragraphs.is_empty() {
-            drawn.extend(
-                (0..cells.len()).filter(|&i| paragraphs.contains(cells[i].source.address())),
-            );
-        }
-        describe(
-            &cells,
-            &drawn,
-            &mut leftovers,
-            &mut output,
-            sheet_start,
-            sheet_index,
-        )?;
-        if !leftovers.is_empty() {
-            leftovers.sort_unstable();
-            let interpreted = leftovers
-                .iter()
-                .map(|i| {
-                    let c = &cells[*i];
-                    ElementCell::new(
-                        &format!("s{}-{}", sheet_index + 1, c.source.address()),
-                        c.source.address(),
-                        Vec::new(),
-                        Role::Unassigned,
-                        c.text_state(),
-                    )
-                })
-                .collect();
-            let fields = json!({"id":format!("sheet-{}",sheet_index+1),"kind":"text","sheet":sheet["name"],"evidence":[],
-                "reading":{"method":"parser","actor":"arp4","reason":if exhausted {"Layout comparison budget reached; roles remain unassigned."} else {"Captured cells outside confident table candidates; roles remain unassigned."}}});
-            output.push(Element::new(fields, interpreted));
-        }
+    for (sheet_index, sheet) in read.into_iter().enumerate() {
+        let sheet = sheet?.numbered(sheet_index, output.len());
+        output.extend(sheet);
     }
     Ok(output)
+}
+
+/// The elements of a sheet, read beside the other sheets. The ID of a table
+/// numbers it among the elements of the whole document, so it is given last
+/// ([`Self::numbered`]); until then its table is known by its place here.
+struct SheetElements {
+    elements: Vec<Element>,
+    /// The tables nested in another, with that other.
+    nested: Vec<(usize, usize)>,
+    /// The tables that may go on another, with where in the reason of their
+    /// reading that is told, and that other.
+    continuing: Vec<(usize, usize, usize)>,
+}
+
+impl SheetElements {
+    /// The elements with the IDs of the tables, and what names a table by
+    /// its ID, for `before` elements of the sheets before this one.
+    fn numbered(self, sheet_index: usize, before: usize) -> Vec<Element> {
+        let Self {
+            mut elements,
+            nested,
+            continuing,
+        } = self;
+        let id = |at: usize| format!("sheet-{}-table-{}", sheet_index + 1, before + at + 1);
+        for (at, element) in elements.iter_mut().enumerate() {
+            if element["kind"] == "table" {
+                element["id"] = json!(id(at));
+            }
+        }
+        for (at, parent) in nested {
+            elements[at]["parent"]["element"] = json!(id(parent));
+        }
+        for (at, place, previous) in continuing {
+            if let Value::String(reason) = &mut elements[at]["reading"]["reason"] {
+                reason.insert_str(place, &format!(" Possible continuation of {}: matching leaf headers after one blank row; confirm whether these are one table or two.", id(previous)));
+            }
+        }
+        elements
+    }
+}
+
+/// The elements of the sheet `sheet`, the `sheet_index`th.
+fn sheet_elements(sheet_index: usize, sheet: &crate::extraction::Sheet) -> Result<SheetElements> {
+    let mut output: Vec<Element> = vec![];
+    let mut nested_tables = vec![];
+    let mut continuing = vec![];
+    let mut spans = BTreeMap::new();
+    for m in array(&sheet["merges"])? {
+        let (a, b) = string(m)?.split_once(':').context("invalid merge")?;
+        spans.insert(a, coordinate(b)?);
+    }
+    let mut cells = vec![];
+    for c in &sheet.cells {
+        let (left, top) = coordinate(c.address())?;
+        let (right, bottom) = spans.get(c.address()).copied().unwrap_or((left, top));
+        cells.push(Cell {
+            source: c,
+            style: crate::extraction::style(sheet, c)?,
+            left,
+            top,
+            right,
+            bottom,
+        });
+    }
+    cells.sort_by_key(|c| (c.top, c.left));
+    // A cell a merge hides is not shown, whatever it holds (such as a
+    // calculation kept under a merged heading): it joins no table, where
+    // it would read as a record or a heading, and is left unassigned.
+    let mut hidden = BTreeSet::new();
+    if !spans.is_empty() {
+        let merges = crate::excel::Merges::new(&sheet["merges"])?;
+        for (i, cell) in cells.iter().enumerate() {
+            if merges.hiding_at(cell.left, cell.top).is_some() {
+                hidden.insert(i);
+            }
+        }
+    }
+    let mut assigned = hidden.clone();
+    let mut groups: Vec<Candidate> = vec![];
+    // What the parts of a drawn table leave out of them.
+    let mut parted: Vec<usize> = vec![];
+    // Explicit table boundaries have precedence over layout heuristics. A
+    // table nested in another claims its cells first; the outer table
+    // keeps the rest of its range.
+    if let Some(tables) = sheet.lists.get("tables") {
+        let tables: Vec<Value> = tables.items().collect();
+        let tables = &tables;
+        let mut rows: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
+        if !tables.is_empty() {
+            for (i, cell) in cells.iter().enumerate() {
+                if !hidden.contains(&i) {
+                    rows.entry(cell.top).or_default().push((cell.left, i));
+                }
+            }
+        }
+        let within = |row: &[(u32, usize)], first: u32, last: u32| -> Vec<usize> {
+            let start = row.partition_point(|(column, _)| *column < first);
+            let end = row.partition_point(|(column, _)| *column <= last);
+            row[start..end].iter().map(|(_, i)| *i).collect()
+        };
+        let parents = explicit_parents(tables)?;
+        let ancestors = |mut table: usize| {
+            let mut chain = vec![];
+            while let Some(parent) = parents[table] {
+                chain.push(parent);
+                table = parent;
+            }
+            chain
+        };
+        let mut order: Vec<usize> = (0..tables.len()).collect();
+        order.sort_by_key(|&t| std::cmp::Reverse(ancestors(t).len()));
+        let mut owner: HashMap<usize, usize> = HashMap::default();
+        let mut found = vec![];
+        for t in order {
+            let bounds = range(string(&tables[t]["range"])?)?;
+            let mut indices = vec![];
+            for i in rows
+                .range(bounds.0.1..=bounds.1.1)
+                .flat_map(|(_, row)| within(row, bounds.0.0, bounds.1.0))
+            {
+                match owner.get(&i) {
+                    None => {
+                        owner.insert(i, t);
+                        indices.push(i);
+                    }
+                    Some(&inner) => ensure!(
+                        ancestors(inner).contains(&t),
+                        "overlapping table definitions"
+                    ),
+                }
+            }
+            assigned.extend(indices.iter().copied());
+            found.push((
+                t,
+                indices,
+                bounds,
+                tables[t]["header_rows"].as_u64().map(|rows| rows as u32),
+            ));
+        }
+        found.sort_by_key(|(t, ..)| *t);
+        // Keys for the tables one drawn table is parted into, past
+        // those of the tables the source draws.
+        let mut parted_base = tables.len();
+        for (t, mut indices, bounds, stated) in found {
+            // Rows of labels and values ruled over the header of a list,
+            // as a table's name and storage over its columns, are drawn
+            // as one table with it where the source rules them together:
+            // they are parted as those of a sheet are ([`refine`]).
+            if stated.is_none() && parents[t].is_none() && !parents.contains(&Some(t)) {
+                let mut view: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
+                view.sort_by_key(|c| (c.top, c.left));
+                if view
+                    .first()
+                    .is_some_and(|first| frame_row(&row(&view, first.top)))
+                {
+                    let parts = refine(&cells, &Boxes::new(vec![]), indices.clone(), &mut parted)?;
+                    if parts.len() > 1 {
+                        let count = parts.len();
+                        for (offset, (group, parent)) in parts.into_iter().enumerate() {
+                            groups.push(Candidate {
+                                key: parted_base + offset,
+                                group,
+                                explicit: None,
+                                parent: parent.map(|p| parted_base + p),
+                            });
+                        }
+                        parted_base += count;
+                        continue;
+                    }
+                }
+            }
+            // The source tells the header rows, or leaves them to be read
+            // from the table's own cells.
+            let mut header_rows = match stated {
+                Some(rows) => rows,
+                None => {
+                    let mut group: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
+                    group.sort_by_key(|c| (c.top, c.left));
+                    let heights = tables[t]["row_heights"].as_array();
+                    assumed_header_rows(
+                        &group,
+                        (bounds.0.0, bounds.0.1, bounds.1.0, bounds.1.1),
+                        heights
+                            .and_then(|h| h.first())
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as u32,
+                        heights.map_or(bounds.1.1 - bounds.0.1 + 1, |h| h.len() as u32),
+                    )
+                }
+            };
+            let mut header_top = bounds.0.1;
+            // Group headers written directly above an outermost table:
+            // bold cells within its columns, at least one merged across several.
+            if header_rows > 0
+                && parents[t].is_none()
+                && let Some(row) = header_top.checked_sub(1).and_then(|top| rows.get(&top))
+            {
+                let above: Vec<_> = within(row, bounds.0.0, bounds.1.0)
+                    .into_iter()
+                    .filter(|i| !assigned.contains(i))
+                    .collect();
+                let cell = |i: &usize| &cells[*i];
+                if above.iter().all(|i| {
+                    let c = cell(i);
+                    c.bold() && c.nonempty() && c.bottom == c.top && c.right <= bounds.1.0
+                }) && above.iter().any(|i| cell(i).right > cell(i).left)
+                {
+                    assigned.extend(above.iter().copied());
+                    indices.extend(above);
+                    header_top -= 1;
+                    header_rows += 1;
+                }
+            }
+            indices.sort_by_key(|&i| (cells[i].top, cells[i].left));
+            groups.push(Candidate {
+                key: t,
+                group: indices,
+                explicit: Some((header_top, header_rows)),
+                parent: parents[t],
+            });
+        }
+    }
+    let mut leftovers = side_annotations(&cells, &assigned);
+    leftovers.extend(parted);
+    leftovers.extend(hidden.iter().copied());
+    assigned.extend(leftovers.iter().copied());
+    let prose = prose_bullets(&cells, &assigned);
+    leftovers.extend(prose);
+    assigned.extend(leftovers.iter().copied());
+    // An empty merged range is one box; other ranges list single cells.
+    let merged: HashSet<&str> = array(&sheet["merges"])?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut boxes = vec![];
+    for r in array(sheet.fields.get("bordered_blanks").unwrap_or(&json!([])))? {
+        let ((left, top), (right, bottom)) = range(string(r)?)?;
+        if merged.contains(string(r)?) {
+            boxes.push(((left, top, right, bottom), true));
+        } else {
+            for y in top..=bottom {
+                for x in left..=right {
+                    boxes.push(((x, y, x, y), false));
+                }
+            }
+        }
+    }
+    let free: Vec<_> = (0..cells.len()).filter(|i| !assigned.contains(i)).collect();
+    let boxes = fields(&cells, &free, &boxes);
+    let (mut remaining, exhausted) = components(&cells, &boxes, &assigned);
+    if exhausted {
+        leftovers.extend(remaining.into_iter().flatten());
+    } else {
+        attach_captions(&cells, &mut remaining);
+        attach_headers(&cells, &mut remaining);
+        join_columns(&cells, &mut remaining);
+        let boxes = Boxes::new(boxes);
+        // Keys past every key so far: those of the groups added last.
+        let mut base = groups.iter().map(|c| c.key + 1).max().unwrap_or(0);
+        for group in remaining.into_iter().filter(|g| !g.is_empty()) {
+            let found = refine(&cells, &boxes, group, &mut leftovers)?;
+            let count = found.len();
+            for (offset, (table, parent)) in found.into_iter().enumerate() {
+                groups.push(Candidate {
+                    key: base + offset,
+                    group: table,
+                    explicit: None,
+                    parent: parent.map(|p| base + p),
+                });
+            }
+            base += count;
+        }
+    }
+    groups.retain(|candidate| !candidate.group.is_empty());
+    groups.sort_by_key(|candidate| {
+        candidate
+            .group
+            .iter()
+            .map(|i| (cells[*i].top, cells[*i].left))
+            .min()
+            .unwrap()
+    });
+    // The keys of the candidates a table is nested in. Only candidates
+    // with no parent and holding no table are joined below, so joining
+    // them leaves this as it is.
+    let holding: HashSet<usize> = groups.iter().filter_map(|c| c.parent).collect();
+    let nested = |c: &Candidate| c.parent.is_some() || holding.contains(&c.key);
+    let in_order = |group: &mut Group| group.sort_by_key(|&i| (cells[i].top, cells[i].left));
+    // A short blank band can be a page or writing break inside one table.
+    // Join when the two bands occupy the same horizontal extent, nothing
+    // is written between them, and the
+    // lower one repeats the upper one's leaf headers, as a table goes on
+    // under its header written again, or when numbered record keys
+    // continue exactly. This also tolerates changed logical column widths
+    // in the lower band. Nested tables keep their place.
+    let view = |ids: &[usize]| -> Vec<_> {
+        let mut v: Vec<_> = ids.iter().map(|&i| &cells[i]).collect();
+        v.sort_by_key(|c| (c.top, c.left));
+        v
+    };
+    let shape = |group: &[usize]| {
+        let extent = bounds(&cells, group);
+        (extent, record_series(&view(group), extent.0))
+    };
+    // The extent and record series of the last band, once read, and
+    // whether its cells are in order. A band joining it lies below every
+    // cell of it in the same columns, so the joined band's cells in order
+    // are its own followed by those of the band joining it, and its keys
+    // are those of the lower band, run on from the upper band's first
+    // when they continue them: both are kept rather than read again from
+    // the whole band. So are its headers, once read, where no cell below
+    // the band changes them ([`steady_header`]).
+    type Band = (Extent, Option<Series>, bool, Option<Headers>);
+    let mut last: Option<Band> = None;
+    let mut bands: Vec<Candidate> = Vec::with_capacity(groups.len());
+    for b in std::mem::take(&mut groups) {
+        let Some(a) = bands.last_mut() else {
+            bands.push(b);
+            continue;
+        };
+        if a.explicit.is_some() || b.explicit.is_some() || nested(a) || nested(&b) {
+            bands.push(b);
+            last = None;
+            continue;
+        }
+        let (a_extent, a_series, a_sorted, mut a_headers) = match last.take() {
+            Some(known) => known,
+            None => {
+                let (extent, series) = shape(&a.group);
+                (extent, series, false, None)
+            }
+        };
+        let (b_extent, b_series) = shape(&b.group);
+        let (al, _, ar, ab) = a_extent;
+        let (bl, bt, br, _) = b_extent;
+        let continued = match (&a_series, &b_series) {
+            (Some((ap, aw, _, last_key)), Some((bp, bw, first, _))) => {
+                ap == bp && aw == bw && last_key.checked_add(1) == Some(*first)
+            }
+            _ => false,
+        };
+        // Nothing written between them within their columns, such as the
+        // title of the lower band.
+        let between = || {
+            let start = cells.partition_point(|c| c.top <= ab);
+            let end = cells.partition_point(|c| c.top < bt);
+            cells[start..end]
+                .iter()
+                .any(|c| c.nonempty() && c.right >= al && c.left <= ar)
+        };
+        let same_table = al == bl
+            && ar == br
+            && bt > ab
+            && bt - ab <= 5
+            && !between()
+            && {
+                let later = view(&b.group);
+                let later_layout = layout(&later, None)?;
+                !(later_layout.caption
+                    && later
+                        .iter()
+                        .any(|c| c.top == later_layout.top && c.nonempty()))
+            }
+            && {
+                // Read the upper band's headers only when the lower has
+                // some or its keys continue.
+                let b_headers = leaf_signature(&cells, &b.group, None)?;
+                if b_headers.is_empty() {
+                    continued
+                } else {
+                    let a_headers = match &mut a_headers {
+                        Some(known) => known,
+                        unread => unread.insert(leaf_signature(&cells, &a.group, None)?),
+                    };
+                    *a_headers == b_headers
+                        || (continued
+                            && (a_headers.is_empty()
+                                || (a_headers.len() == b_headers.len()
+                                    && a_headers
+                                        .iter()
+                                        .zip(&b_headers)
+                                        .all(|(first, second)| first.1 == second.1))))
+                }
+            };
+        if same_table {
+            let mut next = b.group;
+            if !a_sorted {
+                in_order(&mut a.group);
+            }
+            in_order(&mut next);
+            let series = match (a_series, b_series) {
+                (Some((prefix, width, first, _)), Some((.., b_last))) if continued => {
+                    Some((prefix, width, first, b_last))
+                }
+                (_, lower) => lower,
+            };
+            let joined = (
+                al.min(bl),
+                a_extent.1.min(bt),
+                ar.max(br),
+                ab.max(b_extent.3),
+            );
+            // The band before this one joined it holds its first cells.
+            let headers = a_headers.filter(|_| steady_header(&cells, &a.group));
+            a.group.extend(next);
+            last = Some((joined, series, true, headers));
+        } else {
+            bands.push(b);
+            last = Some((b_extent, b_series, false, None));
+        }
+    }
+    groups = bands;
+    // A blank line inside a hierarchy parts it in two. The lower part goes
+    // on under the upper one when it starts deeper than the upper part's
+    // top level, or at that level with no heading of its own, as the
+    // next top-level name, within its width, and the two read as one
+    // hierarchy.
+    let free = |c: &Candidate| c.explicit.is_none() && !nested(c);
+    // The column spans of the cells over each row, made when first needed.
+    let mut spans: Option<HashMap<u32, Vec<(u32, u32)>>> = None;
+    // The extent of the last part, kept as parts join it.
+    let mut last: Option<Extent> = None;
+    let mut parts: Vec<Candidate> = Vec::with_capacity(groups.len());
+    for b in std::mem::take(&mut groups) {
+        let (bl, bt, br, bb) = bounds(&cells, &b.group);
+        let Some(a) = parts.last_mut() else {
+            last = Some((bl, bt, br, bb));
+            parts.push(b);
+            continue;
+        };
+        let (al, at, ar, ab) = last.expect("the extent of the last part");
+        let gap = ab + 1;
+        let mut joined = None;
+        // A next top-level name heads records written across columns, as
+        // notes written down the first column do not.
+        let sibling = || {
+            bl == al
+                && b.group
+                    .iter()
+                    .all(|&i| !cells[i].bold() && cells[i].fill() == 0)
+                && b.group
+                    .iter()
+                    .map(|&i| cells[i].left)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    >= 2
+        };
+        if free(a) && free(&b) && bt == gap + 1 && (bl > al || sibling()) && br <= ar {
+            let spans = spans.get_or_insert_with(|| {
+                let mut spans: HashMap<u32, Vec<(u32, u32)>> = HashMap::default();
+                for c in &cells {
+                    for y in c.top..=c.bottom {
+                        spans.entry(y).or_default().push((c.left, c.right));
+                    }
+                }
+                spans
+            });
+            let blank = !spans
+                .get(&gap)
+                .is_some_and(|line| line.iter().any(|&(left, right)| left <= ar && right >= al));
+            if blank {
+                let mut group = [a.group.as_slice(), b.group.as_slice()].concat();
+                in_order(&mut group);
+                if outline::outline(&cells, &group, sheet_index).is_some() {
+                    joined = Some(group);
+                }
+            }
+        }
+        if let Some(group) = joined {
+            a.group = group;
+            last = Some((al.min(bl), at.min(bt), ar.max(br), ab.max(bb)));
+        } else {
+            last = Some((bl, bt, br, bb));
+            parts.push(b);
+        }
+    }
+    groups = parts;
+    attach_stepped_labels(&cells, &mut groups)?;
+    type PrecedingTable = ((u32, u32, u32, u32), Vec<((u32, u32), String)>, usize, bool);
+    let mut preceding: Option<PrecedingTable> = None;
+    // Output index of each interpreted candidate, by key.
+    let mut interpreted_tables: HashMap<usize, usize> = HashMap::default();
+    let mut nested = vec![];
+    // Attaching labels may have dropped candidates nested in others.
+    let holding: HashSet<usize> = groups.iter().filter_map(|c| c.parent).collect();
+    for candidate in &groups {
+        let (indices, explicit) = (&candidate.group, candidate.explicit);
+        let free =
+            explicit.is_none() && candidate.parent.is_none() && !holding.contains(&candidate.key);
+        // Records grouped by labels merged down column by column under
+        // their headings are a table, though the records start further
+        // right where a label is merged down over them, and a value
+        // merged down over several records leaves its column sparse.
+        let grouped = || -> Result<bool> {
+            let mut group: Vec<_> = indices.iter().map(|i| &cells[*i]).collect();
+            group.sort_by_key(|c| (c.top, c.left));
+            let layout = layout(&group, explicit)?;
+            Ok(layout.header.is_some_and(|(_, last)| {
+                merged_levels(&group, layout.header, &|c| c.top > last, layout.left).is_some()
+            }))
+        };
+        let hierarchy = (free && !grouped()?)
+            .then(|| outline::outline(&cells, indices, sheet_index))
+            .flatten();
+        // Names stepped down one column, by indent, leading spaces or
+        // branch marks, are an outline of text rather than a table: no
+        // column beside them holds what they name.
+        if hierarchy.is_some() && {
+            let (left, _, right, _) = bounds(&cells, indices);
+            indices.iter().all(|&i| cells[i].span() == (left, right))
+        } {
+            leftovers.extend(indices);
+            preceding = None;
+            continue;
+        }
+        let stepped = hierarchy.is_some();
+        let competing = hierarchy.as_ref().and_then(|h| h.competing.clone());
+        let interpreted = match hierarchy {
+            Some(hierarchy) => Some(hierarchy.cells),
+            None => interpret(&cells, indices, explicit, sheet_index)?,
+        };
+        let Some(interpreted) = interpreted else {
+            leftovers.extend(indices);
+            preceding = None;
+            continue;
+        };
+        let rectangle = bounds(&cells, indices);
+        let signature = if explicit.is_none() {
+            leaf_signature(&cells, indices, explicit)?
+        } else {
+            vec![]
+        };
+        // The cells give the range; the reason leaves it out, so moving the
+        // table does not change its reading.
+        let mut reason = format!(
+            "{}. Header links are layout hypotheses requiring review.",
+            if explicit.is_some() {
+                "Explicit table boundary from the source"
+            } else if candidate.parent.is_some() {
+                "Labels and records written within the records of another table, beside its merged cells"
+            } else if stepped {
+                "A hierarchy of names stepped across columns, indented, numbered by level or merged down; each name heads the deeper names after it"
+            } else {
+                "Adjacent cell regions with repeated row fields; headers set apart by bold text or fill, and aligned row labels"
+            }
+        );
+        if explicit.is_none()
+            && signature.len() >= 2
+            && let Some((above, headings, previous, true)) = &preceding
+            && (above.0, above.2) == (rectangle.0, rectangle.2)
+            && above.3.checked_add(2) == Some(rectangle.1)
+            && *headings == signature
+        {
+            continuing.push((output.len(), reason.len(), *previous));
+        }
+        if let Some(competing) = competing {
+            reason.push(' ');
+            reason.push_str(&competing);
+        }
+        preceding = Some((rectangle, signature, output.len(), explicit.is_none()));
+        let element = Element::new(
+            json!({"id":null,"kind":"table","sheet":sheet["name"],"evidence":[],
+                    "reading":{"method":"parser","actor":"arp4","reason":reason}}),
+            interpreted,
+        );
+        if let Some(parent) = candidate.parent {
+            nested.push((output.len(), parent, rectangle));
+        }
+        interpreted_tables.insert(candidate.key, output.len());
+        output.push(element);
+    }
+    // A table whose parent was not read as a table stands on its own.
+    let by_address: HashMap<&str, &Cell<'_>> =
+        cells.iter().map(|c| (c.source.address(), c)).collect();
+    let mut contexts = vec![];
+    {
+        // Each parent's cells are read once for all the tables nested in it.
+        let mut parents: HashMap<usize, Members<'_, '_, '_>> = HashMap::default();
+        for (child, parent, rectangle) in nested {
+            if let Some(&parent) = interpreted_tables.get(&parent) {
+                let members = match parents.entry(parent) {
+                    std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Members::new(&by_address, &output[parent])?)
+                    }
+                };
+                contexts.push((child, parent, members.context(rectangle)));
+            }
+        }
+    }
+    for (child, parent, context) in contexts {
+        output[child]["parent"] = json!({"element":null,"context":context});
+        nested_tables.push((child, parent));
+    }
+    // The paragraphs of a drawing on a slide are its text, no table's.
+    let mut drawn = hidden.clone();
+    let paragraphs: HashSet<&str> = sheet
+        .fields
+        .get("drawings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|drawing| drawing["paragraphs"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    if !paragraphs.is_empty() {
+        drawn.extend((0..cells.len()).filter(|&i| paragraphs.contains(cells[i].source.address())));
+    }
+    describe(&cells, &drawn, &mut leftovers, &mut output, sheet_index)?;
+    if !leftovers.is_empty() {
+        leftovers.sort_unstable();
+        let interpreted = leftovers
+            .iter()
+            .map(|i| {
+                let c = &cells[*i];
+                ElementCell::new(
+                    &format!("s{}-{}", sheet_index + 1, c.source.address()),
+                    c.source.address(),
+                    Vec::new(),
+                    Role::Unassigned,
+                    c.text_state(),
+                )
+            })
+            .collect();
+        let fields = json!({"id":format!("sheet-{}",sheet_index+1),"kind":"text","sheet":sheet["name"],"evidence":[],
+                "reading":{"method":"parser","actor":"arp4","reason":if exhausted {"Layout comparison budget reached; roles remain unassigned."} else {"Captured cells outside confident table candidates; roles remain unassigned."}}});
+        output.push(Element::new(fields, interpreted));
+    }
+    Ok(SheetElements {
+        elements: output,
+        nested: nested_tables,
+        continuing,
+    })
 }
 
 #[cfg(test)]
@@ -5931,6 +5972,74 @@ mod tests {
                 .contains("overlapping")
         );
     }
+    #[test]
+    fn tables_are_numbered_and_named_among_the_elements_of_every_sheet() {
+        let sheet = |name: &str| {
+            json!({"name":name,"merges":[],
+                "cells":[cell("A1","ID"),cell("B1","Detail"),cell("A2","1"),cell("B2","Key"),
+                    cell("C2","Value"),cell("B3","k"),cell("C3","v")],
+                "tables":[{"name":"outer","range":"A1:C3","header_rows":1},
+                    {"name":"inner","range":"B2:C3","header_rows":1,"parent":"outer"}]})
+        };
+        let sheets: Vec<_> = ["S", "T", "U"].map(sheet).into();
+        let elements =
+            element_values(&crate::extraction::sample(json!({"sheets":sheets}))).unwrap();
+        let ids: Vec<_> = elements
+            .iter()
+            .map(|e| (e["id"].as_str().unwrap(), e["parent"]["element"].as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("sheet-1-table-1", None),
+                ("sheet-1-table-2", Some("sheet-1-table-1")),
+                ("sheet-2-table-3", None),
+                ("sheet-2-table-4", Some("sheet-2-table-3")),
+                ("sheet-3-table-5", None),
+                ("sheet-3-table-6", Some("sheet-3-table-5")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_that_may_go_on_another_names_it_by_the_number_it_is_given() {
+        let element = |kind: &str, id: Value, reason: &str| {
+            let fields = json!({"id":id,"kind":kind,"sheet":"S","evidence":[],
+                "reading":{"method":"parser","actor":"arp4","reason":reason}});
+            Element::new(fields, vec![])
+        };
+        let numbered = SheetElements {
+            elements: vec![
+                element("table", Value::Null, "Read."),
+                element("table", Value::Null, "Read. Or otherwise."),
+                element("text", json!("sheet-2-text-1"), "Read."),
+            ],
+            nested: vec![],
+            continuing: vec![(1, "Read.".len(), 0)],
+        }
+        .numbered(1, 4);
+        let told: Vec<_> = numbered
+            .iter()
+            .map(|e| {
+                (
+                    e["id"].as_str().unwrap(),
+                    e["reading"]["reason"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("sheet-2-table-5", "Read."),
+                (
+                    "sheet-2-table-6",
+                    "Read. Possible continuation of sheet-2-table-5: matching leaf headers after one blank row; confirm whether these are one table or two. Or otherwise."
+                ),
+                ("sheet-2-text-1", "Read."),
+            ]
+        );
+    }
+
     #[test]
     fn explicit_nested_tables_claim_their_cells_and_name_their_context() {
         let cells: Vec<_> = [

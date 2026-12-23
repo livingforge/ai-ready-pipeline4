@@ -1610,6 +1610,29 @@ impl Layout {
             .with_context(|| format!("layout page {page} missing"))
     }
 
+    /// The layout of the page `page` alone, taken out of this one until it is
+    /// put back with [`Self::rejoin`]: a page is written by its own sheet of
+    /// the layout, beside the others.
+    pub(crate) fn part(&mut self, page: &str) -> Result<Self> {
+        let sheet = self
+            .sheets
+            .remove(page)
+            .with_context(|| format!("layout page {page} missing"))?;
+        Ok(Self {
+            fields: self.fields.clone(),
+            sheets: BTreeMap::from([(page.to_owned(), sheet)]),
+            operations: self.operations.clone(),
+            placements: self.placements.clone(),
+            pictures: self.pictures.clone(),
+            readings: self.readings.clone(),
+        })
+    }
+
+    /// Puts back the page of `part`, which [`Self::part`] took out.
+    pub(crate) fn rejoin(&mut self, part: Self) {
+        self.sheets.extend(part.sheets);
+    }
+
     pub(crate) fn sheet_mut(&mut self, page: &str) -> Result<&mut LayoutSheet> {
         self.sheets
             .get_mut(page)

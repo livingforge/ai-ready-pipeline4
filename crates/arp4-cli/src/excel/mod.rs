@@ -228,11 +228,10 @@ impl Workbook {
     }
     /// The worksheets as an extraction holds them, their cells typed.
     pub fn extraction_sheets(&self) -> Result<Vec<crate::extraction::Sheet>> {
-        self.sheets
-            .iter()
-            .zip(&self.cells)
-            .enumerate()
-            .map(|(index, (sheet, cells))| {
+        crate::data::shared_out(
+            self.sheets.iter().zip(&self.cells).enumerate().collect(),
+            |(_, (_, cells))| cells.len(),
+            |(index, (sheet, cells))| {
                 let mut built = crate::extraction::Sheet::build(sheet.clone());
                 for cell in cells {
                     let (style, font) = self.appearance(cell);
@@ -250,8 +249,10 @@ impl Workbook {
                     built.push(typed, Some(font), Some(style))?;
                 }
                 Ok(built.finish())
-            })
-            .collect()
+            },
+        )
+        .into_iter()
+        .collect()
     }
     /// The style and font of `cell`, as its format and runs give them.
     fn appearance(&self, cell: &Cell) -> (Value, Value) {

@@ -1254,6 +1254,12 @@ impl Store {
             }
         }
         assets.extend(images.files);
+        let engine = crate::ocr::Engine::of(&read(
+            &under(&self.root, ".arp/config.yml")?,
+            Some("project-config"),
+        )?)?;
+        let kept = under(&self.arp, "cache/ocr")?;
+        crate::ocr::ahead(&assets, engine, &kept);
         // What the document writes, for the words of its pictures to be
         // read by: a picture labels what the text about it names.
         let known = if assets.is_empty() {
@@ -1264,11 +1270,6 @@ impl Store {
                 &crate::project::ocr_words(&self.root)?,
             )
         };
-        let engine = crate::ocr::Engine::of(&read(
-            &under(&self.root, ".arp/config.yml")?,
-            Some("project-config"),
-        )?)?;
-        let kept = under(&self.arp, "cache/ocr")?;
         // The pictures beside one another: a scanned document is a picture a
         // page, and reading them is most of its import.
         let pictures: Vec<_> = assets.iter().collect();
@@ -1511,9 +1512,17 @@ impl Store {
             "document.yml".to_owned(),
             crate::data::hash_normalized(&bytes, true)?,
         );
+        // The pages beside one another, each with its own sheet of the layout.
+        let note = json!(note);
+        let mut pages = vec![];
         for (i, sheet) in extraction.sheets.iter().enumerate() {
             let page = format!("sheet-{}", i + 1);
-            let note = json!(note);
+            let part = layout.part(&page)?;
+            let groups = classified.remove(&page);
+            pages.push((sheet, page, part, groups));
+        }
+        let content = ready.join("content");
+        let write_page = |(sheet, page, mut layout, groups): (&Sheet, String, Layout, _)| {
             let grid = initial_grid(sheet, &page, &note, &layout)?;
             debug_assert_eq!(
                 grid,
@@ -1523,9 +1532,15 @@ impl Store {
                 )?,
                 "the grid import makes of {page} is the one of its initial page"
             );
-            let body = elements::encode_grid(grid, &mut layout, classified.remove(&page))?;
+            let body = elements::encode_grid(grid, &mut layout, groups)?;
             let name = excel::filename(string(&sheet["name"])?);
-            let hash = elements::write_page(&ready.join("content").join(&name), &body, &layout)?;
+            let hash = elements::write_page(&content.join(&name), &body, &layout)?;
+            Ok::<_, anyhow::Error>((name, hash, layout))
+        };
+        let size = |(sheet, ..): &(&Sheet, _, _, _)| sheet.cells.len();
+        for page in crate::data::shared_out(pages, size, write_page) {
+            let (name, hash, part) = page?;
+            layout.rejoin(part);
             written.insert(format!("content/{name}"), hash);
         }
         let bytes = identity::stored(layout, &extraction)?;

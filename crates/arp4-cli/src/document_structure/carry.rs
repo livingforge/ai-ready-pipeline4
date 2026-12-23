@@ -10,6 +10,9 @@ use super::corrections::SourceCell;
 use super::*;
 use crate::excel::{MergeState, Merges, StructuralOperation};
 use anyhow::bail;
+use moving::Moving;
+
+mod moving;
 
 /// A cell being carried: its interpretation, the address it had in the old
 /// extraction (none for a cell an insertion added) and, while it moves, the
@@ -26,6 +29,23 @@ fn referenced_regions<'a>(elements: &'a [Value], visuals: &'a [Value]) -> BTreeS
         .flat_map(|item| item["evidence"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .collect()
+}
+
+/// `count` rows inserted at `at` of the sheet S.
+#[cfg(test)]
+fn insert_rows(at: u32, count: u32, style_from: Option<u32>) -> StructuralOperation {
+    StructuralOperation {
+        id: format!("op{at}"),
+        sheet: "S".into(),
+        kind: crate::excel::OperationKind::InsertRows,
+        at,
+        count,
+        style_from,
+        style_rows: 1,
+        merges: false,
+        vba_unchanged: false,
+        band: None,
+    }
 }
 
 #[cfg(test)]
@@ -163,9 +183,9 @@ mod visual_performance_tests {
             started.elapsed().as_secs_f64() * 1000.0
         );
 
-        let mut element = Element {
+        let mut elements = vec![Element {
             value: json!({"id":"table","kind":"table","sheet":"S"}),
-            cells: (1..=200)
+            cells: (1..=2_000)
                 .flat_map(|row| {
                     (1..=10).map(move |column| Carried {
                         value: cell(column, row),
@@ -173,63 +193,30 @@ mod visual_performance_tests {
                     })
                 })
                 .collect(),
-        };
-        let empty = json!([]);
-        let merges = Merges::new(&empty).unwrap();
+        }];
+        let unmerged =
+            crate::extraction::sample(json!({"sheets":[{"name":"S","cells":[],"merges":[]}]}));
+        let insertions: Vec<_> = (0..200).map(|i| insert_rows(3 + i * 11, 1, None)).collect();
         let started = Instant::now();
-        extend(&mut element, "s1-", true, (200, 1), 201, 10, &merges).unwrap();
-        black_box(&element);
+        let (mut effects, mut moved) = (Effects::new(), 0);
+        move_cells(
+            &mut elements,
+            &["S"],
+            &unmerged,
+            &insertions,
+            &mut effects,
+            &mut moved,
+        )
+        .unwrap();
+        black_box(&elements);
         eprintln!(
-            "extend_100_ms={:.2}",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let header = "s1-J200";
-        let started = Instant::now();
-        for _ in 0..1_000 {
-            black_box(
-                element
-                    .cells
-                    .iter()
-                    .find(|cell| cell.value["id"] == header)
-                    .unwrap(),
-            );
-        }
-        eprintln!(
-            "header_linear_1000_ms={:.2}",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-        let started = Instant::now();
-        let by_id: BTreeMap<_, _> = element
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| (string(&cell.value["id"]).unwrap(), index))
-            .collect();
-        for _ in 0..1_000 {
-            black_box(&element.cells[*by_id.get(header).unwrap()]);
-        }
-        eprintln!(
-            "header_indexed_1000_ms={:.2}",
+            "insert_200_ms={:.2}",
             started.elapsed().as_secs_f64() * 1000.0
         );
 
         let sheet = json!({"name":"S","merges":(1..=100)
             .map(|row| format!("A{row}:B{row}")).collect::<Vec<_>>()});
-        let operations: Vec<_> = (0..100)
-            .map(|i| StructuralOperation {
-                id: format!("op{i}"),
-                sheet: "S".to_owned(),
-                kind: crate::excel::OperationKind::InsertRows,
-                at: 101 + i,
-                count: 1,
-                style_from: None,
-                style_rows: 1,
-                merges: false,
-                vba_unchanged: false,
-                band: None,
-            })
-            .collect();
+        let operations: Vec<_> = (0..100).map(|i| insert_rows(101 + i, 1, None)).collect();
         let started = Instant::now();
         let mut state = MergeState::new(&sheet).unwrap();
         for operation in &operations {
@@ -250,14 +237,6 @@ struct Element {
 
 fn point(cell: &Value) -> Result<(u32, u32)> {
     crate::excel::coordinate(string(&cell["address"])?)
-}
-
-fn line((column, row): (u32, u32), rows: bool) -> u32 {
-    if rows { row } else { column }
-}
-
-fn across((column, row): (u32, u32), rows: bool) -> u32 {
-    if rows { column } else { row }
 }
 
 fn address(line: u32, across: u32, rows: bool) -> Result<String> {
@@ -421,7 +400,7 @@ pub(super) fn carry(
             settled.push(cell);
         }
         for cell in &mut settled {
-            relink(&mut cell.value, &BTreeMap::new(), &dropped)?;
+            unlink(&mut cell.value, &dropped)?;
         }
         element.cells = settled;
     }
@@ -693,36 +672,6 @@ pub(super) fn carry(
 /// What happened to each element's cells, by element ID and kind of change.
 type Effects = BTreeMap<String, BTreeMap<&'static str, BTreeSet<String>>>;
 
-/// The first and last (column, row) its cells cover, none for no cells.
-fn extent(element: &Element) -> Result<Option<Corners>> {
-    let mut found: Option<Corners> = None;
-    for cell in &element.cells {
-        let (column, row) = point(&cell.value)?;
-        found = Some(match found {
-            None => ((column, row), (column, row)),
-            Some((low, high)) => (
-                (low.0.min(column), low.1.min(row)),
-                (high.0.max(column), high.1.max(row)),
-            ),
-        });
-    }
-    Ok(found)
-}
-
-/// The first and last line of `element` on the axis of `rows`, from its
-/// range when `known`, read and kept otherwise.
-fn lines_of(
-    known: &mut Option<Option<Corners>>,
-    element: &Element,
-    rows: bool,
-) -> Result<Option<(u32, u32)>> {
-    let found = match *known {
-        Some(found) => found,
-        None => *known.insert(extent(element)?),
-    };
-    Ok(found.map(|(low, high)| (line(low, rows), line(high, rows))))
-}
-
 /// Moves the cells of `elements`, the interpretation of `before`, as
 /// `operations` move their rows and columns, renaming the cells their
 /// positions name and dropping those deleted, and extends tables with the
@@ -740,11 +689,22 @@ fn move_cells(
         .iter()
         .map(|sheet| MergeState::new(&sheet.fields))
         .collect::<Result<Vec<_>>>()?;
-    // The range each element covers, kept until an operation changes its
-    // cells: most operations leave most elements where they are, and an
-    // element ending before the lines an operation inserts or deletes is
-    // passed over without reading its cells.
-    let mut extents: Vec<Option<Option<Corners>>> = vec![None; elements.len()];
+    // The elements on the sheets the operations change, with their sheets.
+    let changed: BTreeSet<&str> = operations.iter().map(|o| o.sheet.as_str()).collect();
+    let mut moving: Vec<(usize, usize, Moving)> = vec![];
+    for (number, element) in elements.iter_mut().enumerate() {
+        let sheet = &element.value["sheet"];
+        if !sheet.as_str().is_some_and(|sheet| changed.contains(sheet)) {
+            continue;
+        }
+        let sheet = names
+            .iter()
+            .position(|name| sheet == name)
+            .context("operation sheet missing")?;
+        let cells = std::mem::take(&mut element.cells);
+        let cells = Moving::new(cells, format!("s{}-", sheet + 1))?;
+        moving.push((number, sheet, cells));
+    }
     for (index, operation) in operations.iter().enumerate() {
         let rows = operation.row_operation();
         let insert = operation.insertion();
@@ -753,7 +713,6 @@ fn move_cells(
             .iter()
             .position(|name| *name == operation.sheet)
             .context("operation sheet missing")?;
-        let prefix = format!("s{}-", sheet_index + 1);
         merge_states[sheet_index].apply(operation)?;
         let merges = merge_states[sheet_index].visible()?;
         let merges = Merges::new(&merges)?;
@@ -769,175 +728,95 @@ fn move_cells(
             .transpose()?,
             None => None,
         };
+        // Whether an insertion adds lines to a table holding the lines from
+        // `first` to `last`: inside it, or below its last row when that is
+        // where the style row is.
+        let extends = |cells: &Moving, (first, last): (u32, u32)| {
+            (at > first && at <= last)
+                || (rows
+                    && at == last + 1
+                    && style_line.is_some_and(|line| cells.holds(rows, line)))
+        };
         // A table nested in another takes the new cells of its own columns
         // when it extends; its parent leaves those columns to it.
         let mut reserved: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-        for (number, element) in elements.iter().enumerate() {
-            if !(insert
-                && element.value["sheet"] == operation.sheet.as_str()
-                && element.value["kind"] == "table")
+        for (number, sheet, cells) in &moving {
+            let element = &elements[*number].value;
+            if !(insert && *sheet == sheet_index && element["kind"] == "table") {
+                continue;
+            }
+            let Some(parent) = element["parent"]["element"].as_str() else {
+                continue;
+            };
+            if cells
+                .extent(rows)
+                .is_some_and(|extent| extends(cells, extent))
             {
-                continue;
-            }
-            let Some(parent) = element.value["parent"]["element"].as_str() else {
-                continue;
-            };
-            // Only a table the insertion reaches can extend.
-            let Some((first, last)) = lines_of(&mut extents[number], element, rows)? else {
-                continue;
-            };
-            if !((at > first && at <= last) || (rows && at == last + 1)) {
-                continue;
-            }
-            let positions: Vec<(u32, u32)> = element
-                .cells
-                .iter()
-                .map(|cell| point(&cell.value))
-                .collect::<Result<_>>()?;
-            let style_in = style_line
-                .is_some_and(|line_at| positions.iter().any(|p| line(*p, rows) == line_at));
-            if (at > first && at <= last) || (rows && at == last + 1 && style_in) {
                 reserved
                     .entry(parent.to_owned())
                     .or_default()
-                    .extend(positions.iter().map(|p| across(*p, rows)));
+                    .extend(cells.held(!rows));
             }
         }
-        for (number, element) in elements.iter_mut().enumerate() {
-            if element.value["sheet"] != operation.sheet.as_str() {
+        for (number, sheet, cells) in &mut moving {
+            if *sheet != sheet_index {
                 continue;
             }
-            let Some((first, last)) = lines_of(&mut extents[number], element, rows)? else {
+            let Some(extent) = cells.extent(rows) else {
                 continue;
             };
-            let table = element.value["kind"] == "table";
-            // Before the lines, an element neither moves nor loses a cell,
-            // and only a table the insertion follows takes new ones.
-            if last < at && !(insert && table && rows && at == last + 1) {
+            let element = &elements[*number].value;
+            let extended = insert && element["kind"] == "table" && extends(cells, extent);
+            // Before the lines, an element neither moves nor loses a cell.
+            if extent.1 < at && !extended {
                 continue;
             }
-            extents[number] = None;
-            let element_id = string(&element.value["id"])?.to_owned();
-            // The lines it held before the operation, for the line the new
-            // ones copy.
-            let lines: BTreeSet<u32> = if insert && table {
-                element
-                    .cells
-                    .iter()
-                    .map(|cell| point(&cell.value).map(|p| line(p, rows)))
-                    .collect::<Result<_>>()?
-            } else {
-                BTreeSet::new()
-            };
-            let mut renamed = BTreeMap::new();
-            let mut gone = BTreeSet::new();
-            let mut kept = Vec::with_capacity(element.cells.len());
-            for mut cell in std::mem::take(&mut element.cells) {
-                let position = point(&cell.value)?;
-                let old = line(position, rows);
-                let new = if insert {
-                    if old >= at { old + count } else { old }
-                } else if (at..at + count).contains(&old) {
-                    let id = string(&cell.value["id"])?.to_owned();
-                    if cell.origin.is_some() {
-                        effect(effects, &element_id, "removed", &id);
-                    }
-                    gone.insert(id);
-                    continue;
-                } else if old >= at + count {
-                    old - count
-                } else {
-                    old
-                };
-                if new != old {
-                    let old_address = string(&cell.value["address"])?.to_owned();
-                    let new_address = address(new, across(position, rows), rows)?;
-                    if cell.value["id"] == format!("{prefix}{old_address}").as_str() {
-                        let id = format!("{prefix}{new_address}");
-                        renamed.insert(format!("{prefix}{old_address}"), id.clone());
-                        cell.value["id"] = json!(id);
-                    }
-                    cell.value["address"] = json!(new_address);
-                    *moved += 1;
-                    effects
-                        .entry(element_id.clone())
-                        .or_default()
-                        .entry("moved")
-                        .or_default();
-                }
-                kept.push(cell);
-            }
-            // Links to no renamed or removed cell stay; the settling below
-            // drops their repeats as it does every cell's.
-            if !renamed.is_empty() || !gone.is_empty() {
-                for cell in &mut kept {
-                    let untouched = cell.value["headers"].as_array().is_some_and(|links| {
-                        links.iter().all(|link| {
-                            link.as_str()
-                                .is_some_and(|id| !renamed.contains_key(id) && !gone.contains(id))
-                        })
-                    });
-                    if !untouched {
-                        relink(&mut cell.value, &renamed, &gone)?;
-                    }
-                }
-            }
-            element.cells = kept;
-            if !insert || !table {
-                continue;
-            }
-            let style_in = style_line.is_some_and(|line| lines.contains(&line));
-            let inside = at > first && at <= last;
-            let below = rows && at == last + 1 && style_in;
-            if !(inside || below) {
-                continue;
-            }
+            let id = string(&element["id"])?;
             // The line the new ones copy, where it stands after the insertion.
-            let template = if rows && style_in {
-                style_line.unwrap()
-            } else if lines.contains(&(at - 1)) {
+            let style_line = style_line.filter(|&line| rows && cells.holds(rows, line));
+            let template = style_line.unwrap_or(if cells.holds(rows, at - 1) {
                 at - 1
             } else {
                 at
-            };
-            let template = if template >= at {
-                template + count
+            });
+            let now_moved = if insert {
+                cells.insert(rows, at, count)
             } else {
-                template
+                cells.delete(rows, at, count, |cell| effect(effects, id, "removed", cell))?
             };
-            let existing = element.cells.len();
-            // Style rows a group of new rows takes in turn stand together.
-            let height = if rows && style_in {
-                operation.style_rows.max(1)
-            } else {
-                1
-            };
-            extend(
-                element,
-                &prefix,
-                rows,
-                (template, height),
-                at,
-                count,
-                &merges,
-            )?;
-            if let Some(skip) = reserved.get(element.value["id"].as_str().unwrap_or("")) {
-                let mut index = 0;
-                let mut kept = Ok(());
-                element.cells.retain(|cell| {
-                    index += 1;
-                    index <= existing
-                        || match point(&cell.value) {
-                            Ok(position) => !skip.contains(&across(position, rows)),
-                            Err(error) => {
-                                kept = Err(error);
-                                true
-                            }
-                        }
-                });
-                kept?;
+            if now_moved > 0 {
+                *moved += now_moved;
+                effects
+                    .entry(id.to_owned())
+                    .or_default()
+                    .entry("moved")
+                    .or_default();
+            }
+            if extended {
+                let template = if template >= at {
+                    template + count
+                } else {
+                    template
+                };
+                // Style rows a group of new rows takes in turn stand together.
+                let height = if style_line.is_some() {
+                    operation.style_rows.max(1)
+                } else {
+                    1
+                };
+                cells.extend(
+                    rows,
+                    (template, height),
+                    at,
+                    count,
+                    &merges,
+                    reserved.get(id),
+                )?;
             }
         }
+    }
+    for (number, _, cells) in moving {
+        elements[number].cells = cells.finish()?;
     }
     Ok(())
 }
@@ -1420,109 +1299,12 @@ fn moved_range(
     }))
 }
 
-/// Renames header links and drops those to cells that are gone.
-fn relink(
-    cell: &mut Value,
-    renamed: &BTreeMap<String, String>,
-    gone: &BTreeSet<String>,
-) -> Result<()> {
-    let headers = cell["headers"]
+/// Drops the header links of `cell` to cells that are `gone`.
+fn unlink(cell: &mut Value, gone: &BTreeSet<String>) -> Result<()> {
+    cell["headers"]
         .as_array_mut()
-        .context("cell headers missing")?;
-    let mut links = vec![];
-    for header in headers.iter() {
-        let id = string(header)?;
-        let id = renamed.get(id).map_or(id, String::as_str);
-        if !gone.contains(id) && !links.iter().any(|link: &Value| link == id) {
-            links.push(json!(id));
-        }
-    }
-    *headers = links;
-    Ok(())
-}
-
-/// Adds the cells of `count` lines inserted at `at` to a table, shaped like
-/// its line `template` (already moved by the insertion). Each across position
-/// copies the template cell there, or the nearest earlier one on that
-/// position, so a label merged down over the template row still applies.
-/// A header whose merge grows over the new line, and a header across the
-/// other axis, stay; any other header moves to the new line's own cell at its
-/// position. Cells the writeback left empty, and links to them, are dropped
-/// later.
-fn extend(
-    element: &mut Element,
-    prefix: &str,
-    rows: bool,
-    (template, height): (u32, u32),
-    at: u32,
-    count: u32,
-    merges: &Merges<'_>,
-) -> Result<()> {
-    let across_kind = if rows { "column_header" } else { "row_header" };
-    let mut by_position: BTreeMap<u32, BTreeMap<u32, usize>> = BTreeMap::new();
-    for (index, cell) in element.cells.iter().enumerate() {
-        let position = point(&cell.value)?;
-        by_position
-            .entry(across(position, rows))
-            .or_default()
-            .insert(line(position, rows), index);
-    }
-    let headers_by_id: BTreeMap<String, ((u32, u32), usize)> = element
-        .cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| {
-            Ok((
-                string(&cell.value["id"])?.to_owned(),
-                (point(&cell.value)?, index),
-            ))
-        })
-        .collect::<Result<_>>()?;
-    let mut new_cells = vec![];
-    for new_line in at..at + count {
-        let template = template + (new_line - at) % height;
-        for (position, cells) in &by_position {
-            let Some((_, &index)) = cells.range(..=template).next_back() else {
-                continue;
-            };
-            let source = &element.cells[index].value;
-            let mut headers = vec![];
-            for header in array(&source["headers"])? {
-                let id = string(header)?;
-                let Some(&(header_point, header_index)) = headers_by_id.get(id) else {
-                    continue;
-                };
-                let header_cell = &element.cells[header_index];
-                let own = format!(
-                    "{prefix}{}",
-                    address(new_line, across(header_point, rows), rows)?
-                );
-                let header_address = string(&header_cell.value["address"])?;
-                // A header across the lines stays. The new line's own cell
-                // heads it, unless a merge hides that cell: then the merge's
-                // first cell does, the header itself when it is that merge's,
-                // as a merge copied over the new lines is the new header.
-                let hiding =
-                    merges.hiding(&address(new_line, across(header_point, rows), rows)?)?;
-                let link = match hiding.and_then(|merge| merge.split(':').next()) {
-                    _ if header_cell.value["role"] == across_kind => id.to_owned(),
-                    Some(first) if first == header_address => id.to_owned(),
-                    Some(first) => format!("{prefix}{first}"),
-                    None => own,
-                };
-                if !headers.contains(&json!(link)) {
-                    headers.push(json!(link));
-                }
-            }
-            let cell_address = address(new_line, *position, rows)?;
-            new_cells.push(Carried {
-                value: json!({"id":format!("{prefix}{cell_address}"),"address":cell_address,
-                    "role":source["role"],"headers":headers,"text_state":"not_examined"}),
-                origin: None,
-            });
-        }
-    }
-    element.cells.extend(new_cells);
+        .context("cell headers missing")?
+        .retain(|header| header.as_str().is_none_or(|id| !gone.contains(id)));
     Ok(())
 }
 
@@ -1669,18 +1451,7 @@ mod tests {
         ];
         let before =
             crate::extraction::sample(json!({"sheets":[{"name":"S","cells":[],"merges":[]}]}));
-        let operations = [StructuralOperation {
-            id: "op".into(),
-            sheet: "S".into(),
-            kind: crate::excel::OperationKind::InsertRows,
-            at: 4,
-            count: 2,
-            style_from: None,
-            style_rows: 1,
-            merges: false,
-            vba_unchanged: false,
-            band: None,
-        }];
+        let operations = [insert_rows(4, 2, None)];
         let (mut effects, mut moved) = (Effects::new(), 0);
         move_cells(
             &mut elements,
@@ -1730,6 +1501,92 @@ mod tests {
             }
         }
         assert_eq!(nearest(&first_cells(&[]), (1, 1)), None);
+    }
+
+    /// The cells of `elements` after `operations`, by element.
+    fn moved(elements: &mut [Element], operations: &[StructuralOperation]) -> Vec<Vec<Value>> {
+        let before =
+            crate::extraction::sample(json!({"sheets":[{"name":"S","cells":[],"merges":[]}]}));
+        move_cells(
+            elements,
+            &["S"],
+            &before,
+            operations,
+            &mut Effects::new(),
+            &mut 0,
+        )
+        .unwrap();
+        elements
+            .iter()
+            .map(|e| e.cells.iter().map(|c| c.value.clone()).collect())
+            .collect()
+    }
+
+    fn records() -> Vec<Element> {
+        let mut cells = vec![
+            cell("A1", "column_header", &[]),
+            cell("B1", "column_header", &[]),
+        ];
+        for row in 2..=6 {
+            let label = format!("A{row}");
+            cells.push(cell(&label, "row_header", &["A1"]));
+            cells.push(cell(&format!("B{row}"), "data", &["B1", &label]));
+        }
+        vec![element("table", "table", cells)]
+    }
+
+    #[test]
+    fn the_row_below_a_deleted_one_keeps_its_row_header() {
+        // A4 takes the address, and so the ID, A3 had.
+        let mut delete = insert_rows(3, 1, None);
+        delete.kind = crate::excel::OperationKind::DeleteRows;
+        let mut elements = records();
+        moved(&mut elements, &[delete]);
+        for row in 2..=5 {
+            let data = held(&elements[0], &format!("B{row}")).unwrap();
+            assert_eq!(data["headers"], json!(["s1-B1", format!("s1-A{row}")]));
+        }
+        assert!(held(&elements[0], "A6").is_none());
+    }
+
+    #[test]
+    fn operations_carried_together_move_cells_as_one_after_another() {
+        use crate::excel::OperationKind::*;
+        let of = |kind, at, count| StructuralOperation {
+            kind,
+            ..insert_rows(at, count, None)
+        };
+        let operations = [
+            of(InsertRows, 3, 2),
+            of(InsertRows, 4, 1),
+            of(InsertColumns, 2, 1),
+            of(DeleteRows, 5, 2),
+            of(InsertRows, 1, 1),
+            of(DeleteColumns, 2, 1),
+            of(InsertRows, 5, 3),
+        ];
+        let together = moved(&mut records(), &operations);
+        let mut elements = records();
+        for operation in &operations {
+            moved(&mut elements, std::slice::from_ref(operation));
+        }
+        let one_by_one: Vec<Vec<Value>> = elements
+            .iter()
+            .map(|e| e.cells.iter().map(|c| c.value.clone()).collect())
+            .collect();
+        assert_eq!(together, one_by_one);
+        // The rows added take the headers of their own row.
+        let added: Vec<_> = elements[0]
+            .cells
+            .iter()
+            .filter(|c| c.origin.is_none() && c.value["role"] == "data")
+            .map(|c| &c.value)
+            .collect();
+        assert!(!added.is_empty());
+        for cell in added {
+            let (_, row) = point(cell).unwrap();
+            assert_eq!(cell["headers"], json!(["s1-B2", format!("s1-A{row}")]));
+        }
     }
 
     #[test]

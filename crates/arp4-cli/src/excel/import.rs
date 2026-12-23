@@ -373,6 +373,16 @@ struct Rows<'w> {
     computed: Vec<Value>,
 }
 
+/// A worksheet as it is read beside the others of its workbook.
+struct SheetRead {
+    fields: Value,
+    cells: Vec<Cell>,
+    /// Its cells holding rich values, and those of them holding pictures, as
+    /// `sheet!address`.
+    rich_values: Vec<String>,
+    picture_cells: Vec<String>,
+}
+
 impl Rows<'_> {
     /// Reads the cells of the rows `data` holds, a `sheetData` element.
     fn read(&mut self, data: Node<'_, '_>) -> Result<()> {
@@ -771,17 +781,17 @@ impl Workbook {
         let date1904 = child(workbook.root_element(), "workbookPr")
             .and_then(|properties| properties.attribute("date1904"))
             .is_some_and(|flag| matches!(flag, "1" | "true" | "on"));
-        let mut rich_values = vec![];
         let cell_pictures = visuals::cell_pictures(&parts);
-        let mut picture_cells = BTreeSet::new();
-        let mut sheets = vec![];
-        let mut sheet_cells = vec![];
         let (worksheets, skipped_sheets) = sheet_parts(&parts)?;
         let persons = visuals::persons(&parts)?;
         let dxfs = super::cell_objects::differential_formats(
             parts.get("xl/styles.xml").map(Vec::as_slice),
         )?;
-        for (name, part, state) in worksheets {
+        // The sheets beside one another: reading them is much of the import of
+        // a workbook of many cells.
+        let read = |(name, part, state): Worksheet| -> Result<SheetRead> {
+            let mut rich_values = vec![];
+            let mut picture_cells = vec![];
             let text = std::str::from_utf8(&parts[&part])?;
             // The sheet is parsed without its cells, and its rows a part at a time.
             let data = SheetData::of(text)?;
@@ -912,7 +922,7 @@ impl Workbook {
             for (address, metadata) in rich_cells {
                 if let Some(media) = cell_pictures.get(&metadata) {
                     drawings.push(visuals::cell_picture(&parts, &part, &address, media)?);
-                    picture_cells.insert(format!("{name}!{address}"));
+                    picture_cells.push(format!("{name}!{address}"));
                 }
             }
             let tables = visuals::extract_tables(&parts, &part, doc.root_element())?;
@@ -931,8 +941,24 @@ impl Workbook {
             if !boxes.is_empty() {
                 sheet["bordered_blanks"] = json!(boxes);
             }
-            sheets.push(sheet);
-            sheet_cells.push(crate::data::exact(cells));
+            Ok(SheetRead {
+                fields: sheet,
+                cells: crate::data::exact(cells),
+                rich_values,
+                picture_cells,
+            })
+        };
+        let size = |(_, part, _): &Worksheet| parts.get(part).map_or(0, Vec::len);
+        let mut rich_values = vec![];
+        let mut picture_cells = BTreeSet::new();
+        let mut sheets = vec![];
+        let mut sheet_cells = vec![];
+        for sheet in crate::data::shared_out(worksheets, size, read) {
+            let sheet = sheet?;
+            sheets.push(sheet.fields);
+            sheet_cells.push(sheet.cells);
+            rich_values.extend(sheet.rich_values);
+            picture_cells.extend(sheet.picture_cells);
         }
         // The cells holding pictures are read; those of other rich values
         // (linked data types) are not.

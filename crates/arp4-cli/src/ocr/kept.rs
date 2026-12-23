@@ -57,13 +57,7 @@ impl Kept {
     /// The readings kept in `folder` of the picture `bytes`: none where the
     /// file is missing or does not read back.
     pub(super) fn of(folder: Option<&Path>, bytes: &[u8]) -> Self {
-        let file = folder.and_then(|folder| {
-            let mut key = Sha256::new();
-            key.update(data::program().ok()?);
-            key.update([0]);
-            key.update(bytes);
-            Some(folder.join(format!("{:x}", key.finalize())))
-        });
+        let file = folder.and_then(|folder| file_of(folder, bytes));
         let all = file.as_deref().and_then(stored).unwrap_or_default();
         Self {
             file,
@@ -150,6 +144,20 @@ impl Kept {
             }
         }
     }
+}
+
+/// Whether `folder` keeps readings of the picture `bytes`.
+pub(super) fn holds(folder: &Path, bytes: &[u8]) -> bool {
+    file_of(folder, bytes).is_some_and(|file| file.is_file())
+}
+
+/// The file in `folder` of the readings of the picture `bytes`.
+fn file_of(folder: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let mut key = Sha256::new();
+    key.update(data::program().ok()?);
+    key.update([0]);
+    key.update(bytes);
+    Some(folder.join(format!("{:x}", key.finalize())))
 }
 
 fn stored(file: &Path) -> Option<BTreeMap<String, Value>> {
@@ -242,6 +250,8 @@ mod tests {
         // Those read beside it are kept with it.
         assert!(!read(&folder, b"a", "windows", &PIXELS).1);
         assert!(!read(&folder, b"a", "models", &PIXELS).1);
+        // Which pictures it holds is known without reading them.
+        assert!(holds(&folder, b"a") && holds(&folder, b"b") && !holds(&folder, b"c"));
     }
 
     #[test]

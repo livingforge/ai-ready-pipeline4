@@ -1378,8 +1378,7 @@ pub(super) fn interpreted_groups<'e>(
     extraction: &'e Extraction,
     structure: &[Element],
 ) -> Result<BTreeMap<String, Groups>> {
-    let mut classified = BTreeMap::new();
-    for (page, sheet) in &layout.sheets {
+    let classify = |(page, sheet): (&String, &LayoutSheet)| -> Result<(String, Groups)> {
         let mut groups = Groups::default();
         let mut shared = Shared::default();
         // The extraction cells of the sheet in the order of their addresses,
@@ -1692,9 +1691,15 @@ pub(super) fn interpreted_groups<'e>(
             }
         }
         groups.shrink_to_fit();
-        classified.insert(page.clone(), groups);
-    }
-    Ok(classified)
+        Ok((page.clone(), groups))
+    };
+    crate::data::shared_out(
+        layout.sheets.iter().collect(),
+        |(_, sheet)| sheet.rows.iter().count(),
+        classify,
+    )
+    .into_iter()
+    .collect()
 }
 
 /// The rows and columns the cells of each table of a page span, by table:

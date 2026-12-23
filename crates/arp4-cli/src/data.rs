@@ -1747,6 +1747,105 @@ pub fn in_turn<T: Sync, R: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+/// The threads [`shared_out`] has beside those that call it, of all the calls
+/// of the process together: documents imported beside one another, each of
+/// many sheets, would otherwise have four each.
+static HELPERS: Helpers = Helpers(std::sync::atomic::AtomicUsize::new(0));
+
+/// How many of the threads that help are at work.
+struct Helpers(std::sync::atomic::AtomicUsize);
+
+/// One of the threads of some [`Helpers`], free again once dropped.
+struct Helper<'a>(&'a Helpers);
+
+impl Helpers {
+    /// The most at work at once.
+    const MOST: usize = 3;
+
+    /// One that is free, of `most`.
+    fn free(&self, most: usize) -> Option<Helper<'_>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0
+            .fetch_update(Relaxed, Relaxed, |working| {
+                (working < most).then_some(working + 1)
+            })
+            .ok()
+            // Made only when one is free: dropped, it counts as done.
+            .map(|_| Helper(self))
+    }
+}
+
+impl Drop for Helper<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The results of `work` on each of `items`, in their order, done on this
+/// thread and on as many of the [`Helpers`] as are free: for the parts of one
+/// document, as the sheets of a workbook. The largest by `size` is begun
+/// first, so that it is not left for the end, when the others are done. A
+/// panic in `work` panics here.
+pub fn shared_out<T: Send, R: Send>(
+    items: Vec<T>,
+    size: impl Fn(&T) -> usize,
+    work: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    // As large as that of the thread a command runs on, which else does it.
+    const STACK: usize = 64 << 20;
+    let most = std::thread::available_parallelism()
+        .map_or(0, |all| all.get() - 1)
+        .min(Helpers::MOST);
+    let helpers: Vec<Helper<'_>> = (1..items.len()).map_while(|_| HELPERS.free(most)).collect();
+    if helpers.is_empty() {
+        return items.into_iter().map(work).collect();
+    }
+    let mut left: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    // Taken from the end.
+    left.sort_by_key(|(_, item)| size(item));
+    let left = std::sync::Mutex::new(left);
+    let take = || {
+        let mut done = vec![];
+        loop {
+            let next = left
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Some((at, item)) = next else {
+                return done;
+            };
+            done.push((at, work(item)));
+        }
+    };
+    let take = &take;
+    let mut done = std::thread::scope(|scope| {
+        // One that cannot be started leaves its items to the others.
+        let started: Vec<_> = helpers
+            .into_iter()
+            .filter_map(|helper| {
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, move || {
+                        let _helper = helper;
+                        take()
+                    })
+                    .ok()
+            })
+            .collect();
+        let mut done = take();
+        for helper in started {
+            done.extend(
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Removes the files in `directory` beyond the `kept` most recently written,
 /// as a cache keeps its newest entries. Best effort: a file that cannot be
 /// read or removed stays.
@@ -2542,6 +2641,64 @@ mod tests {
         );
         assert_eq!(done, items.iter().map(|item| item * 2).collect::<Vec<_>>());
         assert!(in_turn(&[0u8; 0], |_| true, |_| ()).is_empty());
+    }
+
+    #[test]
+    fn helpers_are_so_many_and_free_again_once_dropped() {
+        let helpers = Helpers(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..3 {
+            let working: Vec<_> = (0..9).map_while(|_| helpers.free(3)).collect();
+            assert_eq!(working.len(), 3);
+            assert!(helpers.free(3).is_none());
+            drop(working);
+        }
+        assert!(helpers.free(0).is_none());
+    }
+
+    #[test]
+    fn items_shared_out_keep_their_order_and_have_so_many_helpers_in_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (working, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = |item: u64| {
+            most.fetch_max(working.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(item % 4));
+            working.fetch_sub(1, Ordering::SeqCst);
+            item * 2
+        };
+        let items: Vec<u64> = (0..40).collect();
+        let doubled: Vec<u64> = items.iter().map(|item| item * 2).collect();
+        // Two calls beside each other: each works on its own thread too.
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let done = shared_out(items.clone(), |item| *item as usize, work);
+                    assert_eq!(done, doubled);
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= Helpers::MOST + 2);
+        assert!(shared_out(vec![0u8; 0], |_| 0, |_| ()).is_empty());
+    }
+
+    #[test]
+    fn a_panic_on_an_item_shared_out_panics_and_frees_its_helper() {
+        for _ in 0..=Helpers::MOST {
+            let panic = std::panic::catch_unwind(|| {
+                shared_out(
+                    (0..8).collect(),
+                    |_| 0,
+                    |item: u8| {
+                        assert!(item != 5, "item five");
+                    },
+                )
+            });
+            let told = panic.unwrap_err();
+            assert_eq!(told.downcast_ref::<&str>(), Some(&"item five"));
+        }
+        assert_eq!(
+            shared_out(vec![1, 2], |_| 0, |item: u8| item + 1),
+            vec![2, 3]
+        );
     }
 
     #[test]

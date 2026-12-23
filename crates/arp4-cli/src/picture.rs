@@ -93,6 +93,32 @@ pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((number(0)?, number(4)?))
 }
 
+/// The width and height a JPEG file states, in pixels: those of its first
+/// frame header.
+pub(crate) fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = bytes.strip_prefix(b"\xff\xd8")?;
+    loop {
+        let [0xff, marker, after @ ..] = rest else {
+            return None;
+        };
+        // Filled up with 0xFF before the marker.
+        if *marker == 0xff {
+            rest = &rest[1..];
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes(after.get(..2)?.try_into().ok()?));
+        // The frame headers, not the tables among them (DHT, JPG, DAC).
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let side = |at: usize| {
+                let side = u16::from_be_bytes(after.get(at..at + 2)?.try_into().ok()?);
+                (side > 0).then_some(u32::from(side))
+            };
+            return Some((side(5)?, side(3)?));
+        }
+        rest = after.get(length.max(2)..)?;
+    }
+}
+
 /// The picture at one pixel of each `by` along and down: of each block,
 /// the pixel furthest from the colour most of the picture has, so thin
 /// lines stay.
@@ -606,6 +632,31 @@ mod tests {
         of_pixels,
     };
     use serde_json::json;
+
+    #[test]
+    fn the_size_a_jpeg_states_is_that_of_its_frame_header() {
+        let segment = |marker: u8, body: &[u8]| {
+            let length = (body.len() as u16 + 2).to_be_bytes();
+            [&[0xff, marker], &length[..], body].concat()
+        };
+        // Its tables come before the frame header, one of them (DHT) with a
+        // marker among those of the frame headers.
+        let frame = segment(0xc2, &[8, 0x01, 0x02, 0x03, 0x04, 3]);
+        let jpeg = [
+            &[0xff, 0xd8][..],
+            &segment(0xe0, b"JFIF\0"),
+            &segment(0xc4, &[0; 20]),
+            &[0xff],
+            &frame,
+        ]
+        .concat();
+        assert_eq!(super::jpeg_size(&jpeg), Some((0x0304, 0x0102)));
+        // Cut short anywhere, or another file, it states none.
+        for end in 0..jpeg.len() - 1 {
+            assert_eq!(super::jpeg_size(&jpeg[..end]), None, "{end}");
+        }
+        assert_eq!(super::jpeg_size(b"\x89PNG\r\n\x1a\n"), None);
+    }
 
     #[test]
     fn boxes_joined_by_lines_are_shapes_and_connectors() {

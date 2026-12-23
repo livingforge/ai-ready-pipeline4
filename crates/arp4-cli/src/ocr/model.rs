@@ -316,6 +316,39 @@ fn engine() -> Result<&'static Engine> {
     loaded.as_ref().map_err(|error| anyhow!("{error}"))
 }
 
+/// Makes the models ready on a thread of their own, once a process, while
+/// the engine of Windows reads the first picture they are to read: they are
+/// not waited for until then. The detector is made ready for a picture of
+/// `size`, where that is known. Where the models are not at hand nothing is
+/// done, and the picture tells why when it is read.
+pub(super) fn ahead(size: Option<(u32, u32)>) {
+    static BEGUN: std::sync::Once = std::sync::Once::new();
+    BEGUN.call_once(|| {
+        // One that cannot be started leaves them to the first picture.
+        let _ = std::thread::Builder::new()
+            .name("ocr-ahead".into())
+            .spawn(move || {
+                let Ok(engine) = engine() else {
+                    return;
+                };
+                std::thread::scope(|scope| {
+                    if let Some((width, height)) = size {
+                        let to = shown_at(width as usize, height as usize);
+                        scope.spawn(move || engine.detector.ready_for(to).is_ok());
+                    }
+                    let _ = engine.reader.ready_for([WIDTHS, HIGH]);
+                });
+            });
+    });
+}
+
+/// The width and height a picture is shown the detector at.
+fn shown_at(width: usize, height: usize) -> [usize; 2] {
+    let (short, long) = (width.min(height) as f32, width.max(height) as f32);
+    let ratio = (SIDES[0] / short).max(1.0).min(SIDES[1] / long);
+    [width, height].map(|side| (((side as f32 * ratio) / STEP).round() * STEP).max(STEP) as usize)
+}
+
 /// How many threads the models run on, `most` at most: half of what the
 /// processors run at once, as two on one processor take each other's time.
 fn threads(most: usize) -> usize {
@@ -354,10 +387,7 @@ impl Engine {
     /// What is found is the same: the model's sums are split between rows,
     /// never within one.
     fn lines(&self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
-        let (short, long) = (width.min(height) as f32, width.max(height) as f32);
-        let ratio = (SIDES[0] / short).max(1.0).min(SIDES[1] / long);
-        let to = [width, height]
-            .map(|side| (((side as f32 * ratio) / STEP).round() * STEP).max(STEP) as usize);
+        let to = shown_at(width, height);
         let shown = planes(width, pixels, [0, 0, width, height], to);
         let shared = self.shared.try_lock();
         let threads = shared
