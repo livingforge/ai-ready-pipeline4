@@ -6,7 +6,7 @@
 //!
 //! They are run here, by code of this program alone (`tract`): no library
 //! is loaded to run them, and nothing is reported to anyone.
-use super::Lines;
+use super::{Lines, kept::Kept};
 use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::{
@@ -255,6 +255,18 @@ fn folder() -> Result<PathBuf> {
         .parent()
         .context("the executable's folder")?
         .join(FOLDER))
+}
+
+/// What names the models, for what they read to be kept by: none where one
+/// is missing. The models are loaded once, and so is this.
+fn named() -> Option<&'static str> {
+    static STAMP: OnceLock<Option<String>> = OnceLock::new();
+    STAMP
+        .get_or_init(|| {
+            let folder = folder().ok()?;
+            super::kept::stamp(&[folder.join(DETECTOR), folder.join(READER)])
+        })
+        .as_deref()
 }
 
 /// The models, loaded on first use; the reason they are not at hand where
@@ -628,7 +640,18 @@ pub(super) type Boxes = Vec<[usize; 4]>;
 /// far more letters. Lines that lie level are read as they are and stood on
 /// their heads alike. A text written downwards, whose lines are tall too,
 /// reads neither way turned and stays as it is.
-pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<(usize, Boxes)> {
+pub(super) fn quarters(
+    kept: &Kept,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> Result<(usize, Boxes)> {
+    let by = || Some(format!("quarters\n{}", named()?));
+    kept.or_read(by, (width, height, pixels), || look(width, height, pixels))
+}
+
+/// [`quarters`], of a picture not looked at before.
+fn look(width: usize, height: usize, pixels: &[u8]) -> Result<(usize, Boxes)> {
     ensure!(
         width >= 8 && height >= 8 && pixels.len() >= width * height * 4,
         "the picture is too small to read"
@@ -698,11 +721,21 @@ pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<(us
 /// text a line, each word where it stands in the picture. The `boxes` of
 /// its lines are looked for where they are not at hand ([`quarters`]).
 pub(super) fn read(
+    kept: &Kept,
     width: usize,
     height: usize,
     pixels: &[u8],
     boxes: Option<Boxes>,
 ) -> Result<Lines> {
+    let by = || Some(format!("words\n{}\n{boxes:?}", named()?));
+    let (lines, _) = kept.or_read_words(by, (width, height, pixels), || {
+        anyhow::Ok((read_words(width, height, pixels, boxes.clone())?, 0.0))
+    })?;
+    Ok(lines)
+}
+
+/// [`read`], of a picture not read before.
+fn read_words(width: usize, height: usize, pixels: &[u8], boxes: Option<Boxes>) -> Result<Lines> {
     ensure!(
         width >= 8 && height >= 8 && pixels.len() >= width * height * 4,
         "the picture is too small to read"

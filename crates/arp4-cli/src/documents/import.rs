@@ -1268,6 +1268,7 @@ impl Store {
             &under(&self.root, ".arp/config.yml")?,
             Some("project-config"),
         )?)?;
+        let kept = under(&self.arp, "cache/ocr")?;
         // The pictures beside one another: a scanned document is a picture a
         // page, and reading them is most of its import.
         let pictures: Vec<_> = assets.iter().collect();
@@ -1275,7 +1276,7 @@ impl Store {
             &pictures,
             |_| false,
             |(name, bytes)| {
-                let (ocr, picture) = crate::ocr::read_in(name, bytes, &known, engine);
+                let (ocr, picture) = crate::ocr::read_in(name, bytes, &known, engine, Some(&kept));
                 let mut info = json!({"path":name,"sha256":hash(bytes),"ocr":ocr});
                 if let Some(picture) = picture {
                     info["picture"] = picture;

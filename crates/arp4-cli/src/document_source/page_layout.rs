@@ -20,7 +20,8 @@
 use super::PdfPath;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 /// A string as the page shows it: where it starts (`x`, and `y` of its
 /// baseline, in points from the page's top left), how far it runs, its
@@ -2152,6 +2153,106 @@ impl Free<'_> {
     }
 }
 
+/// The size of a line of text, where it starts and ends, and the edge of its
+/// column it shows: where it ends, or a letter short of that where it ends in
+/// a mark that may hang out into the margin.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    size: f64,
+    x0: f64,
+    x1: f64,
+    within: f64,
+}
+
+/// Lines in the order of where they end, from the left.
+#[derive(Default)]
+struct Ends {
+    x1: Vec<f64>,
+    /// The farthest edge that each line and those after it show, and the
+    /// farthest left they start.
+    after: Vec<(f64, f64)>,
+}
+
+/// The lines of a page that may be of one column with a line, held so that
+/// those over and under it are found without comparing every two lines: in
+/// the order of where they start, with the [`Ends`] of runs of them, by which
+/// any number of the first of them is a few runs (a Fenwick tree).
+struct Lines {
+    x0: Vec<f64>,
+    runs: Vec<Ends>,
+}
+
+impl Lines {
+    fn of(lines: impl Iterator<Item = Line>) -> Self {
+        let mut lines: Vec<Line> = lines.collect();
+        lines.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let runs = (1..=lines.len())
+            .map(|end| {
+                let mut run = lines[end - end.isolate_lowest_one()..end].to_vec();
+                run.sort_by(|a, b| a.x1.total_cmp(&b.x1));
+                let mut after = vec![(f64::MIN, f64::MAX); run.len() + 1];
+                for (k, line) in run.iter().enumerate().rev() {
+                    let (within, x0) = after[k + 1];
+                    after[k] = (line.within.max(within), line.x0.min(x0));
+                }
+                Ends {
+                    x1: run.iter().map(|line| line.x1).collect(),
+                    after,
+                }
+            })
+            .collect();
+        Self {
+            x0: lines.iter().map(|line| line.x0).collect(),
+            runs,
+        }
+    }
+
+    /// How far the column of `line` runs on a page `width` wide, when the
+    /// lines over and under it show that.
+    fn edge(&self, line: &Line, width: f64) -> Option<f64> {
+        // The lines that start left of its end, by runs, each from the first
+        // that ends right of its start.
+        let mut beside = vec![];
+        let mut end = self.x0.partition_point(|x| *x < line.x1);
+        while end > 0 {
+            let run = &self.runs[end - 1];
+            beside.push((run, run.x1.partition_point(|x| *x <= line.x0)));
+            end &= end - 1;
+        }
+        let (right, left) = beside
+            .iter()
+            .map(|(run, from)| run.after[*from])
+            .fold((line.within, line.x0), |(right, left), (within, x0)| {
+                (right.max(within), left.min(x0))
+            });
+        let reach: usize = beside
+            .iter()
+            .map(|(run, from)| {
+                let short = run.x1.partition_point(|x| *x < right - 1.5 * line.size);
+                run.x1.len() - short.max(*from)
+            })
+            .sum();
+        // Lines of letters all as wide end at one place, short of where a
+        // line with narrower letters among them ends: where three end
+        // together near the edge is the edge for them.
+        let near = 0.25 * line.size;
+        let together: usize = beside
+            .iter()
+            .map(|(run, from)| {
+                let first = run.x1.partition_point(|x| x - line.x1 < -near);
+                let last = run.x1.partition_point(|x| x - line.x1 <= near);
+                last.max(*from) - first.max(*from)
+            })
+            .sum();
+        let right = if together >= 3 && line.x1 >= right - 2.0 * line.size {
+            line.x1
+        } else {
+            right
+        };
+        (reach >= 2 || (width - right - left).abs() <= 1.5 * line.size).then_some(right)
+    }
+}
+
 /// `blocks` with the lines of each paragraph as one text, on a page `width`
 /// wide that does not say which of its lines are one paragraph.
 ///
@@ -2174,7 +2275,8 @@ impl Free<'_> {
 /// places were read from a picture.
 fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block> {
     let text = |f: &Fragment| composed(&f.pieces, |i| shown[i].text);
-    let like = |a: &Fragment, b: &Fragment| (a.size - b.size).abs() <= 0.05 * a.size.max(b.size);
+    let alike = |a: f64, b: f64| (a - b).abs() <= 0.05 * a.max(b);
+    let like = |a: &Fragment, b: &Fragment| alike(a.size, b.size);
     // The line alone on each row.
     let alone: Vec<Option<Fragment>> = blocks
         .iter()
@@ -2187,44 +2289,37 @@ fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block>
                 .cloned()
         })
         .collect();
-    let every: Vec<Fragment> = blocks
+    // A mark that ends a clause may hang past the edge, a letter out into the
+    // margin: a line ending in one shows the edge a letter short of where it
+    // ends.
+    let within = |f: &Fragment| {
+        let hangs = text(f).trim_end().ends_with(['。', '、', '．', '，']);
+        if hangs { f.x1 - f.size } else { f.x1 }
+    };
+    let line = |f: &Fragment| Line {
+        size: f.size,
+        x0: f.x0,
+        x1: f.x1,
+        within: within(f),
+    };
+    let every: Vec<Line> = blocks
         .iter()
         .filter_map(|block| match block {
             Block::Row(texts) => Some(texts),
             Block::Table(_) => None,
         })
         .flatten()
-        .cloned()
+        .map(line)
         .collect();
-    // How far the lines of the column of `line` run, when the page shows it.
-    let edge = |line: &Fragment| {
-        let beside = || {
-            every
-                .iter()
-                .filter(|f| like(line, f) && f.x0 < line.x1 && line.x0 < f.x1)
-        };
-        // A mark that ends a clause may hang past the edge, a letter out
-        // into the margin: a line ending in one shows the edge a letter
-        // short of where it ends.
-        let within = |f: &Fragment| {
-            let hangs = text(f).trim_end().ends_with(['。', '、', '．', '，']);
-            if hangs { f.x1 - f.size } else { f.x1 }
-        };
-        let right = beside().map(within).fold(within(line), f64::max);
-        let left = beside().map(|f| f.x0).fold(line.x0, f64::min);
-        let reach = beside().filter(|f| f.x1 >= right - 1.5 * line.size).count();
-        // Lines of letters all as wide end at one place, short of where a
-        // line with narrower letters among them ends: where three end
-        // together near the edge is the edge for them.
-        let together = beside()
-            .filter(|f| (f.x1 - line.x1).abs() <= 0.25 * line.size)
-            .count();
-        let right = if together >= 3 && line.x1 >= right - 2.0 * line.size {
-            line.x1
-        } else {
-            right
-        };
-        (reach >= 2 || (width - right - left).abs() <= 1.5 * line.size).then_some(right)
+    // How far the lines of the column of a line run, when the page shows it:
+    // the lines of about its size, put in order once for each size.
+    let sizes = RefCell::new(HashMap::<u64, Lines>::new());
+    let edge = |f: &Fragment| {
+        let mut sizes = sizes.borrow_mut();
+        let lines = sizes
+            .entry(f.size.to_bits())
+            .or_insert_with(|| Lines::of(every.iter().copied().filter(|o| alike(f.size, o.size))));
+        lines.edge(&line(f), width)
     };
     // How far the baseline of each line is under the one before it, where
     // both are of one size, and the least for a size: the pitch of its text.
@@ -2234,39 +2329,56 @@ fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block>
         }
         _ => None,
     };
+    // With it, how many lines follow about as closely. Found once for each
+    // size, as most lines of a page are of one.
+    let pitches = RefCell::new(HashMap::<u64, (f64, usize)>::new());
     let pitch = |line: &Fragment| {
-        (1..alone.len())
-            .filter(|i| alone[*i].as_ref().is_some_and(|f| like(line, f)))
-            .filter_map(step)
-            .fold(f64::MAX, f64::min)
+        let find = || {
+            let steps: Vec<f64> = (1..alone.len())
+                .filter(|i| alone[*i].as_ref().is_some_and(|f| like(line, f)))
+                .filter_map(step)
+                .collect();
+            let least = steps.iter().copied().fold(f64::MAX, f64::min);
+            let close = steps.iter().filter(|step| **step <= 1.2 * least).count();
+            (least, close)
+        };
+        let mut pitches = pitches.borrow_mut();
+        *pitches.entry(line.size.to_bits()).or_insert_with(find)
     };
     // Whether the page sets the paragraphs of the size of `line` apart: a
     // line stands further under the one above it than lines follow one
     // another (`pitch`), both starting at one place, or a line stands in
     // from the one after it; neither among the items of a list, which are
     // set as lists are.
+    // That, too, is one answer for each size.
+    let apart = RefCell::new(HashMap::<u64, bool>::new());
     let parted = |line: &Fragment, pitch: f64| {
         let plain = |f: &Fragment| like(line, f) && !listed(&text(f));
-        (1..alone.len()).any(|i| {
-            let (Some(above), Some(under)) = (&alone[i - 1], &alone[i]) else {
-                return false;
-            };
-            let Some(down) = step(i).filter(|_| plain(above) && plain(under)) else {
-                return false;
-            };
-            let aside = above.x0 - under.x0;
-            let gap =
-                aside.abs() <= 0.5 * line.size && down > 1.2 * pitch && down <= 2.5 * line.size;
-            // The line before one that stands in starts elsewhere, and is
-            // no item whose lines stand in under it.
-            let before = (i >= 2).then(|| alone[i - 2].as_ref()).flatten();
-            let stands_in = aside > 0.5 * line.size
-                && aside <= 3.0 * line.size
-                && down <= 1.2 * pitch
-                && before
-                    .is_none_or(|f| !listed(&text(f)) && (f.x0 - above.x0).abs() > 0.5 * line.size);
-            gap || stands_in
-        })
+        let find = || {
+            (1..alone.len()).any(|i| {
+                let (Some(above), Some(under)) = (&alone[i - 1], &alone[i]) else {
+                    return false;
+                };
+                let Some(down) = step(i).filter(|_| plain(above) && plain(under)) else {
+                    return false;
+                };
+                let aside = above.x0 - under.x0;
+                let gap =
+                    aside.abs() <= 0.5 * line.size && down > 1.2 * pitch && down <= 2.5 * line.size;
+                // The line before one that stands in starts elsewhere, and is
+                // no item whose lines stand in under it.
+                let before = (i >= 2).then(|| alone[i - 2].as_ref()).flatten();
+                let stands_in = aside > 0.5 * line.size
+                    && aside <= 3.0 * line.size
+                    && down <= 1.2 * pitch
+                    && before.is_none_or(|f| {
+                        !listed(&text(f)) && (f.x0 - above.x0).abs() > 0.5 * line.size
+                    });
+                gap || stands_in
+            })
+        };
+        let mut apart = apart.borrow_mut();
+        *apart.entry(line.size.to_bits()).or_insert_with(find)
     };
     // Whether line `i` stands at the top of the column to the right of the
     // one line `i - 1` ends: back up the page, right of all of that line.
@@ -2301,14 +2413,7 @@ fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block>
             / next.chars().count().max(1) as f64;
         // As closely as lines of the text follow one another: a step wider
         // than lines are mostly set at is the pitch only where three show it.
-        let pitch = pitch(line);
-        let shown = || {
-            (1..alone.len())
-                .filter(|i| alone[*i].as_ref().is_some_and(|f| like(line, f)))
-                .filter_map(step)
-                .filter(|step| *step <= 1.2 * pitch)
-                .count()
-        };
+        let (pitch, close) = pitch(line);
         // A full line that ends a sentence may end its paragraph. Where
         // the page sets its paragraphs apart, the line that follows as
         // closely and starts no further in is of the same one; where it
@@ -2321,7 +2426,7 @@ fn paragraphs(blocks: Vec<Block>, shown: &[Shown<'_>], width: f64) -> Vec<Block>
             && (!ended || (!onward && parted(line, pitch)))
             && above.x1 - above.x0 >= 8.0 * size
             && down <= (1.2 * pitch).min(2.5 * size)
-            && (down <= 1.7 * size || shown() >= 3)
+            && (down <= 1.7 * size || close >= 3)
             && !listed(&next)
             && above.x1 + wide > right - 0.5 * size
     };
@@ -5634,6 +5739,66 @@ more",
                 .collect(),
         );
         assert_eq!(dashes, [rule(0.0, 137.0)]);
+    }
+
+    /// The edge found by the runs is the one comparing every line finds.
+    #[test]
+    fn the_edge_of_a_column_is_the_one_every_line_beside_shows() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            f64::from((state % u64::from(n)) as u32)
+        };
+        let (mut shown, mut hidden, mut together_shown) = (0, 0, 0);
+        for page in 0..3000 {
+            let size = 10.0;
+            // Lines of one, two or three columns, some of which end together.
+            let lines: Vec<Line> = (0..1 + page % 23)
+                .map(|_| {
+                    let x0 = 50.0 + 180.0 * below(1 + page % 3) + 5.0 * below(4);
+                    let x1 = match below(3) as u32 {
+                        0 => x0 + 150.0,
+                        1 => x0 + 145.0 + below(12),
+                        _ => x0 + below(300),
+                    };
+                    let within = if below(4) == 0.0 { x1 - size } else { x1 };
+                    Line {
+                        size,
+                        x0,
+                        x1,
+                        within,
+                    }
+                })
+                .collect();
+            let held = Lines::of(lines.iter().copied());
+            for line in &lines {
+                let beside: Vec<_> = lines
+                    .iter()
+                    .filter(|f| f.x0 < line.x1 && line.x0 < f.x1)
+                    .collect();
+                let right = beside.iter().map(|f| f.within).fold(line.within, f64::max);
+                let left = beside.iter().map(|f| f.x0).fold(line.x0, f64::min);
+                let reach = beside.iter().filter(|f| f.x1 >= right - 1.5 * size).count();
+                let together = beside
+                    .iter()
+                    .filter(|f| (f.x1 - line.x1).abs() <= 0.25 * size)
+                    .count();
+                let own = together >= 3 && line.x1 >= right - 2.0 * size;
+                let right = if own { line.x1 } else { right };
+                let edge =
+                    (reach >= 2 || (400.0 - right - left).abs() <= 1.5 * size).then_some(right);
+                assert_eq!(held.edge(line, 400.0), edge, "{line:?} of {lines:?}");
+                shown += usize::from(edge.is_some());
+                hidden += usize::from(edge.is_none());
+                together_shown += usize::from(edge.is_some() && own);
+            }
+        }
+        assert!(
+            shown > 1000 && hidden > 1000 && together_shown > 1000,
+            "{shown} {hidden} {together_shown}"
+        );
     }
 
     #[test]

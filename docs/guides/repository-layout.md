@@ -33,7 +33,7 @@ repository/
     log/
       operations-<年>-<月>.jsonl    操作ログ。文書を変更したコマンドを1行ずつ追記（documents log で読む）
       .gitattributes                ブランチ間で両方の行を残して併合する（merge=union）
-    cache/                          出力・閲覧用文書（Git対象外）
+    cache/                          出力・閲覧用文書・画像の読み取り結果など（Git対象外）
     work/                           実行状態・一時処理（Git対象外）
     *.lock                          更新の排他に使うロック（rust-documents.lock・skills.lock・registry.lock。Git対象外）
 ```

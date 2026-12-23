@@ -97,6 +97,17 @@ fn bounds(cells: &[Cell<'_>], group: &[usize]) -> (u32, u32, u32, u32) {
     )
 }
 
+/// The greatest of `rights` up to each of them. Of cells in column order, it
+/// finds by bisection the first that may reach a column.
+fn farthest(rights: impl Iterator<Item = u32>) -> Vec<u32> {
+    rights
+        .scan(0, |most, right| {
+            *most = right.max(*most);
+            Some(*most)
+        })
+        .collect()
+}
+
 /// Cells that start on `top`, in column order.
 fn row<'a, 'b>(group: &[&'b Cell<'a>], top: u32) -> Vec<&'b Cell<'a>> {
     in_rows(group, top, top).to_vec()
@@ -618,33 +629,35 @@ fn join_columns(cells: &[Cell<'_>], remaining: &mut [Group]) {
         .iter()
         .map(|group| (!group.is_empty()).then(|| shape(group)))
         .collect();
-    loop {
-        // Groups by their first column and their first and last rows, in order.
-        let mut by_edge: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::default();
-        for (b, found) in shapes.iter().enumerate() {
-            if let Some(((left, top, _, bottom), ..)) = found {
-                by_edge.entry((*left, *top, *bottom)).or_default().push(b);
-            }
+    // Groups by their first column and their first and last rows, in order.
+    let mut by_edge: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::default();
+    for (b, found) in shapes.iter().enumerate() {
+        if let Some(((left, top, _, bottom), ..)) = found {
+            by_edge.entry((*left, *top, *bottom)).or_default().push(b);
         }
-        let joined = shapes.iter().enumerate().find_map(|(a, found)| {
-            let ((_, top, right, bottom), single, _) = (*found)?;
-            if single {
-                return None;
+    }
+    // Once over the groups is enough: what joins a group lies on its right
+    // and covers its rows, so only its last column changes. No group that
+    // found none to join finds one later, and the edges stay as gathered.
+    for a in 0..remaining.len() {
+        while let Some(((_, top, right, bottom), false, _)) = shapes[a] {
+            let joined = right
+                .checked_add(2)
+                .and_then(|left| by_edge.get(&(left, top, bottom)))
+                .into_iter()
+                .flatten()
+                .find_map(|&b| {
+                    let ((_, _, right, _), single, labelled) = shapes[b]?;
+                    (single || !labelled).then_some((b, right))
+                });
+            let Some((b, last)) = joined else { break };
+            let moved = std::mem::take(&mut remaining[b]);
+            remaining[a].extend(moved);
+            if let Some(((_, _, right, _), ..)) = &mut shapes[a] {
+                *right = last;
             }
-            let b = by_edge
-                .get(&(right.checked_add(2)?, top, bottom))?
-                .iter()
-                .copied()
-                .find(|&b| {
-                    b != a && shapes[b].is_some_and(|(_, single, labelled)| single || !labelled)
-                })?;
-            Some((a, b))
-        });
-        let Some((a, b)) = joined else { break };
-        let moved = std::mem::take(&mut remaining[b]);
-        remaining[a].extend(moved);
-        shapes[a] = Some(shape(&remaining[a]));
-        shapes[b] = None;
+            shapes[b] = None;
+        }
     }
 }
 
@@ -1516,30 +1529,44 @@ fn refine(
     mut group: Group,
     leftovers: &mut Vec<usize>,
 ) -> Result<Vec<(Group, Option<usize>)>> {
-    strip(cells, &mut group, leftovers);
-    if group.is_empty() {
-        return Ok(vec![]);
-    }
-    group.sort_by_key(|i| (cells[*i].top, cells[*i].left));
-    // Two grids can touch along a full vertical edge, or be joined only by
-    // empty fields of a ruled sheet. A header and record labels on both
-    // sides, with what one grid would share but they do not, give a much
-    // stronger boundary than adjacency gives evidence of one wide grid. A
-    // title or a note across both, bordered with them, belongs to neither.
-    let mut split = split_touching_tables(cells, boxes, &group)?;
-    if split.is_none()
-        && let Some((outer, inner)) = bands(cells, &group)
-    {
-        split = split_touching_tables(cells, boxes, &inner)?;
-        if split.is_some() {
-            leftovers.extend(outer);
+    // The tables split off on the right, the rightmost first.
+    let mut rights: Vec<Group> = vec![];
+    let mut tables = loop {
+        strip(cells, &mut group, leftovers);
+        if group.is_empty() {
+            break vec![];
         }
-    }
-    if let Some((left, right)) = split {
-        let mut tables = refine(cells, boxes, left, leftovers)?;
+        group.sort_by_key(|i| (cells[*i].top, cells[*i].left));
+        // Two grids can touch along a full vertical edge, or be joined only by
+        // empty fields of a ruled sheet. A header and record labels on both
+        // sides, with what one grid would share but they do not, give a much
+        // stronger boundary than adjacency gives evidence of one wide grid. A
+        // title or a note across both, bordered with them, belongs to neither.
+        if let Some(left) = split_touching_tables(cells, boxes, &group, &mut rights)? {
+            group = left;
+        } else if let Some((outer, inner)) = bands(cells, &group)
+            && let Some(left) = split_touching_tables(cells, boxes, &inner, &mut rights)?
+        {
+            leftovers.extend(outer);
+            group = left;
+        } else {
+            break refine_one(cells, boxes, group, leftovers)?;
+        }
+    };
+    for right in rights.into_iter().rev() {
         append(&mut tables, refine(cells, boxes, right, leftovers)?, None);
-        return Ok(tables);
     }
+    Ok(tables)
+}
+
+/// [`refine`] for a group that holds no two tables side by side, in order:
+/// forms over a table, tables within its records and tables under it.
+fn refine_one(
+    cells: &[Cell<'_>],
+    boxes: &Boxes,
+    group: Group,
+    leftovers: &mut Vec<usize>,
+) -> Result<Vec<(Group, Option<usize>)>> {
     let view: Vec<_> = group.iter().map(|i| &cells[*i]).collect();
     let header = layout(&view, None)?.header;
     // Ruled rows of labels and values, such as a table's name and storage,
@@ -1882,17 +1909,46 @@ fn side(cells: &[Cell<'_>], boxes: &Boxes, side: &[usize]) -> Result<Option<Side
     }) {
         return Ok(None);
     }
+    let Some(merged) = record_labels(&view, left, (top, last_value), header_end) else {
+        return Ok(None);
+    };
+    Ok(Some(Side {
+        left,
+        right,
+        top,
+        bottom,
+        header_end,
+        merged_down: header_end
+            .is_some_and(|end| end > top && view.iter().any(|c| c.top == top && c.bottom == end)),
+        merged,
+        looks: view
+            .iter()
+            .filter(|c| c.nonempty())
+            .map(|c| (c.top, (c.bold(), c.fill())))
+            .collect(),
+    }))
+}
+
+/// The rows (first, last) of the labels merged down over several records in
+/// the first column, `left`, of a side whose cells stand on the rows `top` to
+/// `last`; `None` when that column does not name the records of its header.
+fn record_labels(
+    cells: &[&Cell<'_>],
+    left: u32,
+    (top, last): (u32, u32),
+    header_end: Option<u32>,
+) -> Option<Vec<(u32, u32)>> {
     let body = header_end.map_or(top, |end| end + 1);
-    let labels: Vec<_> = view
+    let labels: Vec<_> = cells
         .iter()
         .filter(|c| c.left == left && c.top >= body && c.nonempty())
         .collect();
     // Every row under its header, written or not.
-    let rows = (last_value + 1).saturating_sub(body) as usize;
+    let rows = (last + 1).saturating_sub(body) as usize;
     // Fewer header rows than those under them: a side read alone may take
     // records that keep their columns' fills for headings.
     if (body - top) as usize > rows {
-        return Ok(None);
+        return None;
     }
     // Labels of the records: names, as a sparse column of notes or a column
     // of marks such as `●` beside another table labels none, or numbers
@@ -1907,27 +1963,15 @@ fn side(cells: &[Cell<'_>], boxes: &Boxes, side: &[usize]) -> Result<Option<Side
         n.len() >= 2 && n.len() * 2 >= rows && n.windows(2).all(|w| w[1] == w[0] + 1.0)
     });
     if header_end.is_some() && !(names.len() >= 2 && named * 2 >= rows) && !counted {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(Side {
-        left,
-        right,
-        top,
-        bottom,
-        header_end,
-        merged_down: header_end
-            .is_some_and(|end| end > top && view.iter().any(|c| c.top == top && c.bottom == end)),
-        merged: labels
+    Some(
+        labels
             .iter()
             .filter(|c| c.bottom > c.top)
             .map(|c| (c.top, c.bottom))
             .collect(),
-        looks: view
-            .iter()
-            .filter(|c| c.nonempty())
-            .map(|c| (c.top, (c.bold(), c.fill())))
-            .collect(),
-    }))
+    )
 }
 
 /// Whether two tables of their own on either side of a column edge are two
@@ -1990,27 +2034,48 @@ struct Leading {
     /// The last of them; before `first` where there are none, or more than
     /// [`LEADING_ROWS`].
     last: u32,
+    /// The first column with a cell on each of the first rows, and the first
+    /// with one of another look or a formula.
+    begun: [u32; LEADING_ROWS + 1],
+    odd: [u32; LEADING_ROWS + 1],
 }
 
 impl Leading {
+    /// Those of `group`, in order, which starts on the row `first`.
     fn of(cells: &[Cell<'_>], group: &[usize], first: u32) -> Self {
-        let mut rows: BTreeMap<u32, bool> = BTreeMap::new();
-        let mut look = None;
+        let mut begun = [u32::MAX; LEADING_ROWS + 1];
+        let mut odd = begun;
+        let look = |c: &Cell<'_>| (c.bold(), c.fill());
+        // In row order, so the first cell is the leftmost of the first row.
+        let shared = look(&cells[group[0]]);
         for c in group.iter().map(|&i| &cells[i]) {
-            let own = (c.bold(), c.fill());
-            // In row order, so the first cell is one of the first row.
-            let same = *look.get_or_insert(own) == own && own != (false, 0) && !c.formula();
-            *rows.entry(c.top).or_insert(true) &= same;
+            let Some(begun) = begun.get_mut((c.top - first) as usize) else {
+                break;
+            };
+            *begun = c.left.min(*begun);
+            if look(c) != shared || shared == (false, 0) || c.formula() {
+                let odd = &mut odd[(c.top - first) as usize];
+                *odd = c.left.min(*odd);
+            }
         }
-        let count = (first..)
-            .zip(&rows)
-            .take_while(|(y, (row, alike))| *y == **row && **alike)
+        let mut rows = Self {
+            first,
+            last: 0,
+            begun,
+            odd,
+        };
+        rows.last = rows.last_upto(u32::MAX - 1);
+        rows
+    }
+
+    /// The last of them in the columns up to `seam`, some of which hold a
+    /// cell on the first row.
+    fn last_upto(&self, seam: u32) -> u32 {
+        let count = (0..=LEADING_ROWS)
+            .take_while(|&y| self.begun[y] <= seam && self.odd[y] > seam)
             .count();
         let count = if count > LEADING_ROWS { 0 } else { count };
-        Self {
-            first,
-            last: first + count as u32 - 1,
-        }
+        self.first + count as u32 - 1
     }
 }
 
@@ -2168,77 +2233,225 @@ fn carried_down(boxes: &Boxes, left: u32, right: u32, mut bottom: u32) -> u32 {
     bottom
 }
 
-/// The outlines of the columns of a group up to each column and from each
-/// column on, by the columns after `left`: none where no cell is.
-struct Outlines {
-    rows: Leading,
-    left: u32,
-    upto: Vec<Option<Outline>>,
-    from: Vec<Option<Outline>>,
+/// The outline of two ranges of columns together, `a` left of `b`; `None`
+/// where no cell is.
+fn joined(a: Option<Outline>, b: Option<Outline>) -> Option<Outline> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.with(b)),
+        (a, b) => a.or(b),
+    }
 }
 
-impl Outlines {
-    fn of(cells: &[Cell<'_>], group: &[usize], (left, first, right, _): Extent) -> Self {
-        let join = |a: Option<Outline>, b: Option<Outline>| match (a, b) {
-            (Some(a), Some(b)) => Some(a.with(b)),
-            (a, b) => a.or(b),
-        };
+/// What the columns of a group up to one of them hold, besides their outline.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    values: usize,
+    /// How many of the values are bordered.
+    bordered: usize,
+    /// A bordered or filled cell on the group's first row.
+    drawn_first: bool,
+    /// The last row a cell starts on, and a bordered or filled cell on it.
+    last_row: u32,
+    drawn_last: bool,
+    /// A cell merged down from the group's first row to the last of the
+    /// [`Leading`] rows.
+    merged_down: bool,
+}
+
+impl Held {
+    fn add(&mut self, c: &Cell<'_>, rows: &Leading) {
+        let drawn = c.bordered() || c.fill() != 0;
+        self.values += usize::from(c.nonempty());
+        self.bordered += usize::from(c.nonempty() && c.bordered());
+        self.drawn_first |= drawn && c.top == rows.first;
+        if c.top > self.last_row {
+            self.last_row = c.top;
+            self.drawn_last = false;
+        }
+        self.drawn_last |= drawn && c.top == self.last_row;
+        self.merged_down |= c.top == rows.first && c.bottom == rows.last && rows.last > rows.first;
+    }
+
+    /// Whether [`strip`] takes no row off these columns, going by their first
+    /// and last rows.
+    fn stays_whole(&self) -> bool {
+        self.bordered * 2 < self.values.max(1) || (self.drawn_first && self.drawn_last)
+    }
+}
+
+/// The columns of a group of touching cells, read once for all the tables
+/// that part along them: what the columns up to each one hold stays the same
+/// while the tables right of it are split off.
+struct Outlines<'g, 'c> {
+    cells: &'g [Cell<'c>],
+    boxes: &'g Boxes,
+    rows: Leading,
+    extent: Extent,
+    /// The cells by the column they start in, each column from the top, and
+    /// where each column begins among them.
+    by_column: Vec<usize>,
+    begins: Vec<usize>,
+    /// By the columns after the first: the outline of each and of all up to
+    /// it, and what those hold.
+    columns: Vec<Option<Outline>>,
+    upto: Vec<Option<Outline>>,
+    held: Vec<Held>,
+    /// The last of the columns from the first on that all have a cell or an
+    /// empty box starting on the first row.
+    started: u32,
+    /// [`record_labels`] of the group under its [`Leading`] rows.
+    labels: Option<Vec<(u32, u32)>>,
+}
+
+impl<'g, 'c> Outlines<'g, 'c> {
+    /// Those of `group`, in order.
+    fn of(cells: &'g [Cell<'c>], boxes: &'g Boxes, group: &[usize]) -> Self {
+        let extent = bounds(cells, group);
+        let (left, first, right, last) = extent;
+        let width = (right - left + 1) as usize;
         let rows = Leading::of(cells, group, first);
-        let mut columns: Vec<Option<Outline>> = vec![None; (right - left + 1) as usize];
-        for &i in group {
-            let column = &mut columns[(cells[i].left - left) as usize];
-            *column = join(*column, Some(Outline::of(&cells[i], &rows)));
+        let mut by_column = group.to_vec();
+        by_column.sort_by_key(|&i| cells[i].left);
+        let mut begins = vec![];
+        let mut columns = vec![None; width];
+        let mut held = vec![];
+        let mut sum = Held::default();
+        let mut at = 0;
+        for (column, x) in columns.iter_mut().zip(left..) {
+            begins.push(at);
+            while let Some(c) = by_column.get(at).map(|&i| &cells[i])
+                && c.left == x
+            {
+                *column = joined(*column, Some(Outline::of(c, &rows)));
+                sum.add(c, &rows);
+                at += 1;
+            }
+            held.push(sum);
         }
-        let mut from = columns.clone();
-        for at in (1..from.len()).rev() {
-            from[at - 1] = join(from[at - 1], from[at]);
-        }
-        let mut upto = columns;
+        begins.push(at);
+        let mut upto = columns.clone();
         for at in 1..upto.len() {
-            upto[at] = join(upto[at - 1], upto[at]);
+            upto[at] = joined(upto[at - 1], upto[at]);
         }
+        let mut starting: Vec<(u32, u32)> = group
+            .iter()
+            .map(|&i| &cells[i])
+            .take_while(|c| c.top == first)
+            .map(Cell::span)
+            .chain(boxes.on(first).map(|(l, _, r, _)| (l, r)))
+            .collect();
+        starting.sort_unstable();
+        let started = starting.into_iter().fold(left - 1, |started, (l, r)| {
+            if l <= started + 1 {
+                started.max(r)
+            } else {
+                started
+            }
+        });
+        let named: Vec<_> = by_column[..begins[1]].iter().map(|&i| &cells[i]).collect();
+        let labels = record_labels(&named, left, (first, last), Some(rows.last));
         Self {
+            cells,
+            boxes,
             rows,
-            left,
+            extent,
+            by_column,
+            begins,
+            columns,
             upto,
-            from,
+            held,
+            started,
+            labels,
         }
+    }
+
+    fn at(&self, column: u32) -> usize {
+        (column - self.extent.0) as usize
+    }
+
+    /// The cells that start in the columns `from` to `to`, in order.
+    fn between(&self, from: u32, to: u32) -> Group {
+        let mut group =
+            self.by_column[self.begins[self.at(from)]..self.begins[self.at(to) + 1]].to_vec();
+        group.sort_by_key(|&i| (self.cells[i].top, self.cells[i].left));
+        group
     }
 
     /// Whether two tables may part after the column `seam`, which no cell
-    /// crosses.
-    fn may_part(&self, boxes: &Boxes, seam: u32) -> bool {
-        let at = (seam - self.left) as usize;
-        match (&self.upto[at], &self.from[at + 1]) {
-            (Some(a), Some(b)) => a.may_part(b, boxes, &self.rows),
+    /// crosses, where `right` is the outline of the columns after it.
+    fn may_part(&self, seam: u32, right: Option<&Outline>) -> bool {
+        match (&self.upto[self.at(seam)], right) {
+            (Some(a), Some(b)) => a.may_part(b, self.boxes, &self.rows),
             _ => false,
         }
     }
+
+    /// What [`side`] finds of the columns up to `seam`, which no cell
+    /// crosses, but for the looks of its cells, where its header is the
+    /// [`Leading`] rows: rows of two headings or more, all bold or in one
+    /// fill, over a row that is not. `None` where only reading them tells.
+    fn told(&self, seam: u32) -> Option<Option<Side>> {
+        let (left, top, _, last) = self.extent;
+        let outline = self.upto[self.at(seam)]?;
+        if !outline.leading_header(&self.rows) || outline.bottom != last {
+            return None;
+        }
+        let right = outline.right;
+        let bottom = carried_down(self.boxes, left, right, last);
+        let Some(merged) = &self.labels else {
+            return Some(None);
+        };
+        Some((bottom >= top + 2 && self.started >= right).then(|| Side {
+            left,
+            right,
+            top,
+            bottom,
+            header_end: Some(self.rows.last),
+            merged_down: self.held[self.at(seam)].merged_down,
+            merged: merged.clone(),
+            looks: vec![],
+        }))
+    }
+
+    /// Whether the columns up to `seam`, left alone, are read as they are
+    /// here: on the same rows, under the same [`Leading`] rows, and with no
+    /// row taken off them.
+    fn stand(&self, seam: u32) -> bool {
+        let (_, top, _, last) = self.extent;
+        self.upto[self.at(seam)].is_some_and(|o| (o.top, o.bottom) == (top, last))
+            && self.rows.last_upto(seam) == self.rows.last
+            && self.held[self.at(seam)].stays_whole()
+    }
 }
 
-/// Two tables side by side in a group of touching cells, left and right.
+/// Splits tables side by side off the right of a group of touching cells, in
+/// order, and adds them to `rights`, the rightmost first. Returns the rest,
+/// in which more may part, or `None` when no table was split off.
+///
+/// Each table is split off what the ones before it left, as if that were the
+/// whole group. Reading all of it again for each of them would take the square
+/// of the tables, so they are split off on one reading of the columns for as
+/// long as it holds for what is left ([`Outlines::stand`]).
 fn split_touching_tables(
     cells: &[Cell<'_>],
     boxes: &Boxes,
     group: &[usize],
-) -> Result<Option<(Group, Group)>> {
-    let (left, top, right, last) = bounds(cells, group);
+    rights: &mut Vec<Group>,
+) -> Result<Option<Group>> {
+    let (left, top, mut right, last) = bounds(cells, group);
     if right - left < 3 {
         return Ok(None);
     }
-    let seams: BTreeSet<_> = group
-        .iter()
-        .map(|&i| cells[i].right)
-        .filter(|seam| *seam > left && *seam + 1 < right)
-        .collect();
-    // Whether a cell of the group, or an empty box of the grid within its
-    // range, crosses each seam, the right edge of a column: found once for
-    // all seams, as a span from column l to r crosses the seams after l to
-    // r - 1.
+    // Whether a cell ends in each column. Whether a cell of the group, or an
+    // empty box of the grid within its range, crosses each seam, the right
+    // edge of a column: found once for all seams, as a span from column l to r
+    // crosses the seams after l to r - 1.
+    let mut ends = vec![false; (right - left + 1) as usize];
     let mut starts = vec![0i64; (right - left + 2) as usize];
     let spans = group
         .iter()
         .map(|&i| (cells[i].left, cells[i].right))
+        .inspect(|(_, r)| ends[(r - left) as usize] = true)
         .chain(
             boxes
                 .wide_within((left, top, right, last))
@@ -2254,27 +2467,48 @@ fn split_touching_tables(
         open += change;
         crossed[at] = open > 0;
     }
-    let outlines = Outlines::of(cells, group, (left, top, right, last));
-    for seam in seams.into_iter().rev() {
+    let outlines = Outlines::of(cells, boxes, group);
+    let mut split = false;
+    // The outline of the columns after the seam, up to `right`.
+    let mut after = None;
+    for seam in (left + 1..right).rev() {
+        after = joined(outlines.columns[(seam + 1 - left) as usize], after);
         // An empty box of the grid across the seam joins the two sides.
         // Reading both sides takes as long as the group is large, and a wide
         // table has as many seams as columns: only those are read where the
         // outlines leave it open.
-        if crossed[(seam - left) as usize] || !outlines.may_part(boxes, seam) {
-            continue;
-        }
-        let (a, b): (Group, Group) = group.iter().copied().partition(|&i| cells[i].right <= seam);
-        if a.is_empty() || b.is_empty() {
-            continue;
-        }
-        if let Some(x) = side(cells, boxes, &a)?
-            && let Some(y) = side(cells, boxes, &b)?
-            && apart(&x, &y, boxes)
+        if seam + 1 >= right
+            || !ends[(seam - left) as usize]
+            || crossed[(seam - left) as usize]
+            || !outlines.may_part(seam, after.as_ref())
         {
-            return Ok(Some((a, b)));
+            continue;
+        }
+        let b = outlines.between(seam + 1, right);
+        let Some(y) = side(cells, boxes, &b)? else {
+            continue;
+        };
+        let x = match outlines.told(seam) {
+            // Headers that end on one row leave the looks of the cells out.
+            Some(Some(x)) if x.header_end == y.header_end => Some(x),
+            Some(None) => None,
+            _ => side(cells, boxes, &outlines.between(left, seam))?,
+        };
+        if x.is_some_and(|x| apart(&x, &y, boxes)) {
+            rights.push(b);
+            split = true;
+            right = seam;
+            after = None;
+            if !outlines.stand(seam) {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(split.then(|| {
+        let mut rest = group.to_vec();
+        rest.retain(|&i| cells[i].right <= right);
+        rest
+    }))
 }
 
 /// The rows over and under the rest of a group that hold one cell each, when
@@ -2333,6 +2567,44 @@ enum Labels {
     None,
 }
 
+/// The last of the adjoining `heads`, two or more and as many as possible,
+/// that stand with the first over a tree across the columns of its levels:
+/// every record starts one name there, in different columns, and a name runs
+/// to the right edge, spills over empty cells or is merged down over its
+/// descendants. `starts` holds the values of the records by the row they
+/// start on, each in column order.
+///
+/// Which right edges leave one name in every record is found record by
+/// record, for all of them at once: a wide table has as many pairs of
+/// headings as the square of its columns, and most of its columns are told
+/// apart at their first record.
+fn tree_end(starts: &BTreeMap<u32, Vec<&Cell<'_>>>, heads: &[&Cell<'_>]) -> Option<usize> {
+    let left = heads[0].left;
+    // The right edges left, from the second heading's on.
+    let (mut least, mut most) = (heads.get(1)?.right, heads[heads.len() - 1].right);
+    let mut lefts = HashSet::default();
+    for line in starts.values() {
+        let mut names = line[line.partition_point(|c| c.left < left)..].iter();
+        let c = names.next()?;
+        least = least.max(c.right);
+        if let Some(next) = names.next() {
+            most = most.min(next.right - 1);
+        }
+        if c.left < c.right && c.bottom == c.top {
+            most = most.min(c.right);
+        }
+        // A number is no name of a level: the numbers of a list and the codes
+        // beside them, each left out here and there, are two columns of a
+        // table with cells left empty.
+        if least > most || !c.string() || number_like(c) {
+            return None;
+        }
+        lefts.insert(c.left);
+    }
+    let end = heads.partition_point(|h| h.right <= most).checked_sub(1)?;
+    (lefts.len() >= 2 && heads[end].right >= least).then_some(end)
+}
+
 /// The columns that name the records under a header whose first row has
 /// cells merged down through every header row, and the last column of the
 /// stub (`heads`: the first header row's cells in column order, without the
@@ -2359,9 +2631,9 @@ fn stub_labels(
     merged_down: &dyn Fn(&Cell<'_>) -> bool,
     body: &dyn Fn(&Cell<'_>) -> bool,
 ) -> Option<(u32, Vec<(u32, u32)>)> {
-    let mut starts: BTreeMap<u32, Vec<&&Cell<'_>>> = BTreeMap::new();
+    let mut starts: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
     let mut columns: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
-    for c in group.iter().filter(|c| body(c) && c.nonempty()) {
+    for &c in group.iter().filter(|c| body(c) && c.nonempty()) {
         starts.entry(c.top).or_default().push(c);
         columns.entry(c.left).or_default().push(c);
     }
@@ -2399,31 +2671,6 @@ fn stub_labels(
                 .len()
                 >= 2
     };
-    // A tree across the columns of its levels: every record starts one name,
-    // in different columns, and a name runs to the right edge, spills over
-    // empty cells or is merged down over its descendants. Read record by
-    // record, so that the columns of a wide table, tried pair by pair, are
-    // told apart at their first record rather than by all of its cells.
-    let tree = |left: u32, right: u32| {
-        let mut lefts = HashSet::default();
-        starts.values().all(|line| {
-            let from = line.partition_point(|c| c.left < left);
-            let mut names = line[from..]
-                .iter()
-                .take_while(|c| c.left <= right)
-                .filter(|c| c.right <= right);
-            let (Some(c), None) = (names.next(), names.next()) else {
-                return false;
-            };
-            lefts.insert(c.left);
-            // A number is no name of a level: the numbers of a list and
-            // the codes beside them, each left out here and there, are
-            // two columns of a table with cells left empty.
-            c.string()
-                && !number_like(c)
-                && (c.right == right || c.left == c.right || c.bottom > c.top)
-        }) && lefts.len() >= 2
-    };
     let layered = heads.iter().any(|c| merged_down(c));
     // Label areas: a heading's columns, or adjoining headings over one tree.
     let mut areas: Vec<(u32, u32, bool)> = heads
@@ -2445,16 +2692,20 @@ fn stub_labels(
         merged_through[k] = merged_down(heads[k])
             .then(|| merged_through.get(k + 1).copied().flatten().unwrap_or(k));
     }
-    'search: for start in 0..heads.len() {
-        for end in (start + 1..heads.len()).rev() {
-            let adjoining = end <= adjoined[start];
-            let level = !layered || merged_through[start].is_some_and(|last| end <= last);
-            let (left, right) = (heads[start].left, heads[end].right);
-            if adjoining && level && tree(left, right) {
-                areas.splice(start..=end, [(left, right, false)]);
-                tree_area = Some(start);
-                break 'search;
-            }
+    for start in 0..heads.len() {
+        // As far right as the headings adjoin and are of one level each.
+        let last = if layered {
+            merged_through[start].map_or(start, |last| adjoined[start].min(last))
+        } else {
+            adjoined[start]
+        };
+        if last > start
+            && let Some(end) = tree_end(&starts, &heads[start..=last])
+        {
+            let end = start + end;
+            areas.splice(start..=end, [(heads[start].left, heads[end].right, false)]);
+            tree_area = Some(start);
+            break;
         }
     }
     if !layered
@@ -3268,19 +3519,31 @@ fn interpret(
     // major one merged across both where it has no minor one. A blank
     // heading it reaches over heads nothing.
     let mut reaches: HashMap<usize, u32> = HashMap::default();
+    let merged_across: Vec<&Cell<'_>> = group
+        .iter()
+        .copied()
+        .filter(|c| c.right > c.left && !in_header(c))
+        .collect();
     for headers in header_rows.values() {
-        for &i in headers.iter().filter(|&&i| group[i].nonempty()) {
+        let written: Vec<usize> = headers
+            .iter()
+            .copied()
+            .filter(|&i| group[i].nonempty())
+            .collect();
+        let written_to = farthest(written.iter().map(|&i| group[i].right));
+        for &i in &written {
             let h = group[i];
             let mut end = h.right;
             while end < right {
                 let next = end + 1;
-                let headed = headers.iter().any(|&j| {
-                    group[j].nonempty() && group[j].left <= next && group[j].right >= next
-                });
+                let headed = written
+                    .partition_point(|&j| group[j].left <= next)
+                    .checked_sub(1)
+                    .is_some_and(|last| written_to[last] >= next);
                 let joined = || {
-                    group.iter().any(|c| {
-                        !in_header(c) && c.left >= h.left && c.left <= end && c.right >= next
-                    })
+                    merged_across
+                        .iter()
+                        .any(|c| c.left >= h.left && c.left <= end && c.right >= next)
                 };
                 if headed || !joined() {
                     break;
@@ -3295,23 +3558,33 @@ fn interpret(
     let reach_of = |i: usize| reaches.get(&i).copied().unwrap_or(group[i].right);
     let mut reached: HashSet<usize> = HashSet::default();
     for headers in header_rows.values() {
+        let reaching: Vec<(u32, u32)> = headers
+            .iter()
+            .filter_map(|i| Some((group[*i].right, *reaches.get(i)?)))
+            .collect();
         for &j in headers.iter().filter(|&&j| !group[j].nonempty()) {
-            let under = headers.iter().any(|i| {
-                reaches
-                    .get(i)
-                    .is_some_and(|&end| group[*i].right < group[j].left && group[j].right <= end)
-            });
+            let under = reaching
+                .iter()
+                .any(|&(right, end)| right < group[j].left && group[j].right <= end);
             if under {
                 reached.insert(j);
             }
         }
     }
     let id_for = |c: &Cell| format!("s{}-{}", sheet_index + 1, c.source.address());
-    // The header rows in order, each with the row past which the same row
-    // written again stands in for all of it: the last row that one reaches.
-    // A table goes on under as many repeats as it has pages.
+    // The header rows in order.
+    struct HeaderRow<'h> {
+        row: u32,
+        headers: &'h [usize],
+        /// How far right its cells reach up to each of them.
+        reaching: Vec<u32>,
+        /// The row past which the same row written again stands in for all of
+        /// it: the last row that one reaches. A table goes on under as many
+        /// repeats as it has pages.
+        until: Option<u32>,
+    }
     let mut again: HashMap<Vec<_>, u32> = HashMap::default();
-    let mut linked_rows: Vec<(u32, &Vec<usize>, Option<u32>)> = header_rows
+    let mut linked_rows: Vec<HeaderRow<'_>> = header_rows
         .iter()
         .rev()
         .map(|(&row, headers)| {
@@ -3326,19 +3599,34 @@ fn interpret(
                 let reached = headers.iter().map(|&i| group[i].bottom).max();
                 again.insert(written, reached.unwrap_or(row))
             });
-            (row, headers, until.flatten())
+            HeaderRow {
+                row,
+                headers,
+                reaching: farthest(headers.iter().map(|&i| reach_of(i))),
+                until: until.flatten(),
+            }
         })
         .collect();
     linked_rows.reverse();
     // The header cells each cell links to, in the header rows above it.
     let header_links = |c: &Cell<'_>, current: &str| -> Vec<usize> {
         let mut links = vec![];
-        let above = linked_rows.partition_point(|(row, ..)| *row < c.top);
-        for (_, headers, until) in &linked_rows[..above] {
+        let above = linked_rows.partition_point(|line| line.row < c.top);
+        for line in &linked_rows[..above] {
+            let HeaderRow {
+                headers,
+                reaching,
+                until,
+                ..
+            } = line;
             if until.is_some_and(|until| until < c.top) {
                 continue;
             }
-            let above: Vec<_> = headers
+            // Only those that may stand over a column of the cell: a wide
+            // table has as many headings as columns to link.
+            let from = reaching.partition_point(|&right| right < c.left);
+            let to = headers.partition_point(|&i| group[i].left <= c.right);
+            let above: Vec<_> = headers[from.min(to)..to]
                 .iter()
                 .copied()
                 .filter(|&i| group[i].bottom < c.top && !reached.contains(&i))
@@ -3471,6 +3759,66 @@ fn interpret(
             }
         }
     };
+    // The labels that may label the cells of a row, found once for all of
+    // them: a list folded into many blocks has as many columns of labels.
+    struct Beside {
+        /// From the right, by the column they end in.
+        by_right: Vec<usize>,
+        /// From the left, by the column they start in.
+        by_left: Vec<usize>,
+        /// Labels of a form that start on the row, followed directly by
+        /// other labels.
+        grouping: Vec<usize>,
+    }
+    let labels_beside = |y: u32| -> Beside {
+        let own = label_rows.get(&y).map(Vec::as_slice).unwrap_or_default();
+        let mut beside = own.to_vec();
+        // A label left blank continues the label above it. Stepped
+        // names have their parents instead: a row naming itself in a
+        // label span continues no other name of that span. A label
+        // starting on the row in an outer column, such as a subtotal
+        // under the last record of a group, starts anew: a deeper
+        // label above it belongs to the group before.
+        let levels: HashSet<u32> = own.iter().map(|&o| area(group[o])).collect();
+        let started = |o: &&usize| group[**o].top == y;
+        let outer = own.iter().filter(started).map(|&o| area(group[o])).min();
+        for (column, labels) in &label_columns {
+            let level = area(group[labels[0]]);
+            if total_rows.contains(&y)
+                || occupied.contains(&(*column, y))
+                || levels.contains(&level)
+                || outer.is_some_and(|outer| outer < level)
+            {
+                continue;
+            }
+            let above = labels.partition_point(|&i| group[i].top < y);
+            if let Some(&i) = above.checked_sub(1).and_then(|k| labels.get(k))
+                && barriers.range(group[i].top..=y).next().is_none()
+            {
+                beside.push(i);
+            }
+        }
+        let grouping = if matches!(labels, Labels::Marked) {
+            let starts: HashSet<u32> = own.iter().filter(started).map(|&o| group[o].left).collect();
+            own.iter()
+                .filter(started)
+                .copied()
+                .filter(|&o| starts.contains(&(group[o].right + 1)))
+                .collect()
+        } else {
+            vec![]
+        };
+        let mut by_right = beside.clone();
+        by_right.sort_by_key(|&i| std::cmp::Reverse(group[i].right));
+        let mut by_left = beside;
+        by_left.sort_by_key(|&i| group[i].left);
+        Beside {
+            by_right,
+            by_left,
+            grouping,
+        }
+    };
+    let mut beside: Option<(u32, Beside)> = None;
     let mut alike: HashMap<(usize, u32, u32), Vec<usize>> = HashMap::default();
     let interpreted = group
         .iter()
@@ -3492,42 +3840,17 @@ fn interpret(
                 stacked_line(c, &mut links);
             }
             if matches!(current, "data" | "row_header") && !band(c) {
-                let mut beside: Vec<_> = label_rows.get(&c.top).cloned().unwrap_or_default();
-                // A label left blank continues the label above it. Stepped
-                // names have their parents instead: a row naming itself in a
-                // label span continues no other name of that span. A label
-                // starting on the row in an outer column, such as a subtotal
-                // under the last record of a group, starts anew: a deeper
-                // label above it belongs to the group before.
-                let own = label_rows
-                    .get(&c.top)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                for (column, labels) in &label_columns {
-                    let level = area(group[labels[0]]);
-                    if total_rows.contains(&c.top)
-                        || occupied.contains(&(*column, c.top))
-                        || own.iter().any(|&o| {
-                            area(group[o]) == level
-                                || (group[o].top == c.top && area(group[o]) < level)
-                        })
-                    {
-                        continue;
-                    }
-                    let above = labels.partition_point(|&i| group[i].top < c.top);
-                    if let Some(&i) = above.checked_sub(1).and_then(|k| labels.get(k))
-                        && barriers.range(group[i].top..=c.top).next().is_none()
-                    {
-                        beside.push(i);
-                    }
+                // The cells come row by row.
+                if beside.as_ref().is_none_or(|(row, _)| *row != c.top) {
+                    beside = Some((c.top, labels_beside(c.top)));
                 }
-                beside.retain(|&i| i != index);
-                let mut before: Vec<_> = beside
+                let (_, beside) = beside.as_ref().unwrap();
+                let before = beside.by_right[beside
+                    .by_right
+                    .partition_point(|&i| group[i].right >= c.left)..]
                     .iter()
                     .copied()
-                    .filter(|&i| group[i].right < c.left)
-                    .collect();
-                before.sort_by_key(|&i| std::cmp::Reverse(group[i].right));
+                    .filter(|&i| i != index);
                 // Labels in adjoining columns form one hierarchy; a label of
                 // another block of columns is not this cell's label. Columns
                 // passed over within the stub, such as numbers between a
@@ -3539,7 +3862,7 @@ fn interpret(
                 };
                 let mut edge = c.left;
                 let mut chosen = vec![];
-                for (k, &i) in before.iter().enumerate() {
+                for (k, i) in before.enumerate() {
                     let adjoining = group[i].right.checked_add(1) == Some(edge)
                         || (group[i].right < edge && passed_over(edge));
                     if (k == 0 && current == "data") || adjoining {
@@ -3551,10 +3874,11 @@ fn interpret(
                 }
                 if chosen.is_empty()
                     && current == "data"
-                    && let Some(&i) = beside
+                    && let Some(&i) = beside.by_left[beside
+                        .by_left
+                        .partition_point(|&i| group[i].left <= c.right)..]
                         .iter()
-                        .filter(|&&i| group[i].left > c.right)
-                        .min_by_key(|&&i| group[i].left)
+                        .find(|&&i| i != index)
                 {
                     chosen.push(i);
                 }
@@ -3566,19 +3890,13 @@ fn interpret(
                 }
                 // A form label followed directly by other labels groups them
                 // and heads the rest of its row, as an estimate over its kinds.
-                if matches!(labels, Labels::Marked) {
-                    let line = label_rows
-                        .get(&c.top)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    links.extend(line.iter().copied().filter(|&i| {
-                        group[i].right < c.left
-                            && group[i].top == c.top
-                            && line.iter().any(|&j| {
-                                group[j].left == group[i].right + 1 && group[j].top == c.top
-                            })
-                    }));
-                }
+                links.extend(
+                    beside
+                        .grouping
+                        .iter()
+                        .copied()
+                        .filter(|&i| group[i].right < c.left),
+                );
                 let above = bands.partition_point(|&i| group[i].top < c.top);
                 if let Some(&nearest) = above.checked_sub(1).and_then(|k| bands.get(k)) {
                     links.push(nearest);
@@ -5137,6 +5455,105 @@ mod tests {
     }
 
     #[test]
+    fn columns_joined_in_one_pass_are_those_joined_one_at_a_time() {
+        // The first two groups that join, looked for anew after each.
+        fn first(cells: &[Cell<'_>], groups: &[Group]) -> Option<(usize, usize)> {
+            let filled = |i: &usize| !groups[*i].is_empty();
+            for a in (0..groups.len()).filter(filled) {
+                let (left, top, right, bottom) = bounds(cells, &groups[a]);
+                if groups[a].iter().all(|&i| cells[i].left == left) {
+                    continue;
+                }
+                for b in (0..groups.len()).filter(filled) {
+                    let (l, t, _, u) = bounds(cells, &groups[b]);
+                    let own = || groups[b].iter().map(|&i| &cells[i]);
+                    let labelled =
+                        own().any(|c| c.left == l && c.top > t && c.string() && c.nonempty());
+                    if (l, t, u) == (right + 2, top, bottom)
+                        && (own().all(|c| c.left == l) || !labelled)
+                    {
+                        return Some((a, b));
+                    }
+                }
+            }
+            None
+        }
+        let mut seed = 5u64;
+        let mut next = |bound: u32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % u64::from(bound)) as u32
+        };
+        let (mut joins, mut chained) = (0, 0);
+        for _ in 0..400 {
+            // Bands of groups side by side, a column or two apart, some
+            // of them shorter or labelled, gathered in no order.
+            let mut values = vec![];
+            let mut groups: Vec<Group> = vec![];
+            for band in 0..3 {
+                let mut left = 0;
+                for _ in 0..6 {
+                    let (width, height) = (next(3), 2 + next(5) / 4);
+                    let labelled = next(3) == 0;
+                    let mut group = vec![];
+                    for y in 0..=height {
+                        for x in 0..=width {
+                            let column = char::from(b'A' + (left + x) as u8);
+                            let address = format!("{column}{}", band * 6 + y + 1);
+                            group.push(values.len());
+                            values.push(if y == 0 || (labelled && x == 0) {
+                                cell(&address, "x")
+                            } else {
+                                number(&address, y)
+                            });
+                        }
+                    }
+                    groups.push(group);
+                    left += width + 2 + next(5) / 4;
+                    if left > 22 {
+                        break;
+                    }
+                }
+            }
+            for i in (1..groups.len()).rev() {
+                groups.swap(i, next(i as u32 + 1) as usize);
+            }
+            let extraction =
+                crate::extraction::sample(json!({"sheets":[{"name":"S","cells":values}]}));
+            let cells: Vec<_> = extraction.sheets[0]
+                .cells
+                .iter()
+                .map(|c| {
+                    let (left, top) = coordinate(c.address()).unwrap();
+                    Cell {
+                        source: c,
+                        style: &Value::Null,
+                        left,
+                        top,
+                        right: left,
+                        bottom: top,
+                    }
+                })
+                .collect();
+            let mut scan = groups.clone();
+            let mut into = BTreeSet::new();
+            while let Some((a, b)) = first(&cells, &scan) {
+                let moved = std::mem::take(&mut scan[b]);
+                scan[a].extend(moved);
+                joins += 1;
+                chained += usize::from(!into.insert(a));
+            }
+            join_columns(&cells, &mut groups);
+            assert_eq!(groups, scan);
+        }
+        assert!(
+            joins > 400 && chained > 50,
+            "{joins} joins, {chained} chained"
+        );
+    }
+
+    #[test]
     fn a_column_edge_two_tables_part_at_is_never_passed_over() {
         // Two blocks of cells side by side, each with a heading row and
         // labels marked or not, merged cells, gaps, other first and last
@@ -5156,6 +5573,7 @@ mod tests {
             json!({"fill":2}),
         ];
         let (mut parted, mut passed, mut read, mut deep_passed) = (0, 0, 0, 0);
+        let (mut told_sides, mut told_none, mut stood) = (0, 0, 0);
         for _ in 0..8000 {
             // Left, top, right, bottom, style and value of each cell.
             let mut drawn: Vec<(Extent, usize, Value)> = vec![];
@@ -5240,28 +5658,61 @@ mod tests {
             let boxes = Boxes::new(fields);
             let group: Group = (0..cells.len()).collect();
             let extent = bounds(&cells, &group);
-            let outlines = Outlines::of(&cells, &group, extent);
+            let outlines = Outlines::of(&cells, &boxes, &group);
             for seam in extent.0..extent.2 {
+                let after = (seam + 1..=extent.2)
+                    .map(|x| outlines.columns[outlines.at(x)])
+                    .fold(None, joined);
                 let (a, b): (Group, Group) = group.iter().partition(|i| cells[**i].right <= seam);
-                let two = side(&cells, &boxes, &a)
-                    .unwrap()
+                let read_left = side(&cells, &boxes, &a).unwrap();
+                // What is told of the left side is what reading it finds.
+                if let Some(told) = outlines.told(seam) {
+                    let all = |s: &Side| {
+                        (
+                            (s.left, s.top, s.right, s.bottom),
+                            (s.header_end, s.merged_down, s.merged.clone()),
+                        )
+                    };
+                    assert_eq!(
+                        told.as_ref().map(all),
+                        read_left.as_ref().map(all),
+                        "seam {seam} of {drawn:?}"
+                    );
+                    *(if told.is_some() {
+                        &mut told_sides
+                    } else {
+                        &mut told_none
+                    }) += 1;
+                }
+                // Where they stand, reading the left side alone tells the same.
+                if outlines.stand(seam) {
+                    let (mut alone, mut off) = (a.clone(), vec![]);
+                    strip(&cells, &mut alone, &mut off);
+                    assert_eq!((&alone, off.len()), (&a, 0), "seam {seam} of {drawn:?}");
+                    let again = Leading::of(&cells, &a, bounds(&cells, &a).1);
+                    assert_eq!(
+                        (again.first, again.last),
+                        (outlines.rows.first, outlines.rows.last)
+                    );
+                    stood += 1;
+                }
+                let two = read_left
                     .zip(side(&cells, &boxes, &b).unwrap())
                     .is_some_and(|(a, b)| apart(&a, &b, &boxes));
-                let open = outlines.may_part(&boxes, seam);
+                let open = outlines.may_part(seam, after.as_ref());
                 assert!(open || !two, "seam {seam} of {drawn:?}");
                 parted += usize::from(two);
                 passed += usize::from(!open);
                 read += usize::from(open && !two);
                 // Passed over by a header of two rows on both sides.
-                let of = |side: &[Option<Outline>], at: u32| {
-                    side[(at - extent.0) as usize]
-                        .is_some_and(|side| side.leading_header(&outlines.rows))
+                let deep = |side: Option<Outline>| {
+                    side.is_some_and(|side| side.leading_header(&outlines.rows))
                 };
                 deep_passed += usize::from(
                     !open
                         && outlines.rows.last > outlines.rows.first
-                        && of(&outlines.upto, seam)
-                        && of(&outlines.from, seam + 1),
+                        && deep(outlines.upto[outlines.at(seam)])
+                        && deep(after),
                 );
             }
         }
@@ -5269,6 +5720,119 @@ mod tests {
         assert!(
             parted > 200 && passed > 2000 && read > 200 && deep_passed > 100,
             "{parted} {passed} {read} {deep_passed}"
+        );
+        assert!(
+            told_sides > 200 && told_none > 200 && stood > 2000,
+            "{told_sides} {told_none} {stood}"
+        );
+    }
+
+    /// The end of a tree is the one that trying every pair of headings finds.
+    #[test]
+    fn a_tree_across_columns_ends_where_trying_every_end_finds() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % u64::from(n)) as u32
+        };
+        let style = json!({});
+        let (mut found, mut short, mut none) = (0, 0, 0);
+        for _ in 0..20000 {
+            // Left, right, bottom and value of the names of each record; the
+            // headings stand on the first row.
+            let width = 3 + below(4);
+            let mut drawn: Vec<(Extent, Value)> = vec![];
+            let mut x = 1;
+            while x <= width {
+                let right = if below(8) == 0 { width.min(x + 1) } else { x };
+                drawn.push(((x, 1, right, 1), json!("h")));
+                x = right + 1;
+            }
+            let headings = drawn.len();
+            for y in 2..=2 + below(3) {
+                let mut x = 1 + below(3);
+                while x <= width {
+                    let right = match below(4) {
+                        0 => width,
+                        1 => width.min(x + 1),
+                        _ => x,
+                    };
+                    let value = if below(12) == 0 {
+                        json!(y)
+                    } else {
+                        json!("name")
+                    };
+                    drawn.push(((x, y, right, y + u32::from(below(5) == 0)), value));
+                    x = right + 1 + below(7);
+                }
+            }
+            let values: Vec<Value> = drawn
+                .iter()
+                .map(|((x, y, ..), value)| {
+                    let column = crate::excel::column_name(*x).unwrap();
+                    let kind = if value.is_number() {
+                        "number"
+                    } else {
+                        "string"
+                    };
+                    json!({"address":format!("{column}{y}"),"value":value,"type":kind,
+                        "formula":null,"style":{}})
+                })
+                .collect();
+            let extraction =
+                crate::extraction::sample(json!({"sheets":[{"name":"S","cells":values}]}));
+            let cells: Vec<Cell<'_>> = extraction.sheets[0]
+                .cells
+                .iter()
+                .zip(&drawn)
+                .map(|(source, ((left, top, right, bottom), _))| Cell {
+                    source,
+                    style: &style,
+                    left: *left,
+                    top: *top,
+                    right: *right,
+                    bottom: *bottom,
+                })
+                .collect();
+            let heads: Vec<_> = cells[..headings].iter().collect();
+            let mut starts: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
+            for c in &cells[headings..] {
+                starts.entry(c.top).or_default().push(c);
+            }
+            let holds = |left: u32, right: u32| {
+                let mut lefts = BTreeSet::new();
+                starts.values().all(|line| {
+                    let names: Vec<_> = line
+                        .iter()
+                        .filter(|c| c.left >= left && c.right <= right)
+                        .collect();
+                    let [c] = names.as_slice() else {
+                        return false;
+                    };
+                    lefts.insert(c.left);
+                    c.string()
+                        && !number_like(c)
+                        && (c.right == right || c.left == c.right || c.bottom > c.top)
+                }) && lefts.len() >= 2
+            };
+            for start in 0..headings {
+                let tried = (start + 1..headings)
+                    .rev()
+                    .find(|&end| holds(heads[start].left, heads[end].right));
+                let told = tree_end(&starts, &heads[start..]).map(|end| start + end);
+                assert_eq!(told, tried, "from {start} of {drawn:?}");
+                match told {
+                    Some(end) if end + 1 < headings => short += 1,
+                    Some(_) => found += 1,
+                    None => none += 1,
+                }
+            }
+        }
+        assert!(
+            found > 500 && short > 500 && none > 5000,
+            "{found} {short} {none}"
         );
     }
 

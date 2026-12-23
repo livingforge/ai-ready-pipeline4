@@ -16,6 +16,7 @@
 //! it stands.
 mod edges;
 mod forms;
+mod kept;
 mod mend;
 mod model;
 mod regions;
@@ -26,7 +27,10 @@ mod words;
 use crate::document_source::page_layout::{self, Rule, Shown};
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::{
+    path::Path,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+};
 
 pub fn recognize(name: &str, bytes: &[u8]) -> Value {
     if svg(name, bytes) {
@@ -55,7 +59,7 @@ fn svg_reading(bytes: &[u8]) -> Value {
 /// image shows besides them ([`crate::picture`]): none where nothing was
 /// looked for.
 pub fn read(name: &str, bytes: &[u8]) -> (Value, Option<Value>) {
-    read_in(name, bytes, &Known::default(), Engine::default())
+    read_in(name, bytes, &Known::default(), Engine::default(), None)
 }
 
 /// What a document writes, for the words of its pictures to be read by: its
@@ -191,14 +195,22 @@ pub fn known_text(sheets: &[Value]) -> String {
 /// much of it as is at hand. Where the engine reads a label of the image
 /// several ways, the way the document writes elsewhere is taken; and a
 /// letter taken for one that looks like it is told by the words it writes,
-/// those of the document among them.
-pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Value, Option<Value>) {
+/// those of the document among them. What the engines read is kept in the
+/// folder `kept`, and taken from there the next time ([`kept`]).
+pub fn read_in(
+    name: &str,
+    bytes: &[u8],
+    known: &Known,
+    engine: Engine,
+    kept: Option<&Path>,
+) -> (Value, Option<Value>) {
     if svg(name, bytes) {
         return (svg_reading(bytes), crate::picture::of_svg(bytes));
     }
     let _turn = Turn::of(bytes);
     let (known, own) = (known.text.as_str(), &known.words);
-    let mut read = match run(bytes) {
+    let kept = Arc::new(kept::Kept::of(kept, bytes));
+    let mut read = match run(bytes, &kept) {
         Ok(read) => read,
         Err(error) => {
             return (
@@ -295,7 +307,7 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     // hand: a metafile that writes its own text needs no reading.
     let mut modelled = false;
     if written.is_empty() && engine != Engine::Windows {
-        match model::read(size[0], size[1], &read.pixels, boxes) {
+        match model::read(&kept, size[0], size[1], &read.pixels, boxes) {
             Ok(lines) if engine == Engine::Ppocr => {
                 read.lines = lines
                     .into_iter()
@@ -400,6 +412,8 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
         ));
         (text, layout, tables) = laid(&read, diagram);
     }
+    // Nothing is read of the picture from here on.
+    kept.save();
     if let Some(picture) = &mut picture {
         tabled(picture, &tables);
     }
@@ -445,15 +459,15 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
 /// boxes of its lines the models found then.
 fn upright(read: &mut Read) -> (usize, Option<model::Boxes>) {
     let (width, height) = (read.width as usize, read.height as usize);
-    let Ok((quarters, boxes)) = model::quarters(width, height, &read.pixels) else {
+    let Ok((quarters, boxes)) = model::quarters(&read.kept, width, height, &read.pixels) else {
         return (0, None);
     };
     if quarters == 0 {
         return (0, Some(boxes));
     }
     let (width, height, pixels) = model::turned(width, height, &read.pixels, quarters);
-    let Ok(Some((lines, angle))) = read_parts(vec![(width as u32, height as u32, pixels.clone())])
-        .map(|mut parts| parts.pop())
+    let part = (width as u32, height as u32, pixels.clone());
+    let Ok(Some((lines, angle))) = read_parts(vec![part], &read.kept).map(|mut parts| parts.pop())
     else {
         return (0, Some(boxes));
     };
@@ -1314,7 +1328,7 @@ fn reread_parts(read: &mut Read, picture: &Value, known: &str, own: &words::Own)
             shown.push((wide as u32, high as u32, pixels));
         }
     }
-    let readings = read_parts(shown).ok()?;
+    let readings = read_parts(shown, &read.kept).ok()?;
     let mut mended = 0;
     for (n, region) in parts.iter().enumerate() {
         // The words first read in the part, and the part read each way.
@@ -1388,6 +1402,8 @@ struct Read {
     pixels: Vec<u8>,
     /// The enhanced metafile the pixels were drawn from, for a metafile.
     records: Option<Vec<u8>>,
+    /// What the engines read in it before.
+    kept: Arc<kept::Kept>,
 }
 
 /// A word's box turned `angle` degrees clockwise about the middle of a
@@ -1745,7 +1761,7 @@ fn reread_cells(read: &mut Read, own: &words::Own) -> Option<usize> {
     if crossed.is_empty() {
         return None;
     }
-    let readings = read_parts(shown).ok()?;
+    let readings = read_parts(shown, &read.kept).ok()?;
     let letters = |text: &str| {
         text.chars()
             .filter(|c| !c.is_whitespace() && !RULE_MARKS.contains(c))
@@ -2799,17 +2815,18 @@ fn svg_text(bytes: &[u8]) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn run(_bytes: &[u8]) -> Result<Read> {
+fn run(_bytes: &[u8], _kept: &Arc<kept::Kept>) -> Result<Read> {
     anyhow::bail!("Windows OCR requires Windows")
 }
 
 #[cfg(windows)]
-fn run(bytes: &[u8]) -> Result<Read> {
+fn run(bytes: &[u8], kept: &Arc<kept::Kept>) -> Result<Read> {
     use std::{sync::mpsc, time::Duration};
     let bytes = bytes.to_vec();
+    let kept = kept.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(recognize_winrt(&bytes).map_err(anyhow::Error::from));
+        let _ = sender.send(recognize_winrt(&bytes, &kept).map_err(anyhow::Error::from));
     });
     receiver
         .recv_timeout(Duration::from_secs(60))
@@ -2820,20 +2837,27 @@ fn run(bytes: &[u8]) -> Result<Read> {
 /// height and its opaque BGRA pixels) the words of each line, and how far
 /// the engine found their text turned.
 #[cfg(not(windows))]
-fn read_parts(_parts: Vec<(u32, u32, Vec<u8>)>) -> Result<Vec<(Lines, f64)>> {
+fn read_parts(
+    _parts: Vec<(u32, u32, Vec<u8>)>,
+    _kept: &Arc<kept::Kept>,
+) -> Result<Vec<kept::Reading>> {
     anyhow::bail!("Windows OCR requires Windows")
 }
 
 #[cfg(windows)]
-fn read_parts(parts: Vec<(u32, u32, Vec<u8>)>) -> Result<Vec<(Lines, f64)>> {
+fn read_parts(
+    parts: Vec<(u32, u32, Vec<u8>)>,
+    kept: &Arc<kept::Kept>,
+) -> Result<Vec<kept::Reading>> {
     use std::{sync::mpsc, time::Duration};
+    let kept = kept.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let read = || -> windows::core::Result<Vec<(Lines, f64)>> {
+        let read = || -> windows::core::Result<Vec<kept::Reading>> {
             let engine = engine()?;
             parts
                 .iter()
-                .map(|(width, height, pixels)| engine_read(&engine, pixels, *width, *height))
+                .map(|(width, height, pixels)| kept_read(&kept, &engine, pixels, *width, *height))
                 .collect()
         };
         let _ = sender.send(read().map_err(anyhow::Error::from));
@@ -2855,6 +2879,41 @@ fn engine() -> windows::core::Result<windows::Media::Ocr::OcrEngine> {
     })
 }
 
+/// [`engine_read`], or what it gave of the same pixels before: the engine
+/// of the same language, its files unchanged since.
+#[cfg(windows)]
+fn kept_read(
+    kept: &kept::Kept,
+    engine: &windows::Media::Ocr::OcrEngine,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> windows::core::Result<kept::Reading> {
+    let named = || {
+        let language = engine.RecognizerLanguage().ok()?.LanguageTag().ok()?;
+        Some(format!("windows\n{language}\n{}", engine_files()?))
+    };
+    kept.or_read_words(named, (width as usize, height as usize, pixels), || {
+        engine_read(engine, pixels, width, height)
+    })
+}
+
+/// The stamp of the files of the engine of Windows: the engine and what it
+/// knows of each language, which updates of Windows and added languages
+/// change.
+#[cfg(windows)]
+fn engine_files() -> Option<&'static str> {
+    static STAMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| {
+            let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+            let mut files = vec![windows.join("System32/Windows.Media.Ocr.dll")];
+            files.extend(crate::data::files(&windows.join("OCR")).ok()?.into_values());
+            kept::stamp(&files)
+        })
+        .as_deref()
+}
+
 /// The words of each line the engine reads in opaque BGRA pixels, and how
 /// far it finds their text turned: no angle is given for text it finds
 /// level.
@@ -2864,7 +2923,7 @@ fn engine_read(
     pixels: &[u8],
     width: u32,
     height: u32,
-) -> windows::core::Result<(Lines, f64)> {
+) -> windows::core::Result<kept::Reading> {
     use windows::{
         Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
         Storage::Streams::DataWriter,
@@ -2904,7 +2963,7 @@ fn engine_read(
 }
 
 #[cfg(windows)]
-fn recognize_winrt(bytes: &[u8]) -> windows::core::Result<Read> {
+fn recognize_winrt(bytes: &[u8], kept: &Arc<kept::Kept>) -> windows::core::Result<Read> {
     use windows::{
         Graphics::Imaging::{
             BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
@@ -2971,7 +3030,7 @@ fn recognize_winrt(bytes: &[u8]) -> windows::core::Result<Read> {
         }
     };
     let recognise =
-        |pixels: &[u8], width: u32, height: u32| engine_read(&engine, pixels, width, height);
+        |pixels: &[u8], width: u32, height: u32| kept_read(kept, &engine, pixels, width, height);
     let (mut lines, angle) = recognise(&pixels, width, height)?;
     // Where strokes are left that no word was read at, the picture is read
     // again at twice its size, and the words found only then are added.
@@ -2997,6 +3056,7 @@ fn recognize_winrt(bytes: &[u8]) -> windows::core::Result<Read> {
         angle,
         pixels,
         records,
+        kept: kept.clone(),
     })
 }
 
@@ -3380,6 +3440,7 @@ mod tests {
             angle: 4.0,
             pixels: ruled(800, 400, &[]),
             records: None,
+            kept: Default::default(),
         };
         assert!(read.level());
         for (n, rect) in given.iter().enumerate() {
@@ -3611,6 +3672,7 @@ mod tests {
             angle: 0.0,
             pixels,
             records: None,
+            kept: Default::default(),
         };
         let (_, layout, _) = laid(&read, None);
         assert_eq!(layout.unwrap()["tables"], json!([]));
@@ -3684,6 +3746,7 @@ mod tests {
             angle: 0.0,
             pixels: ruled(700, 300, &lines),
             records: None,
+            kept: Default::default(),
         };
         let (text, layout, _) = laid(&read, None);
         assert_eq!(
@@ -3765,6 +3828,7 @@ mod tests {
             angle: 0.0,
             pixels,
             records: None,
+            kept: Default::default(),
         };
         let (text, _, tables) = laid(&read, None);
         assert_eq!(
@@ -3813,6 +3877,7 @@ C-3	Pin	8"
             angle: 0.0,
             pixels: ruled(300, 100, &[]),
             records: None,
+            kept: Default::default(),
         };
         let (text, layout, _) = laid(&read, None);
         assert_eq!(text, "受注票\norder no.");

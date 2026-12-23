@@ -195,14 +195,71 @@ fn side_notes(cells: &[&Cell<'_>], headed: impl Fn(&Cell<'_>) -> bool) -> HashSe
         reach = reach.max(rest.iter().map(|c| c.right).max().unwrap_or(0));
     }
     let beyond: Vec<&Cell<'_>> = ends.into_iter().filter(|c| c.left > reach).collect();
-    let sparse = beyond.iter().all(|c| {
-        let written = beyond.iter().filter(|o| o.left == c.left).count();
-        written * 2 < rows.len()
-    });
+    let mut written: HashMap<u32, usize> = HashMap::default();
+    for c in &beyond {
+        *written.entry(c.left).or_default() += 1;
+    }
+    let sparse = written.values().all(|written| written * 2 < rows.len());
     if !sparse {
         return HashSet::default();
     }
     beyond.iter().map(|c| (c.top, c.left)).collect()
+}
+
+/// Cells by the column they start in, so that those under each of many
+/// headings are found without reading all the cells for every heading.
+struct Columns<'c, 'a>(BTreeMap<u32, Vec<&'c Cell<'a>>>);
+
+impl<'c, 'a> Columns<'c, 'a> {
+    fn of(cells: impl IntoIterator<Item = &'c Cell<'a>>) -> Self {
+        let mut columns: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
+        for c in cells {
+            columns.entry(c.left).or_default().push(c);
+        }
+        Self(columns)
+    }
+
+    /// The cells within the columns `left` to `right`, row by row.
+    fn within(&self, left: u32, right: u32) -> Vec<&'c Cell<'a>> {
+        if left > right {
+            return vec![];
+        }
+        let mut cells: Vec<_> = self
+            .0
+            .range(left..=right)
+            .flat_map(|(_, column)| column)
+            .copied()
+            .filter(|c| c.right <= right)
+            .collect();
+        cells.sort_by_key(|c| (c.top, c.left));
+        cells
+    }
+}
+
+/// The first of the headings `heads` of one row, in column order, that starts
+/// after the column `right`.
+fn heading_after<'c, 'a>(heads: &[&'c Cell<'a>], right: u32) -> Option<&'c Cell<'a>> {
+    heads
+        .get(heads.partition_point(|h| h.left <= right))
+        .copied()
+}
+
+/// Whether a cell on the row under one of the headings `heads`, below its
+/// columns, is bold and filled as the heading is.
+fn looks_go_on(group: &[&Cell<'_>], heads: &[&Cell<'_>]) -> bool {
+    // The row under a heading, by the last row of the heading, with the
+    // rightmost column its cells reach up to each of them.
+    let mut rows = HashMap::default();
+    heads.iter().any(|h| {
+        let (under, reached) = rows.entry(h.bottom).or_insert_with(|| {
+            let under = in_rows(group, h.bottom + 1, h.bottom + 1);
+            (under, farthest(under.iter().map(|c| c.right)))
+        });
+        under[reached.partition_point(|right| *right < h.left)..]
+            .iter()
+            .take_while(|c| c.left <= h.right)
+            .any(|c| c.right >= h.left && (c.bold(), c.fill()) == (h.bold(), h.fill()))
+    })
 }
 
 /// Whether the first row (`heads`), written as plain as the names, heads
@@ -217,14 +274,8 @@ fn plain_heading(group: &[&Cell<'_>], heads: &[&Cell<'_>]) -> bool {
     // A heading reaches over the columns up to the next heading, merged
     // over them or not.
     let edge = group.iter().map(|c| c.right).max().unwrap_or(0);
-    let reach = |h: &Cell<'_>| {
-        heads
-            .iter()
-            .filter(|o| o.left > h.right)
-            .map(|o| o.left - 1)
-            .min()
-            .unwrap_or(edge)
-    };
+    let reach = |h: &Cell<'_>| heading_after(heads, h.right).map_or(edge, |o| o.left - 1);
+    let columns = Columns::of(group.iter().copied());
     heads.len() >= 2
         && heads
             .iter()
@@ -235,12 +286,8 @@ fn plain_heading(group: &[&Cell<'_>], heads: &[&Cell<'_>]) -> bool {
                 return false;
             }
             let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for c in group.iter().filter(|c| {
-                c.top > h.bottom
-                    && c.left >= h.left
-                    && c.right <= right
-                    && c.nonempty()
-                    && c.text().chars().any(char::is_alphanumeric)
+            for c in columns.within(h.left, right).iter().filter(|c| {
+                c.top > h.bottom && c.nonempty() && c.text().chars().any(char::is_alphanumeric)
             }) {
                 rows.entry(c.top).or_default().push(c.left);
             }
@@ -448,7 +495,11 @@ fn tree(names: &[&Cell<'_>], spread: usize) -> Option<Tree> {
     }
     let rows: BTreeSet<u32> = on_row.keys().copied().collect();
     let starting = |x: u32| names.iter().filter(move |c| c.left == x);
-    let columns: BTreeSet<u32> = names.iter().map(|c| c.left).collect();
+    // The rows each column starts a name on.
+    let mut started: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for c in names {
+        started.entry(c.left).or_default().insert(c.top);
+    }
     let numbered = numbered_column(names);
     // Merged down over names that start on its later rows, as an ancestor is
     // over its descendants, on the right of every cell merged down over the
@@ -479,10 +530,10 @@ fn tree(names: &[&Cell<'_>], spread: usize) -> Option<Tree> {
         .filter(|&(_, &over)| over)
         .map(|(&c, _)| c)
         .collect();
-    let full: BTreeSet<u32> = columns
+    let full: BTreeSet<u32> = started
         .iter()
-        .copied()
-        .filter(|&x| starting(x).map(|c| c.top).collect::<BTreeSet<_>>() == rows)
+        .filter(|(_, tops)| **tops == rows)
+        .map(|(&x, _)| x)
         .collect();
     let lines: BTreeMap<u32, Vec<&Cell<'_>>> = on_row
         .iter()
@@ -611,14 +662,10 @@ pub(super) fn outline(
         .filter(|c| c.top == top && c.nonempty())
         .collect();
     let set_apart = !heads.is_empty()
-        && heads.iter().all(|h| {
-            h.string()
-                && (h.bold() || h.fill() != 0)
-                && group
-                    .iter()
-                    .filter(|c| c.top == h.bottom + 1 && c.left <= h.right && c.right >= h.left)
-                    .all(|c| (c.bold(), c.fill()) != (h.bold(), h.fill()))
-        });
+        && heads
+            .iter()
+            .all(|h| h.string() && (h.bold() || h.fill() != 0))
+        && !looks_go_on(&group, &heads);
     // A title and header rows as a table has them come first; otherwise one
     // row set apart, such as a heading only filled over a tree.
     let layout = layout(&group, None).ok()?;
@@ -678,15 +725,13 @@ pub(super) fn outline(
     let read = |from: u32| {
         let body: Vec<&Cell<'_>> = body.iter().copied().filter(|c| c.left >= from).collect();
         let named = unmarked(&body);
-        let mut columns: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
-        for &c in &body {
-            columns.entry(c.left).or_default().push(c);
-        }
+        let columns = Columns::of(body.iter().copied());
         // The one column of the cells under each heading, if they share one.
         let sole: Vec<Option<u32>> = heads
             .iter()
             .map(|h| {
                 let mut under = columns
+                    .0
                     .range(h.left..=h.right)
                     .filter(|(_, column)| column.iter().any(|o| o.right <= h.right))
                     .map(|(&x, _)| x);
@@ -719,20 +764,8 @@ pub(super) fn outline(
             // merged over them or not, as a heading written at the start of
             // a band.
             let edge = group.iter().map(|c| c.right).max()?;
-            let reach = |h: &Cell<'_>| {
-                heads
-                    .iter()
-                    .filter(|o| o.left > h.right)
-                    .map(|o| o.left - 1)
-                    .min()
-                    .unwrap_or(edge)
-            };
-            let within = |left: u32, right: u32| -> Vec<&Cell<'_>> {
-                body.iter()
-                    .copied()
-                    .filter(|c| c.left >= left && c.right <= right)
-                    .collect()
-            };
+            let reach = |h: &Cell<'_>| heading_after(&heads, h.right).map_or(edge, |o| o.left - 1);
+            let within = |left: u32, right: u32| columns.within(left, right);
             let steps = |cells: &[&Cell<'_>]| {
                 let lefts: HashSet<u32> = cells.iter().map(|c| c.left).collect();
                 let indents: HashSet<usize> = cells.iter().map(|c| width(c)).collect();
@@ -744,7 +777,7 @@ pub(super) fn outline(
                 // heading over the names they number make one band, when the
                 // numbers alone give the levels.
                 if numbered_column(&within(h.left, right)).is_some()
-                    && let Some(next) = heads.iter().find(|o| o.left > right)
+                    && let Some(next) = heading_after(&heads, right)
                     && !steps(&unmarked(&within(next.left, reach(next))))
                 {
                     right = reach(next);
