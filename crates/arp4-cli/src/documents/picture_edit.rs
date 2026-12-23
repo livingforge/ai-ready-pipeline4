@@ -6,6 +6,7 @@
 use super::format_edit::SheetOperation;
 use super::sheet_edit::rejection;
 use super::*;
+use crate::picture::png_size;
 
 pub struct PictureRequest {
     pub sheet: String,
@@ -18,16 +19,6 @@ pub struct PictureRequest {
     pub reason: String,
     pub base: Option<String>,
     pub dry_run: bool,
-}
-
-/// The width and height a PNG file states, in pixels.
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let header = bytes
-        .strip_prefix(b"\x89PNG\r\n\x1a\n")?
-        .get(4..16)?
-        .strip_prefix(b"IHDR")?;
-    let number = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
-    Some((number(0)?, number(4)?))
 }
 
 impl Store {

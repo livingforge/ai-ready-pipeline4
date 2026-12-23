@@ -83,6 +83,16 @@ fn text_height(seen: &Seen<'_>) -> f64 {
     }
 }
 
+/// The width and height a PNG file states, in pixels.
+pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")?
+        .get(4..16)?
+        .strip_prefix(b"IHDR")?;
+    let number = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
+    Some((number(0)?, number(4)?))
+}
+
 /// The picture at one pixel of each `by` along and down: of each block,
 /// the pixel furthest from the colour most of the picture has, so thin
 /// lines stay.

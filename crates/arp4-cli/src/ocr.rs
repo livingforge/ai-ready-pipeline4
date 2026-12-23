@@ -26,6 +26,7 @@ mod words;
 use crate::document_source::page_layout::{self, Rule, Shown};
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 pub fn recognize(name: &str, bytes: &[u8]) -> Value {
     if svg(name, bytes) {
@@ -79,6 +80,52 @@ impl Known {
 /// often as it is written. What a project may list for its pictures.
 pub fn unwritten_words(text: &str) -> Vec<String> {
     words::unwritten(text)
+}
+
+/// The most pictures the process reads at once, whichever documents they are
+/// of: each is held as its pixels, and there are only so many processors.
+const AT_ONCE: usize = 4;
+/// The pixels, and the bytes of a file that does not tell them, from which a
+/// picture is large: it takes some hundred megabytes to read, and one is read
+/// at a time.
+const LARGE: (u64, usize) = (30_000_000, 8 << 20);
+
+/// How many pictures are being read, and the word that one is done.
+static READING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Held while a large picture is read.
+static LARGE_ONE: Mutex<()> = Mutex::new(());
+
+/// The turn of a picture to be read, until it is dropped.
+struct Turn {
+    _large: Option<MutexGuard<'static, ()>>,
+}
+
+impl Turn {
+    /// Waits until the picture `bytes` may be read.
+    fn of(bytes: &[u8]) -> Self {
+        let large = match crate::picture::png_size(bytes) {
+            Some((width, height)) => u64::from(width) * u64::from(height) >= LARGE.0,
+            None => bytes.len() >= LARGE.1,
+        };
+        let large = large.then(|| LARGE_ONE.lock().unwrap_or_else(PoisonError::into_inner));
+        let (reading, done) = &READING;
+        let mut count = done
+            .wait_while(
+                reading.lock().unwrap_or_else(PoisonError::into_inner),
+                |count| *count >= AT_ONCE,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        Self { _large: large }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (reading, done) = &READING;
+        *reading.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        done.notify_one();
+    }
 }
 
 /// What reads the words of a picture: `ocr_engine` of the project
@@ -149,6 +196,7 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     if svg(name, bytes) {
         return (svg_reading(bytes), crate::picture::of_svg(bytes));
     }
+    let _turn = Turn::of(bytes);
     let (known, own) = (known.text.as_str(), &known.words);
     let mut read = match run(bytes) {
         Ok(read) => read,
@@ -168,10 +216,10 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     // scanned so does, is stood upright before anything else: the engines
     // read no text turned so far. What is found in it is told where it
     // stands in the picture as it was given.
-    let quarters = if engine != Engine::Windows && read.records.is_none() {
+    let (quarters, mut boxes) = if engine != Engine::Windows && read.records.is_none() {
         upright(&mut read)
     } else {
-        0
+        (0, None)
     };
     if quarters != 0 {
         means.push(format!(
@@ -185,12 +233,14 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     // too, as what finds them takes them to be.
     let slant = levelled(&mut read);
     if slant != 0.0 {
+        boxes = None;
         means.push(format!("turned level by {slant:.1} degrees"));
     }
     // A table drawn slanted in the picture turned level is turned level
     // where it stands, before its lines and words are looked for.
     let tilts = level_tilted(&mut read);
     if !tilts.is_empty() {
+        boxes = None;
         let angles: Vec<String> = tilts
             .iter()
             .map(|tilt| format!("{:.1}", tilt.angle))
@@ -245,7 +295,7 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
     // hand: a metafile that writes its own text needs no reading.
     let mut modelled = false;
     if written.is_empty() && engine != Engine::Windows {
-        match model::read(size[0], size[1], &read.pixels) {
+        match model::read(size[0], size[1], &read.pixels, boxes) {
             Ok(lines) if engine == Engine::Ppocr => {
                 read.lines = lines
                     .into_iter()
@@ -391,25 +441,28 @@ pub fn read_in(name: &str, bytes: &[u8], known: &Known, engine: Engine) -> (Valu
 /// Stands the picture `read` upright where the models find it lying on its
 /// side or standing on its head ([`model::quarters`]): its pixels are turned
 /// and the engine of Windows reads it again as it then stands. The quarter
-/// turns clockwise it was turned by, 0 when it is left as it is.
-fn upright(read: &mut Read) -> usize {
+/// turns clockwise it was turned by, 0 when it is left as it is, with the
+/// boxes of its lines the models found then.
+fn upright(read: &mut Read) -> (usize, Option<model::Boxes>) {
     let (width, height) = (read.width as usize, read.height as usize);
-    let quarters = model::quarters(width, height, &read.pixels).unwrap_or(0);
+    let Ok((quarters, boxes)) = model::quarters(width, height, &read.pixels) else {
+        return (0, None);
+    };
     if quarters == 0 {
-        return 0;
+        return (0, Some(boxes));
     }
     let (width, height, pixels) = model::turned(width, height, &read.pixels, quarters);
     let Ok(Some((lines, angle))) = read_parts(vec![(width as u32, height as u32, pixels.clone())])
         .map(|mut parts| parts.pop())
     else {
-        return 0;
+        return (0, Some(boxes));
     };
     read.width = width as u32;
     read.height = height as u32;
     read.pixels = pixels;
     read.lines = lines;
     read.angle = angle;
-    quarters
+    (quarters, None)
 }
 
 /// Turns the places a picture's record gives (as [`stand_back`] does) from

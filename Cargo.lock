@@ -170,6 +170,7 @@ dependencies = [
  "monty",
  "monty-types",
  "pulldown-cmark",
+ "rayon",
  "regex",
  "roxmltree",
  "rusqlite",
@@ -180,6 +181,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tiniestsegmenter",
+ "tract-linalg",
  "tract-onnx",
  "unicode-normalization",
  "uuid",
@@ -3251,6 +3253,7 @@ dependencies = [
  "minijinja",
  "num-traits",
  "pastey 0.2.3",
+ "rayon",
  "tract-data",
  "walkdir",
 ]

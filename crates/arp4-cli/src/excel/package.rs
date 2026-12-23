@@ -1,4 +1,5 @@
 use super::*;
+use foldhash::HashMap;
 
 /// The pattern of ` name="value"` (or single-quoted) in an opening tag, with the
 /// value in group 1 or 2. Relocation edits attributes of every moved cell, row,
@@ -120,24 +121,47 @@ pub(super) fn relative_target(base_part: &str, target_part: &str) -> Result<Stri
     Ok(parts.join("/"))
 }
 
+/// The type and target of the relationship `id` of a relationships part. It
+/// parses the part: many are looked up in [`Relationships`].
 pub(super) fn relationship(rels: &str, id: &str) -> Result<Option<(String, String)>> {
     let doc = xml(rels.as_bytes())?;
-    let Some(node) = doc
-        .root_element()
-        .children()
-        .filter(|node| node.has_tag_name((PKG_REL, "Relationship")))
-        .find(|node| node.attribute("Id") == Some(id))
-    else {
-        return Ok(None);
-    };
-    Ok(Some((
-        node.attribute("Type")
-            .context("relationship type missing")?
-            .to_owned(),
-        node.attribute("Target")
-            .context("relationship target missing")?
-            .to_owned(),
-    )))
+    Ok(Relationships::new(&doc)
+        .get(id)?
+        .map(|(kind, target)| (kind.to_owned(), target.to_owned())))
+}
+
+/// The relationships of a parsed relationships part by their IDs, for a part
+/// with an entry per link or picture of its sheet.
+pub(super) struct Relationships<'a, 'input>(HashMap<&'a str, Node<'a, 'input>>);
+
+impl<'a, 'input> Relationships<'a, 'input> {
+    pub(super) fn new(doc: &'a Document<'input>) -> Self {
+        let mut nodes = HashMap::default();
+        for node in doc
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name((PKG_REL, "Relationship")))
+        {
+            if let Some(id) = node.attribute("Id") {
+                // The first of those with one ID is the one it names.
+                nodes.entry(id).or_insert(node);
+            }
+        }
+        Self(nodes)
+    }
+
+    /// The type and target of the relationship `id`.
+    pub(super) fn get(&self, id: &str) -> Result<Option<(&'a str, &'a str)>> {
+        let Some(node) = self.0.get(id) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            node.attribute("Type")
+                .context("relationship type missing")?,
+            node.attribute("Target")
+                .context("relationship target missing")?,
+        )))
+    }
 }
 
 pub(super) fn relationship_id(rels: Option<&str>) -> Result<String> {
@@ -345,6 +369,24 @@ pub(crate) fn write_archive_without(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relationships_are_found_by_id_the_first_of_those_with_one() {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId1" Type="t" Target="a"/><Relationship Id="rId1" Type="t" Target="b"/><Relationship Id="rId2" Type="t"/><Relationship Type="t" Target="c"/></Relationships>"#
+        );
+        let doc = xml(rels.as_bytes()).unwrap();
+        let found = Relationships::new(&doc);
+        assert_eq!(found.get("rId1").unwrap(), Some(("t", "a")));
+        assert_eq!(found.get("rId3").unwrap(), None);
+        // One without its target fails only when it is looked up.
+        let error = found.get("rId2").unwrap_err();
+        assert_eq!(error.to_string(), "relationship target missing");
+        assert_eq!(
+            relationship(&rels, "rId1").unwrap(),
+            Some(("t".to_owned(), "a".to_owned()))
+        );
+    }
 
     #[test]
     fn attribute_edits_keep_dollar_signs_literal() {

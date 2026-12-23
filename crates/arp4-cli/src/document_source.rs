@@ -178,7 +178,9 @@ enum TextBackend {
     },
     /// An HTML page, with the encoding its text is read in.
     Html(&'static encoding_rs::Encoding),
-    Native,
+    /// A text original, with the records of a delimited file that have
+    /// another number of fields than most.
+    Native(Option<crate::native_text::UnevenRecords>),
 }
 
 /// How browsers set off each block of the HTML page at `path` beyond its
@@ -632,13 +634,13 @@ impl Source {
                 !text.contains('\0'),
                 "text document contains NUL: it is binary, or UTF-16 without a byte order mark, which documents convert --encoding utf-16le or utf-16be converts to UTF-8"
             );
-            let sheet = match format.as_str() {
-                "md" => crate::native_text::markdown(text)?,
+            let (sheet, uneven) = match format.as_str() {
+                "md" => (crate::native_text::markdown(text)?, None),
                 "csv" => crate::native_text::delimited(text, b',')?,
                 "tsv" => crate::native_text::delimited(text, b'\t')?,
-                _ => crate::native_text::lines(text)?,
+                _ => (crate::native_text::lines(text)?, None),
             };
-            (TextBackend::Native, vec![sheet])
+            (TextBackend::Native(uneven), vec![sheet])
         } else if html(&format) {
             let decoded = html_parse::decode(&raw)?;
             // The tree is let go before the sheet is made, which needs only
@@ -987,7 +989,7 @@ impl Source {
     pub fn engine(&self) -> &'static str {
         match self {
             Self::Excel(_) => "xml",
-            Self::Text(doc) if matches!(doc.backend, TextBackend::Native) => "text",
+            Self::Text(doc) if matches!(doc.backend, TextBackend::Native(_)) => "text",
             Self::Text(doc) if doc.format == "pdf" => "pdf",
             Self::Text(doc) if html(&doc.format) => "html",
             _ => "xml",
@@ -997,7 +999,7 @@ impl Source {
     pub fn parser(&self) -> &'static str {
         match self {
             Self::Excel(_) => "cells/1",
-            Self::Text(doc) if matches!(doc.backend, TextBackend::Native) => "native-text/1",
+            Self::Text(doc) if matches!(doc.backend, TextBackend::Native(_)) => "native-text/1",
             Self::Text(doc) if word(&doc.format) => "word-blocks/1",
             Self::Text(doc) if is_powerpoint(&doc.format) => "slide-blocks/1",
             Self::Text(doc) if html(&doc.format) => "html-blocks/1",
@@ -1016,6 +1018,22 @@ impl Source {
             if html_parse::ensure_writable(encoding).is_err() {
                 note.push_str("この文字コードの原本は書き戻せません。UTF-8かShift_JISで保存し直して再取込してください。");
             }
+        }
+        if let Self::Text(TextSource {
+            backend: TextBackend::Native(Some(uneven)),
+            ..
+        }) = self
+        {
+            let records: Vec<String> = uneven
+                .records
+                .iter()
+                .map(|r| format!("レコード{}（{}行目）は{}列", r.record, r.line, r.fields))
+                .collect();
+            note.push_str(&format!(
+                "レコードの列数がそろっていません。最も多い列数は{}列で、次のレコードは異なります: {}。足りない列は補わず、値を左の列から順に置いています。区切り文字を含む値が引用符で囲まれていないと、その後の値の列がずれます。原本を確認し、誤りであれば直して再取込してください。",
+                uneven.usual,
+                listed(&records)
+            ));
         }
         if let Self::Excel(book) = self
             && book.date1904
@@ -3012,7 +3030,7 @@ impl TextSource {
         assets: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Value> {
         ensure!(
-            !matches!(self.backend, TextBackend::Native),
+            !matches!(self.backend, TextBackend::Native(_)),
             "text documents use direct editing; edit the original and re-import with the same document ID (export/apply is not supported)"
         );
         ensure!(!output.exists(), "output already exists");
@@ -3139,7 +3157,7 @@ impl TextSource {
                 .insert(cell, value.into());
         }
         match &self.backend {
-            TextBackend::Native => unreachable!("native text writeback rejected above"),
+            TextBackend::Native(_) => unreachable!("native text writeback rejected above"),
             TextBackend::Html(_) if changes.is_empty() && operations.is_empty() => {
                 crate::excel::write_unchanged(&self.raw, output)?;
             }

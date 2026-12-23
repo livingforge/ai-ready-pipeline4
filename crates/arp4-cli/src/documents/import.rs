@@ -39,6 +39,36 @@ fn contained<T>(import: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
+/// What [`Store::import_changed`] did with an original.
+enum Change {
+    /// The document or its proposal is of the original as it is.
+    Unchanged,
+    /// The proposal held what the adopted document holds, and is removed; its
+    /// empty folders are left to [`Store::settled`].
+    AsAdopted,
+    /// The result telling of the proposal made.
+    Proposed(Value),
+}
+
+/// The originals over this many bytes are imported and adopted one at a time,
+/// as reading one takes many times its size in memory.
+const LARGE_ORIGINAL: u64 = 8 << 20;
+
+/// Whether each of `ids`, or a folder it lies in, differs from one before it
+/// only in letter case. Which of the two is imported depends on their order.
+fn differing_in_case<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    ids.map(|id| {
+        id.match_indices('/')
+            .map(|(end, _)| &id[..end])
+            .chain([id])
+            .fold(false, |differs, path| {
+                differs | (*seen.entry(path.to_lowercase()).or_insert(path) != path)
+            })
+    })
+    .collect()
+}
+
 /// Records written after import, which the proposal does not contain yet.
 const LATER_RECORDS: [&str; 3] = ["formation.json", "review.json", "prompt.txt"];
 
@@ -264,12 +294,14 @@ impl Store {
         }
         // All that needs Office is done first: it is not kept open while the
         // originals are read.
-        for (id, readable) in self.make_readable(remaining, convert, unprotection) {
+        let readable = self.make_readable(remaining, convert, unprotection);
+        let changes = self.import_each(&readable, force, unprotection)?;
+        for ((id, readable), change) in readable.into_iter().zip(changes) {
             let Readable {
                 path,
                 id,
                 converted: conversion,
-                unprotected: removed,
+                ..
             } = match readable {
                 Ok(readable) => readable,
                 Err(error) => {
@@ -287,7 +319,8 @@ impl Store {
                 skipped.push(json!({"document_id":id,"reason":"unsupported format"}));
                 continue;
             }
-            match contained(|| self.import_changed(&path, &id, force, unprotection, removed)) {
+            let change = change.expect("an original of a format import reads is imported");
+            match change.and_then(|change| self.settled(&id, change)) {
                 Ok(Some(result)) => {
                     if let Some(record) = result.get("unprotected") {
                         let mut record = record.clone();
@@ -367,6 +400,77 @@ impl Store {
             );
         }
         Ok(result)
+    }
+
+    /// Imports each of the `originals` in a format import reads, several at
+    /// once: most of the time of a small one is spent waiting for its records
+    /// to be written. What each gave is in their order, `None` for those not
+    /// imported.
+    fn import_each(
+        &self,
+        originals: &[(String, Result<Readable>)],
+        force: bool,
+        unprotection: Option<&Unprotection>,
+    ) -> Result<Vec<Option<Result<Change>>>> {
+        let formats = crate::document_source::input_formats();
+        let readable: Vec<(usize, &Readable)> = originals
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (_, readable))| Some((at, readable.as_ref().ok()?)))
+            .filter(|(_, readable)| {
+                let ext = extension(&readable.path);
+                crate::document_source::binary_office_replacement(&ext).is_none()
+                    && formats.contains(&ext.as_str())
+            })
+            .collect();
+        let import = |(at, readable): &(usize, &Readable)| {
+            let Readable { path, id, .. } = readable;
+            let removed = readable.unprotected.clone();
+            let change = contained(|| self.import_changed(path, id, force, unprotection, removed));
+            (*at, change)
+        };
+        let large = |(_, readable): &(usize, &Readable)| large_original(&readable.path);
+        let later = differing_in_case(readable.iter().map(|(_, readable)| readable.id.as_str()));
+        let (first, later): (Vec<_>, Vec<_>) = readable
+            .into_iter()
+            .zip(later)
+            .partition(|(_, later)| !later);
+        let first: Vec<_> = first.into_iter().map(|(original, _)| original).collect();
+        let mut changes: Vec<Option<Result<Change>>> = originals.iter().map(|_| None).collect();
+        let mut done = self.beside_each_other(&first, large, import)?;
+        done.extend(later.iter().map(|(original, _)| import(original)));
+        for (at, change) in done {
+            changes[at] = Some(change);
+        }
+        Ok(changes)
+    }
+
+    /// The results of `work`, which imports or adopts a document, on each of
+    /// `items`, as [`crate::data::in_turn`] gives them. The folder of the
+    /// stages is held meanwhile, as one that ends removes it when empty.
+    pub(super) fn beside_each_other<T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        large: impl Fn(&T) -> bool + Sync,
+        work: impl Fn(&T) -> R + Sync,
+    ) -> Result<Vec<R>> {
+        let _held = (items.len() > 1)
+            .then(|| Stage::new_in(&under(&self.arp, "work")?, &self.arp))
+            .transpose()?;
+        Ok(crate::data::in_turn(items, large, work))
+    }
+
+    /// The result of `change`, which the import of `id` made, once what it
+    /// left is removed: `None` when there is no proposal to tell of.
+    fn settled(&self, id: &str, change: Change) -> Result<Option<Value>> {
+        match change {
+            Change::Unchanged => Ok(None),
+            Change::AsAdopted => {
+                self.tidy_after_proposal(&self.proposal_path(id)?, id)?;
+                Ok(None)
+            }
+            Change::Proposed(result) => Ok(Some(result)),
+        }
     }
 
     /// Has desktop Office make those of `originals`, given with their document
@@ -851,7 +955,7 @@ impl Store {
         force: bool,
         unprotection: Option<&Unprotection>,
         removed: Option<Value>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Change> {
         let raw = fs::read(path)?;
         let protection = Some(extension(path))
             .filter(|ext| crate::document_source::is_office(ext))
@@ -893,22 +997,22 @@ impl Store {
             && recorded.is_file()
             && read(&recorded, Some("document"))?["source"]["sha256"] == sha
         {
-            return Ok(None);
+            return Ok(Change::Unchanged);
         }
         let Some(record) = unprotected else {
             let imported = self.import_original_with_bytes(path, id, None, Some(raw), earlier)?;
             if imported.as_adopted {
-                self.discard(id)?;
-                return Ok(None);
+                remove_folder(&self.proposal_path(id)?, "discard the proposal")?;
+                return Ok(Change::AsAdopted);
             }
-            return Ok(Some(imported.result));
+            return Ok(Change::Proposed(imported.result));
         };
         let mut result = self
             .import_original_with_bytes(path, id, None, Some(raw), earlier)
             .context("the encryption was removed from the original, but its import failed")?
             .result;
         result["unprotected"] = record;
-        Ok(Some(result))
+        Ok(Change::Proposed(result))
     }
 
     /// Why the records of the adopted document or the proposal of `id` cannot
@@ -976,9 +1080,14 @@ impl Store {
     pub fn discard(&self, id: &str) -> Result<Value> {
         let proposal = self.proposal_to(id, "discard")?;
         remove_folder(&proposal, "discard the proposal")?;
-        remove_empty_directories(proposal.parent().unwrap(), &self.arp);
-        self.remove_views(id, false)?;
+        self.tidy_after_proposal(&proposal, id)?;
         Ok(json!({"state":"discarded","document_id":id}))
+    }
+
+    /// Removes the empty folders and the views the `proposal` of `id` left.
+    fn tidy_after_proposal(&self, proposal: &Path, id: &str) -> Result<()> {
+        remove_empty_directories(proposal.parent().unwrap(), &self.arp);
+        self.remove_views(id, false)
     }
 
     /// Import one original as the proposal for its document ID, replacing an earlier
@@ -1018,7 +1127,8 @@ impl Store {
             unprotected,
         } = readable?;
         let imported =
-            contained(|| self.import_changed(&source, &id, force, unprotection, unprotected));
+            contained(|| self.import_changed(&source, &id, force, unprotection, unprotected))
+                .and_then(|change| self.settled(&id, change));
         let imported = match converted {
             Some(_) => imported.context("the original was converted, but its import failed")?,
             None => imported?,
@@ -1158,20 +1268,24 @@ impl Store {
             &under(&self.root, ".arp/config.yml")?,
             Some("project-config"),
         )?)?;
-        let asset_info: Vec<_> = assets
-            .iter()
-            .map(|(name, bytes)| {
+        // The pictures beside one another: a scanned document is a picture a
+        // page, and reading them is most of its import.
+        let pictures: Vec<_> = assets.iter().collect();
+        let asset_info = crate::data::in_turn(
+            &pictures,
+            |_| false,
+            |(name, bytes)| {
                 let (ocr, picture) = crate::ocr::read_in(name, bytes, &known, engine);
                 let mut info = json!({"path":name,"sha256":hash(bytes),"ocr":ocr});
                 if let Some(picture) = picture {
                     info["picture"] = picture;
                 }
-                if let Some(pages) = images.pages.get(name) {
+                if let Some(pages) = images.pages.get(*name) {
                     info["pages"] = json!(pages);
                 }
                 info
-            })
-            .collect();
+            },
+        );
         let mut extraction = json!({"schema_version":crate::extraction::SCHEMA_VERSION,"document_id":id,"source":info,"parser":format!("arp4-rust/{};{};ocr=auto-images",env!("CARGO_PKG_VERSION"),book.parser()),"findings":[{"level":"warning","code":"R001","message":&note}],"assets":asset_info});
         if matches!(&book, Source::Excel(workbook) if workbook.date1904) {
             extraction["date1904"] = json!(true);
@@ -1455,6 +1569,7 @@ impl Store {
         self.check_record_paths(id, names.iter().map(String::as_str), Some(source))?;
         ensure!(fs::read(source)? == raw, "source changed during import");
         // Not inspected again here: record inspects the proposal before it can be adopted.
+        let _placing = placing();
         fs::create_dir_all(destination.parent().unwrap())?;
         let previous = stage.path().join("previous");
         if destination.exists() {
@@ -1724,6 +1839,22 @@ fn not_carried(carrier: Carrier, error: &anyhow::Error) -> Value {
     json!({"by":carrier.name(),"review":"pending","reasons":[format!("not carried: {error:#}")]})
 }
 
+/// Held while the folder of a document or proposal is put in place: when that
+/// fails, the empty folders above it are removed, which another import or
+/// adoption in this process may have just made for its own.
+pub(super) fn placing() -> std::sync::MutexGuard<'static, ()> {
+    static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PLACING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the original at `path` is imported and adopted with no other large
+/// one beside it.
+pub(super) fn large_original(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|original| original.len() > LARGE_ORIGINAL)
+}
+
 pub(super) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -1748,6 +1879,17 @@ mod tests {
             "{reason}"
         );
         assert_eq!(contained(|| Ok(1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn ids_differing_in_case_from_one_before_them_are_told() {
+        let ids = [
+            "a/B.md", "a/b.md", "A/c.md", "a/c.md", "a/B.md", "ab.md", "Ä.md", "ä.md",
+        ];
+        assert_eq!(
+            differing_in_case(ids.into_iter()),
+            [false, true, true, true, false, false, false, true]
+        );
     }
 
     #[test]

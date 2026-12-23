@@ -1697,6 +1697,56 @@ pub fn in_order_with<T: Sync, S, R: Send>(
     })
 }
 
+/// The results of `work` on each of `items`, in their order, done on up to
+/// four threads, each taking the next item once done with one: for items that
+/// take unlike times, as documents do. Those `large` tells hold much memory
+/// are worked on one at a time, beside others that do not. A panic in `work`
+/// panics here.
+pub fn in_turn<T: Sync, R: Send>(
+    items: &[T],
+    large: impl Fn(&T) -> bool + Sync,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let alone = std::sync::Mutex::new(());
+    let take = || {
+        let mut done = vec![];
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(at) else {
+                return done;
+            };
+            let _alone = large(item).then(|| {
+                alone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            done.push((at, work(item)));
+        }
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(items.len());
+    let mut done = if workers < 2 {
+        take()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(take)).collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    };
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Removes the files in `directory` beyond the `kept` most recently written,
 /// as a cache keeps its newest entries. Best effort: a file that cannot be
 /// read or removed stays.
@@ -2468,6 +2518,30 @@ mod tests {
                 format!("{}\n", nested_render(&sample, 0))
             );
         }
+    }
+
+    #[test]
+    fn items_done_in_turn_keep_their_order_and_large_ones_are_done_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let large = AtomicUsize::new(0);
+        let items: Vec<u64> = (0..40).collect();
+        let done = in_turn(
+            &items,
+            |item| item % 3 == 0,
+            |item| {
+                if item % 3 == 0 {
+                    assert_eq!(large.fetch_add(1, Ordering::SeqCst), 0);
+                }
+                // Later items end before earlier ones.
+                std::thread::sleep(std::time::Duration::from_millis(4 - item % 4));
+                if item % 3 == 0 {
+                    large.fetch_sub(1, Ordering::SeqCst);
+                }
+                item * 2
+            },
+        );
+        assert_eq!(done, items.iter().map(|item| item * 2).collect::<Vec<_>>());
+        assert!(in_turn(&[0u8; 0], |_| true, |_| ()).is_empty());
     }
 
     #[test]

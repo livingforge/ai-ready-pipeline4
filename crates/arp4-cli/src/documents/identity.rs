@@ -1969,14 +1969,17 @@ fn place_formulas(
     Ok(())
 }
 
-/// The identities of the rows and columns of a layout sheet by key, the
-/// first in order with each, found once for the many cells that look them up
-/// and kept as [`KeyLines::line`] adds rows and columns.
-/// Gives the original cell `address` of the sheet of page `page` the row
-/// and column identities it lacks when it lies past the rows and columns the
-/// extraction's cells reach, so that a value or formula can be given to it,
-/// as Excel takes one in any cell. False when an operation deletes it.
-pub(super) fn reach_cell(layout: &mut Layout, page: &str, address: &str) -> Result<bool> {
+/// Gives the original cell `address` of the sheet of page `page`, whose rows
+/// and columns are `lines`, the row and column identities it lacks when it
+/// lies past the rows and columns the extraction's cells reach, so that a
+/// value or formula can be given to it, as Excel takes one in any cell. False
+/// when an operation deletes it.
+pub(super) fn reach_cell(
+    layout: &mut Layout,
+    page: &str,
+    lines: &mut KeyLines,
+    address: &str,
+) -> Result<bool> {
     let operations = layout.operations.clone();
     let sheet = layout.sheet_mut(page)?;
     let name = string(&sheet["name"])?.to_owned();
@@ -1986,7 +1989,6 @@ pub(super) fn reach_cell(layout: &mut Layout, page: &str, address: &str) -> Resu
     };
     let (column, row) = excel::coordinate(&mapped)?;
     let (original_column, original_row) = excel::coordinate(address)?;
-    let mut lines = KeyLines::new(sheet);
     lines.line(sheet, "rows", &format!("r{original_row}"), row);
     lines.line(
         sheet,
@@ -1997,6 +1999,9 @@ pub(super) fn reach_cell(layout: &mut Layout, page: &str, address: &str) -> Resu
     Ok(true)
 }
 
+/// The identities of the rows and columns of a layout sheet by key, the
+/// first in order with each, found once for the many cells that look them up
+/// and kept as [`KeyLines::line`] adds rows and columns.
 pub(super) struct KeyLines([HashMap<String, String>; 2]);
 
 impl KeyLines {

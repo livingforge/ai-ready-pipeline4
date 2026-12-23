@@ -8,11 +8,13 @@
 //! is loaded to run them, and nothing is reported to anyone.
 use super::Lines;
 use anyhow::{Context, Result, anyhow, ensure};
+use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
+use tract_linalg::multithread::{Executor, multithread_tract_scope};
 use tract_onnx::prelude::{
     Datum, Framework, InferenceFact, InferenceModelExt, IntoRunnable, Tensor, ToDim,
     TypedRunnableModel, tvec,
@@ -59,6 +61,10 @@ const TURN_LETTERS: usize = 12;
 const TURN_LENGTH: usize = 8;
 /// The most sizes of picture the detector is kept ready for.
 const READY: usize = 4;
+/// The most lines read at once, and the most threads the detector shares
+/// one picture out among: beyond them a page is read little sooner.
+const LINES: usize = 8;
+const PARTS: usize = 4;
 /// How many kanji that Japanese does not write a picture holds at least,
 /// and what share of its kanji, to be read as it is: a picture of Chinese.
 const FOREIGN: (usize, f64) = (3, 0.15);
@@ -79,7 +85,7 @@ enum Sizes {
 /// it has been shown.
 struct Model {
     proto: tract_onnx::pb::ModelProto,
-    ready: BTreeMap<[usize; 2], Arc<TypedRunnableModel>>,
+    ready: Mutex<BTreeMap<[usize; 2], Arc<TypedRunnableModel>>>,
     sizes: Sizes,
 }
 
@@ -90,14 +96,29 @@ impl Model {
             .map_err(|error| anyhow!("{} could not be read: {error:#}", path.display()))?;
         Ok(Self {
             proto,
-            ready: BTreeMap::new(),
+            ready: Mutex::default(),
             sizes,
         })
     }
 
     /// What the model makes of a picture `to[0]` wide and `to[1]` high,
     /// given as its planes.
-    fn run(&mut self, to: [usize; 2], planes: Vec<f32>) -> Result<Vec<f32>> {
+    fn run(&self, to: [usize; 2], planes: Vec<f32>) -> Result<Vec<f32>> {
+        let input = Tensor::from_shape(&[1, 3, to[1], to[0]], &planes)
+            .map_err(|error| anyhow!("{error:#}"))?;
+        let given = self
+            .ready_for(to)?
+            .run(tvec!(input.into()))
+            .map_err(|error| anyhow!("the model failed: {error:#}"))?;
+        let values = given[0]
+            .to_plain_array_view::<f32>()
+            .map_err(|error| anyhow!("{error:#}"))?;
+        Ok(values.iter().copied().collect())
+    }
+
+    /// The model ready for a picture `to[0]` wide and `to[1]` high. It is
+    /// made ready once: who needs the same meanwhile waits for it.
+    fn ready_for(&self, to: [usize; 2]) -> Result<Arc<TypedRunnableModel>> {
         // What is made ready: the size itself, or every width of its height.
         let made = match self.sizes {
             Sizes::Each(_) => to,
@@ -106,11 +127,12 @@ impl Model {
                 [0, high]
             }
         };
-        if !self.ready.contains_key(&made) {
+        let mut kept = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        if !kept.contains_key(&made) {
             if let Sizes::Each(most) = self.sizes
-                && self.ready.len() >= most
+                && kept.len() >= most
             {
-                self.ready.clear();
+                kept.clear();
             }
             // The sizes the file notes for what the model gives are those
             // of no picture in particular: they are left out.
@@ -134,17 +156,9 @@ impl Model {
                 .and_then(|model| model.into_optimized())
                 .and_then(|model| model.into_runnable())
                 .map_err(|error| anyhow!("the model could not be made ready: {error:#}"))?;
-            self.ready.insert(made, ready);
+            kept.insert(made, ready);
         }
-        let input = Tensor::from_shape(&[1, 3, to[1], to[0]], &planes)
-            .map_err(|error| anyhow!("{error:#}"))?;
-        let given = self.ready[&made]
-            .run(tvec!(input.into()))
-            .map_err(|error| anyhow!("the model failed: {error:#}"))?;
-        let values = given[0]
-            .to_plain_array_view::<f32>()
-            .map_err(|error| anyhow!("{error:#}"))?;
-        Ok(values.iter().copied().collect())
+        Ok(kept[&made].clone())
     }
 }
 
@@ -157,8 +171,13 @@ struct Engine {
     /// and the letter it is there.
     japanese: Vec<f32>,
     written: Vec<String>,
-    /// The lines found in the picture looked at last, by what tells it.
-    found: Option<(u64, Vec<[usize; 4]>)>,
+    /// The threads the lines are read on, a line a thread, for every picture
+    /// of the process.
+    threads: rayon::ThreadPool,
+    /// The threads the detector shares one picture out among. They are not
+    /// those of the lines: each layer of the model would wait for the lines
+    /// being read to end.
+    shared: Mutex<Executor>,
 }
 
 /// A line as the reader tells it: its letters as they are, and as they are
@@ -240,9 +259,9 @@ fn folder() -> Result<PathBuf> {
 
 /// The models, loaded on first use; the reason they are not at hand where
 /// they are not.
-fn engine() -> &'static Result<Mutex<Engine>, String> {
-    static ENGINE: OnceLock<Result<Mutex<Engine>, String>> = OnceLock::new();
-    ENGINE.get_or_init(|| {
+fn engine() -> Result<&'static Engine> {
+    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+    let loaded = ENGINE.get_or_init(|| {
         let load = || -> Result<Engine> {
             let folder = folder()?;
             let file = |name: &str| -> Result<PathBuf> {
@@ -270,11 +289,26 @@ fn engine() -> &'static Result<Mutex<Engine>, String> {
                 letters,
                 japanese,
                 written,
-                found: None,
+                threads: rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads(LINES))
+                    .thread_name(|n| format!("ocr-line-{n}"))
+                    .build()?,
+                shared: Mutex::new(Executor::multithread_with_name(
+                    threads(PARTS),
+                    "ocr-picture",
+                )),
             })
         };
-        load().map(Mutex::new).map_err(|error| format!("{error:#}"))
-    })
+        load().map_err(|error| format!("{error:#}"))
+    });
+    loaded.as_ref().map_err(|error| anyhow!("{error}"))
+}
+
+/// How many threads the models run on, `most` at most: half of what the
+/// processors run at once, as two on one processor take each other's time.
+fn threads(most: usize) -> usize {
+    let all = std::thread::available_parallelism().map_or(1, usize::from);
+    (all / 2).clamp(1, most)
 }
 
 /// A part of a picture of opaque BGRA pixels resized, as the planes of a
@@ -303,34 +337,22 @@ fn planes(width: usize, pixels: &[u8], [x0, y0, x1, y1]: [usize; 4], to: [usize;
 
 impl Engine {
     /// The boxes of the lines of text in a picture (`[x0, y0, x1, y1]`),
-    /// from the top down. Those of the picture looked at last are kept: a
-    /// picture is looked at for which way up it is, then read.
-    fn lines(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (width, height, pixels.len()).hash(&mut hasher);
-        for sample in pixels.iter().step_by(1021) {
-            sample.hash(&mut hasher);
-        }
-        let key = hasher.finish();
-        if let Some((kept, found)) = &self.found
-            && *kept == key
-        {
-            return Ok(found.clone());
-        }
-        let found = self.detected(width, height, pixels)?;
-        self.found = Some((key, found.clone()));
-        Ok(found)
-    }
-
-    fn detected(&mut self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
+    /// from the top down. A picture looked at while no other is, is shared
+    /// out among threads; one beside it is looked at on this thread alone.
+    /// What is found is the same: the model's sums are split between rows,
+    /// never within one.
+    fn lines(&self, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<[usize; 4]>> {
         let (short, long) = (width.min(height) as f32, width.max(height) as f32);
         let ratio = (SIDES[0] / short).max(1.0).min(SIDES[1] / long);
         let to = [width, height]
             .map(|side| (((side as f32 * ratio) / STEP).round() * STEP).max(STEP) as usize);
-        let map = self
-            .detector
-            .run(to, planes(width, pixels, [0, 0, width, height], to))?;
+        let shown = planes(width, pixels, [0, 0, width, height], to);
+        let shared = self.shared.try_lock();
+        let threads = shared
+            .as_ref()
+            .map_or(Executor::SingleThread, |threads| (**threads).clone());
+        let map = multithread_tract_scope(threads, || self.detector.run(to, shown))?;
+        drop(shared);
         let (w, h) = (to[0], to[1]);
         ensure!(
             map.len() >= w * h,
@@ -394,11 +416,34 @@ impl Engine {
         Ok(found)
     }
 
+    /// What `read` gives of each of the lines in `boxes`, in their order:
+    /// each line on a thread of its own, the longest first, so that no
+    /// thread is left with one when the others are done.
+    fn together<T: Send>(
+        &self,
+        boxes: &[[usize; 4]],
+        read: impl Fn(&[usize; 4]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut order: Vec<usize> = (0..boxes.len()).collect();
+        let long = |b: &[usize; 4]| (b[2] - b[0]).max(b[3] - b[1]) / (b[2] - b[0]).min(b[3] - b[1]);
+        order.sort_by_key(|&i| std::cmp::Reverse(long(&boxes[i])));
+        let mut told = self.threads.install(|| {
+            // Given out one by one in their order, not in halves.
+            order
+                .into_iter()
+                .par_bridge()
+                .map(|i| Ok((i, read(&boxes[i])?)))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        told.sort_unstable_by_key(|(i, _)| *i);
+        Ok(told.into_iter().map(|(_, line)| line).collect())
+    }
+
     /// The letters of the line of text in the box `b` of a picture, each
     /// with where it starts and ends along the line; none where the reader
     /// is not sure of them. Told both ways: as they are, and as the letters
     /// of Japanese.
-    fn letters(&mut self, width: usize, pixels: &[u8], b: [usize; 4]) -> Result<Told> {
+    fn letters(&self, width: usize, pixels: &[u8], b: [usize; 4]) -> Result<Told> {
         let (w, h) = (b[2] - b[0], b[3] - b[1]);
         let wide = ((HIGH as f32 * w as f32 / h as f32).ceil() as usize).clamp(16, WIDEST);
         // As wide as the next step, the rest of it nothing.
@@ -572,27 +617,27 @@ pub(super) fn turned(
     (to_width, to_height, out)
 }
 
+/// The boxes of the lines of text found in a picture.
+pub(super) type Boxes = Vec<[usize; 4]>;
+
 /// How many quarter turns clockwise stand a picture of opaque BGRA pixels
-/// upright: 0 for a picture that is upright, or of which the models cannot
-/// tell. A page scanned on its side shows its lines of text as tall as
-/// lines are long; some of them are read turned both ways, and the
-/// picture is turned the way the reader is sure of far more letters. Lines
-/// that lie level are read as they are and stood on their heads alike. A
-/// text written downwards, whose lines are tall too, reads neither way
-/// turned and stays as it is.
-pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<usize> {
+/// upright, and the boxes of its lines as it is given: 0 for a picture that
+/// is upright, or of which the models cannot tell. A page scanned on its side
+/// shows its lines of text as tall as lines are long; some of them are read
+/// turned both ways, and the picture is turned the way the reader is sure of
+/// far more letters. Lines that lie level are read as they are and stood on
+/// their heads alike. A text written downwards, whose lines are tall too,
+/// reads neither way turned and stays as it is.
+pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<(usize, Boxes)> {
     ensure!(
         width >= 8 && height >= 8 && pixels.len() >= width * height * 4,
         "the picture is too small to read"
     );
-    let engine = engine().as_ref().map_err(|error| anyhow!("{error}"))?;
-    let mut engine = engine
-        .lock()
-        .map_err(|_| anyhow!("the models failed on another picture"))?;
+    let engine = engine()?;
     let boxes = engine.lines(width, height, pixels)?;
     let sides = |b: &[usize; 4]| (b[2] - b[0], b[3] - b[1]);
-    let (mut level, mut upended): (Vec<[usize; 4]>, Vec<[usize; 4]>) = (vec![], vec![]);
-    for b in boxes {
+    let (mut level, mut upended): (Boxes, Boxes) = (vec![], vec![]);
+    for &b in &boxes {
         let (wide, high) = sides(&b);
         if wide >= LONG * high {
             level.push(b);
@@ -607,7 +652,7 @@ pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<usi
         (level, [0, 2])
     };
     if lines.len() < TURN_LINES[0] {
-        return Ok(0);
+        return Ok((0, boxes));
     }
     // Lines of some letters, not the longest: a line across a page takes
     // the reader as long as many short ones.
@@ -615,19 +660,24 @@ pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<usi
         let (wide, high) = sides(b);
         (wide.max(high) / wide.min(high).max(1)).abs_diff(TURN_LENGTH)
     });
-    let mut sure = [0usize; 2];
-    for b in lines.into_iter().take(TURN_LINES[1]) {
-        let (wide, high) = sides(&b);
+    lines.truncate(TURN_LINES[1]);
+    let told = engine.together(&lines, |b| {
+        let (wide, high) = sides(b);
         let mut line = Vec::with_capacity(wide * high * 4);
         for y in b[1]..b[3] {
             line.extend_from_slice(&pixels[(y * width + b[0]) * 4..(y * width + b[2]) * 4]);
         }
+        let mut sure = [0usize; 2];
         for (way, sure) in ways.into_iter().zip(&mut sure) {
             let (w, h, turned) = turned(wide, high, &line, way);
             let told = engine.letters(w, &turned, [0, 0, w, h])?;
-            *sure += told.iter().map(Vec::len).max().unwrap_or(0);
+            *sure = told.iter().map(Vec::len).max().unwrap_or(0);
         }
-    }
+        Ok(sure)
+    })?;
+    let sure = told
+        .iter()
+        .fold([0, 0], |all, line| [all[0] + line[0], all[1] + line[1]]);
     // As it stands (a level picture), or turned a quarter one way; and
     // turned the other way.
     let turn = if lying && sure[0] >= sure[1] {
@@ -636,31 +686,33 @@ pub(super) fn quarters(width: usize, height: usize, pixels: &[u8]) -> Result<usi
         (sure[1], sure[0], ways[1])
     };
     let (best, other, way) = turn;
-    Ok(
-        if way != 0 && best >= TURN_LETTERS && best >= 2 * other.max(1) {
-            way
-        } else {
-            0
-        },
-    )
+    let quarters = if way != 0 && best >= TURN_LETTERS && best >= 2 * other.max(1) {
+        way
+    } else {
+        0
+    };
+    Ok((quarters, boxes))
 }
 
 /// The words the models read in a picture of opaque BGRA pixels, a line of
-/// text a line, each word where it stands in the picture.
-pub(super) fn read(width: usize, height: usize, pixels: &[u8]) -> Result<Lines> {
+/// text a line, each word where it stands in the picture. The `boxes` of
+/// its lines are looked for where they are not at hand ([`quarters`]).
+pub(super) fn read(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    boxes: Option<Boxes>,
+) -> Result<Lines> {
     ensure!(
         width >= 8 && height >= 8 && pixels.len() >= width * height * 4,
         "the picture is too small to read"
     );
-    let engine = engine().as_ref().map_err(|error| anyhow!("{error}"))?;
-    let mut engine = engine
-        .lock()
-        .map_err(|_| anyhow!("the models failed on another picture"))?;
-    let boxes = engine.lines(width, height, pixels)?;
-    let told = boxes
-        .iter()
-        .map(|b| engine.letters(width, pixels, *b))
-        .collect::<Result<Vec<Told>>>()?;
+    let engine = engine()?;
+    let boxes = match boxes {
+        Some(boxes) => boxes,
+        None => engine.lines(width, height, pixels)?,
+    };
+    let told = engine.together(&boxes, |b| engine.letters(width, pixels, *b))?;
     let which = reading(&told);
     let mut lines = vec![];
     for (b, mut told) in boxes.into_iter().zip(told) {

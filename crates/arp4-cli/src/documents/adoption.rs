@@ -52,6 +52,16 @@ impl Batch<'_> {
     }
 }
 
+/// What adoption reads of an inspection of a proposal.
+struct Found {
+    /// The ID its document.yml records.
+    document_id: Value,
+    /// The fingerprint of its content.
+    fingerprint: String,
+    /// Whether its original is the one extracted.
+    source_current: bool,
+}
+
 impl Store {
     /// Whether `id` names a folder of documents rather than one document.
     pub fn is_folder(&self, id: &str) -> Result<bool> {
@@ -115,83 +125,130 @@ impl Store {
             }
             None => None,
         };
-        let mut planned = vec![];
-        let mut skipped = vec![];
+        let area = under(&self.arp, batch.area())?;
+        let mut found = vec![];
         for id in self.ids(batch.area(), scope)? {
-            let dir = under(&under(&self.arp, batch.area())?, &id)?;
-            let row = self.state(&id, &dir, false);
-            let mut skip = json!({"document_id":id,"state":row["state"]});
-            // A proposal import made that nobody changed awaits adoption too.
-            let as_extracted = matches!(batch, Batch::Adopt)
-                && row["state"] == "needs_record"
-                && row["content"].as_str().is_some_and(|content| {
-                    read(&dir.join("proposal.json"), Some("proposal")).is_ok_and(|plan| {
-                        self.holds_as_extracted(&id, &dir, &plan, content)
-                            .unwrap_or(false)
-                    })
-                });
-            if row["state"] != batch.awaits() && !as_extracted {
-                if row["blockers"].as_array().is_some_and(|b| !b.is_empty()) {
-                    skip["blockers"] = row["blockers"].clone();
-                }
-                if let Some(error) = row.get("error") {
-                    skip["error"] = error.clone();
-                }
-                // As import --adopt says why it left a proposal.
-                if matches!(batch, Batch::Adopt)
-                    && row["state"] == "needs_record"
-                    && let Ok(Some(reason)) = self.kept_from_proposal(&id)
-                {
-                    skip["reason"] = json!(reason);
-                }
-                skipped.push(skip);
-                continue;
-            }
-            if !matches!(batch, Batch::Review { .. }) && row["no_changes"] == true {
-                skip["reason"] = json!("no_changes");
-                skipped.push(skip);
-                continue;
-            }
-            if let Some(expected) = &expected {
-                let reason = match expected.get(id.as_str()) {
-                    None => Some("not_planned"),
-                    Some(content) if row["content"] != *content => Some("changed_since_plan"),
-                    Some(_) => None,
-                };
-                if let Some(reason) = reason {
-                    skip["reason"] = json!(reason);
-                    skipped.push(skip);
-                    continue;
-                }
-            }
-            planned.push(json!({"document_id":id,"content":row["content"]}));
+            let dir = under(&area, &id)?;
+            found.push((id, dir));
         }
-        if dry_run {
-            return Ok(json!({"planned":planned,"skipped":skipped}));
-        }
-        let mut done = vec![];
-        let mut failed = vec![];
-        for document in planned {
-            let id = string(&document["document_id"])?;
+        // Each is taken right after it is found to await the step, while what
+        // its inspection found is known: only so many inspections are kept.
+        let work = |(id, dir): &(String, PathBuf)| -> std::result::Result<Result<Value>, Value> {
+            let row = self.awaiting(batch, id, dir, expected.as_ref())?;
+            if dry_run {
+                return Ok(Ok(json!({"document_id":id,"content":row["content"]})));
+            }
             let taken = match batch {
                 Batch::Record {
                     model,
                     actor,
                     prompt,
-                } => self.record(id, model, actor, prompt),
-                Batch::Adopt => self.adopt(id),
-                Batch::Review { reviewer } => self.review(id, reviewer),
+                } => self.record(id, model, actor, prompt).map(|_| ()),
+                Batch::Adopt => self.adopt_awaiting(dir, &row),
+                Batch::Review { reviewer } => self.review(id, reviewer).map(|_| ()),
             };
-            match taken {
-                Ok(_) => done.push(json!(id)),
-                Err(error) => {
+            Ok(taken.map(|()| json!(id)))
+        };
+        let large = |(id, _): &(String, PathBuf)| self.large_source(id);
+        let results = if dry_run {
+            // Nothing is written, not even the folder of the stages.
+            crate::data::in_turn(&found, large, work)
+        } else {
+            self.beside_each_other(&found, large, work)?
+        };
+        let mut planned = vec![];
+        let mut skipped = vec![];
+        let mut done = vec![];
+        let mut failed = vec![];
+        for ((id, _), result) in found.iter().zip(results) {
+            match result {
+                Err(skip) => skipped.push(skip),
+                Ok(Ok(plan)) if dry_run => planned.push(plan),
+                Ok(Ok(taken)) => done.push(taken),
+                Ok(Err(error)) => {
                     failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
                 }
             }
         }
+        if dry_run {
+            return Ok(json!({"planned":planned,"skipped":skipped}));
+        }
         let mut result = json!({"skipped":skipped,"failed":failed});
         result[batch.done()] = json!(done);
         Ok(result)
+    }
+
+    /// The status row of the document or proposal `id` in `dir` when it awaits
+    /// `batch` and is, with a plan, as `expected` lists it. Otherwise the error
+    /// is what the reply lists it as skipped with.
+    fn awaiting(
+        &self,
+        batch: &Batch,
+        id: &str,
+        dir: &Path,
+        expected: Option<&BTreeMap<&str, &str>>,
+    ) -> std::result::Result<Value, Value> {
+        let row = self.state(id, dir, false);
+        let mut skip = json!({"document_id":id,"state":row["state"]});
+        // A proposal import made that nobody changed awaits adoption too.
+        let as_extracted = matches!(batch, Batch::Adopt)
+            && row["state"] == "needs_record"
+            && row["content"].as_str().is_some_and(|content| {
+                read(&dir.join("proposal.json"), Some("proposal")).is_ok_and(|plan| {
+                    self.holds_as_extracted(id, dir, &plan, content)
+                        .unwrap_or(false)
+                })
+            });
+        if row["state"] != batch.awaits() && !as_extracted {
+            if row["blockers"].as_array().is_some_and(|b| !b.is_empty()) {
+                skip["blockers"] = row["blockers"].clone();
+            }
+            if let Some(error) = row.get("error") {
+                skip["error"] = error.clone();
+            }
+            // As import --adopt says why it left a proposal.
+            if matches!(batch, Batch::Adopt)
+                && row["state"] == "needs_record"
+                && let Ok(Some(reason)) = self.kept_from_proposal(id)
+            {
+                skip["reason"] = json!(reason);
+            }
+            return Err(skip);
+        }
+        if !matches!(batch, Batch::Review { .. }) && row["no_changes"] == true {
+            skip["reason"] = json!("no_changes");
+            return Err(skip);
+        }
+        if let Some(expected) = expected {
+            let reason = match expected.get(id) {
+                None => Some("not_planned"),
+                Some(content) if row["content"] != *content => Some("changed_since_plan"),
+                Some(_) => None,
+            };
+            if let Some(reason) = reason {
+                skip["reason"] = json!(reason);
+                return Err(skip);
+            }
+        }
+        Ok(row)
+    }
+
+    /// Adopts the proposal in `dir`, which [`Self::awaiting`] just found to
+    /// await it with the status `row`, on what that found.
+    fn adopt_awaiting(&self, dir: &Path, row: &Value) -> Result<()> {
+        let found = Found {
+            document_id: row["document_id"].clone(),
+            fingerprint: string(&row["content"])?.to_owned(),
+            source_current: row["source_current"] == true,
+        };
+        let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
+        // Not recorded, it awaits adoption only as import extracted it.
+        if row["state"] == "needs_record" {
+            self.adopt_extracted(dir, &plan, &found)?;
+        } else {
+            self.adopt_inspected(dir, &plan, &found)?;
+        }
+        Ok(())
     }
 
     pub(super) fn formation(&self, dir: &Path) -> Result<(Value, String)> {
@@ -260,13 +317,14 @@ impl Store {
     /// or was changed, or that is adopted as extracted.
     pub fn kept_from_proposal(&self, id: &str) -> Result<Option<&'static str>> {
         let dir = self.proposal(id)?;
+        if dir.join("formation.json").exists() {
+            return Ok(None);
+        }
         let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
         let Some(content) = self.fingerprint(&dir)? else {
             return Ok(None);
         };
-        if dir.join("formation.json").exists()
-            || !self.names_content(&dir, &plan, "extracted", &content, &Planned::new())?
-        {
+        if !self.names_content(&dir, &plan, "extracted", &content, &Planned::new())? {
             return Ok(None);
         }
         self.kept_from_import(id)
@@ -293,6 +351,18 @@ impl Store {
             ],
         )
     }
+    /// Whether the original of `id` is one worked on with no other large one
+    /// beside it.
+    fn large_source(&self, id: &str) -> bool {
+        self.source_path(id)
+            .is_ok_and(|source| import::large_original(&self.root.join(source)))
+    }
+    /// [`Self::adopt_import`] of each of `ids`, several at once, with the
+    /// results in their order.
+    pub fn adopt_imports(&self, ids: &[String]) -> Result<Vec<Result<Value>>> {
+        let large = |id: &String| self.large_source(id);
+        self.beside_each_other(ids, large, |id| self.adopt_import(id))
+    }
     /// Adopts the proposal import just made of `id` as it is, recorded as formed
     /// by import rather than by an actor, model and prompt. The adopted document
     /// is then `imported` until its content is edited. A proposal is left for
@@ -307,22 +377,28 @@ impl Store {
             !dir.join("formation.json").exists(),
             "proposal already recorded; adopt it"
         );
-        // Only what adoption reads of the inspection is kept, and the proposal
-        // is adopted on it rather than inspected again: the formation written
-        // here is no part of what inspection reads of a proposal.
-        let (document_id, fingerprint, source_current) = {
-            let (inspected, _) = self.inspect_records(&dir, false, false)?;
-            (
-                inspected.meta["document_id"].clone(),
-                inspected.fingerprint,
-                inspected.source_current,
-            )
-        };
-        let f = json!({"schema_version":"1","content":fingerprint,"by":"import"});
-        write(&dir.join("formation.json"), &f)?;
+        let found = self.found(&dir)?;
         let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
-        let mut adopted =
-            self.adopt_inspected(&dir, &plan, &document_id, &fingerprint, source_current)?;
+        self.adopt_extracted(&dir, &plan, &found)
+    }
+    /// What adoption reads of an inspection of the proposal in `dir`; the rest
+    /// of the inspection is let go.
+    fn found(&self, dir: &Path) -> Result<Found> {
+        let (inspected, _) = self.inspect_records(dir, false, false)?;
+        Ok(Found {
+            document_id: inspected.meta["document_id"].clone(),
+            fingerprint: inspected.fingerprint,
+            source_current: inspected.source_current,
+        })
+    }
+    /// Adopts the proposal in `dir`, whose `plan` is its proposal.json and
+    /// which was found to hold what import extracted, recorded as formed by
+    /// import. It is not inspected again: the formation written here is no part
+    /// of what inspection reads of a proposal.
+    fn adopt_extracted(&self, dir: &Path, plan: &Value, found: &Found) -> Result<Value> {
+        let f = json!({"schema_version":"1","content":found.fingerprint,"by":"import"});
+        write(&dir.join("formation.json"), &f)?;
+        let mut adopted = self.adopt_inspected(dir, plan, found)?;
         if adopted.get("state").is_none() {
             adopted["state"] = json!("adopted_as_extracted");
         }
@@ -385,9 +461,9 @@ impl Store {
     pub fn adopt(&self, id: &str) -> Result<Value> {
         let proposal = self.proposal_to(id, "adopt")?;
         let plan = read(&proposal.join("proposal.json"), Some("proposal"))?;
-        let (result, _) = self.inspect_records(&proposal, false, false)?;
-        if self.holds_as_extracted(id, &proposal, &plan, &result.fingerprint)? {
-            return self.adopt_import(id);
+        let found = self.found(&proposal)?;
+        if self.holds_as_extracted(id, &proposal, &plan, &found.fingerprint)? {
+            return self.adopt_extracted(&proposal, &plan, &found);
         }
         if let Some(reason) = self.kept_from_proposal(id)? {
             let (message, next) = Self::adoption_over_work(id, reason);
@@ -402,13 +478,7 @@ impl Store {
         let extracted = self
             .formation(&proposal)
             .is_ok_and(|(f, _)| formed_by_arp(&f));
-        let mut adopted = self.adopt_inspected(
-            &proposal,
-            &plan,
-            &result.meta["document_id"],
-            &result.fingerprint,
-            result.source_current,
-        )?;
+        let mut adopted = self.adopt_inspected(&proposal, &plan, &found)?;
         if extracted && adopted.get("state").is_none() {
             adopted["state"] = json!("adopted_as_extracted");
         }
@@ -441,16 +511,14 @@ impl Store {
             && self.kept_from_import(id)?.is_none())
     }
     /// Adopts `proposal`, whose `plan` is its proposal.json, on what its
-    /// inspection found: the `document_id` it records, the `fingerprint` of its
-    /// content and whether its original is the one extracted.
-    fn adopt_inspected(
-        &self,
-        proposal: &Path,
-        plan: &Value,
-        document_id: &Value,
-        fingerprint: &str,
-        source_current: bool,
-    ) -> Result<Value> {
+    /// inspection `found`. The files of both are hashed again before the
+    /// proposal is put in place, as they may have changed since.
+    fn adopt_inspected(&self, proposal: &Path, plan: &Value, found: &Found) -> Result<Value> {
+        let Found {
+            document_id,
+            fingerprint,
+            source_current,
+        } = found;
         let (f, formation) = self.formation(proposal)?;
         ensure!(
             plan["document_id"] == *document_id
@@ -459,12 +527,11 @@ impl Store {
         );
         let doc_id = string(&plan["document_id"])?;
         let current = self.document(doc_id)?;
-        ensure!(
-            self.fingerprint(&current)? == plan["base"].as_str().map(str::to_owned),
-            "authority changed since import"
-        );
+        let base = plan["base"].as_str();
+        let held = self.fingerprint(&current)?;
+        ensure!(held.as_deref() == base, "authority changed since import");
         ensure!(source_current, "source changed; re-import before adoption");
-        if self.fingerprint(&current)?.as_deref() == Some(fingerprint) {
+        if held.as_ref() == Some(fingerprint) {
             remove_folder(
                 proposal,
                 "remove the proposal holding what the document holds",
@@ -478,8 +545,8 @@ impl Store {
         let review = self.kept_review(&current, proposal, &formation)?;
         let registry_entries = self.registry_entries_changed(&current, proposal)?;
         ensure!(
-            self.fingerprint(&current)? == plan["base"].as_str().map(str::to_owned)
-                && self.fingerprint(proposal)?.as_deref() == Some(fingerprint),
+            self.fingerprint(&current)?.as_deref() == base
+                && self.fingerprint(proposal)?.as_ref() == Some(fingerprint),
             "document changed during adoption"
         );
         let dest = current.clone();
@@ -544,6 +611,7 @@ impl Store {
             "put the proposal in place of the document",
         ));
         let parent = dest.parent().unwrap();
+        let _placing = import::placing();
         fs::create_dir_all(parent)?;
         for (done, (from, to, what)) in steps.iter().enumerate() {
             let Err(error) = move_path(from, to, what) else {
@@ -895,6 +963,88 @@ mod tests {
         // Documents adopted as extracted await no review.
         assert_eq!(reviewed["reviewed"], json!([]));
         assert_eq!(reviewed["skipped"].as_array().unwrap().len(), 2);
+    }
+
+    /// A batch adopts proposals recorded and those import extracted alike, as
+    /// adopting each does.
+    #[test]
+    fn a_batch_adopts_recorded_and_extracted_proposals() {
+        let project = Project::empty();
+        project.import(BOOK, &one_cell("前"));
+        project.import("one.html", &page("一"));
+        edit_proposal(&project, "前", "後");
+        let store = &project.store;
+        let adopt = || store.batch(&Batch::Adopt, None, None, false).unwrap();
+        // The edited one is left until it is recorded.
+        let first = adopt();
+        assert_eq!(first["adopted"], json!(["one.html"]));
+        assert_eq!(first["skipped"][0]["state"], "needs_record");
+        store
+            .record(BOOK, "model", "actor", &prompt(&project))
+            .unwrap();
+        assert_eq!(adopt()["adopted"], json!([BOOK]));
+        assert_eq!(project.shown("S"), ["A1=後"]);
+        let state = |id| {
+            let dir = store.document(id).unwrap();
+            store.state(id, &dir, false)["state"].clone()
+        };
+        assert_eq!(state("one.html"), "adopted_as_extracted");
+        assert_eq!(state(BOOK), "needs_review");
+    }
+
+    /// A batch works on several documents at once: its lists stay in the order
+    /// of the IDs, one that cannot be adopted stops no other, and no folder of
+    /// the adoptions is left.
+    #[test]
+    fn a_batch_of_many_lists_them_in_order_and_leaves_no_folder() {
+        let project = Project::empty();
+        let ids: Vec<String> = (0..12).map(|n| format!("f{}/{n:02}.html", n % 3)).collect();
+        for id in &ids {
+            project.import(id, &page(id));
+        }
+        fs::write(project.original(&ids[4]), page("changed")).unwrap();
+        let mut expected = ids.clone();
+        expected.remove(4);
+        expected.sort();
+        let store = &project.store;
+        let planned = store.batch(&Batch::Adopt, None, None, true).unwrap();
+        assert!(!store.arp.join("work").exists());
+        let listed: Vec<&str> = array(&planned["planned"])
+            .unwrap()
+            .iter()
+            .map(|plan| plan["document_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, expected);
+        let done = store.batch(&Batch::Adopt, None, None, false).unwrap();
+        assert_eq!(done["adopted"], json!(expected));
+        assert_eq!(done["failed"], json!([]));
+        assert_eq!(done["skipped"][0]["document_id"], ids[4].as_str());
+        assert_eq!(done["skipped"][0]["blockers"], json!(["source_changed"]));
+        assert_eq!(store.ids("documents", None).unwrap(), expected);
+        assert_eq!(store.ids("changes", None).unwrap(), [ids[4].as_str()]);
+        assert!(!store.arp.join("work").exists());
+    }
+
+    /// Adoption on what an inspection found hashes the files again: neither a
+    /// proposal nor an adopted document changed since is lost.
+    #[test]
+    fn a_batch_adopts_nothing_changed_after_it_was_inspected() {
+        let project = Project::workbook(&book(&cells(&[("A1", "一")])));
+        project.import(BOOK, &one_cell("二"));
+        let store = &project.store;
+        let dir = store.proposal(BOOK).unwrap();
+        let row = store.awaiting(&Batch::Adopt, BOOK, &dir, None).unwrap();
+        for folder in [dir.clone(), store.document(BOOK).unwrap()] {
+            let path = folder.join("layout.yml");
+            let kept = fs::read(&path).unwrap();
+            fs::write(&path, [&kept[..], b"# changed\n"].concat()).unwrap();
+            let refused = error(store.adopt_awaiting(&dir, &row).map(Value::from));
+            assert!(refused.contains("changed"), "{refused}");
+            assert!(dir.join("proposal.json").is_file());
+            fs::write(&path, kept).unwrap();
+        }
+        store.adopt_awaiting(&dir, &row).unwrap();
+        assert_eq!(project.shown("S"), ["A1=二"]);
     }
 
     /// A plan saved by a dry run takes only what it lists, as it was.

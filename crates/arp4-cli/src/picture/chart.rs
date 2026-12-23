@@ -162,13 +162,6 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
         return standing;
     }
     let (width, height) = (regions.width, regions.height);
-    let mut pixels = vec![255u8; width * height * 4];
-    for y in 0..width {
-        for x in 0..height {
-            let from = ((height - 1 - x) * width + (width - 1 - y)) * 4;
-            pixels[(y * height + x) * 4..][..4].copy_from_slice(&regions.pixels[from..from + 4]);
-        }
-    }
     let turned_words: Vec<Word> = words
         .iter()
         .map(|word| {
@@ -180,6 +173,18 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
             }
         })
         .collect();
+    // Turning the picture takes far longer than telling that its numbers,
+    // as those of a text, are of no axis.
+    if value_axis(&turned_words, &plain, em).is_none() {
+        return standing;
+    }
+    let mut pixels = vec![255u8; width * height * 4];
+    for y in 0..width {
+        for x in 0..height {
+            let from = ((height - 1 - x) * width + (width - 1 - y)) * 4;
+            pixels[(y * height + x) * 4..][..4].copy_from_slice(&regions.pixels[from..from + 4]);
+        }
+    }
     let turned = Regions::of(height, width, &pixels, regions.reach);
     let lying = Lying {
         words,
@@ -211,19 +216,15 @@ pub(crate) fn find(regions: &Regions<'_>, words: &[Word], em: f64, scale: f64) -
     Some(chart)
 }
 
-/// The chart of [`find`], its bars standing: `plain` tells which of the
-/// words are numbers that may be those of the value axis, and `lying`
-/// the picture as it was before it was turned for its bars to stand.
-fn read(
-    regions: &Regions<'_>,
-    words: &[Word],
-    plain: &[bool],
-    em: f64,
-    scale: f64,
-    lying: Option<&Lying<'_>>,
-) -> Option<Value> {
-    let (width, height) = (regions.width, regions.height);
-    let ground = regions.ground_colour();
+/// The numbers along a value axis with where they are written, and the line
+/// that fits them ([`value_axis`]).
+type ValueAxis<'w> = (Vec<(&'w Word, f64)>, (f64, f64, f64));
+
+/// The numbers along the value axis of a chart whose bars stand, and the
+/// value at each height: the mean height and value of the numbers, and the
+/// value a pixel. `plain` tells which of the words are numbers that may be
+/// of the axis; none where no such numbers lie evenly over one another.
+fn value_axis<'w>(words: &'w [Word], plain: &[bool], em: f64) -> Option<ValueAxis<'w>> {
     // The numbers along the value axis: those written one over the other,
     // their right ends in line, as many as there are.
     let numbers: Vec<(&Word, f64)> = words
@@ -300,7 +301,25 @@ fn read(
             }
         }
     }
-    let (my, mv, per_pixel) = fit?;
+    Some((scale_numbers, fit?))
+}
+
+/// The chart of [`find`], its bars standing: `plain` tells which of the
+/// words are numbers that may be those of the value axis, and `lying`
+/// the picture as it was before it was turned for its bars to stand.
+fn read(
+    regions: &Regions<'_>,
+    words: &[Word],
+    plain: &[bool],
+    em: f64,
+    scale: f64,
+    lying: Option<&Lying<'_>>,
+) -> Option<Value> {
+    let (width, height) = (regions.width, regions.height);
+    let ground = regions.ground_colour();
+    let right = |word: &Word| word.rect[0] + word.rect[2];
+    let middle = |word: &Word| word.rect[1] + word.rect[3] / 2.0;
+    let (scale_numbers, (my, mv, per_pixel)) = value_axis(words, plain, em)?;
     let value_at = |y: f64| mv + per_pixel * (y - my);
     let values: Vec<f64> = scale_numbers.iter().map(|(_, value)| *value).collect();
     let (low, high) = (

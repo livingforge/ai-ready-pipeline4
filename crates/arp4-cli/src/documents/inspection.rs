@@ -898,6 +898,7 @@ impl Store {
             if pending > 0 {
                 blockers.push("unresolved_mappings");
             }
+            let mut no_changes = false;
             if is_proposal {
                 let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
                 ensure!(
@@ -905,9 +906,11 @@ impl Store {
                     "proposal identity mismatch"
                 );
                 let current = self.document(string(&r.meta["document_id"])?)?;
-                if self.fingerprint(&current)? != plan["base"].as_str().map(str::to_owned) {
+                let held = self.fingerprint(&current)?;
+                if held.as_deref() != plan["base"].as_str() {
                     blockers.push("authority_changed");
                 }
+                no_changes = held.as_ref() == Some(&r.fingerprint);
             }
             let state = if !blockers.is_empty() {
                 "blocked"
@@ -925,12 +928,6 @@ impl Store {
                 "adopted_as_extracted"
             } else {
                 "needs_review"
-            };
-            let no_changes = if is_proposal {
-                let current = self.document(id)?;
-                self.fingerprint(&current)?.as_deref() == Some(&r.fingerprint)
-            } else {
-                false
             };
             Ok(
                 json!({"document_id":r.meta["document_id"],"directory":dir,"reviewed":r.reviewed,
@@ -978,6 +975,23 @@ struct ValidatedContent {
     expected: BTreeMap<String, BTreeSet<String>>,
     /// The pages kept, whole, by page ID.
     kept: BTreeMap<String, elements::GridPage>,
+}
+
+/// The drawings of the sheets by the name of their sheet and their ID, the
+/// first of those that share both.
+fn drawings_by_id(extraction: &Extraction) -> HashMap<(&str, &str), &Value> {
+    let mut drawings = HashMap::default();
+    for sheet in &extraction.sheets {
+        let Some(name) = sheet["name"].as_str() else {
+            continue;
+        };
+        for drawing in sheet["drawings"].as_array().into_iter().flatten() {
+            if let Some(id) = drawing["id"].as_str() {
+                drawings.entry((name, id)).or_insert(drawing);
+            }
+        }
+    }
+    drawings
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,6 +1046,9 @@ fn validate_coverage(
             .expect("a covered cell's sheet is indexed")[place];
         !std::mem::replace(bit, true)
     };
+    // The drawings by sheet name and ID, made for the first shape looked up:
+    // a sheet may hold thousands, each with an entry.
+    let drawings = std::cell::LazyCell::new(|| drawings_by_id(extraction));
     let mut destinations = HashSet::default();
     // Written positions are checked against the merges as they stand after
     // the operations: an insertion inside a merge grows it over the new cells.
@@ -1231,12 +1248,8 @@ fn validate_coverage(
                 let Some(MappingTarget::Shape { sheet, shape }) = mapped_target else {
                     bail!("shape writeback requires a shape target");
                 };
-                let old = extraction
-                    .sheets
-                    .iter()
-                    .filter(|s| s["name"] == sheet)
-                    .flat_map(|s| s["drawings"].as_array().into_iter().flatten())
-                    .find(|d| d["id"] == shape)
+                let old = drawings
+                    .get(&(sheet, shape))
                     .with_context(|| format!("shape {shape} on {sheet} is missing"))?["text"]
                     .as_str()
                     .unwrap_or("");
@@ -1413,5 +1426,20 @@ mod tests {
                 .err()
                 .is_some_and(|e| e.to_string() == "duplicate extraction cell")
         );
+    }
+
+    /// A drawing is found by its sheet's name and its ID, the first of those
+    /// that share both, over all sheets of one name.
+    #[test]
+    fn the_drawings_are_found_by_sheet_and_id() {
+        let extraction = crate::extraction::sample(json!({"sheets":[
+            {"name":"A","cells":[],"drawings":[{"id":"d#1","text":"a"},{"id":"d#1","text":"b"},{"text":"c"}]},
+            {"name":"B","cells":[]},
+            {"name":"A","cells":[],"drawings":[{"id":"d#1","text":"d"},{"id":"d#2","text":"e"}]}]}));
+        let drawings = drawings_by_id(&extraction);
+        let text = |sheet, id| drawings.get(&(sheet, id)).map(|d| d["text"].clone());
+        assert_eq!(text("A", "d#1"), Some(json!("a")));
+        assert_eq!(text("A", "d#2"), Some(json!("e")));
+        assert_eq!((text("B", "d#1"), text("A", "d#3")), (None, None));
     }
 }

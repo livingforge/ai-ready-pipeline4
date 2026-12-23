@@ -700,9 +700,13 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             let mut reviews_kept = vec![];
                             let mut not_adopted = vec![];
                             let mut failed = array(&result["failed"])?.clone();
-                            for id in array(&result["imported"])?.clone() {
-                                let id = string(&id)?;
-                                match store.adopt_import(id) {
+                            let imported = array(&result["imported"])?
+                                .iter()
+                                .map(|id| Ok(string(id)?.to_owned()))
+                                .collect::<Result<Vec<_>>>()?;
+                            for (id, taken) in imported.iter().zip(store.adopt_imports(&imported)?)
+                            {
+                                match taken {
                                     Ok(taken) if taken["state"] == "adopted_as_extracted" => {
                                         adopted.push(json!(id))
                                     }

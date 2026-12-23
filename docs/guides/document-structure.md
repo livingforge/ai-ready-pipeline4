@@ -109,7 +109,7 @@ ocr/
   PP-OCRv6_small_rec.onnx
 ```
 
-モデルを動かす処理は `arp4` の実行ファイルに入っています。ほかのライブラリ（DLLやVisual C++のランタイム）は不要で、利用状況などを外部へ送る機能もありません。配布するときは `third-party/ppocr` のライセンス文書（`RapidOCR-LICENSE.txt`、`RapidOCR-MODEL_LICENSES.md`）を添えます。漢字の字体の対応表と語の一覧は実行ファイルに入っているので、モデルを置かない場合も `third-party/unihan/LICENSE.txt` と、`third-party/sudachidict` の `LICENSE-2.0.txt`・`LEGAL` を添えます。モデルを使うと画像1枚あたり1秒前後かかり、初めて読む大きさの画像や行では準備のために0.2秒ほど余分にかかります。出所とハッシュは `third-party/ppocr/README.md` にあります。
+モデルを動かす処理は `arp4` の実行ファイルに入っています。ほかのライブラリ（DLLやVisual C++のランタイム）は不要で、利用状況などを外部へ送る機能もありません。配布するときは `third-party/ppocr` のライセンス文書（`RapidOCR-LICENSE.txt`、`RapidOCR-MODEL_LICENSES.md`）を添えます。漢字の字体の対応表と語の一覧は実行ファイルに入っているので、モデルを置かない場合も `third-party/unihan/LICENSE.txt` と、`third-party/sudachidict` の `LICENSE-2.0.txt`・`LEGAL` を添えます。モデルを使うと画像1枚あたり1秒前後（文字の多いスキャン1ページでは5秒前後）かかり、初めて読む大きさの画像や行では準備のために0.2秒ほど余分にかかります。取り込みでは画像を最大4枚ずつ同時に読みます。出所とハッシュは `third-party/ppocr/README.md` にあります。
 
 
 ### 画像の文字以外の読み取り

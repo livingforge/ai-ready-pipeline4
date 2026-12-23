@@ -45,28 +45,71 @@ pub(crate) fn calmed(width: usize, height: usize, pixels: &[u8], grain: i32) -> 
     let mut out = pixels.to_vec();
     for _ in 0..2 {
         let from = out.clone();
+        let mut middles = vec![[0u8; 3]; width];
         for y in 0..height {
-            for x in 0..width {
+            for c in 0..3 {
+                middles_along(&from, [width, height], y, c, &mut middles);
+            }
+            for (x, middle) in middles.iter().enumerate() {
                 let i = 4 * (y * width + x);
-                let mut middle = [0u8; 3];
-                for (c, middle) in middle.iter_mut().enumerate() {
-                    let mut near = [0u8; 25];
-                    for (n, value) in near.iter_mut().enumerate() {
-                        let nx = (x + n % 5).saturating_sub(2).min(width - 1);
-                        let ny = (y + n / 5).saturating_sub(2).min(height - 1);
-                        *value = from[4 * (ny * width + nx) + c];
-                    }
-                    *middle = *near.select_nth_unstable(12).1;
-                }
                 let stroke =
                     (0..3).any(|c| (i32::from(pixels[i + c]) - i32::from(middle[c])).abs() > keep);
                 if !stroke {
-                    out[i..i + 3].copy_from_slice(&middle);
+                    out[i..i + 3].copy_from_slice(middle);
                 }
             }
         }
     }
     out
+}
+
+/// The middle value of channel `c` in the five by five about each pixel of
+/// the row `y` of a picture, the pixels at its edges standing for those
+/// beyond. How often each value stands in the square is kept from one pixel
+/// to the next, of which it loses a column and gains one: sorting the square
+/// at every pixel took seconds for a scanned page.
+fn middles_along(
+    pixels: &[u8],
+    [width, height]: [usize; 2],
+    y: usize,
+    c: usize,
+    middles: &mut [[u8; 3]],
+) {
+    const HALF: usize = 12;
+    let rows: [usize; 5] =
+        std::array::from_fn(|n| 4 * width * (y + n).saturating_sub(2).min(height - 1) + c);
+    // The column `n` columns after the one two before the first.
+    let column = |n: usize| {
+        let x = 4 * n.saturating_sub(2).min(width - 1);
+        rows.map(|row| usize::from(pixels[row + x]))
+    };
+    let mut held = [0usize; 256];
+    for value in (0..5).flat_map(column) {
+        held[value] += 1;
+    }
+    // The middle value, and how many of the square are less.
+    let (mut middle, mut less) = (0, 0);
+    for (x, found) in middles.iter_mut().enumerate() {
+        if x > 0 {
+            for value in column(x - 1) {
+                held[value] -= 1;
+                less -= usize::from(value < middle);
+            }
+            for value in column(x + 4) {
+                held[value] += 1;
+                less += usize::from(value < middle);
+            }
+        }
+        while less > HALF {
+            middle -= 1;
+            less -= held[middle];
+        }
+        while less + held[middle] <= HALF {
+            less += held[middle];
+            middle += 1;
+        }
+        found[c] = middle as u8;
+    }
 }
 
 /// The largest difference between the channels of two colours.
@@ -688,7 +731,7 @@ pub(crate) fn geometry(rows: &[Option<(f64, f64)>]) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Regions, calmed, geometry, grain};
+    use super::{Regions, calmed, geometry, grain, middles_along};
 
     #[test]
     fn worn_corners_are_no_rounding_and_a_parallelogram_leans_as_it_is_drawn() {
@@ -759,6 +802,49 @@ mod tests {
         let pixels = picture(100, 40, |x, _| 150 + x as u8);
         let regions = Regions::of(100, 40, &pixels, 3);
         assert_eq!(regions.list.len(), 1);
+    }
+
+    #[test]
+    fn the_middle_values_along_a_row_are_those_of_the_sorted_squares() {
+        let mut seed = 5u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        for (width, height) in [(1, 1), (2, 3), (3, 2), (4, 9), (17, 11), (40, 6)] {
+            // Any values, and those of a grainy picture with a few strokes.
+            for grainy in [false, true] {
+                let pixels: Vec<u8> = (0..4 * width * height)
+                    .map(|_| match next() {
+                        value if !grainy => value,
+                        value if value < 30 => value,
+                        value => 240 + value % 16,
+                    })
+                    .collect();
+                for y in 0..height {
+                    let mut found = vec![[0u8; 3]; width];
+                    for c in 0..3 {
+                        middles_along(&pixels, [width, height], y, c, &mut found);
+                    }
+                    for (x, found) in found.iter().enumerate() {
+                        let sorted = [0, 1, 2].map(|c| {
+                            let mut near: Vec<u8> = (0..25)
+                                .map(|n| {
+                                    let nx = (x + n % 5).saturating_sub(2).min(width - 1);
+                                    let ny = (y + n / 5).saturating_sub(2).min(height - 1);
+                                    pixels[4 * (ny * width + nx) + c]
+                                })
+                                .collect();
+                            near.sort_unstable();
+                            near[12]
+                        });
+                        assert_eq!(*found, sorted, "{width}x{height} at {x}, {y}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

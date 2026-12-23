@@ -4,6 +4,7 @@ use super::sheet_edit::{base_changed, rejection};
 use super::*;
 use crate::fonts::FontEdit;
 use foldhash::HashMap;
+use std::collections::hash_map::Entry;
 
 /// The most edits of a refused request tried one at a time, to name those
 /// the original's writer refuses.
@@ -551,6 +552,8 @@ impl Store {
                 .iter()
                 .map(|(page, sheet)| Ok((string(&sheet["name"])?.to_owned(), page.clone())))
                 .collect::<Result<_>>()?;
+            // The rows and columns of each page, read once for all its edits.
+            let mut lines_of: HashMap<&str, identity::KeyLines> = HashMap::default();
             for &index in indices {
                 let edit = &edits[index];
                 let (Some(sheet), Some(cell)) = (edit["sheet"].as_str(), edit["cell"].as_str())
@@ -560,14 +563,19 @@ impl Store {
                 let (Some(page), Ok(_)) = (page_of.get(sheet), excel::coordinate(cell)) else {
                     continue;
                 };
-                let lines = identity::KeyLines::new(current.sheet(page)?);
+                let lines = match lines_of.entry(page.as_str()) {
+                    Entry::Occupied(lines) => lines.into_mut(),
+                    Entry::Vacant(place) => {
+                        place.insert(identity::KeyLines::new(current.sheet(page)?))
+                    }
+                };
                 let (column, row) = excel::coordinate(cell)?;
                 if lines.get("rows", &format!("r{row}")).is_some()
                     && lines.get("columns", &excel::column_name(column)?).is_some()
                 {
                     continue;
                 }
-                identity::reach_cell(&mut current, page, cell)?;
+                identity::reach_cell(&mut current, page, lines, cell)?;
             }
         }
         let originals: BTreeSet<&str> = extraction

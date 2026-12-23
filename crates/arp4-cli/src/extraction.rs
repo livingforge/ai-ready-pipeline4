@@ -1955,7 +1955,14 @@ pub fn share(staged: &Path, store: &Path, key: &str) -> Result<PathBuf> {
         std::fs::remove_file(staged)?;
     } else {
         std::fs::create_dir_all(store)?;
-        data::move_path(staged, &path, "store the extraction")?;
+        // Another original of the same content, imported beside this one, may
+        // have put the same bytes there since.
+        if let Err(error) = data::move_path(staged, &path, "store the extraction") {
+            if !path.is_file() || data::hash_file(&path, false)? != key {
+                return Err(error);
+            }
+            std::fs::remove_file(staged)?;
+        }
     }
     Ok(path)
 }
@@ -2601,7 +2608,7 @@ mod tests {
         // threads check them.
         let rows = LINES_AT_ONCE * VIEW_PART / 2 + 3;
         let csv: String = (0..rows).map(|row| format!("{row},x{row}\n")).collect();
-        let sheet = crate::native_text::delimited(&csv, b',').unwrap();
+        let sheet = crate::native_text::delimited(&csv, b',').unwrap().0;
         let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
         let extraction = Extraction::from_value(json!({"schema_version":"8","document_id":"data.csv",
             "source":source,"parser":"arp4-rust/test;native-text/1",
@@ -2650,7 +2657,7 @@ mod tests {
 
     #[test]
     fn the_links_of_a_sheet_are_held_as_lines_and_each_part_is_checked() {
-        let sheet = crate::native_text::delimited("1,x\n", b',').unwrap();
+        let sheet = crate::native_text::delimited("1,x\n", b',').unwrap().0;
         let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
         let mut extraction = Extraction::from_value(json!({"schema_version":"8","document_id":"data.csv",
             "source":source,"parser":"arp4-rust/test;native-text/1",
@@ -2814,7 +2821,8 @@ y\"
 ",
             b',',
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let text = stored_and_read_back(&text_extraction("data.csv", fields));
         for left_out in [
             "\"ids\"",

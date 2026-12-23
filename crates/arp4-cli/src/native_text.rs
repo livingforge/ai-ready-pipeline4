@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::ops::Range;
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +52,11 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// The number of the physical line the byte `at` of the body is on.
+    fn line(&self, at: usize) -> u32 {
+        self.starts.partition_point(|s| *s <= at) as u32
+    }
+
     fn position(
         &self,
         range: Range<usize>,
@@ -62,7 +67,7 @@ impl<'a> Text<'a> {
         TextPosition {
             kind: kind.into(),
             headings: headings.to_vec(),
-            line_start: self.starts.partition_point(|s| *s <= range.start) as u32,
+            line_start: self.line(range.start),
             line_end: self
                 .starts
                 .partition_point(|s| *s <= range.end.saturating_sub(1).max(range.start))
@@ -298,6 +303,8 @@ pub fn markdown(raw: &str) -> Result<Sheet> {
 
 // The CSV reader decodes fields; this scanner validates quoting and retains the
 // exact original field spans (including quotes). Empty physical lines are skipped.
+// A quote in a field that does not begin with one is a character of the field,
+// as the CSV reader takes it.
 fn field_ranges(body: &str, delimiter: u8) -> Result<Vec<Vec<Range<usize>>>> {
     let bytes = body.as_bytes();
     let (mut i, mut start, mut state) = (0, 0, 0);
@@ -347,12 +354,7 @@ fn field_ranges(body: &str, delimiter: u8) -> Result<Vec<Vec<Range<usize>>>> {
             state != 3,
             "unexpected character after closing CSV quote at byte {i}"
         );
-        if b == b'"' {
-            ensure!(state == 0, "quote in unquoted CSV field at byte {i}");
-            state = 2;
-        } else {
-            state = 1;
-        }
+        state = if b == b'"' && state == 0 { 2 } else { 1 };
         i += 1;
     }
     ensure!(state != 2, "unterminated quoted CSV field");
@@ -368,13 +370,55 @@ fn field_ranges(body: &str, delimiter: u8) -> Result<Vec<Vec<Range<usize>>>> {
     Ok(records)
 }
 
-pub fn delimited(raw: &str, delimiter: u8) -> Result<Sheet> {
+/// The records of a delimited file whose number of fields is not the one most
+/// of its records have.
+pub struct UnevenRecords {
+    /// The number of fields most records have; of numbers equally frequent,
+    /// the one read first.
+    pub usual: usize,
+    pub records: Vec<UnevenRecord>,
+}
+
+pub struct UnevenRecord {
+    pub record: usize,
+    /// The physical line the record begins on.
+    pub line: u32,
+    pub fields: usize,
+}
+
+fn uneven_records(text: &Text, ranges: &[Vec<Range<usize>>]) -> Option<UnevenRecords> {
+    // How many records have each number of fields, and the first that does.
+    let mut widths: BTreeMap<usize, (usize, Reverse<usize>)> = BTreeMap::new();
+    for (row, fields) in ranges.iter().enumerate() {
+        widths.entry(fields.len()).or_insert((0, Reverse(row))).0 += 1;
+    }
+    if widths.len() < 2 {
+        return None;
+    }
+    let (&usual, _) = widths.iter().max_by_key(|(_, frequency)| **frequency)?;
+    let records = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, fields)| fields.len() != usual)
+        .map(|(row, fields)| UnevenRecord {
+            record: row + 1,
+            line: text.line(fields[0].start),
+            fields: fields.len(),
+        })
+        .collect();
+    Some(UnevenRecords { usual, records })
+}
+
+/// The fields of a delimited file, each at the column of its number in its
+/// record: a record with fewer fields than others leaves the last columns
+/// without a cell. The records that differ in this are told beside the sheet.
+pub fn delimited(raw: &str, delimiter: u8) -> Result<(Sheet, Option<UnevenRecords>)> {
     let text = Text::new(raw);
     let ranges = field_ranges(text.body, delimiter)?;
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .delimiter(delimiter)
-        .flexible(false)
+        .flexible(true)
         .from_reader(text.body.as_bytes());
     let mut cells = Cells::new("records", "delimited:records");
     let mut count = 0;
@@ -405,7 +449,7 @@ pub fn delimited(raw: &str, delimiter: u8) -> Result<Sheet> {
         count == ranges.len(),
         "CSV record positions do not match parsed input"
     );
-    Ok(cells.finish())
+    Ok((cells.finish(), uneven_records(&text, &ranges)))
 }
 
 #[cfg(test)]
@@ -521,7 +565,7 @@ mod tests {
         assert_eq!(cells[0].position.headings, ["題"]);
         assert_eq!(originals(raw, &cells), ["# 題", "本文"]);
         let raw = "\u{feff}a,b";
-        let cells = read(&delimited(raw, b',').unwrap());
+        let cells = read(&delimited(raw, b',').unwrap().0);
         assert_eq!(cells[0].value, "a");
         assert_eq!(originals(raw, &cells), ["a", "b"]);
     }
@@ -631,7 +675,8 @@ mod tests {
     #[test]
     fn delimited_fields_are_decoded_but_located_with_their_quotes() {
         let raw = "a,b\r\n\"x,1\",\"he said \"\"hi\"\"\"\n";
-        let sheet = delimited(raw, b',').unwrap();
+        let (sheet, uneven) = delimited(raw, b',').unwrap();
+        assert!(uneven.is_none());
         assert_eq!(sheet["part"], "delimited:records");
         let cells = read(&sheet);
         let found: Vec<_> = cells
@@ -677,7 +722,7 @@ mod tests {
             ("a\r\rb\r", [1, 3]),
             ("a\r\n\r\nb", [1, 3]),
         ] {
-            let cells = read(&delimited(raw, b',').unwrap());
+            let cells = read(&delimited(raw, b',').unwrap().0);
             let found: Vec<_> = cells
                 .iter()
                 .map(|c| (c.address.as_str(), c.value.as_str(), c.position.line_start))
@@ -690,7 +735,7 @@ mod tests {
         }
         // A quoted line break belongs to the field, which then spans two lines.
         let raw = "\"x\r\ny\",z\n";
-        let cells = read(&delimited(raw, b',').unwrap());
+        let cells = read(&delimited(raw, b',').unwrap().0);
         assert_eq!(cells[0].value, "x\r\ny");
         assert_eq!(
             (cells[0].position.line_start, cells[0].position.line_end),
@@ -705,25 +750,23 @@ mod tests {
     #[test]
     fn a_record_may_hold_as_many_fields_as_a_sheet_has_columns_and_no_more() {
         let widest = "\t".repeat(16_383);
-        let cells = read(&delimited(&widest, b'\t').unwrap());
+        let cells = read(&delimited(&widest, b'\t').unwrap().0);
         assert_eq!(cells.len(), 16_384);
         assert_eq!(cells[26].address, "AA1");
         assert_eq!(cells.last().unwrap().address, "XFD1");
-        let error = delimited(&"\t".repeat(16_384), b'\t').unwrap_err();
+        let error = delimited(&"\t".repeat(16_384), b'\t').err().unwrap();
         assert!(error.to_string().contains("column/cell budget"), "{error}");
     }
 
     #[test]
-    fn malformed_quoting_and_ragged_records_are_refused() {
+    fn malformed_quoting_is_refused() {
         for (raw, message) in [
             ("\"abc", "unterminated quoted CSV field"),
             ("a,\"b", "unterminated quoted CSV field"),
-            ("ab\"c", "quote in unquoted CSV field at byte 2"),
             (
                 "\"a\"b",
                 "unexpected character after closing CSV quote at byte 3",
             ),
-            ("a,b\nc\n", ""),
         ] {
             let error = delimited(raw, b',')
                 .err()
@@ -731,7 +774,108 @@ mod tests {
             assert!(error.to_string().contains(message), "{raw:?}: {error}");
         }
         // A quote that only doubles an escaped one does not end the field.
-        let cells = read(&delimited("\"a\"\"\",b", b',').unwrap());
+        let cells = read(&delimited("\"a\"\"\",b", b',').unwrap().0);
         assert_eq!(cells[0].value, "a\"");
+    }
+
+    #[test]
+    fn a_quote_in_an_unquoted_field_is_a_character_of_it() {
+        let raw = "size,5\"disk\nab\"\"c\", \"x\"\n";
+        let (sheet, uneven) = delimited(raw, b',').unwrap();
+        assert!(uneven.is_none());
+        let cells = read(&sheet);
+        let values: Vec<_> = cells.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["size", "5\"disk", "ab\"\"c\"", " \"x\""]);
+        assert_eq!(originals(raw, &cells), values);
+        // It does not hold a delimiter or a line break in the field.
+        let cells = read(&delimited("a\"b,c\"d\ne\"", b',').unwrap().0);
+        let found: Vec<_> = cells
+            .iter()
+            .map(|c| (c.address.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(found, [("A1", "a\"b"), ("B1", "c\"d"), ("A2", "e\"")]);
+    }
+
+    #[test]
+    fn records_with_another_number_of_fields_are_read_and_told() {
+        // The second record is on the fourth line, after a line break in a
+        // field and an empty line.
+        let raw = "\"a\nb\",c\n\nd\ne,f\ng,h,i\n";
+        let (sheet, uneven) = delimited(raw, b',').unwrap();
+        let cells = read(&sheet);
+        let found: Vec<_> = cells
+            .iter()
+            .map(|c| (c.address.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("A1", "a\nb"),
+                ("B1", "c"),
+                ("A2", "d"),
+                ("A3", "e"),
+                ("B3", "f"),
+                ("A4", "g"),
+                ("B4", "h"),
+                ("C4", "i"),
+            ]
+        );
+        let uneven = uneven.unwrap();
+        assert_eq!(uneven.usual, 2);
+        let records: Vec<_> = uneven
+            .records
+            .iter()
+            .map(|r| (r.record, r.line, r.fields))
+            .collect();
+        assert_eq!(records, [(2, 4, 1), (4, 6, 3)]);
+    }
+
+    #[test]
+    fn the_usual_number_of_fields_is_the_most_frequent_then_the_first_read() {
+        for (raw, usual, records) in [
+            ("title\na,b\nc,d\n", 2, vec![1]),
+            ("a,b\nc\n", 2, vec![2]),
+            ("a\nb,c\n", 1, vec![2]),
+        ] {
+            let uneven = delimited(raw, b',').unwrap().1.unwrap();
+            assert_eq!(uneven.usual, usual, "{raw:?}");
+            let found: Vec<_> = uneven.records.iter().map(|r| r.record).collect();
+            assert_eq!(found, records, "{raw:?}");
+        }
+    }
+
+    /// The scanner and the CSV reader part every text into the same fields:
+    /// a text is refused for its quoting alone, never for a difference of the
+    /// two, and what the field is decoded from is at its place.
+    #[test]
+    fn fields_are_located_where_the_csv_reader_reads_them() {
+        let characters = ['a', ',', '"', '\n', '\r'];
+        for length in 0..=6u32 {
+            for number in 0..characters.len().pow(length) {
+                let raw: String = (0..length)
+                    .map(|at| characters[number / characters.len().pow(at) % characters.len()])
+                    .collect();
+                match delimited(&raw, b',') {
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(
+                            error.contains("unterminated quoted")
+                                || error.contains("after closing CSV quote"),
+                            "{raw:?}: {error}"
+                        );
+                    }
+                    Ok((sheet, _)) => {
+                        let cells = read(&sheet);
+                        for (cell, original) in cells.iter().zip(originals(&raw, &cells)) {
+                            let decoded = original
+                                .strip_prefix('"')
+                                .and_then(|o| o.strip_suffix('"'))
+                                .map_or(original.to_owned(), |o| o.replace("\"\"", "\""));
+                            assert_eq!(cell.value, decoded, "{raw:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

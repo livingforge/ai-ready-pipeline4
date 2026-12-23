@@ -245,6 +245,12 @@ pub(super) fn extract_links(
         .get(&relationships_part(sheet_part)?)
         .map(|bytes| std::str::from_utf8(bytes))
         .transpose()?;
+    // Parsed once, not for each link, as it has an entry per link to a URL,
+    // and only when a link names one.
+    let named = list.children().any(|n| n.has_attribute((REL, "id")));
+    let rels = rels.filter(|_| named);
+    let rels = rels.map(|rels| xml(rels.as_bytes())).transpose()?;
+    let rels = rels.as_ref().map(Relationships::new);
     let mut links = vec![];
     for link in list
         .children()
@@ -254,8 +260,8 @@ pub(super) fn extract_links(
         if let Some(location) = link.attribute("location") {
             entry["location"] = json!(location);
         }
-        if let (Some(id), Some(rels)) = (link.attribute((REL, "id")), rels)
-            && let Some((_, target)) = relationship(rels, id)?
+        if let (Some(id), Some(rels)) = (link.attribute((REL, "id")), &rels)
+            && let Some((_, target)) = rels.get(id)?
         {
             entry["url"] = json!(target);
         }
@@ -1094,6 +1100,8 @@ fn copy_objects(
     let root = doc.root_element();
     // Links, with the cells they cover in the range.
     let rels = writing.text(&relationships_part(part)?)?;
+    let rels = rels.as_ref().map(|rels| xml(rels.as_bytes())).transpose()?;
+    let rels = rels.as_ref().map(Relationships::new);
     let mut links = vec![];
     for link in child(root, "hyperlinks").into_iter().flat_map(|list| {
         list.children()
@@ -1108,7 +1116,7 @@ fn copy_objects(
             continue;
         };
         let url = match (link.attribute((REL, "id")), &rels) {
-            (Some(id), Some(rels)) => relationship(rels, id)?.map(|(_, target)| target),
+            (Some(id), Some(rels)) => rels.get(id)?.map(|(_, target)| target.to_owned()),
             _ => None,
         };
         links.push((
