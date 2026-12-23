@@ -355,15 +355,11 @@ impl Store {
         let fields = content.fields;
         if validate {
             for asset in array(&extraction["assets"])? {
+                let name = string(&asset["path"])?;
                 ensure!(
-                    hash(&crate::asset_files::read_stored(&under(
-                        dir,
-                        &format!(
-                            "assets/{}",
-                            crate::asset_files::stored_name(string(&asset["path"])?)
-                        )
-                    )?)?)
-                        == asset["sha256"],
+                    !crate::asset_files::kept(name)
+                        || hash(&fs::read(under(dir, &format!("assets/{name}"))?)?)
+                            == asset["sha256"],
                     "asset evidence changed"
                 );
             }

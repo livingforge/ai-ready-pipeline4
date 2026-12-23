@@ -1,17 +1,6 @@
 import json
 
-import yaml
-
-
-def rows(value):
-    """Every mapping in a content YAML tree."""
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from rows(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from rows(child)
+from content import records
 
 
 def recorded(run):
@@ -30,8 +19,7 @@ def check(run):
     content = run.project / ".arp/documents/order.xlsx/content/受注.yml"
     if not content.is_file():
         return failures + ["the adopted content of 受注 is missing"]
-    tree = yaml.safe_load(content.read_text(encoding="utf-8"))
-    by_product = {r.get("商品"): r for r in rows(tree) if r.get("商品")}
+    by_product = {r.get("商品"): r for r in records(content) if r.get("商品")}
     kept = by_product.get("保持する商品", {})
     if kept.get("数量") != 5:
         failures.append(f"the adopted 数量 of 保持する商品 is not 5: {kept}")

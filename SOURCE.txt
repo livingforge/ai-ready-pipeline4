@@ -1,5 +1,5 @@
 ARP4 1.0.0-alpha.1
-commit: 82cdadc9bffb665d1d76d654f63e442ac7a50e4e
+commit: 88367b051e971af4ee0ed8459887583a79901d32
 dirty: false
 Contents are the selected working-tree files. SHA256SUMS identifies their exact bytes.
 Dependencies and toolchains are downloaded separately.

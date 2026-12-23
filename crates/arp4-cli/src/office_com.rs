@@ -1,5 +1,5 @@
 //! Late-bound COM automation of desktop Office, shared by the disposable worker
-//! processes that render Excel ranges and remove rights management protection.
+//! processes that render, calculate, convert and unprotect documents.
 #![cfg(windows)]
 
 use anyhow::{Context, Result, bail, ensure};

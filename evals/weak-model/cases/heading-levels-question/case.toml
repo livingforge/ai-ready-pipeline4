@@ -1,0 +1,9 @@
+description = "Answer a question about one item of a data item list with two heading rows: values are told by the lower heading (グループの名称・主キー・外部キー, クラス分類のLv2) and by a heading over two columns (データ項目ID), so a value read off the wrong column answers wrongly. Shaped after the Digital Agency's 基本データリスト; the original is made by make_heading_levels_fixture.py."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/datalist.xlsx", "--adopt"]]
+prompt = """docs/datalist.xlsx のデータ項目「勤務先_宛名番号」について、グループの名称、主キーと外部キーのどちらに○が付いているか、クラス分類のLv2、桁数を教えてください。"""
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/heading-levels-question/datalist.xlsx"
+target = "docs/datalist.xlsx"

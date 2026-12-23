@@ -127,7 +127,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             if stored != arp4_cli::StoredDocuments::default() {
                 result["documents"] = json!({
                     "extractions_shared": stored.extractions.len(),
-                    "pictures_compressed": stored.pictures.len(),
+                    "pictures_removed": stored.pictures.len(),
                 });
             }
             if changes && !apply {
@@ -4668,29 +4668,10 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--internal-office-unprotect")
+        .is_some_and(|arg| arg == "--internal-office-session")
     {
-        let outcome = std::env::args_os()
-            .nth(2)
-            .ok_or_else(|| anyhow::anyhow!("Office unprotect request path missing"))
-            .and_then(|path| arp4_cli::rights_management::worker(std::path::Path::new(&path)));
-        return match outcome {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error:#}");
-                std::process::ExitCode::from(2)
-            }
-        };
-    }
-    #[cfg(windows)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--internal-office-convert")
-    {
-        let outcome = std::env::args_os()
-            .nth(2)
-            .ok_or_else(|| anyhow::anyhow!("Office conversion request path missing"))
-            .and_then(|path| arp4_cli::office_conversion::worker(std::path::Path::new(&path)));
+        let outcome =
+            arp4_cli::office_session::worker(&std::env::args().nth(2).unwrap_or_default());
         return match outcome {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {

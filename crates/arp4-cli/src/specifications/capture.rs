@@ -236,7 +236,7 @@ mod tests {
     /// into the folder of the document, returning that folder.
     fn extraction(root: &Path, document: &str, sheets: Value, extra: Value) -> PathBuf {
         let source = json!({"path":format!("{document}.xlsx"),"sha256":"a".repeat(64)});
-        let mut value = json!({"schema_version":"7","document_id":document,"source":source,
+        let mut value = json!({"schema_version":"8","document_id":document,"source":source,
             "parser":"test","sheets":sheets,"findings":[],"assets":[]});
         value
             .as_object_mut()

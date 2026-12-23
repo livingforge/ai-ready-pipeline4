@@ -106,12 +106,15 @@ impl Store {
         )))?;
         let mut assets = serde_json::Map::new();
         for (name, path) in self.logical(dir)? {
-            if let Some(kept) = name.strip_prefix("assets/") {
-                // Named and hashed as the picture, however it is kept.
-                assets.insert(
-                    format!("assets/{}", crate::asset_files::name_of(kept)),
-                    json!(hash(&crate::asset_files::read_stored(&path)?)),
-                );
+            if name.starts_with("assets/") {
+                assets.insert(name, json!(hash(&fs::read(&path)?)));
+            }
+        }
+        // A picture left in the original is named as those of the folder.
+        for asset in array(&inspected.extraction["assets"])? {
+            let name = string(&asset["path"])?;
+            if !crate::asset_files::kept(name) {
+                assets.insert(format!("assets/{name}"), asset["sha256"].clone());
             }
         }
         Ok(hash_encoded(&json!({

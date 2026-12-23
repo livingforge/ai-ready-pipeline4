@@ -13,10 +13,11 @@
 //! original or a slide a slide operation adds, holds its fonts and styles in
 //! its cells: [`Sheet::from_value`] puts them in tables.
 //!
-//! The stored encoding keeps each cell, drawing, font, style, print setting,
-//! table and grid run on one line ([`LINES`]), and the merges of a sheet
-//! together on one, so that a changed cell or a moved shape is one changed
-//! line of a Git diff.
+//! The stored encoding keeps each row of cells ([`rows`]), drawing, font,
+//! style, print setting, table and grid run on one line ([`LINES`]), and the
+//! merges of a sheet together on one, so that a changed cell or a moved shape
+//! is one changed line of a Git diff. The reading form keeps each cell on a
+//! line of its own.
 //!
 //! The document an extraction belongs to (`document_id`) and the original it
 //! was made from (`source`, its path and hash) are recorded once, in the
@@ -37,7 +38,7 @@ use crate::data::{self, array};
 use anyhow::{Context, Result, bail, ensure};
 use foldhash::HashMap;
 use serde_json::{Map, Value, json};
-use std::ops::{Index, IndexMut};
+use std::ops::{Index, IndexMut, Range};
 use std::path::{Path, PathBuf};
 
 mod cells;
@@ -45,6 +46,7 @@ use cells::CellsBuilder;
 pub use cells::{Cell, CellNumber, CellValue, Cells, NewCell};
 mod lists;
 pub use lists::{LISTED, Lines, Lists};
+mod rows;
 
 /// The members whose items the stored encoding writes one per line: of a
 /// sheet, and the runs of its grid (`columns`, `rows`). Written over several
@@ -857,15 +859,11 @@ fn checked_besides_cells(sheet: &mut Value) {
     }
 }
 
-/// The number of parts of at most [`VIEW_PART`] of `cells`, one empty part
-/// for none.
-fn part_count(cells: &Cells) -> usize {
-    cells.len().div_ceil(VIEW_PART).max(1)
-}
-
-/// The `part`th part of at most [`VIEW_PART`] of `cells`.
-fn part(cells: &Cells, part: usize) -> cells::Iter<'_> {
-    cells.range(part * VIEW_PART, (part + 1) * VIEW_PART)
+/// The parts of at most [`VIEW_PART`] of `cells`, one empty part for none.
+fn parts(cells: &Cells) -> Vec<Range<usize>> {
+    (0..cells.len().div_ceil(VIEW_PART).max(1))
+        .map(|at| at * VIEW_PART..((at + 1) * VIEW_PART).min(cells.len()))
+        .collect()
 }
 
 /// The items of `lines` from the `at`th part of at most [`VIEW_PART`], read
@@ -887,9 +885,9 @@ enum Part {
 
 /// Checks the extraction with the members `top` and the sheets of
 /// `extraction`, their members besides their cells and lists `sheets`, the
-/// members of [`LISTED`] each holds as `lists` names them and each cell as
-/// `cell` gives it with the index of its sheet, against the contract `name` a
-/// part at a time: without sheets, then with one sheet holding a part of its
+/// members of [`LISTED`] each holds as `lists` names them and the cells of
+/// each of its `ranges` as the items `items` gives with the index of the
+/// sheet, against the contract `name` a part at a time: without sheets, then with one sheet holding a part of its
 /// cells or of a list, as no part of the contract relates the items of a
 /// list. The first part of a sheet is checked with all its members, and the
 /// later parts with its lists emptied ([`checked_besides_cells`]) on several
@@ -900,12 +898,11 @@ fn check_parts(
     extraction: &Extraction,
     sheets: Vec<Value>,
     lists: &[Vec<&'static str>],
-    cell: impl Fn(usize, Cell<'_>) -> Result<Value> + Sync,
+    ranges: &[Vec<Range<usize>>],
+    items: impl Fn(usize, Range<usize>) -> Result<Vec<Value>> + Sync,
 ) -> Result<()> {
     let cells = |index: usize, at: usize| -> Result<Value> {
-        part(&extraction.sheets[index].cells, at)
-            .map(|c| cell(index, c))
-            .collect()
+        Ok(Value::Array(items(index, ranges[index][at].clone())?))
     };
     let list = |index: usize, key: &str| {
         extraction.sheets[index]
@@ -928,8 +925,8 @@ fn check_parts(
         bare.push(sheet);
     }
     let mut parts = vec![];
-    for (index, sheet) in extraction.sheets.iter().enumerate() {
-        parts.extend((1..part_count(&sheet.cells)).map(|at| (index, Part::Cells(at))));
+    for (index, ranges) in ranges.iter().enumerate() {
+        parts.extend((1..ranges.len()).map(|at| (index, Part::Cells(at))));
         for (at_list, key) in lists[index].iter().enumerate() {
             let count = list(index, key).len().div_ceil(VIEW_PART);
             parts.extend((1..count).map(|at| (index, Part::List(at_list, at))));
@@ -981,28 +978,25 @@ fn list_members<'a>(
         .collect()
 }
 
-/// The parts of [`VIEW_PART`] cells [`cell_lines`] writes together.
+/// The parts of about [`VIEW_PART`] cells [`cell_lines`] writes together.
 const LINES_AT_ONCE: usize = 16;
 
-/// Each of `cells` as `cell` gives it, written on one line ([`data::line`]):
-/// [`LINES_AT_ONCE`] parts at a time on several threads, as writing the
-/// cells of a large sheet one after another took seconds.
+/// The lines `lines` writes of each of the `ranges` of the cells of a sheet:
+/// of [`LINES_AT_ONCE`] at a time on several threads, as writing the cells
+/// of a large sheet one after another took seconds.
 fn cell_lines<'a>(
-    cells: &'a Cells,
-    cell: impl Fn(Cell<'_>) -> Result<Value> + Sync + 'a,
+    ranges: Vec<Range<usize>>,
+    lines: impl Fn(Range<usize>) -> Result<Vec<String>> + Sync + 'a,
 ) -> impl Iterator<Item = Result<data::Lazy<'a>>> + 'a {
-    let count = cells.len().div_ceil(VIEW_PART);
-    (0..count.div_ceil(LINES_AT_ONCE)).flat_map(move |batch| {
-        let parts: Vec<_> =
-            (batch * LINES_AT_ONCE..count.min((batch + 1) * LINES_AT_ONCE)).collect();
-        data::in_order(&parts, |&at| {
-            part(cells, at)
-                .map(|c| Ok(data::line(&cell(c)?)))
-                .collect::<Vec<Result<_>>>()
-        })
-        .into_iter()
-        .flatten()
-        .map(|line| line.map(data::Lazy::Rendered))
+    let batches: Vec<Vec<_>> = ranges.chunks(LINES_AT_ONCE).map(<[_]>::to_vec).collect();
+    batches.into_iter().flat_map(move |batch| {
+        data::in_order(&batch, |range| lines(range.clone()))
+            .into_iter()
+            .flat_map(|lines| match lines {
+                Ok(lines) => lines.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error)],
+            })
+            .map(|line| line.map(data::Lazy::Rendered))
     })
 }
 
@@ -1511,8 +1505,8 @@ fn sheet_members(fields: &Value) -> Vec<(&str, data::Lazy<'_>)> {
 /// empty assets or empty lists of an Excel sheet; with its findings as
 /// [`stored_findings`] and its print settings as [`stored_print_settings`]
 /// give them; each drawing as [`stored_drawing`] gives it, and each cell as
-/// [`stored_cell`] gives it, with what its sheet's cells take when they name
-/// none ([`Defaults`]).
+/// [`stored_cell`] gives it, in the rows of its sheet ([`rows`]), with what
+/// its sheet's cells take when they name none ([`Defaults`]).
 struct StoredForm {
     /// The members of the extraction besides its sheets.
     top: Map<String, Value>,
@@ -1522,10 +1516,25 @@ struct StoredForm {
     defaults: Vec<Defaults>,
     /// The lists of [`LISTED`] stored of each sheet.
     lists: Vec<Vec<&'static str>>,
+    /// The parts of the cells of each sheet, each of whole rows.
+    rows: Vec<Vec<Range<usize>>>,
 }
 
 impl StoredForm {
-    /// The stored form of `extraction`, made a cell at a time.
+    /// The rows of the cells `range` of the `index`th sheet of `extraction`.
+    fn rows(
+        &self,
+        extraction: &Extraction,
+        index: usize,
+        range: Range<usize>,
+    ) -> Result<Vec<Value>> {
+        rows::of(
+            extraction.sheets[index].cells.range(range.start, range.end),
+            |c| stored_cell(c, &self.defaults[index]),
+        )
+    }
+
+    /// The stored form of `extraction`, made a row at a time.
     fn lazy<'a>(&'a self, extraction: &'a Extraction) -> data::Lazy<'a> {
         use data::Lazy;
         let mut members: Vec<_> = self
@@ -1537,14 +1546,18 @@ impl StoredForm {
             "sheets",
             Lazy::Items(Box::new(
                 extraction.sheets.iter().zip(&self.sheets).enumerate().map(
-                    |(index, (sheet, fields))| {
+                    move |(index, (sheet, fields))| {
                         let defaults = &self.defaults[index];
                         let mut members = sheet_members(fields);
                         members.push((
                             "cells",
-                            Lazy::Items(Box::new(cell_lines(&sheet.cells, move |c| {
-                                stored_cell(c, defaults)
-                            }))),
+                            Lazy::Items(Box::new(cell_lines(
+                                self.rows[index].clone(),
+                                move |range| {
+                                    let rows = self.rows(extraction, index, range)?;
+                                    Ok(rows.iter().map(rows::line).collect())
+                                },
+                            ))),
                         ));
                         members.push(("fonts", Lazy::Value(Value::Array(sheet.fonts.clone()))));
                         members.push(("styles", Lazy::Value(Value::Array(sheet.styles.clone()))));
@@ -1568,9 +1581,9 @@ impl StoredForm {
     }
 
     /// Checks the stored form of `extraction` against its contract a part at
-    /// a time: without sheets, then with one sheet holding at most
+    /// a time: without sheets, then with one sheet holding the rows of about
     /// [`VIEW_PART`] of its cells, as no part of the contract relates the
-    /// cells of a sheet.
+    /// rows of a sheet.
     fn check(&self, extraction: &Extraction) -> Result<()> {
         let sheets: Vec<_> = extraction
             .sheets
@@ -1595,7 +1608,8 @@ impl StoredForm {
             extraction,
             sheets,
             &self.lists,
-            |index, cell| stored_cell(cell, &self.defaults[index]),
+            &self.rows,
+            |index, range| self.rows(extraction, index, range),
         )
     }
 
@@ -1654,8 +1668,12 @@ impl StoredForm {
                         let mut members = sheet_members(fields);
                         members.push((
                             "cells",
-                            Lazy::Items(Box::new(cell_lines(&sheet.cells, move |c| {
-                                reading_cell(sheet, c, defaults)
+                            Lazy::Items(Box::new(cell_lines(parts(&sheet.cells), move |range| {
+                                sheet
+                                    .cells
+                                    .range(range.start, range.end)
+                                    .map(|c| Ok(data::line(&reading_cell(sheet, c, defaults)?)))
+                                    .collect()
                             }))),
                         ));
                         members.extend(list_members(sheet, &self.lists[index], whole));
@@ -1671,13 +1689,22 @@ impl StoredForm {
     /// the extraction-view contract a part at a time, as [`StoredForm::check`]
     /// checks the stored form.
     fn check_reading(&self, extraction: &Extraction, top: &Value, sheets: &[Value]) -> Result<()> {
+        let ranges: Vec<_> = extraction.sheets.iter().map(|s| parts(&s.cells)).collect();
         check_parts(
             "extraction-view",
             top.clone(),
             extraction,
             sheets.to_vec(),
             &self.lists,
-            |index, cell| reading_cell(&extraction.sheets[index], cell, &self.defaults[index]),
+            &ranges,
+            |index, range| {
+                let sheet = &extraction.sheets[index];
+                sheet
+                    .cells
+                    .range(range.start, range.end)
+                    .map(|c| reading_cell(sheet, c, &self.defaults[index]))
+                    .collect()
+            },
         )
     }
 }
@@ -1835,11 +1862,17 @@ fn stored_form(extraction: &Extraction) -> Result<StoredForm> {
         }
         sheets.push(stored);
     }
+    let rows = extraction
+        .sheets
+        .iter()
+        .map(|sheet| rows::parts(sheet.cells.iter(), VIEW_PART))
+        .collect::<Result<_>>()?;
     Ok(StoredForm {
         top: form,
         sheets,
         defaults,
         lists,
+        rows,
     })
 }
 
@@ -1893,7 +1926,7 @@ pub fn stored(extraction: &Extraction) -> Result<Vec<u8>> {
         extraction.fields.get(SOURCE).is_some(),
         "extraction source missing"
     );
-    // Encoded a cell at a time: the stored form of every cell of a large
+    // Encoded a row at a time: the stored form of every cell of a large
     // sheet held several times the memory of the extraction.
     let form = stored_form(extraction)?;
     form.check(extraction)?;
@@ -1966,6 +1999,17 @@ pub fn hash(extraction: &Extraction) -> Result<String> {
 /// original in place.
 fn expanded(mut extraction: Value) -> Result<Extraction> {
     expand(&mut extraction)?;
+    for sheet in extraction["sheets"].as_array_mut().into_iter().flatten() {
+        let rows = sheet["cells"].take();
+        let Value::Array(rows) = rows else {
+            bail!("extraction cells missing")
+        };
+        let mut cells = vec![];
+        for row in rows {
+            cells.extend(rows::cells(row)?);
+        }
+        sheet["cells"] = Value::Array(cells);
+    }
     Extraction::from_stored(extraction)
 }
 
@@ -2048,6 +2092,50 @@ pub fn file_of(dir: &Path) -> Result<PathBuf> {
     Ok(located(dir)?.0)
 }
 
+/// A picture of the original, as an extraction names it.
+#[derive(serde::Deserialize)]
+pub struct Picture {
+    /// Its name.
+    pub path: String,
+    /// The hash of its bytes.
+    pub sha256: String,
+}
+
+/// The pictures the stored extraction `reader` reads names, and nothing else
+/// of it. The encoding writes the members of an extraction in the order of
+/// their names: `assets` is the first where there is any, and reading ends
+/// after it.
+pub fn pictures(reader: impl std::io::Read) -> Result<Vec<Picture>> {
+    struct First<'a>(&'a mut Option<Vec<Picture>>);
+    impl<'de> serde::de::Visitor<'de> for First<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a stored extraction")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            *self.0 = Some(match map.next_key::<String>()?.as_deref() {
+                Some("assets") => map.next_value()?,
+                _ => vec![],
+            });
+            // What follows is not read: the reader takes this for an error,
+            // which is passed over once the pictures are here.
+            Ok(())
+        }
+    }
+    let mut read = None;
+    let ended = serde::Deserializer::deserialize_map(
+        &mut serde_json::Deserializer::from_reader(reader),
+        First(&mut read),
+    );
+    match read {
+        Some(pictures) => Ok(pictures),
+        None => Err(ended.err().map_or_else(
+            || anyhow::anyhow!("the stored extraction is no object"),
+            Into::into,
+        )),
+    }
+}
+
 fn read_stored_file(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| {
         format!(
@@ -2080,7 +2168,7 @@ pub fn read_record(dir: &Path) -> Result<Extraction> {
     form.check(&extraction)?;
     ensure!(
         data::is_encoded_lazy_lines(form.lazy(&extraction), LINES, text.as_bytes())?,
-        "{} is not stored one cell per line, the format of this version; re-import the original with documents import --force",
+        "{} is not stored one row of cells per line, the format of this version; re-import the original with documents import --force",
         path.display()
     );
     Ok(extraction)
@@ -2185,8 +2273,15 @@ mod known {
             while let Some(key) = access.next_key::<String>()? {
                 if key == "sheets" {
                     // Stored in order of their names, the members read by
-                    // now name the parser, which the cells take what they
-                    // leave out from.
+                    // now name the version and the parser, which the cells
+                    // take what they leave out from. The sheets of another
+                    // version are passed over: its version, not its form,
+                    // refuses it ([`ensure_current`]).
+                    if fields.get("schema_version") != Some(&json!(SCHEMA_VERSION)) {
+                        access.next_value::<de::IgnoredAny>()?;
+                        sheets = Some(vec![]);
+                        continue;
+                    }
                     let fields = Value::Object(fields.clone());
                     sheets = Some(access.next_value_seed(Sheets(&fields))?);
                 } else {
@@ -2322,9 +2417,12 @@ mod known {
             // A stored sheet keeps its fonts and styles in its tables.
             let (mut fonts, mut styles) = (Table::default(), Table::default());
             let mut built = CellsBuilder::default();
-            while let Some(cell) = access.next_element::<Value>()? {
-                typed_cell(cell, &self.0, true, &mut built, &mut fonts, &mut styles)
-                    .map_err(|error| de::Error::custom(format!("{error:#}")))?;
+            let failed = |error: anyhow::Error| de::Error::custom(format!("{error:#}"));
+            while let Some(row) = access.next_element::<Value>()? {
+                for cell in rows::cells(row).map_err(failed)? {
+                    typed_cell(cell, &self.0, true, &mut built, &mut fonts, &mut styles)
+                        .map_err(failed)?;
+                }
             }
             Ok(built.finish())
         }
@@ -2347,7 +2445,7 @@ fn attach(extraction: &mut Value, meta: &Value) {
 }
 
 /// The version of the stored extraction this program writes and reads.
-pub(crate) const SCHEMA_VERSION: &str = "7";
+pub(crate) const SCHEMA_VERSION: &str = "8";
 
 /// Refuses an extraction another version of ARP4 stored before anything is
 /// read of its form: it is made anew from its original, never read in a
@@ -2505,7 +2603,7 @@ mod tests {
         let csv: String = (0..rows).map(|row| format!("{row},x{row}\n")).collect();
         let sheet = crate::native_text::delimited(&csv, b',').unwrap();
         let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
-        let extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"data.csv",
+        let extraction = Extraction::from_value(json!({"schema_version":"8","document_id":"data.csv",
             "source":source,"parser":"arp4-rust/test;native-text/1",
             "findings":[{"level":"warning","code":"R001","message":crate::document_source::base_note("csv")}],
             "assets":[],"sheets":[sheet.to_value()]}))
@@ -2516,13 +2614,13 @@ mod tests {
             .lines()
             .filter(|line| line.contains("\"x"))
             .map(|line| {
-                let cell: Value = serde_json::from_str(line.trim().trim_end_matches(',')).unwrap();
-                cell["value"].as_str().unwrap().to_owned()
+                let row: Value = serde_json::from_str(line.trim().trim_end_matches(',')).unwrap();
+                row["values"]["B"].as_str().unwrap().to_owned()
             })
             .collect();
         let expected: Vec<String> = (0..rows).map(|row| format!("x{row}")).collect();
         assert_eq!(written, expected);
-        // A cell the contract refuses in the last part is found, whichever
+        // A row the contract refuses in the last part is found, whichever
         // thread checks it.
         let form = stored_form(&extraction).unwrap();
         let mut fields = form.sheets[0].clone();
@@ -2535,12 +2633,15 @@ mod tests {
             &extraction,
             vec![fields],
             &form.lists,
-            |index, cell| {
-                let mut stored = stored_cell(cell, &form.defaults[index])?;
-                if stored["value"] == last {
-                    stored["unknown"] = json!(1);
+            &form.rows,
+            |index, range| {
+                let mut rows = form.rows(&extraction, index, range)?;
+                for row in &mut rows {
+                    if row["values"]["B"] == last {
+                        row["unknown"] = json!(1);
+                    }
                 }
-                Ok(stored)
+                Ok(rows)
             },
         )
         .unwrap_err();
@@ -2551,7 +2652,7 @@ mod tests {
     fn the_links_of_a_sheet_are_held_as_lines_and_each_part_is_checked() {
         let sheet = crate::native_text::delimited("1,x\n", b',').unwrap();
         let source = json!({"path":"data.csv","sha256":"c".repeat(64)});
-        let mut extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"data.csv",
+        let mut extraction = Extraction::from_value(json!({"schema_version":"8","document_id":"data.csv",
             "source":source,"parser":"arp4-rust/test;native-text/1",
             "findings":[{"level":"warning","code":"R001","message":crate::document_source::base_note("csv")}],
             "assets":[],"sheets":[sheet.to_value()]}))
@@ -2610,7 +2711,7 @@ mod tests {
         let drawing = json!({"id":"xl/drawings/drawing1.xml#2","part":"xl/drawings/drawing1.xml","kind":"shape",
             "macro":null,"control":null,"name":"","description":"","text":"","anchor":{"kind":"twoCellAnchor"},
             "group":null,"transform":null,"geometry":"rect","connections":[],"image":null,"linked_image":null});
-        let extraction = json!({"schema_version":"7","document_id":"book.xlsx","source":source,"parser":"arp4-rust/test;cells/1",
+        let extraction = json!({"schema_version":"8","document_id":"book.xlsx","source":source,"parser":"arp4-rust/test;cells/1",
             "findings":[{"level":"warning","code":"R001","message":note}],"assets":[],
             "print_settings":[setting("xl/worksheets/sheet1.xml","<a/>"),setting("xl/worksheets/sheet1.xml","<b/>"),
                 setting("xl/worksheets/sheet2.xml","<a/>"),setting("xl/worksheets/sheet2.xml","<b/>")],
@@ -2646,8 +2747,10 @@ mod tests {
         // its value or formula gives: an error keeps its type.
         assert!(!text.contains("c-1-A1") && !text.contains("c-2-B2"));
         assert!(text.contains("text-2") && text.contains("c-1-C3") && text.contains("1+2"));
-        assert_eq!(text.matches("\"type\"").count(), 1);
-        assert!(text.contains(r##""type": "error", "value": "#DIV/0!""##));
+        assert_eq!(text.matches("\"types\"").count(), 1);
+        assert!(
+            text.contains(r##"{"row": 4, "types": {"D": "error"}, "values": {"D": "#DIV/0!"}}"##)
+        );
         // The note keeps only what the original adds to the text of its
         // format, the print settings of both sheets are stored once and a
         // drawing keeps no part or empty member.
@@ -2668,7 +2771,7 @@ mod tests {
     fn stored_cells_of_other_originals_leave_out_the_ids_of_their_places() {
         let source = json!({"path":"spec.docx","sha256":"b".repeat(64)});
         let note = crate::document_source::base_note("docx");
-        let extraction = json!({"schema_version":"7","document_id":"spec.docx","source":source,
+        let extraction = json!({"schema_version":"8","document_id":"spec.docx","source":source,
             "parser":"arp4-rust/test;word-blocks/1","findings":[{"level":"warning","code":"R001","message":note}],"assets":[],
             "sheets":[
                 {"name":"document","part":"word/document.xml","state":"visible","merges":[],"cells":[
@@ -2683,11 +2786,11 @@ mod tests {
         // The nth cell of a page keeps no ID text-<n> and no empty number
         // format: a cell whose ID its place does not give keeps it, and
         // General is a number format of its own.
-        assert_eq!(text.matches("\"id\"").count(), 1);
-        assert!(text.contains(r#""id": "text-9""#));
-        assert_eq!(text.matches("\"number_format\"").count(), 1);
-        assert!(text.contains(r#""number_format": "General""#));
-        assert!(!text.contains("\"type\""));
+        assert_eq!(text.matches("\"ids\"").count(), 1);
+        assert!(text.contains(r#""ids": {"A": "text-9"}"#));
+        assert_eq!(text.matches("\"number_formats\"").count(), 1);
+        assert!(text.contains(r#""number_formats": {"General": "A"}"#));
+        assert!(!text.contains("\"types\""));
     }
 
     #[test]
@@ -2695,7 +2798,7 @@ mod tests {
         let text_extraction = |name: &str, sheet: Sheet| {
             let source = json!({"path":name,"sha256":"c".repeat(64)});
             let note = crate::document_source::base_note(name.rsplit('.').next().unwrap());
-            Extraction::from_value(json!({"schema_version":"7","document_id":name,"source":source,
+            Extraction::from_value(json!({"schema_version":"8","document_id":name,"source":source,
                 "parser":"arp4-rust/test;native-text/1","findings":[{"level":"warning","code":"R001","message":note}],
                 "assets":[],"sheets":[sheet.to_value()]}))
             .unwrap()
@@ -2714,7 +2817,7 @@ y\"
         .unwrap();
         let text = stored_and_read_back(&text_extraction("data.csv", fields));
         for left_out in [
-            "\"id\"",
+            "\"ids\"",
             "\"record\"",
             "\"column\"",
             "\"headings\"",
@@ -2724,8 +2827,11 @@ y\"
             assert!(!text.contains(left_out), "{left_out} in {text}");
         }
         assert!(text.contains("\"cell_kind\": \"field\""), "{text}");
-        assert!(text.contains("\"position\": [0, 1, 1]"), "{text}");
-        assert!(text.contains("\"position\": [6, 11, 2, 3]"), "{text}");
+        assert!(
+            text.contains(r#"{"positions": {"A": [0, 1, 1], "B": [2, 3, 1]}, "row": 1, "values": {"A": "a", "B": "b"}}"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""B": [6, 11, 2, 3]"#), "{text}");
         // The headings a block lies under are kept as the index of their
         // list in the sheet's, each list once however many blocks lie under
         // it, with the kind of a block that is not the one most have, and no
@@ -2850,7 +2956,7 @@ y\"
         for list in SHEET_LISTS {
             sheet[list] = json!([]);
         }
-        let extraction = Extraction::from_value(json!({"schema_version":"7","document_id":"book.xlsx",
+        let extraction = Extraction::from_value(json!({"schema_version":"8","document_id":"book.xlsx",
             "source":source,"parser":"arp4-rust/test;cells/1",
             "findings":[{"level":"warning","code":"R001","message":note}],"assets":[],"sheets":[sheet]}))
         .unwrap();
@@ -2858,11 +2964,11 @@ y\"
         // The sheet names the font and style most of its cells have, which
         // those cells leave out; a cell without any has null.
         assert!(text.contains(r#""cell_font": 1,"#) && text.contains(r#""cell_style": 1,"#));
-        assert!(text.contains(r#"{"address": "A2", "value": "1"}"#));
-        assert!(text.contains(r#"{"address": "A1", "font": 0, "style": 0, "value": "見出し"}"#));
-        assert!(
-            text.contains(r#"{"address": "B3", "font": null, "style": null, "value": "書式なし"}"#)
-        );
+        assert!(text.contains(r#"{"row": 2, "values": {"A": "1", "B": "2"}}"#));
+        assert!(text.contains(
+            r#"{"fonts": {"0": "A"}, "row": 1, "styles": {"0": "A"}, "values": {"A": "見出し"}}"#
+        ));
+        assert!(text.contains(r#"{"fonts": {"none": "B"}, "row": 3, "styles": {"none": "B"}, "values": {"A": "3", "B": "書式なし"}}"#));
         // The merges of a sheet are one line.
         assert!(text.contains(r#""merges": ["A1:C1", "B4:C4"]"#));
         // The reading form writes them out in place of their indexes.
@@ -2894,8 +3000,30 @@ y\"
         );
         for error in [read_record(&path).unwrap_err(), read(&path).unwrap_err()] {
             let message = error.to_string();
-            assert!(message.contains("extraction schema 2, not 7"), "{message}");
+            assert!(message.contains("extraction schema 2, not 8"), "{message}");
             assert!(message.contains("documents import --force"), "{message}");
         }
+    }
+
+    #[test]
+    fn the_pictures_of_a_stored_extraction_are_read_without_the_rest() {
+        let named = |text: &str| -> Vec<(String, String)> {
+            pictures(text.as_bytes())
+                .unwrap()
+                .into_iter()
+                .map(|picture| (picture.path, picture.sha256))
+                .collect()
+        };
+        // What follows the pictures is not read, whole or not.
+        assert_eq!(
+            named(
+                r#"{"assets": [{"ocr": {}, "path": "image-001.emf", "sha256": "0a"}], "sheets": ["#
+            ),
+            [("image-001.emf".to_owned(), "0a".to_owned())]
+        );
+        assert!(named(r#"{"parser": "p", "sheets": []}"#).is_empty());
+        assert!(named("{}").is_empty());
+        assert!(pictures(&b"[]"[..]).is_err());
+        assert!(pictures(&br#"{"assets": [{"path": 1}]}"#[..]).is_err());
     }
 }

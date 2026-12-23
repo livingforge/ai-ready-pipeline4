@@ -1,15 +1,4 @@
-import yaml
-
-
-def mappings(value):
-    """Every mapping in a content YAML tree."""
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from mappings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from mappings(child)
+from content import records
 
 
 def check(run):
@@ -19,7 +8,7 @@ def check(run):
     content = run.project / ".arp/documents/ledger.xlsx/content/受注明細.yml"
     if not content.is_file():
         return failures + ["the adopted content of 受注明細 is missing"]
-    orders = [m for m in mappings(yaml.safe_load(content.read_text(encoding="utf-8")))
+    orders = [m for m in records(content)
               if str(m.get("受注番号", "")).startswith("SO-")]
     if len(orders) != 2000:
         failures.append(f"the ledger holds {len(orders)} orders, not 2000")

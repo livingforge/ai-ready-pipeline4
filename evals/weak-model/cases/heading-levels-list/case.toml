@@ -1,0 +1,9 @@
+description = "List the items of a data item list with two heading rows that meet conditions on two columns told by lower headings (主キー under グループ, Lv1 under クラス分類): the whole table is gone through, not one row found. The 外部キー column next to 主キー marks other items, so reading the wrong column lists them. Same original as heading-levels-question."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/datalist.xlsx", "--adopt"]]
+prompt = """docs/datalist.xlsx で、グループの主キーに○が付いていて、クラス分類のLv1が「納付」のデータ項目をすべて、データ項目IDと名前で挙げてください。"""
+unneeded_references = ["*"]
+
+[[fixtures]]
+source = "evals/weak-model/cases/heading-levels-question/datalist.xlsx"
+target = "docs/datalist.xlsx"

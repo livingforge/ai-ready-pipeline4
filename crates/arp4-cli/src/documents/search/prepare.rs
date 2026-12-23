@@ -51,8 +51,7 @@ pub(super) struct Passage {
     /// The headers of its table, normalized.
     pub context: String,
     pub identifiers: String,
-    /// Of the title, body, headers and identifiers: passages that share a
-    /// text share it.
+    /// Of the body and the identifiers: passages that share a body share it.
     pub digest: [u8; 16],
     pub repetition_group: i64,
     /// What the model reads of the passage and its digest, where the model
@@ -98,7 +97,7 @@ impl Store {
             let context = normalize(&corpus::headings(&passage));
             let repetition_group = repetition_groups.number(&body, &context)?;
             let identifiers = identifiers(string(&passage["text"])?);
-            let key = digest(&[&title, &body, &context, &identifiers]);
+            let key = digest(&[&body, &identifiers]);
             let read = embedded.then(|| {
                 let read = embedding::passage_text(&passage);
                 let key = digest(&[&read]);

@@ -1568,7 +1568,7 @@
 | <code>/properties/print_settings/items/properties/parts/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/print_settings/items/properties/xml</code> | <code>{"minItems":1,"type":"array"}</code> |
 | <code>/properties/print_settings/items/properties/xml/items</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"7"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"8"}</code> |
 | <code>/properties/sheets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/sheets/items</code> | <code>{"additionalProperties":false,"required":["name","part","state","merges","cells","fonts","styles"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/anchors</code> | <code>{"description":"HTMLのページ内でリンク先になる名前（要素の id、a 要素の name）と、その位置にあるブロックのセル。同じ名前は最初のものだけ","type":"array"}</code> |
@@ -1586,31 +1586,33 @@
 | <code>/properties/sheets/items/properties/cell_heading_lists/items/items</code> | <code>{"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cell_kind</code> | <code>{"description":"位置（position）が kind を書かないセルの kind（最も多くのセルが持つもの）。セルが位置を持たないシートでは持たない","minLength":1,"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/cell_style</code> | <code>{"description":"styles での番号。styles の番号を持たないセルの書式（最も多くのセルが持つもの）。多くのセルが書式を持たないシートでは持たない","minimum":0,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells</code> | <code>{"type":"array"}</code> |
-| <code>/properties/sheets/items/properties/cells/items</code> | <code>{"additionalProperties":false,"required":["address","value"],"type":"object"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/address</code> | <code>{"pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/font</code> | <code>{"description":"このシートの fonts での番号。シートの cell_font と同じなら持たず、cell_font のあるシートでフォントを持たないセルは null","minimum":0,"type":["integer","null"]}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/formula</code> | <code>{"description":"数式のないセルでは保存しない","type":["string","null"]}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/id</code> | <code>{"description":"原本の形式から決まるID（Excelはシート番号とアドレスの c-&lt;シート番号&gt;-&lt;アドレス&gt;、区切りテキストのフィールドはレコードと列の record-&lt;レコード&gt;-column-&lt;列&gt;、ほかの形式はページの n 番目のセルの text-&lt;n&gt;）は保存しない","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/number_format</code> | <code>{"description":"原本の形式の既定（Excelは General、ほかの形式は空文字）は保存しない","type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position</code> | <code>{"description":"テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns（シートの cell_heading_lists・cell_column_lists での番号）、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column","maxItems":5,"minItems":3,"prefixItems":[{"minimum":0,"type":"integer"},{"minimum":0,"type":"integer"},{"minimum":1,"type":"integer"}],"type":"array"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items</code> | <code>{}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/0</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1</code> | <code>{"additionalProperties":false,"minProperties":1,"type":"object"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/column</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/columns</code> | <code>{"description":"シートの cell_column_lists での番号","minimum":0,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/headings</code> | <code>{"description":"シートの cell_heading_lists での番号","minimum":0,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/kind</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/position/items/anyOf/1/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/style</code> | <code>{"description":"このシートの styles での番号。シートの cell_style と同じなら持たず、cell_style のあるシートで書式を持たないセルは null","minimum":0,"type":["integer","null"]}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/type</code> | <code>{"description":"数式があれば formula、なければ値の型（string・number・boolean・null）という、値と数式から決まる型は保存しない。error などそれ以外の型だけを持つ","enum":["string","number","boolean","null","formula","error"]}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/value</code> | <code>{"type":["string","number","boolean","null"]}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/0</code> | <code>{"if":{"properties":{"type":{"const":"string"}},"required":["type"]},"then":{"properties":{"value":{"type":"string"}}}}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/1</code> | <code>{"if":{"properties":{"type":{"const":"error"}},"required":["type"]},"then":{"properties":{"value":{"type":"string"}}}}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/2</code> | <code>{"if":{"properties":{"type":{"const":"number"}},"required":["type"]},"then":{"properties":{"value":{"type":"number"}}}}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/3</code> | <code>{"if":{"properties":{"type":{"const":"boolean"}},"required":["type"]},"then":{"properties":{"value":{"type":"boolean"}}}}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/4</code> | <code>{"if":{"properties":{"type":{"const":"null"}},"required":["type"]},"then":{"properties":{"value":{"type":"null"}}}}</code> |
-| <code>/properties/sheets/items/properties/cells/items/allOf/5</code> | <code>{"else":{"if":{"required":["type"]},"then":{"properties":{"formula":{"type":"null"}}}},"if":{"properties":{"type":{"const":"formula"}},"required":["type"]},"then":{"properties":{"formula":{"type":"string"}},"required":["formula"]}}</code> |
+| <code>/properties/sheets/items/properties/cells</code> | <code>{"description":"セルを行ごとにまとめ、1行を1つのオブジェクトで持つ。セルの並びは抽出した順のままで、同じ行の続くセルのうち列が右へ進む間を1つにまとめる（左へ戻るセルは、同じ行の別のオブジェクトになる）","type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cells/items</code> | <code>{"additionalProperties":false,"required":["row","values"],"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/fonts</code> | <code>{"description":"このシートの fonts での番号ごとの、そのセルの列（書き方は number_formats と同じ）。シートの cell_font と同じセルは持たず、cell_font のあるシートでフォントを持たないセルは none","minProperties":1,"propertyNames":{"pattern":"^(none&#124;0&#124;[1-9][0-9]*)$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/fonts/additionalProperties</code> | <code>{"pattern":"^[A-Z]{1,3}(\\.\\.[A-Z]{1,3})?( [A-Z]{1,3}(\\.\\.[A-Z]{1,3})?)*$","type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/formulas</code> | <code>{"description":"列の名前ごとの数式。数式のあるセルだけを持つ","minProperties":1,"propertyNames":{"pattern":"^[A-Z]{1,3}$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/formulas/additionalProperties</code> | <code>{"type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/ids</code> | <code>{"description":"列の名前ごとのID。原本の形式から決まるID（Excelはシート番号とアドレスの c-&lt;シート番号&gt;-&lt;アドレス&gt;、区切りテキストのフィールドはレコードと列の record-&lt;レコード&gt;-column-&lt;列&gt;、ほかの形式はページの n 番目のセルの text-&lt;n&gt;）は保存しない","minProperties":1,"propertyNames":{"pattern":"^[A-Z]{1,3}$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/ids/additionalProperties</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/number_formats</code> | <code>{"description":"表示形式ごとの、そのセルの列。続くセルは B..D のように最初と最後の列で書き、空白で区切って並べる（B..D は、この行のセルのうち B から D まで）。原本の形式の既定（Excelは General、ほかの形式は空文字）は保存しない","minProperties":1,"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/number_formats/additionalProperties</code> | <code>{"pattern":"^[A-Z]{1,3}(\\.\\.[A-Z]{1,3})?( [A-Z]{1,3}(\\.\\.[A-Z]{1,3})?)*$","type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions</code> | <code>{"description":"列の名前ごとの位置。テキスト原本での位置。[byte_start, byte_end, line_start] の順に並べ、line_end が line_start と違うときだけ続けて書く。最後に、セルから決まらない項目だけをオブジェクトで置く：シートの cell_kind と違う kind、空でない headings・columns（シートの cell_heading_lists・cell_column_lists での番号）、区切りテキストのフィールド（kind が field）でアドレスの行・列と違う record・column","minProperties":1,"propertyNames":{"pattern":"^[A-Z]{1,3}$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties</code> | <code>{"maxItems":5,"minItems":3,"prefixItems":[{"minimum":0,"type":"integer"},{"minimum":0,"type":"integer"},{"minimum":1,"type":"integer"}],"type":"array"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items</code> | <code>{}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/0</code> | <code>{"minimum":1,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1</code> | <code>{"additionalProperties":false,"minProperties":1,"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1/properties/column</code> | <code>{"minimum":1,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1/properties/columns</code> | <code>{"description":"シートの cell_column_lists での番号","minimum":0,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1/properties/headings</code> | <code>{"description":"シートの cell_heading_lists での番号","minimum":0,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1/properties/kind</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/positions/additionalProperties/items/anyOf/1/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/row</code> | <code>{"description":"行番号。セルの番地は、列の名前とこの番号","minimum":1,"type":"integer"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/styles</code> | <code>{"description":"このシートの styles での番号ごとの、そのセルの列（書き方は number_formats と同じ）。シートの cell_style と同じセルは持たず、cell_style のあるシートで書式を持たないセルは none","minProperties":1,"propertyNames":{"pattern":"^(none&#124;0&#124;[1-9][0-9]*)$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/styles/additionalProperties</code> | <code>{"pattern":"^[A-Z]{1,3}(\\.\\.[A-Z]{1,3})?( [A-Z]{1,3}(\\.\\.[A-Z]{1,3})?)*$","type":"string"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/types</code> | <code>{"description":"列の名前ごとの型。数式があれば formula、なければ値の型（string・number・boolean・null）という、値と数式から決まる型は保存しない。error などそれ以外の型だけを持つ","minProperties":1,"propertyNames":{"pattern":"^[A-Z]{1,3}$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/types/additionalProperties</code> | <code>{"enum":["string","number","boolean","null","formula","error"]}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/values</code> | <code>{"description":"列の名前ごとのセルの値。この行のすべてのセルを持つ","minProperties":1,"propertyNames":{"pattern":"^[A-Z]{1,3}$"},"type":"object"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/values/additionalProperties</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/properties/sheets/items/properties/comments</code> | <code>{"type":"array"}</code> |
 | <code>/properties/sheets/items/properties/comments/items</code> | <code>{"additionalProperties":false,"required":["address","kind","author","text"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/comments/items/properties/address</code> | <code>{"pattern":"^[A-Z]+[1-9][0-9]*$","type":"string"}</code> |
@@ -2069,7 +2071,7 @@
 | <code>/properties/print_settings/items/properties/parts/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/print_settings/items/properties/xml</code> | <code>{"minItems":1,"type":"array"}</code> |
 | <code>/properties/print_settings/items/properties/xml/items</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"7"}</code> |
+| <code>/properties/schema_version</code> | <code>{"const":"8"}</code> |
 | <code>/properties/sheets</code> | <code>{"type":"array"}</code> |
 | <code>/properties/sheets/items</code> | <code>{"additionalProperties":false,"required":["name","part","state","merges","cells"],"type":"object"}</code> |
 | <code>/properties/sheets/items/properties/anchors</code> | <code>{"description":"HTMLのページ内でリンク先になる名前（要素の id、a 要素の name）と、その位置にあるブロックのセル。同じ名前は最初のものだけ","type":"array"}</code> |

@@ -12,7 +12,7 @@ mod export;
 pub const AUTO_EXPORT: &str = "<auto>";
 mod import;
 use import::Carry;
-pub use import::{Converter, Unprotection};
+pub use import::{Converter, Remover, Unprotection};
 mod inspection;
 mod result_cache;
 pub mod search;
@@ -936,24 +936,13 @@ impl Store {
             {
                 continue;
             }
-            // A picture kept compressed is named and hashed as the picture:
-            // how it is kept is not what the document holds.
-            if let Some(picture) = name
-                .strip_prefix("assets/")
-                .map(crate::asset_files::name_of)
-                .filter(|picture| name.len() != "assets/".len() + picture.len())
-            {
-                let kept = match planned.get(&name) {
-                    Some(Some(bytes)) => bytes.clone(),
-                    _ => fs::read(&path)?,
-                };
-                let bytes = crate::asset_files::picture(&name, kept)?;
-                map.insert(
-                    format!("assets/{picture}"),
-                    json!(crate::data::hash_normalized(&bytes, false)?),
-                );
-                continue;
-            }
+            ensure!(
+                !name
+                    .strip_prefix("assets/")
+                    .is_some_and(crate::migrate::taken_metafile),
+                "{} keeps a copy of a picture its original holds, as an earlier build stored it; run arp4 upgrade --apply",
+                dir.display()
+            );
             // A file a part at a time.
             let text = hashed_as_text(&path);
             let hashed = match planned.get(&name) {
@@ -966,13 +955,19 @@ impl Store {
         // with the same content share one, which each names by its hash. It
         // is hashed as the file it was, so that what the fingerprint names
         // is the same.
+        let extraction = crate::extraction::file_of(&self.management(dir)?)?;
         map.insert(
             "extraction.json".to_owned(),
-            json!(crate::data::hash_file(
-                &crate::extraction::file_of(&self.management(dir)?)?,
-                true
-            )?),
+            json!(crate::data::hash_file(&extraction, true)?),
         );
+        // Nor is a picture left in the original, which is named as those of
+        // the folder.
+        let reader = std::io::BufReader::new(fs::File::open(&extraction)?);
+        for picture in crate::extraction::pictures(reader)? {
+            if !crate::asset_files::kept(&picture.path) {
+                map.insert(format!("assets/{}", picture.path), json!(picture.sha256));
+            }
+        }
         Ok(Some(map))
     }
 }

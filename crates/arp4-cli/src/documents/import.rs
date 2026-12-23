@@ -2,8 +2,9 @@ use super::*;
 use crate::document_source::encryption::{self, Protected, Protection};
 use crate::document_structure::Carrier;
 use crate::office_conversion::Converted;
+use crate::office_session::Office;
 use crate::project::{BinaryOriginals, ProtectedOriginals};
-use crate::rights_management::Unprotected;
+use crate::rights_management::{Application, Unprotected};
 use encoding_rs::Encoding;
 use foldhash::HashSet;
 use std::io::Read as _;
@@ -48,8 +49,13 @@ const LATER_RECORDS: [&str; 3] = ["formation.json", "review.json", "prompt.txt"]
 /// labels) is removed by desktop Office.
 pub struct Unprotection {
     passwords: Vec<String>,
-    rights_management: fn(&Path, &Path) -> Result<Unprotected>,
+    rights_management: Remover,
 }
+
+/// Removes the rights management protection of an original: given desktop
+/// Office, the original and a folder for its files, as
+/// [`crate::rights_management::remove`] is.
+pub type Remover = fn(&mut Office, &Path, &Path) -> Result<Unprotected>;
 
 impl Default for Unprotection {
     fn default() -> Self {
@@ -62,12 +68,9 @@ impl Unprotection {
         Self::with_rights_management(passwords, crate::rights_management::remove)
     }
 
-    /// Removes rights management protection with `remove`, which is given the
-    /// original and a folder for its files, in place of desktop Office.
-    pub fn with_rights_management(
-        passwords: Vec<String>,
-        remove: fn(&Path, &Path) -> Result<Unprotected>,
-    ) -> Self {
+    /// Removes rights management protection with `remove` in place of desktop
+    /// Office.
+    pub fn with_rights_management(passwords: Vec<String>, remove: Remover) -> Self {
         Self {
             passwords,
             rights_management: remove,
@@ -75,9 +78,50 @@ impl Unprotection {
     }
 }
 
-/// Saves a binary Office original as Open XML: given the original and a folder
-/// for its files, as [`crate::office_conversion::convert`] is.
-pub type Converter = fn(&Path, &Path) -> Result<Converted>;
+/// Saves a binary Office original as Open XML: given desktop Office, the
+/// original and a folder for its files, as
+/// [`crate::office_conversion::convert`] is.
+pub type Converter = fn(&mut Office, &Path, &Path) -> Result<Converted>;
+
+/// An original desktop Office made readable before its import.
+struct Readable {
+    /// The original and its document ID, which a conversion changes.
+    path: PathBuf,
+    id: String,
+    /// The record of the conversion.
+    converted: Option<Value>,
+    /// The record of the protection removed.
+    unprotected: Option<Value>,
+}
+
+/// What `work` returns for each of `items`, in their order. Those the same
+/// Office application handles are worked on one after another, so that it
+/// starts once; `application` tells which does, if any.
+fn by_application<T, R>(
+    items: Vec<T>,
+    application: impl Fn(&T) -> Option<Application>,
+    mut work: impl FnMut(T) -> R,
+) -> Vec<R> {
+    let mut items: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    items.sort_by_key(|(_, item)| application(item));
+    let mut done: Vec<(usize, R)> = items
+        .into_iter()
+        .map(|(place, item)| (place, work(item)))
+        .collect();
+    done.sort_by_key(|(place, _)| *place);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// How the Office original at `path` is encrypted, if it is.
+fn office_protection(path: &Path) -> Result<Option<Protection>> {
+    // An encrypted package is an OLE compound file; a ZIP is not read.
+    let mut start = vec![];
+    fs::File::open(path)?.take(8).read_to_end(&mut start)?;
+    if !encryption::compound_file(&start) {
+        return Ok(None);
+    }
+    Ok(encryption::protection(&fs::read(path)?))
+}
 
 /// How the protection `protected` is removed: with its `password` or by
 /// desktop `office`, both by `documents unprotect`, or `manual`ly outside ARP.
@@ -211,40 +255,39 @@ impl Store {
         let originals = self.originals_below(&dir)?;
         let moved = self.moved_originals(&originals)?;
         let moved_to: BTreeSet<&str> = moved.values().map(String::as_str).collect();
+        let mut remaining = vec![];
         for path in originals {
-            let (mut path, mut id) = self.resolve(&path)?;
-            if moved_to.contains(id.as_str()) {
-                continue;
+            let (path, id) = self.resolve(&path)?;
+            if !moved_to.contains(id.as_str()) {
+                remaining.push((path, id));
             }
-            let mut ext = extension(&path);
-            if let Some(replacement) = crate::document_source::binary_office_replacement(&ext) {
-                if !convert {
-                    skipped.push(json!({"document_id":id,"reason":format!("binary Office format; save as {replacement}, or convert it with documents convert once the user approves")}));
+        }
+        // All that needs Office is done first: it is not kept open while the
+        // originals are read.
+        for (id, readable) in self.make_readable(remaining, convert, unprotection) {
+            let Readable {
+                path,
+                id,
+                converted: conversion,
+                unprotected: removed,
+            } = match readable {
+                Ok(readable) => readable,
+                Err(error) => {
+                    failed.push(failure(&id, &error));
                     continue;
                 }
-                match self.convert_original(
-                    &path,
-                    &id,
-                    crate::office_conversion::convert,
-                    unprotection,
-                ) {
-                    Ok((saved, record)) => {
-                        id = string(&record["document_id"])?.to_owned();
-                        ext = extension(&saved);
-                        path = saved;
-                        converted.push(record);
-                    }
-                    Err(error) => {
-                        failed.push(failure(&id, &error));
-                        continue;
-                    }
-                }
+            };
+            converted.extend(conversion);
+            let ext = extension(&path);
+            if let Some(replacement) = crate::document_source::binary_office_replacement(&ext) {
+                skipped.push(json!({"document_id":id,"reason":format!("binary Office format; save as {replacement}, or convert it with documents convert once the user approves")}));
+                continue;
             }
             if !formats.contains(&ext.as_str()) {
                 skipped.push(json!({"document_id":id,"reason":"unsupported format"}));
                 continue;
             }
-            match contained(|| self.import_changed(&path, &id, force, unprotection)) {
+            match contained(|| self.import_changed(&path, &id, force, unprotection, removed)) {
                 Ok(Some(result)) => {
                     if let Some(record) = result.get("unprotected") {
                         let mut record = record.clone();
@@ -326,6 +369,80 @@ impl Store {
         Ok(result)
     }
 
+    /// Has desktop Office make those of `originals`, given with their document
+    /// IDs, readable that import cannot read: binary Office originals are
+    /// converted where `convert` lets it, and rights management protection is
+    /// removed with `unprotection`. Returns every original in its place, with
+    /// the ID it had. Office has quit by then.
+    fn make_readable(
+        &self,
+        originals: Vec<(PathBuf, String)>,
+        convert: bool,
+        unprotection: Option<&Unprotection>,
+    ) -> Vec<(String, Result<Readable>)> {
+        let mut office = Office::default();
+        let originals = originals
+            .into_iter()
+            .map(|(path, id)| {
+                let ext = extension(&path);
+                let application = match crate::office_conversion::application(&ext) {
+                    Some(application) => convert.then_some(application),
+                    // One that cannot be read fails when it is imported.
+                    None => Application::of(&ext).ok().filter(|_| {
+                        unprotection.is_some()
+                            && matches!(
+                                office_protection(&path),
+                                Ok(Some(Protection::RightsManagement))
+                            )
+                    }),
+                };
+                (path, id, application)
+            })
+            .collect();
+        by_application(
+            originals,
+            |(_, _, application)| *application,
+            |(path, id, application)| {
+                let readable = contained(|| {
+                    let mut readable = Readable {
+                        path: path.clone(),
+                        id: id.clone(),
+                        converted: None,
+                        unprotected: None,
+                    };
+                    if application.is_none() {
+                        return Ok(readable);
+                    }
+                    if crate::document_source::binary_office_replacement(&extension(&path))
+                        .is_some()
+                    {
+                        let (saved, record) = self.convert_original(
+                            &path,
+                            &id,
+                            crate::office_conversion::convert,
+                            unprotection,
+                            &mut office,
+                        )?;
+                        readable.path = saved;
+                        readable.id = string(&record["document_id"])?.to_owned();
+                        readable.converted = Some(record);
+                    } else if let Some(unprotection) = unprotection {
+                        let (_, record) = self.remove_protection(
+                            &path,
+                            &fs::read(&path)?,
+                            Protection::RightsManagement,
+                            unprotection,
+                            &mut office,
+                        )?;
+                        readable.unprotected = Some(record);
+                    }
+                    Ok(readable)
+                });
+                (id, readable)
+            },
+        )
+    }
+
     /// `unprotection` when the project lets import remove the protection of
     /// originals, which import otherwise leaves alone.
     fn unprotection_at_import<'a>(
@@ -390,6 +507,7 @@ impl Store {
         let mut unprotected = vec![];
         let mut not_removable = vec![];
         let mut failed = vec![];
+        let mut removable = vec![];
         for (path, id) in self.originals_at(Some(source))? {
             let Some(found) = self.protection_of(&path, &id)? else {
                 continue;
@@ -400,11 +518,26 @@ impl Store {
                     "protection":found.protection.name(),"reason":found.to_string()}));
                 continue;
             }
-            let removed = fs::read(&path).map_err(Into::into).and_then(|raw| {
-                self.remove_protection(&path, &raw, found.protection, unprotection)
-            });
+            removable.push((path, id, found.protection));
+        }
+        let mut office = Office::default();
+        let removed = by_application(
+            removable,
+            |(path, _, protection)| {
+                Application::of(&extension(path))
+                    .ok()
+                    .filter(|_| *protection == Protection::RightsManagement)
+            },
+            |(path, id, protection)| {
+                let removed = fs::read(&path).map_err(Into::into).and_then(|raw| {
+                    self.remove_protection(&path, &raw, protection, unprotection, &mut office)
+                });
+                (id, removed.map(|(_, record)| record))
+            },
+        );
+        for (id, removed) in removed {
             match removed {
-                Ok((_, mut record)) => {
+                Ok(mut record) => {
                     record["document_id"] = json!(id);
                     unprotected.push(record);
                 }
@@ -463,16 +596,24 @@ impl Store {
         let named = path.is_file();
         let mut converted = vec![];
         let mut failed = vec![];
-        for (path, id) in self.originals_at(Some(source))? {
-            let format = extension(&path);
-            let outcome = if crate::document_source::binary_office_replacement(&format).is_some() {
-                self.convert_original(&path, &id, converter, unprotection)
-                    .map(|(_, record)| Some(record))
-            } else if crate::text_conversion::is_text(&format) {
-                self.convert_text(&path, &id, encoding)
-            } else {
-                continue;
-            };
+        let mut office = Office::default();
+        let outcomes = by_application(
+            self.originals_at(Some(source))?,
+            |(path, _)| crate::office_conversion::application(&extension(path)),
+            |(path, id)| {
+                let format = extension(&path);
+                let outcome = if crate::office_conversion::application(&format).is_some() {
+                    self.convert_original(&path, &id, converter, unprotection, &mut office)
+                        .map(|(_, record)| Some(record))
+                } else if crate::text_conversion::is_text(&format) {
+                    self.convert_text(&path, &id, encoding)
+                } else {
+                    Ok(None)
+                };
+                (id, outcome)
+            },
+        );
+        for (id, outcome) in outcomes {
             match outcome {
                 Ok(Some(record)) => converted.push(record),
                 Ok(None) => {}
@@ -531,10 +672,11 @@ impl Store {
         id: &str,
         converter: Converter,
         unprotection: Option<&Unprotection>,
+        office: &mut Office,
     ) -> Result<(PathBuf, Value)> {
         let raw = fs::read(path)?;
         let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-        let mut converted = converter(path, stage.path())?;
+        let mut converted = converter(office, path, stage.path())?;
         let mut unprotected = None;
         if encryption::protection(&converted.bytes) == Some(Protection::RightsManagement) {
             let format = &converted.format;
@@ -546,7 +688,7 @@ impl Store {
             fs::create_dir(&work)?;
             let copy = stage.path().join(format!("encrypted.{format}"));
             fs::write(&copy, &converted.bytes)?;
-            let plain = (unprotection.rights_management)(&copy, &work)
+            let plain = (unprotection.rights_management)(office, &copy, &work)
                 .map_err(|error| crate::office_conversion::still_protected(format, &error))?;
             converted.bytes = plain.bytes;
             unprotected = Some(
@@ -627,26 +769,19 @@ impl Store {
     fn protection_of(&self, path: &Path, id: &str) -> Result<Option<Protected>> {
         let ext = extension(path);
         if crate::document_source::is_office(&ext) {
-            // An encrypted package is an OLE compound file; a ZIP is not read.
-            let mut start = vec![];
-            std::io::Read::take(fs::File::open(path)?, 8).read_to_end(&mut start)?;
-            if !encryption::compound_file(&start) {
-                return Ok(None);
-            }
-        } else if ext != "pdf" {
+            return Ok(office_protection(path)?.map(Protected::office));
+        }
+        if ext != "pdf" {
             return Ok(None);
         }
         let raw = fs::read(path)?;
-        if ext == "pdf" {
-            let sha = hash(&raw);
-            for dir in [self.proposal_path(id)?, self.document(id)?] {
-                let meta = dir.join("document.yml");
-                if meta.is_file()
-                    && read(&meta, Some("document"))
-                        .is_ok_and(|meta| meta["source"]["sha256"] == sha)
-                {
-                    return Ok(None);
-                }
+        let sha = hash(&raw);
+        for dir in [self.proposal_path(id)?, self.document(id)?] {
+            let meta = dir.join("document.yml");
+            if meta.is_file()
+                && read(&meta, Some("document")).is_ok_and(|meta| meta["source"]["sha256"] == sha)
+            {
+                return Ok(None);
             }
         }
         Ok(crate::document_source::protection(&ext, &raw))
@@ -707,13 +842,15 @@ impl Store {
     /// An encrypted Office original fails as [`Protected`] without
     /// `unprotection`, as a protected PDF always does. With it the original
     /// is saved over without its encryption first; the result then records
-    /// the protection removed under `unprotected`.
+    /// the protection removed under `unprotected`, as it does `removed`, the
+    /// record of what [`Self::make_readable`] removed before.
     fn import_changed(
         &self,
         path: &Path,
         id: &str,
         force: bool,
         unprotection: Option<&Unprotection>,
+        removed: Option<Value>,
     ) -> Result<Option<Value>> {
         let raw = fs::read(path)?;
         let protection = Some(extension(path))
@@ -724,11 +861,16 @@ impl Store {
                 let Some(unprotection) = unprotection else {
                     return Err(Protected::office(protection).into());
                 };
-                let (plain, record) =
-                    self.remove_protection(path, &raw, protection, unprotection)?;
+                let (plain, record) = self.remove_protection(
+                    path,
+                    &raw,
+                    protection,
+                    unprotection,
+                    &mut Office::default(),
+                )?;
                 (plain, Some(record))
             }
-            None => (raw, None),
+            None => (raw, removed),
         };
         let sha = hash(&raw);
         let proposal = self.proposal_path(id)?.join("document.yml");
@@ -804,6 +946,7 @@ impl Store {
         raw: &[u8],
         protection: Protection,
         unprotection: &Unprotection,
+        office: &mut Office,
     ) -> Result<(Vec<u8>, Value)> {
         let (plain, mut record) = match protection {
             Protection::Password => (
@@ -812,7 +955,7 @@ impl Store {
             ),
             Protection::RightsManagement => {
                 let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-                let unprotected = (unprotection.rights_management)(path, stage.path())?;
+                let unprotected = (unprotection.rights_management)(office, path, stage.path())?;
                 (unprotected.bytes, json!({"removed":unprotected.removed}))
             }
         };
@@ -860,25 +1003,22 @@ impl Store {
         force: bool,
         unprotection: &Unprotection,
     ) -> Result<Value> {
-        let (mut source, mut id) = self.resolve(source)?;
+        let (source, id) = self.resolve(source)?;
         ensure!(source.is_file(), "import a file or use a folder: {id}");
         self.ensure_included(&id)?;
         let unprotection = self.unprotection_at_import(unprotection)?;
-        let mut converted = None;
-        if crate::document_source::binary_office_replacement(&extension(&source)).is_some()
-            && self.binary_originals()? == BinaryOriginals::Convert
-        {
-            let (saved, record) = self.convert_original(
-                &source,
-                &id,
-                crate::office_conversion::convert,
-                unprotection,
-            )?;
-            id = string(&record["document_id"])?.to_owned();
-            source = saved;
-            converted = Some(record);
-        }
-        let imported = contained(|| self.import_changed(&source, &id, force, unprotection));
+        let convert = self.binary_originals()? == BinaryOriginals::Convert;
+        let (_, readable) = self
+            .make_readable(vec![(source, id)], convert, unprotection)
+            .remove(0);
+        let Readable {
+            path: source,
+            id,
+            converted,
+            unprotected,
+        } = readable?;
+        let imported =
+            contained(|| self.import_changed(&source, &id, force, unprotection, unprotected));
         let imported = match converted {
             Some(_) => imported.context("the original was converted, but its import failed")?,
             None => imported?,
@@ -1233,21 +1373,17 @@ impl Store {
         // The encoding of the extraction escapes every control character: it
         // holds no CR, and its hash as a text is the hash of its bytes.
         written.insert("extraction.json".to_owned(), extraction_hash.clone());
-        if !assets.is_empty() {
-            fs::create_dir(ready.join("assets"))?;
-            for (name, bytes) in &assets {
-                // A metafile is kept compressed; it is named and hashed as
-                // the picture it keeps.
-                let path = ready.join("assets").join(name);
-                fs::write(
-                    crate::asset_files::file(&ready.join("assets"), name),
-                    crate::asset_files::stored(name, bytes)?,
-                )?;
-                written.insert(
-                    format!("assets/{name}"),
-                    crate::data::hash_normalized(bytes, hashed_as_text(&path))?,
-                );
+        // A picture left in the original is named and hashed as the others.
+        for (name, bytes) in &assets {
+            let path = ready.join("assets").join(name);
+            if crate::asset_files::kept(name) {
+                fs::create_dir_all(ready.join("assets"))?;
+                fs::write(&path, bytes)?;
             }
+            written.insert(
+                format!("assets/{name}"),
+                crate::data::hash_normalized(bytes, hashed_as_text(&path))?,
+            );
         }
         let base = self.fingerprint(&current)?;
         let document = ready.join("document.yml");

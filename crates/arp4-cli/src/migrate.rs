@@ -9,25 +9,25 @@ pub(crate) const OLD_SKILL_RECORD: &str = ".arp/installed-skills.json";
 use anyhow::{Context, Result};
 use std::{fs, path::Path};
 
-/// What [`documents`] moves of the documents of a project, each from the
-/// project root.
+/// What [`documents`] moves or removes of the documents of a project, each
+/// from the project root.
 #[derive(Debug, Default, PartialEq)]
 pub struct StoredDocuments {
     /// The extractions kept in the folders of their documents.
     pub extractions: Vec<String>,
-    /// The metafiles kept uncompressed.
+    /// The metafiles kept beside the documents, which are removed.
     pub pictures: Vec<String>,
 }
 
 /// Brings how the documents and proposals of the project at `root` are kept
 /// in step with this build; with `write` false only tells what that would
 /// move. An earlier build kept the extraction of each document in its
-/// folder (`extraction.json`) and its metafiles (EMF, WMF) uncompressed:
-/// the extraction goes among those of the project under the hash its
-/// `document.yml` names, where the documents of originals with the same
-/// content share one file, and the metafiles are compressed. What the files
-/// hold is not read: the bytes are moved as they are, so every hash a
-/// document records stays the one of what it holds.
+/// folder (`extraction.json`) and a copy of the metafiles (EMF, WMF) of its
+/// original, as they were or compressed (`.gz`): the extraction goes among
+/// those of the project under the hash its `document.yml` names, where the
+/// documents of originals with the same content share one file, and the
+/// copies are removed. What the files hold is not read. Only a picture named
+/// as an import names it (`image-001.emf`) is removed.
 pub fn documents(root: &Path, write: bool) -> Result<StoredDocuments> {
     let arp = root.join(".arp");
     let store = arp.join(crate::extraction::STORE);
@@ -79,24 +79,35 @@ pub fn documents(root: &Path, write: bool) -> Result<StoredDocuments> {
             for picture in pictures {
                 let picture = picture?;
                 let name = picture.file_name().to_string_lossy().into_owned();
-                if !picture.file_type()?.is_file() || !crate::asset_files::packed(&name) {
+                if !picture.file_type()?.is_file() || !taken_metafile(&name) {
                     continue;
                 }
                 moved.pictures.push(told(&picture.path()));
                 if write {
-                    let bytes = fs::read(picture.path())?;
-                    crate::data::replace(
-                        &crate::asset_files::file(&assets, &name),
-                        &crate::asset_files::stored(&name, &bytes)?,
-                    )?;
                     fs::remove_file(picture.path())?;
                 }
+            }
+            if write {
+                crate::data::remove_empty_directories(&assets, &dir);
             }
         }
     }
     moved.extractions.sort();
     moved.pictures.sort();
     Ok(moved)
+}
+
+/// Whether the file `name` of an `assets/` folder is a metafile an import
+/// took from the original, compressed or not.
+pub(crate) fn taken_metafile(name: &str) -> bool {
+    let picture = name.strip_suffix(".gz").unwrap_or(name);
+    !crate::asset_files::kept(picture)
+        && picture
+            .rsplit_once('.')
+            .and_then(|(stem, _)| stem.strip_prefix("image-"))
+            .is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
 }
 
 #[cfg(test)]
@@ -119,16 +130,17 @@ mod tests {
     }
 
     #[test]
-    fn extractions_kept_in_document_folders_are_shared_and_metafiles_compressed() {
+    fn extractions_kept_in_document_folders_are_shared_and_metafiles_removed() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let same = b"{\"sheets\": []}\n";
         let first = document(root, "documents", "a/book.xlsx", same);
         let copy = document(root, "documents", "b/book.xlsx", same);
         let proposal = document(root, "changes", "c.xlsx", b"{\"sheets\": [1]}\n");
-        let metafile = vec![7u8; 50_000];
-        fs::write(first.join("assets/image-001.emf"), &metafile).unwrap();
+        fs::write(first.join("assets/image-001.emf"), b"emf").unwrap();
         fs::write(first.join("assets/image-002.png"), b"png").unwrap();
+        fs::write(first.join("assets/drawn.emf"), b"another's").unwrap();
+        fs::write(copy.join("assets/image-001.wmf.gz"), b"gz").unwrap();
 
         let planned = documents(root, false).unwrap();
         assert_eq!(
@@ -141,7 +153,10 @@ mod tests {
         );
         assert_eq!(
             planned.pictures,
-            [".arp/documents/a/book.xlsx/assets/image-001.emf"]
+            [
+                ".arp/documents/a/book.xlsx/assets/image-001.emf",
+                ".arp/documents/b/book.xlsx/assets/image-001.wmf.gz"
+            ]
         );
         assert!(
             first.join("extraction.json").is_file(),
@@ -164,10 +179,8 @@ mod tests {
             same
         );
         assert!(!first.join("assets/image-001.emf").exists());
-        assert_eq!(
-            crate::asset_files::read_stored(&first.join("assets/image-001.emf.gz")).unwrap(),
-            metafile
-        );
+        assert!(first.join("assets/drawn.emf").is_file());
+        assert!(!copy.join("assets").exists(), "nothing is left in it");
         assert_eq!(
             fs::read(first.join("assets/image-002.png")).unwrap(),
             b"png"

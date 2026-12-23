@@ -14,6 +14,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use super::analyzer::{Atom, Query};
+use super::bodies::Bodies;
 
 /// IDs of texts, in order and each once.
 pub(super) type Texts = Vec<i64>;
@@ -94,9 +95,6 @@ pub(super) fn any(sets: impl IntoIterator<Item = Texts>) -> Texts {
 /// columns of one index.
 const PAIR_WEIGHT: f64 = 0.15;
 
-/// The body of a text, which the expressions of pairs are read in.
-const BODY: &str = "SELECT body FROM texts WHERE id=?1";
-
 /// BM25's constants, those of SQLite's `bm25()`.
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
@@ -123,9 +121,19 @@ pub(super) struct Finder {
     counts: HashMap<String, HashMap<i64, usize>>,
     /// The number of texts and their average number of pairs and of words.
     pairs: Option<(f64, f64, f64)>,
+    /// The bodies read, which the ranking asks too.
+    bodies: Bodies,
 }
 
 impl Finder {
+    /// A finder that reads the bodies of texts through `bodies`.
+    pub fn new(bodies: Bodies) -> Self {
+        Self {
+            bodies,
+            ..Self::default()
+        }
+    }
+
     /// The texts that hold `unit`, an expression of `query`.
     pub fn unit(&mut self, db: &Connection, query: &Query, unit: &str) -> Result<Rc<Texts>> {
         if let Some(found) = self.found.get(unit) {
@@ -136,12 +144,13 @@ impl Finder {
             Some(Atom::Pairs { tokens, run, apart }) => {
                 let found = matched(db, "pairs", tokens)?;
                 if *apart {
-                    let mut statement = db.prepare_cached(BODY)?;
                     let mut held = Vec::with_capacity(found.len());
                     let mut counts = HashMap::new();
                     for id in found {
-                        let body: String = statement.query_row([id], |r| r.get(0))?;
-                        let count = run.count(&body);
+                        let count = self
+                            .bodies
+                            .of_text(db, id, |body| run.count(&body.0))?
+                            .unwrap_or(0);
                         if count > 0 {
                             held.push(id);
                             counts.insert(id, count);

@@ -117,10 +117,12 @@ fn placed(transform: &serde_json::Map<String, Value>) -> Option<Vec<(&'static st
         .then_some(members)
 }
 
+/// The pictures of the extraction `ext`, by name: the file that keeps each,
+/// none for one left in the original, and the hash of its bytes.
 pub(super) fn assets(
     extraction_path: &Path,
     ext: &Extraction,
-) -> Result<BTreeMap<String, (PathBuf, String)>> {
+) -> Result<BTreeMap<String, (Option<PathBuf>, String)>> {
     let extraction_path = crate::data::canonicalize(extraction_path)?;
     // The extraction is named by the folder of its document, which holds
     // the pictures.
@@ -128,15 +130,16 @@ pub(super) fn assets(
     let mut assets = BTreeMap::new();
     for asset in array(&ext["assets"])? {
         let name = string(&asset["path"])?;
-        // A metafile is kept compressed: its file is not one to open.
-        let path = under(
-            parent,
-            &format!("assets/{}", crate::asset_files::stored_name(name)),
-        )?;
-        ensure!(
-            hash(&crate::asset_files::read_stored(&path)?) == asset["sha256"],
-            "imported image hash mismatch: {name}"
-        );
+        let path = if crate::asset_files::kept(name) {
+            let path = under(parent, &format!("assets/{name}"))?;
+            ensure!(
+                hash(&std::fs::read(&path)?) == asset["sha256"],
+                "imported image hash mismatch: {name}"
+            );
+            Some(path)
+        } else {
+            None
+        };
         ensure!(
             assets
                 .insert(
@@ -148,6 +151,15 @@ pub(super) fn assets(
         );
     }
     Ok(assets)
+}
+
+/// What a read lists of a picture: its file, where it is kept to be opened.
+fn image(id: &str, source: Value, path: &Option<PathBuf>) -> Value {
+    let mut image = json!({"id":id,"source":source});
+    if let Some(path) = path {
+        image["path"] = json!(path);
+    }
+    image
 }
 
 /// The size of a read past which it lists the sheets for reading one at a
@@ -371,7 +383,7 @@ pub(super) fn read(
                     "drawing image hash mismatch"
                 );
                 compact["image_id"] = json!(image_ids[name]);
-                images.push(json!({"id":image_ids[name],"source":source,"path":path}));
+                images.push(image(&image_ids[name], json!(source), path));
                 pictured.insert(name);
             }
             drawings.push(compact);
@@ -392,7 +404,7 @@ pub(super) fn read(
         }
         let name = string(&asset["path"])?;
         let (path, _) = &assets[name];
-        images.push(json!({"id":image_ids[name],"source":format!("/assets/{i}"),"path":path}));
+        images.push(image(&image_ids[name], json!(format!("/assets/{i}")), path));
     }
     for member in ["document", "source", "extraction_hash", "review", "regions"] {
         report[member] = structure[member].take();

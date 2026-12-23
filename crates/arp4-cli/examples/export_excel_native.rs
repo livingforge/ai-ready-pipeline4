@@ -28,14 +28,13 @@ fn main() -> Result<()> {
     fs::create_dir_all(root.join("assets"))?;
     for asset in extraction["assets"].as_array().context("assets")? {
         let name = asset["path"].as_str().context("asset path")?;
-        // As the picture: a metafile is kept compressed.
-        fs::write(
-            root.join("assets").join(name),
-            arp4_cli::asset_files::read_stored(&arp4_cli::asset_files::file(
-                &proposal.join("assets"),
-                name,
-            ))?,
-        )?;
+        // A metafile stays in the original.
+        if arp4_cli::asset_files::kept(name) {
+            fs::copy(
+                proposal.join("assets").join(name),
+                root.join("assets").join(name),
+            )?;
+        }
     }
     data::write(&root.join("extraction.json"), &extraction.to_value())?;
     data::write(&root.join("structure.json"), &structure)?;

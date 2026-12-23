@@ -5,14 +5,12 @@
 
 use crate::data::Rejection;
 use crate::document_source::encryption::{Protection, protection};
+use crate::office_session::{Office, Reply, Request, TIMEOUT, Trouble};
 use crate::rights_management::Application;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{fs, path::Path};
-
-/// Seconds Office may take. A prompt it cannot show ends here.
-const TIMEOUT: u64 = 180;
 
 /// A binary Office original saved as Open XML.
 pub struct Converted {
@@ -61,19 +59,9 @@ fn target(format: &str, macros: bool) -> Option<(&'static str, i32)> {
     })
 }
 
-#[derive(Serialize, Deserialize)]
-struct Request {
-    application: Application,
-    /// The binary format of `source`.
-    format: String,
-    source: String,
-    /// The path Office saves to, without the extension the worker chooses.
-    output: String,
-    result: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Saved {
+/// The Open XML file the worker saved.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Saved {
     format: String,
     macros: bool,
 }
@@ -81,7 +69,7 @@ struct Saved {
 /// What the worker was doing when a conversion failed.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Stage {
+pub(crate) enum Stage {
     /// Starting the Office application.
     Start,
     Open,
@@ -90,15 +78,6 @@ enum Stage {
     Check,
     /// Removing the rights management protection of what Office saved.
     Unprotect,
-}
-
-/// What the worker leaves for the process that started it.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Saved(Saved),
-    /// Its standard error says why.
-    Failed(Stage),
 }
 
 /// The refusal of a conversion that failed at `stage`.
@@ -156,10 +135,10 @@ fn check(bytes: &[u8], name: &str, format: &str) -> Result<()> {
 }
 
 /// The Open XML package desktop Office saves of the binary Office file
-/// `original`, converted in a worker that uses `stage` for its files.
+/// `original`, converted by `office`, which uses `stage` for its files.
 /// `original` is not changed. The package may be encrypted by rights
 /// management, as Office saves what the original or a label policy protects.
-pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
+pub fn convert(office: &mut Office, original: &Path, stage: &Path) -> Result<Converted> {
     let format = original
         .extension()
         .and_then(|e| e.to_str())
@@ -175,52 +154,37 @@ pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
     let source = stage.join(format!("original.{format}"));
     fs::copy(original, &source)?;
     let output = stage.join("converted");
-    let result = stage.join("result.json");
-    let request = stage.join("request.json");
     let text = |path: &Path| path.to_str().map(String::from).context("non-Unicode path");
-    fs::write(
-        &request,
-        serde_json::to_vec(&Request {
-            application,
-            format,
-            source: text(&source)?,
-            output: text(&output)?,
-            result: text(&result)?,
-        })?,
-    )?;
-    let log = stage.join("stderr.txt");
-    let status = crate::office_worker::run("--internal-office-convert", &request, &log, TIMEOUT)?
-        .with_context(|| {
-            format!(
-                "{name} did not finish converting the file within {TIMEOUT} seconds; it may be waiting for a password or a prompt. Open the file in {name} once, then convert again"
-            )
-        })?;
-    let outcome = fs::read(&result)
-        .ok()
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?;
-    let saved = match outcome {
-        Some(Outcome::Saved(saved)) if status.success() => saved,
-        outcome => {
-            let stage = match outcome {
-                Some(Outcome::Failed(stage)) => stage,
-                _ => Stage::Start,
-            };
-            let doing = match stage {
-                Stage::Start => "start to convert",
-                Stage::Open => "open",
-                Stage::Save | Stage::Check | Stage::Unprotect => "save",
-            };
-            let why = fs::read(&log)?;
-            return Err(failed(
-                stage,
-                &format!(
-                    "{name} could not {doing} the file: {}",
-                    String::from_utf8_lossy(&why).trim()
-                ),
-            ));
-        }
+    let request = Request::Convert {
+        format,
+        source: text(&source)?,
+        output: text(&output)?,
     };
+    let (stage, why) = match office.ask(application, &request) {
+        Ok(Reply::Converted(saved)) => return read(&output, name, saved),
+        Ok(Reply::Failed { stage, message }) => (stage, message),
+        Ok(reply) => (Stage::Start, format!("unexpected reply {reply:?}")),
+        Err(Trouble::Down(message)) => (Stage::Start, message),
+        Err(Trouble::Blocked(title)) => bail!(
+            "{name} showed the window \"{title}\" while converting the file, where nobody can answer it. Open the file in {name} once, answer what it asks, close it, then convert again"
+        ),
+        Err(Trouble::TimedOut) => bail!(
+            "{name} did not finish converting the file within {TIMEOUT} seconds; it may be waiting for a password or a prompt. Open the file in {name} once, then convert again"
+        ),
+    };
+    let doing = match stage {
+        Stage::Start => "start to convert",
+        Stage::Open => "open",
+        Stage::Save | Stage::Check | Stage::Unprotect => "save",
+    };
+    Err(failed(
+        stage,
+        &format!("{name} could not {doing} the file: {why}"),
+    ))
+}
+
+/// What the application `name` `saved` at `output`, checked.
+fn read(output: &Path, name: &str, saved: Saved) -> Result<Converted> {
     let bytes = match fs::read(output.with_extension(&saved.format)) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -242,52 +206,24 @@ pub fn convert(original: &Path, stage: &Path) -> Result<Converted> {
 }
 
 #[cfg(windows)]
-pub use office::worker;
-
-#[cfg(windows)]
-mod office {
+pub(crate) mod office {
     use super::*;
-    use crate::office_com::{Apartment, Arg, call, get, isolated_application, prop};
-    use crate::rights_management::office::{close, open};
+    use crate::office_com::{Arg, call, get, prop};
     use windows::Win32::System::Com::IDispatch;
 
-    pub fn worker(request_path: &Path) -> Result<()> {
-        let request: Request = serde_json::from_slice(&fs::read(request_path)?)?;
-        let _apartment = Apartment::new()?;
-        let (prog_id, executable) = match request.application {
-            Application::Excel => ("Excel.Application", "excel.exe"),
-            Application::Word => ("Word.Application", "winword.exe"),
-            Application::PowerPoint => ("PowerPoint.Application", "powerpnt.exe"),
-        };
-        let (application, job) = isolated_application(prog_id, executable)?;
-        let outcome = match open(&application, request.application, &request.source, true) {
-            Ok(document) => {
-                let outcome = save(&document, &request);
-                close(&document, request.application);
-                outcome.map_err(|error| (Stage::Save, error))
-            }
-            Err(error) => Err((Stage::Open, error)),
-        };
-        // A stuck COM call is ended by the parent killing this worker, which
-        // closes the job handle and its Office process.
-        let _ = call(&application, "Quit", vec![]);
-        drop(job);
-        let (outcome, error) = match outcome {
-            Ok(saved) => (Outcome::Saved(saved), None),
-            Err((stage, error)) => (Outcome::Failed(stage), Some(error)),
-        };
-        fs::write(&request.result, serde_json::to_vec(&outcome)?)?;
-        error.map_or(Ok(()), Err)
-    }
-
-    /// Saves the open `document` as the Open XML format its macros call for.
-    fn save(document: &IDispatch, request: &Request) -> Result<Saved> {
-        let macros = macros(document, request.application)
+    /// Saves the `document` of the binary format `format`, open in
+    /// `application`, to `output` as the Open XML format its macros call for.
+    pub(crate) fn save(
+        document: &IDispatch,
+        application: Application,
+        format: &str,
+        output: &str,
+    ) -> Result<Saved> {
+        let macros = macros(document, application)
             .context("Office did not tell whether the file holds macros")?;
-        let (format, number) =
-            target(&request.format, macros).context("not a binary Office format")?;
-        let output = format!("{}.{format}", request.output);
-        let method = match request.application {
+        let (format, number) = target(format, macros).context("not a binary Office format")?;
+        let output = format!("{output}.{format}");
+        let method = match application {
             Application::Word => "SaveAs2",
             _ => "SaveAs",
         };

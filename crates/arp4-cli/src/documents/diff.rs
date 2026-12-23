@@ -421,6 +421,21 @@ fn semantic_changes(
     Ok(out)
 }
 
+/// The pictures the stored `extraction` names that no folder keeps, named
+/// and hashed as those of the `assets/` folder.
+fn unkept_pictures(extraction: &str) -> Result<Vec<(String, DiffFile)>> {
+    Ok(crate::extraction::pictures(extraction.as_bytes())?
+        .into_iter()
+        .filter(|picture| !crate::asset_files::kept(&picture.path))
+        .map(|picture| {
+            (
+                format!("assets/{}", picture.path),
+                DiffFile::Hash(picture.sha256),
+            )
+        })
+        .collect())
+}
+
 impl Store {
     fn diff_files(&self, dir: Option<&Path>) -> Result<BTreeMap<String, DiffFile>> {
         let mut out = BTreeMap::new();
@@ -435,19 +450,14 @@ impl Store {
                 || name == "layout.yml"
             {
                 out.insert(name, DiffFile::Text(fs::read_to_string(&path)?));
-            } else if let Some(kept) = name.strip_prefix("assets/") {
-                // Named and hashed as the picture, however it is kept.
-                out.insert(
-                    format!("assets/{}", crate::asset_files::name_of(kept)),
-                    DiffFile::Hash(hash(&crate::asset_files::read_stored(&path)?)),
-                );
+            } else if name.starts_with("assets/") {
+                out.insert(name, DiffFile::Hash(hash(&fs::read(&path)?)));
             }
         }
         // The extraction the document names, among those of the project.
-        out.insert(
-            "extraction.json".into(),
-            DiffFile::Text(fs::read_to_string(crate::extraction::file_of(dir)?)?),
-        );
+        let extraction = fs::read_to_string(crate::extraction::file_of(dir)?)?;
+        out.extend(unkept_pictures(&extraction)?);
+        out.insert("extraction.json".into(), DiffFile::Text(extraction));
         Ok(out)
     }
     pub fn diff(&self, proposal: Option<&str>, document: Option<&str>) -> Result<Value> {
@@ -517,12 +527,9 @@ impl Store {
                 {
                     let raw = git(&["show", &format!("HEAD:{path}")])?;
                     before.insert(name.to_owned(), DiffFile::Text(String::from_utf8(raw)?));
-                } else if let Some(kept) = name.strip_prefix("assets/") {
+                } else if name.starts_with("assets/") {
                     let raw = git(&["show", &format!("HEAD:{path}")])?;
-                    before.insert(
-                        format!("assets/{}", crate::asset_files::name_of(kept)),
-                        DiffFile::Hash(hash(&crate::asset_files::picture(kept, raw)?)),
-                    );
+                    before.insert(name.to_owned(), DiffFile::Hash(hash(&raw)));
                 }
             }
             // The extraction the committed document named, among those
@@ -535,11 +542,9 @@ impl Store {
                     .strip_prefix(&self.root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                let raw = git(&["show", &format!("HEAD:./{file}")])?;
-                before.insert(
-                    "extraction.json".to_owned(),
-                    DiffFile::Text(String::from_utf8(raw)?),
-                );
+                let raw = String::from_utf8(git(&["show", &format!("HEAD:./{file}")])?)?;
+                before.extend(unkept_pictures(&raw)?);
+                before.insert("extraction.json".to_owned(), DiffFile::Text(raw));
             }
             let after = self.diff_files(Some(&current))?;
             let changes = compare_files(&before, &after)?;
@@ -609,7 +614,7 @@ mod performance_tests {
             (
                 "extraction.json".into(),
                 DiffFile::Text(
-                    json!({"parser":"arp4-rust/1.0.0-alpha.1;cells/1","schema_version":"7",
+                    json!({"parser":"arp4-rust/1.0.0-alpha.1;cells/1","schema_version":"8",
                         "sheets":[{"name":"Sheet","part":"xl/worksheets/sheet1.xml","state":"visible","merges":[],"cells":[],"fonts":[],"styles":[]}]})
                     .to_string(),
                 ),

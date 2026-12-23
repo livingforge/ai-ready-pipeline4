@@ -1,17 +1,6 @@
-import yaml
+from content import records
 
 LEDGERS = ("ledger-east.xlsx", "ledger-west.xlsx", "ledger-north.xlsx")
-
-
-def mappings(value):
-    """Every mapping in a content YAML tree."""
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from mappings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from mappings(child)
 
 
 def check(run):
@@ -24,7 +13,7 @@ def check(run):
         if not content.is_file():
             failures.append(f"the adopted content of 受注明細 of {ledger} is missing")
             continue
-        orders = [m for m in mappings(yaml.safe_load(content.read_text(encoding="utf-8")))
+        orders = [m for m in records(content)
                   if str(m.get("受注番号", "")).startswith("SO-")]
         if len(orders) != 2000:
             failures.append(f"{ledger} holds {len(orders)} orders, not 2000")

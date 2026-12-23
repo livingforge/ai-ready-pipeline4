@@ -4,6 +4,7 @@
 //! this version did not make it, or the files it was made from were added,
 //! removed or changed size or modification time since.
 mod analyzer;
+mod bodies;
 mod corpus;
 mod embedding;
 mod format;
@@ -20,6 +21,8 @@ use timing::Timer;
 
 use super::*;
 use analyzer::{Query, dictionary, grams, holds, holds_part, normalize, pairs, words};
+use bodies::Bodies;
+use foldhash::HashSet;
 use found::{Finder, Texts, Weighed};
 use prepare::{Blocks, Made};
 use ranking::Ranked;
@@ -128,8 +131,9 @@ const SQL: &str = include_str!("../../../../../contracts/document-search.sql");
 fn signature() -> String {
     hash(
         format!(
-            "{SQL}{}{}{}{}{}{}{}{}{}{}{}",
+            "{SQL}{}{}{}{}{}{}{}{}{}{}{}{}",
             include_str!("mod.rs"),
+            include_str!("bodies.rs"),
             include_str!("corpus.rs"),
             include_str!("analyzer.rs"),
             include_str!("embedding.rs"),
@@ -173,6 +177,15 @@ fn within(id: &str, scope: Option<&str>) -> bool {
 fn in_scope(param: &str) -> String {
     format!(
         "({param}='' OR p.document IN (SELECT number FROM documents WHERE id={param} OR substr(id,1,length({param})+1)={param}||'/'))"
+    )
+}
+
+/// SQL that holds when the text of the passage `passage` is in one of the
+/// formats whose IDs `param` lists. The sets that hold one are found once for
+/// a query: they are few.
+fn in_formats(passage: &str, param: &str) -> String {
+    format!(
+        "{passage}.format_set IN (SELECT s.id FROM format_sets s WHERE EXISTS (SELECT 1 FROM json_each(s.formats) f WHERE f.value IN (SELECT value FROM json_each({param}))))"
     )
 }
 
@@ -299,26 +312,23 @@ fn ranking_sql(query: bool, paged: bool, assisted: Assist) -> (String, String, S
     };
     if query {
         let scope = in_scope("?1");
-        let formatted = |passage: &str| {
-            format!(
-                "(?2 IS NULL OR EXISTS (SELECT 1 FROM passage_formats f WHERE f.passage={passage}.id AND f.format IN (SELECT value FROM json_each(?2))))"
-            )
-        };
+        let formatted = |passage: &str| format!("(?2 IS NULL OR {})", in_formats(passage, "?2"));
         // The folder of a document, for the functions [`assist`] set.
         let folder =
             |document: &str| format!("(SELECT folder FROM documents WHERE number={document})");
+        let body_block = bodies::body_block();
         // The joins are made in the order written (CROSS JOIN): starting
         // from every passage instead, as SQLite chose for texts found in a
         // temporary table, took five times as long.
         let held = if assisted == Assist::No {
             format!(
                 "SELECT p.id,p.document,p.repetition_group,p.heading_group,found.cost AS cost,0 AS pathed,
-                instr(t.identifiers,?3)>0 AS exact,
-                instr(t.body,?4)>0 OR holds(t.body,?5) AS phrase,
+                identified(t.body,b.bodies,?3) AS exact,
+                phrased(t.body,b.bodies,?4,?5) AS phrase,
                 instr(h.title,?4)>0 OR holds(h.title,?5) AS heading,
                 0 AS headed,0 AS folder,1 AS hits
                 FROM (SELECT id,cost FROM temp.found_rows) found CROSS JOIN passages p ON p.text=found.id
-                    CROSS JOIN texts t ON t.id=found.id CROSS JOIN titles h ON h.id=t.title
+                    CROSS JOIN texts t ON t.id=found.id {body_block} CROSS JOIN titles h ON h.id=t.title
                 WHERE {scope} AND {}",
                 formatted("p")
             )
@@ -350,12 +360,12 @@ fn ranking_sql(query: bool, paged: bool, assisted: Assist) -> (String, String, S
                 "SELECT p.id,p.document,p.repetition_group,p.heading_group,
                 found.cost+name_cost(t.title,t.context) AS cost,
                 {named} AS pathed,
-                instr(t.identifiers,?3)>0 AS exact,
-                instr(t.body,?4)>0 OR holds(t.body,?5) AS phrase,
+                identified(t.body,b.bodies,?3) AS exact,
+                phrased(t.body,b.bodies,?4,?5) AS phrase,
                 instr(h.title,?4)>0 OR holds(h.title,?5) AS heading,
                 {headed} AS headed,0 AS folder,1 AS hits
                 FROM (SELECT id,cost,mask FROM temp.found_rows) found CROSS JOIN texts t ON t.id=found.id
-                    CROSS JOIN passages p ON p.text=found.id CROSS JOIN titles h ON h.id=t.title
+                    CROSS JOIN passages p ON p.text=found.id {body_block} CROSS JOIN titles h ON h.id=t.title
                 WHERE nameable(found.mask,t.title,t.context) AND {scope} AND {}
                     AND {named} IS NOT NULL{ungrouped}",
                 formatted("p")
@@ -441,7 +451,8 @@ fn ranking_sql(query: bool, paged: bool, assisted: Assist) -> (String, String, S
         // Without a query nothing ranks the hits: they keep the order of the
         // documents and of each document's passages.
         let filter = format!(
-            "FROM passage_formats f JOIN passages p ON p.id=f.passage WHERE f.format IN (SELECT value FROM json_each(?1)) AND {}",
+            "FROM passages p WHERE {} AND {}",
+            in_formats("p", "?1"),
             in_scope("?2")
         );
         let joined = if paged {
@@ -451,11 +462,11 @@ fn ranking_sql(query: bool, paged: bool, assisted: Assist) -> (String, String, S
         };
         (
             format!(
-                "WITH matches AS MATERIALIZED (SELECT DISTINCT p.id,p.document {filter})
+                "WITH matches AS MATERIALIZED (SELECT p.id,p.document {filter})
             SELECT m.id,NULL,0,0,0,0,0,0,(SELECT count(*) FROM matches){page}
             FROM matches m JOIN documents d ON d.number=m.document{joined} ORDER BY d.id,m.id{limit}"
             ),
-            format!("SELECT count(*) FROM (SELECT DISTINCT p.id {filter})"),
+            format!("SELECT count(*) {filter}"),
             String::new(),
         )
     }
@@ -815,17 +826,13 @@ fn delete_document(db: &Connection, id: &str) -> Result<()> {
 }
 
 fn delete_passages(db: &Connection, document: i64) -> Result<()> {
-    db.execute(
-        "DELETE FROM passage_formats WHERE passage IN (SELECT id FROM passages WHERE document = ?1)",
-        [document],
-    )?;
     db.execute("DELETE FROM passages WHERE document = ?1", [document])?;
     db.execute("DELETE FROM groups WHERE document = ?1", [document])?;
     Ok(())
 }
 
-/// Removes the texts, headings, vectors, blocks and values of formats no
-/// passage holds, and the vectors a document that failed left unmade. A
+/// Removes the texts, headings, bodies, vectors, blocks and the values of
+/// formats no passage holds, and the vectors a document that failed left unmade. A
 /// block goes with the last of the documents of the same content that hold
 /// it.
 fn delete_unheld(db: &Connection) -> Result<()> {
@@ -843,10 +850,45 @@ fn delete_unheld(db: &Connection) -> Result<()> {
          DELETE FROM vectors WHERE id NOT IN (SELECT vector FROM passages WHERE vector IS NOT NULL);
          DELETE FROM format_values WHERE id NOT IN (SELECT format_values FROM passages WHERE format_values IS NOT NULL);
          DELETE FROM paths WHERE rowid IN (SELECT id FROM folders WHERE id NOT IN (SELECT folder FROM documents WHERE folder IS NOT NULL));
-         DELETE FROM folders WHERE id NOT IN (SELECT folder FROM documents WHERE folder IS NOT NULL);
-         DELETE FROM text_folders WHERE text NOT IN (SELECT id FROM texts) OR folder NOT IN (SELECT id FROM folders);",
+         DELETE FROM folders WHERE id NOT IN (SELECT folder FROM documents WHERE folder IS NOT NULL);",
     )?;
-    Ok(())
+    bodies::delete_unheld(db)
+}
+
+/// The texts whose rows a refresh writes at its end, when the folders whose
+/// documents hold them are known.
+#[derive(Default)]
+struct Named {
+    /// Those it added, which have no row yet.
+    fresh: BTreeSet<i64>,
+    /// Those of the index that a folder their row does not name came to hold.
+    again: BTreeSet<i64>,
+    /// The texts whose rows named a folder before, by the folder.
+    rows: HashMap<i64, HashSet<i64>>,
+}
+
+impl Named {
+    /// Notes that a document in `folder` holds `text`.
+    fn held_in(&mut self, db: &Connection, text: i64, folder: Option<i64>) -> Result<()> {
+        let Some(folder) = folder else {
+            return Ok(());
+        };
+        if self.fresh.contains(&text) || self.again.contains(&text) {
+            return Ok(());
+        }
+        let rows = match self.rows.entry(folder) {
+            std::collections::hash_map::Entry::Occupied(rows) => rows.into_mut(),
+            std::collections::hash_map::Entry::Vacant(rows) => rows.insert(
+                db.prepare_cached("SELECT rowid FROM text_names WHERE text_names MATCH ?1")?
+                    .query_map([format!("f{folder}")], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            ),
+        };
+        if !rows.contains(&text) {
+            self.again.insert(text);
+        }
+        Ok(())
+    }
 }
 
 /// What the passages of the document `id` are made of, its files hashing to
@@ -860,21 +902,28 @@ fn content_key(content: &str, id: &str) -> String {
 /// Gives the document numbered `document`, in `folder`, the passages of the
 /// document numbered `source`, of the same content and name, as reading it
 /// would have given them: the same texts, vectors, blocks and formats, in
-/// the same order, under groups of its own. A text the document's folder did
-/// not hold before is put in `refoldered`, unless it is in `fresh`, to be
-/// indexed again with its folders.
+/// the same order, under groups of its own. `named` is told the texts its
+/// folder holds.
 fn copy_passages(
     db: &Connection,
     source: i64,
     document: i64,
     folder: Option<i64>,
     next_group: &mut i64,
-    fresh: &BTreeSet<i64>,
-    refoldered: &mut BTreeSet<i64>,
+    named: &mut Named,
 ) -> Result<()> {
-    type Row = (i64, i64, Option<i64>, i64, i64, i64, i64, Option<i64>);
+    type Row = (
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    );
     let passages = db
-        .prepare("SELECT id,text,vector,block,slot,repetition_group,heading_group,format_values FROM passages WHERE document=?1 ORDER BY id")?
+        .prepare("SELECT text,vector,block,slot,repetition_group,heading_group,format_set,format_values FROM passages WHERE document=?1 ORDER BY id")?
         .query_map([source], |r| {
             Ok((
                 r.get(0)?,
@@ -891,31 +940,19 @@ fn copy_passages(
     // Each group of the source: the ID of the document's, its first passage
     // and number of passages.
     let mut groups: HashMap<i64, (i64, i64, i64)> = HashMap::default();
-    for (id, text, vector, block, slot, repetition_group, group, values) in passages {
+    for (text, vector, block, slot, repetition_group, group, formats, values) in passages {
         let group = groups.entry(group).or_insert_with(|| {
             *next_group += 1;
             (*next_group - 1, 0, 0)
         });
-        if let Some(folder) = folder
-            && db
-                .prepare_cached("INSERT OR IGNORE INTO text_folders(text,folder) VALUES (?1,?2)")?
-                .execute(params![text, folder])?
-                == 1
-            && !fresh.contains(&text)
-        {
-            refoldered.insert(text);
-        }
-        db.prepare_cached("INSERT INTO passages(document,text,vector,block,slot,repetition_group,heading_group,format_values) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
-            .execute(params![document, text, vector, block, slot, repetition_group, group.0, values])?;
+        named.held_in(db, text, folder)?;
+        db.prepare_cached("INSERT INTO passages(document,text,vector,block,slot,repetition_group,heading_group,format_set,format_values) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
+            .execute(params![document, text, vector, block, slot, repetition_group, group.0, formats, values])?;
         let passage = db.last_insert_rowid();
         if group.2 == 0 {
             group.1 = passage;
         }
         group.2 += 1;
-        db.prepare_cached(
-            "INSERT INTO passage_formats(passage,format) SELECT ?1,format FROM passage_formats WHERE passage=?2",
-        )?
-        .execute(params![passage, id])?;
     }
     for (of, (group, first, passages)) in groups {
         db.prepare_cached("INSERT INTO groups(id,document,title,context,first,passages) SELECT ?1,?2,title,context,?3,?4 FROM groups WHERE id=?5")?
@@ -971,30 +1008,24 @@ fn store_names(db: &Connection, text: i64, names: &str) -> Result<()> {
     Ok(())
 }
 
-/// The names a text is under, as its row of `text_names` holds them, and its
-/// body, or nothing where the text left the index.
-fn names_of(db: &Connection, text: i64) -> Result<Option<(String, String)>> {
-    let Some((body, title, context)) = db
-        .prepare_cached("SELECT body,title,context FROM texts WHERE id=?1")?
-        .query_row([text], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
+/// The names a text is under, as its row of `text_names` holds them, or
+/// nothing where the text left the index.
+fn names_of(db: &Connection, text: i64) -> Result<Option<String>> {
+    let Some((title, context)) = db
+        .prepare_cached("SELECT title,context FROM texts WHERE id=?1")?
+        .query_row([text], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
         .optional()?
     else {
         return Ok(None);
     };
     let mut names = format!("h{title} c{context}");
     let mut statement =
-        db.prepare_cached("SELECT folder FROM text_folders WHERE text=?1 ORDER BY folder")?;
+        db.prepare_cached("SELECT DISTINCT d.folder FROM passages p JOIN documents d ON d.number=p.document WHERE p.text=?1 AND d.folder IS NOT NULL ORDER BY d.folder")?;
     let mut rows = statement.query([text])?;
     while let Some(row) = rows.next()? {
         names.push_str(&format!(" f{}", row.get::<_, i64>(0)?));
     }
-    Ok(Some((names, body)))
+    Ok(Some(names))
 }
 
 /// The words of a text's body, as its row of `terms` holds them, and its
@@ -1028,12 +1059,14 @@ const TERMS_AT_ONCE: usize = 4096;
 /// since are passed over. Making the terms took half of writing them (6 of
 /// 13 s for 167,000 texts of real workbooks): they are made on several
 /// threads, [`TERMS_AT_ONCE`] texts at a time, and written on this one.
-fn store_terms_of(db: &Connection, texts: &BTreeSet<i64>) -> Result<()> {
+fn store_terms_of(db: &Connection, bodies: &Bodies, texts: &BTreeSet<i64>) -> Result<()> {
     let texts: Vec<i64> = texts.iter().copied().collect();
     for chunk in texts.chunks(TERMS_AT_ONCE) {
         let mut read = Vec::with_capacity(chunk.len());
         for text in chunk {
-            if let Some((names, body)) = names_of(db, *text)? {
+            if let Some(names) = names_of(db, *text)?
+                && let Some(body) = bodies.of_text(db, *text, |body| body.0.clone())?
+            {
                 read.push((*text, body, names));
             }
         }
@@ -1051,7 +1084,7 @@ fn store_terms_of(db: &Connection, texts: &BTreeSet<i64>) -> Result<()> {
 /// searches twice as slow.
 fn store_names_of(db: &Connection, texts: &BTreeSet<i64>) -> Result<()> {
     for text in texts {
-        if let Some((names, _)) = names_of(db, *text)? {
+        if let Some(names) = names_of(db, *text)? {
             db.prepare_cached("DELETE FROM text_names WHERE rowid=?1")?
                 .execute([text])?;
             store_names(db, *text, &names)?;
@@ -1277,6 +1310,8 @@ impl Store {
                 Ok(holds(text, keys))
             },
         )?;
+        let bodies = Bodies::default();
+        bodies.register(&db)?;
         db.busy_timeout(if refresh {
             std::time::Duration::from_secs(600)
         } else {
@@ -1375,16 +1410,15 @@ impl Store {
                 let mut known_contexts: HashMap<String, i64> = HashMap::default();
                 let mut known_folders: HashMap<String, i64> = HashMap::default();
                 let mut known_values: HashMap<String, i64> = HashMap::default();
-                // The texts this refresh adds, and those it found in the
-                // index that another folder came to hold.
-                let mut fresh: BTreeSet<i64> = BTreeSet::new();
-                let mut refoldered: BTreeSet<i64> = BTreeSet::new();
+                let mut known_sets: HashMap<String, i64> = HashMap::default();
+                let mut named = Named::default();
                 // The passages under the same heading and headers of a
                 // document are a group, numbered through the index.
                 let mut next_group: i64 =
                     tx.query_row("SELECT coalesce(max(id),0)+1 FROM groups", [], |r| r.get(0))?;
                 let mut next_block: i64 =
                     tx.query_row("SELECT coalesce(max(id),0)+1 FROM blocks", [], |r| r.get(0))?;
+                let mut added = bodies::Writer::new(&tx)?;
                 let mut stamps = BTreeMap::new();
                 // With the model at hand, each passage is given its vector.
                 let embedded = !embedding::identity().is_empty();
@@ -1526,8 +1560,7 @@ impl Store {
                                             document,
                                             folder,
                                             &mut next_group,
-                                            &fresh,
-                                            &mut refoldered,
+                                            &mut named,
                                         )?;
                                         state
                                     }
@@ -1600,38 +1633,32 @@ impl Store {
                                                 });
                                             let heading_group = group.0;
                                             // A text another passage holds is indexed already.
+                                            let body = added.id(
+                                                &tx,
+                                                &passage.digest,
+                                                &passage.body,
+                                                &passage.identifiers,
+                                            )?;
                                             let held: Option<i64> = tx
                                                 .prepare_cached(
-                                                    "SELECT id FROM texts WHERE digest=?1",
+                                                    "SELECT id FROM texts WHERE body=?1 AND title=?2 AND context=?3",
                                                 )?
-                                                .query_row([&passage.digest[..]], |r| r.get(0))
+                                                .query_row([body, heading, headings], |r| r.get(0))
                                                 .optional()?;
                                             let text = match held {
                                                 Some(text) => {
                                                     // Its row names the folders that hold
                                                     // it: another one is added at the end.
-                                                    if let Some(folder) = folder
-                                                && tx
-                                                    .prepare_cached("INSERT OR IGNORE INTO text_folders(text,folder) VALUES (?1,?2)")?
-                                                    .execute(params![text, folder])?
-                                                    == 1
-                                                && !fresh.contains(&text)
-                                            {
-                                                refoldered.insert(text);
-                                            }
+                                                    named.held_in(&tx, text, folder)?;
                                                     text
                                                 }
                                                 None => {
-                                                    tx.prepare_cached("INSERT INTO texts(digest,title,body,context,identifiers) VALUES (?1,?2,?3,?4,?5)")?
-                                                .execute(params![&passage.digest[..], heading, passage.body, headings, passage.identifiers])?;
+                                                    tx.prepare_cached("INSERT INTO texts(title,body,context) VALUES (?1,?2,?3)")?
+                                                .execute([heading, body, headings])?;
                                                     let text = tx.last_insert_rowid();
-                                                    if let Some(folder) = folder {
-                                                        tx.prepare_cached("INSERT INTO text_folders(text,folder) VALUES (?1,?2)")?
-                                                    .execute(params![text, folder])?;
-                                                    }
                                                     // Its row of the index is written at the end,
                                                     // when the folders that hold it are known.
-                                                    fresh.insert(text);
+                                                    named.fresh.insert(text);
                                                     text
                                                 }
                                             };
@@ -1670,8 +1697,28 @@ impl Store {
                                                 ),
                                                 None => None,
                                             };
+                                            let mut within: Vec<i64> = passage
+                                                .formats
+                                                .iter()
+                                                .map(|place| formats[*place])
+                                                .collect();
+                                            within.sort_unstable();
+                                            let within = if within.is_empty() {
+                                                None
+                                            } else {
+                                                Some(
+                                                    interned(
+                                                        &tx,
+                                                        &mut known_sets,
+                                                        "format_sets",
+                                                        "formats",
+                                                        &serde_json::to_string(&within)?,
+                                                    )?
+                                                    .0,
+                                                )
+                                            };
                                             // Prepared once for every passage.
-                                            tx.prepare_cached("INSERT INTO passages(document,text,vector,block,slot,repetition_group,heading_group,format_values) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
+                                            tx.prepare_cached("INSERT INTO passages(document,text,vector,block,slot,repetition_group,heading_group,format_set,format_values) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
                                         .execute(params![
                                             document,
                                             text,
@@ -1680,6 +1727,7 @@ impl Store {
                                             passage.slot,
                                             passage.repetition_group,
                                             heading_group,
+                                            within,
                                             values
                                         ])?;
                                             let passage_id = tx.last_insert_rowid();
@@ -1687,12 +1735,6 @@ impl Store {
                                                 group.1 = passage_id;
                                             }
                                             group.2 += 1;
-                                            for place in &passage.formats {
-                                                tx.prepare_cached(
-                                            "INSERT INTO passage_formats(passage,format) VALUES (?1,?2)",
-                                        )?
-                                        .execute(params![passage_id, formats[*place]])?;
-                                            }
                                         }
                                         // The blocks name the formats of their passages
                                         // by their places in the document's.
@@ -1760,15 +1802,16 @@ impl Store {
                     // Formats no passage is in any more go, so that the table
                     // keeps the formats of the documents, not of their history.
                     let _timer = Timer::new(&mut timings.index_update);
-                    tx.execute(
-                        "DELETE FROM formats WHERE id NOT IN (SELECT format FROM passage_formats)",
-                        [],
+                    tx.execute_batch(
+                        "DELETE FROM format_sets WHERE id NOT IN (SELECT format_set FROM passages WHERE format_set IS NOT NULL);
+                         DELETE FROM formats WHERE id NOT IN (SELECT f.value FROM format_sets s, json_each(s.formats) f);",
                     )?;
+                    added.store(&tx)?;
                     if changed {
                         delete_unheld(&tx)?;
                     }
-                    store_terms_of(&tx, &fresh)?;
-                    store_names_of(&tx, &refoldered)?;
+                    store_terms_of(&tx, &bodies, &named.fresh)?;
+                    store_names_of(&tx, &named.again)?;
                 }
                 let indexed_at_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
@@ -1833,7 +1876,7 @@ impl Store {
         let mut results: Vec<SearchResult> = Vec::with_capacity(texts.len());
         let mut query_cache: BTreeMap<_, usize> = BTreeMap::new();
         let mut blocks = Blocks::new(&tx);
-        let mut finder = Finder::default();
+        let mut finder = Finder::new(bodies);
         for (text, query) in texts.iter().zip(queries) {
             let revision_started = Instant::now();
             let terms = query
@@ -2047,8 +2090,9 @@ impl Store {
                 // The most alike of each text a document repeats.
                 let mut alike: HashMap<(i64, i64), (f32, i64)> = HashMap::default();
                 let mut statement = tx.prepare(&format!(
-                    "SELECT p.id,p.vector,p.document,p.repetition_group FROM passages p WHERE p.vector IS NOT NULL AND {} AND (?2 IS NULL OR EXISTS (SELECT 1 FROM passage_formats f WHERE f.passage=p.id AND f.format IN (SELECT value FROM json_each(?2))))",
-                    in_scope("?1")
+                    "SELECT p.id,p.vector,p.document,p.repetition_group FROM passages p WHERE p.vector IS NOT NULL AND {} AND (?2 IS NULL OR {})",
+                    in_scope("?1"),
+                    in_formats("p", "?2")
                 ))?;
                 let mut rows = statement.query(rusqlite::params![scope, format_ids])?;
                 while let Some(row) = rows.next()? {

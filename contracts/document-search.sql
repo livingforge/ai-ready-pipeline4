@@ -45,15 +45,31 @@ CREATE TABLE IF NOT EXISTS contexts (
 );
 -- Each text the passages hold, once: copies of a document and rows a table
 -- repeats share one, and one row of `terms`, `pairs`, `text_pairs` and
--- `text_names` (their rowid is the text's ID).
--- `digest` is of the title, body, headings and identifiers.
+-- `text_names` (their rowid is the text's ID). A text is its heading (of
+-- `titles`), its body (of `bodies`) and the headers of its table (of
+-- `contexts`).
 CREATE TABLE IF NOT EXISTS texts (
     id INTEGER PRIMARY KEY,
-    digest BLOB NOT NULL UNIQUE,
     title INTEGER NOT NULL,
-    body TEXT NOT NULL,
+    body INTEGER NOT NULL,
     context INTEGER NOT NULL,
-    identifiers TEXT NOT NULL
+    UNIQUE (body, title, context)
+);
+-- Each body of a text with its identifiers, once: rows under different
+-- headings hold the same (`digest` is of both). The ID gives the block of
+-- `body_blocks` that holds it and its place there.
+CREATE TABLE IF NOT EXISTS bodies (
+    digest BLOB PRIMARY KEY NOT NULL,
+    id INTEGER NOT NULL
+) WITHOUT ROWID;
+-- The bodies, those added one after another together, deflate-compressed: a
+-- line of JSON each, the body (normalized) and its identifiers. A search
+-- reads the blocks of the texts it asks whether they hold a run of pairs of
+-- characters or the query whole. A block keeps the bodies that left the
+-- index until all have.
+CREATE TABLE IF NOT EXISTS body_blocks (
+    id INTEGER PRIMARY KEY,
+    bodies BLOB NOT NULL
 );
 -- The passages of a document under the same heading and table headers: the
 -- first of them and their number. Where a query is held by the heading, the
@@ -68,14 +84,6 @@ CREATE TABLE IF NOT EXISTS groups (
     passages INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS groups_document ON groups(document);
--- The folders whose documents hold each text, as its row of `text_names`
--- names them. A folder stays after its documents let go of the text: the row then
--- names a folder too many, which a search looks past.
-CREATE TABLE IF NOT EXISTS text_folders (
-    text INTEGER NOT NULL,
-    folder INTEGER NOT NULL,
-    PRIMARY KEY (text, folder)
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS passages (
     id INTEGER PRIMARY KEY,
     document INTEGER NOT NULL,
@@ -88,6 +96,9 @@ CREATE TABLE IF NOT EXISTS passages (
     repetition_group INTEGER NOT NULL,
     -- Of `groups`.
     heading_group INTEGER NOT NULL,
+    -- The formats the characters of its text are in, of `format_sets`; null
+    -- for none.
+    format_set INTEGER,
     -- The values of format properties its text shows, of `format_values`;
     -- null for none.
     format_values INTEGER
@@ -114,13 +125,13 @@ CREATE TABLE IF NOT EXISTS formats (
     id INTEGER PRIMARY KEY,
     format TEXT NOT NULL UNIQUE
 );
--- The formats the characters of each passage's text are in.
-CREATE TABLE IF NOT EXISTS passage_formats (
-    passage INTEGER NOT NULL,
-    format INTEGER NOT NULL,
-    PRIMARY KEY (passage, format)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS passage_formats_format ON passage_formats(format, passage);
+-- The formats the characters of a passage's text are in, as a JSON array of
+-- IDs of `formats`, in order. Each set once: the rows of a table are in the
+-- same few formats.
+CREATE TABLE IF NOT EXISTS format_sets (
+    id INTEGER PRIMARY KEY,
+    formats TEXT NOT NULL UNIQUE
+);
 -- The values of format properties the characters of a passage's text show,
 -- with the cells that show each, as JSON ([property, value, cells] each); a
 -- cell that continues from an earlier fragment is counted there. Each once:
@@ -152,7 +163,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(body, title, context,
 -- whose documents hold it (`f`), so that the index finds the texts that
 -- hold part of a query under names that hold the rest. In `terms` they
 -- counted in the length of the row, which BM25 weighs its words against:
--- a text under many folders ranked lower for them.
+-- a text under many folders ranked lower for them. A folder stays after its
+-- documents let go of the text: the row then names a folder too many, which
+-- a search looks past.
 CREATE VIRTUAL TABLE IF NOT EXISTS text_names USING fts5(names,
     content = '', contentless_delete = 1, detail = none,
     tokenize = 'unicode61 remove_diacritics 0');

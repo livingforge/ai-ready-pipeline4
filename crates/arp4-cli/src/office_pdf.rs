@@ -70,11 +70,11 @@ mod office {
     pub fn worker(request_path: &Path) -> Result<()> {
         let request: Request = serde_json::from_slice(&fs::read(request_path)?)?;
         let _apartment = Apartment::new()?;
-        let (prog_id, executable) = match request.application {
-            Application::Word => ("Word.Application", "winword.exe"),
-            Application::PowerPoint => ("PowerPoint.Application", "powerpnt.exe"),
-            Application::Excel => anyhow::bail!("Excel sheets are rendered by Excel"),
-        };
+        ensure!(
+            request.application != Application::Excel,
+            "Excel sheets are rendered by Excel"
+        );
+        let (prog_id, executable) = request.application.program();
         let (application, job) = isolated_application(prog_id, executable)?;
         let outcome =
             open(&application, request.application, &request.source, true).and_then(|document| {
@@ -89,7 +89,7 @@ mod office {
                     _ => show_slides(&document)
                         .and_then(|()| call(&document, "SaveAs", vec![output, Arg::Int(32)])),
                 };
-                close(&document, request.application);
+                let _ = close(&document, request.application);
                 saved.map(|_| ())
             });
         // A stuck COM call is ended by the parent killing this worker, which

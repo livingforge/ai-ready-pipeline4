@@ -6,18 +6,17 @@
 //! programmatically.
 
 use crate::document_source::{EXCEL_FORMATS, WORD_FORMATS, encryption, is_powerpoint};
+use crate::office_session::{Office, Reply, Request, TIMEOUT, Trouble};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-/// Seconds Office may take. A sign-in prompt it cannot show ends here.
-const TIMEOUT: u64 = 180;
 /// The justification Office records for removing a label.
 const JUSTIFICATION: &str = "ARP removed the label from an original that must not be encrypted";
 const PERMISSION_REFUSED: &str = "Office refused to remove the IRM permission; the signed-in account needs owner or export rights";
 const LABEL_REFUSED: &str = "Office refused to remove the sensitivity label; the label policy or the signed-in account's rights do not allow it";
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Application {
     Excel,
@@ -45,14 +44,24 @@ impl Application {
             Self::PowerPoint => "PowerPoint",
         }
     }
-}
 
-#[derive(Serialize, Deserialize)]
-struct Request {
-    application: Application,
-    source: String,
-    output: String,
-    result: String,
+    /// The application of the name `name`.
+    #[cfg(windows)]
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [Self::Excel, Self::Word, Self::PowerPoint]
+            .into_iter()
+            .find(|application| application.name() == name)
+    }
+
+    /// Its COM class and its executable.
+    #[cfg(windows)]
+    pub(crate) fn program(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Excel => ("Excel.Application", "excel.exe"),
+            Self::Word => ("Word.Application", "winword.exe"),
+            Self::PowerPoint => ("PowerPoint.Application", "powerpnt.exe"),
+        }
+    }
 }
 
 /// An original with its protection removed.
@@ -63,9 +72,8 @@ pub struct Unprotected {
 }
 
 /// The package of `original` without its rights management protection, removed
-/// by Office in a worker that uses `stage` for its files. `original` is not
-/// changed.
-pub fn remove(original: &Path, stage: &Path) -> Result<Unprotected> {
+/// by `office`, which uses `stage` for its files. `original` is not changed.
+pub fn remove(office: &mut Office, original: &Path, stage: &Path) -> Result<Unprotected> {
     let format = original
         .extension()
         .and_then(|e| e.to_str())
@@ -80,36 +88,29 @@ pub fn remove(original: &Path, stage: &Path) -> Result<Unprotected> {
     let source = stage.join(format!("protected.{format}"));
     fs::copy(original, &source)?;
     let output = stage.join(format!("unprotected.{format}"));
-    let result = stage.join("result.json");
-    let request = stage.join("request.json");
     let text = |path: &Path| path.to_str().map(String::from).context("non-Unicode path");
-    fs::write(
-        &request,
-        serde_json::to_vec(&Request {
-            application,
-            source: text(&source)?,
-            output: text(&output)?,
-            result: text(&result)?,
-        })?,
-    )?;
-    let log = stage.join("stderr.txt");
-    let status = crate::office_worker::run("--internal-office-unprotect", &request, &log, TIMEOUT)?
-        .with_context(|| {
-            format!(
-                "{name} did not finish removing the protection within {TIMEOUT} seconds; it may be waiting for a sign-in. Open the file in {name} once, then import again"
-            )
-        })?;
-    ensure!(
-        status.success(),
-        "{name} could not remove the protection: {}",
-        String::from_utf8_lossy(&fs::read(&log)?).trim()
-    );
+    let request = Request::Unprotect {
+        source: text(&source)?,
+        output: text(&output)?,
+    };
+    let removed = match office.ask(application, &request) {
+        Ok(Reply::Unprotected(removed)) => removed,
+        Ok(Reply::Failed { message, .. }) | Err(Trouble::Down(message)) => {
+            bail!("{name} could not remove the protection: {message}")
+        }
+        Err(Trouble::TimedOut) => bail!(
+            "{name} did not finish removing the protection within {TIMEOUT} seconds; it may be waiting for a sign-in. Open the file in {name} once, then import again"
+        ),
+        Err(Trouble::Blocked(title)) => bail!(
+            "{name} showed the window \"{title}\" while removing the protection, where nobody can answer it; it may ask for a sign-in. Open the file in {name} once, answer what it asks, close it, then import again"
+        ),
+        Ok(reply) => bail!("{name} could not remove the protection: unexpected reply {reply:?}"),
+    };
     let bytes = fs::read(&output)?;
     ensure!(
         bytes.starts_with(b"PK\x03\x04") && encryption::protection(&bytes).is_none(),
         "{name} saved the file still protected; the signed-in account needs the right to remove the protection (owner or export)"
     );
-    let removed = serde_json::from_slice(&fs::read(&result)?)?;
     Ok(Unprotected { bytes, removed })
 }
 
@@ -162,12 +163,9 @@ fn unprotect(document: &impl Protected, output: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(windows)]
-pub use office::worker;
-
-#[cfg(windows)]
 pub(crate) mod office {
     use super::*;
-    use crate::office_com::{Apartment, Arg, call, get, isolated_application, method, prop, put};
+    use crate::office_com::{Arg, call, get, method, prop, put};
     use windows::Win32::System::Com::IDispatch;
 
     struct Document {
@@ -248,33 +246,17 @@ pub(crate) mod office {
         }
     }
 
-    pub fn worker(request_path: &Path) -> Result<()> {
-        let request: Request = serde_json::from_slice(&fs::read(request_path)?)?;
-        let _apartment = Apartment::new()?;
-        let (prog_id, executable) = match request.application {
-            Application::Excel => ("Excel.Application", "excel.exe"),
-            Application::Word => ("Word.Application", "winword.exe"),
-            Application::PowerPoint => ("PowerPoint.Application", "powerpnt.exe"),
+    /// [`unprotect`] for the `document` open in `application`.
+    pub(crate) fn unprotect_open(
+        application: Application,
+        document: &IDispatch,
+        output: &Path,
+    ) -> Result<Vec<String>> {
+        let document = Document {
+            application,
+            document: document.clone(),
         };
-        let (application, job) = isolated_application(prog_id, executable)?;
-        let outcome =
-            open(&application, request.application, &request.source, false).and_then(|document| {
-                let outcome = unprotect(
-                    &Document {
-                        application: request.application,
-                        document: document.clone(),
-                    },
-                    Path::new(&request.output),
-                );
-                close(&document, request.application);
-                outcome
-            });
-        // A stuck COM call is ended by the parent killing this worker, which
-        // closes the job handle and its Office process.
-        let _ = call(&application, "Quit", vec![]);
-        drop(job);
-        fs::write(&request.result, serde_json::to_vec(&outcome?)?)?;
-        Ok(())
+        unprotect(&document, output)
     }
 
     /// Opens the document at `source` in `application` with macros off and
@@ -367,13 +349,14 @@ pub(crate) mod office {
         }
     }
 
-    pub(crate) fn close(document: &IDispatch, kind: Application) {
-        let _ = match kind {
+    pub(crate) fn close(document: &IDispatch, kind: Application) -> Result<()> {
+        match kind {
             Application::Excel => call(document, "Close", vec![Arg::Bool(false)]),
             // wdDoNotSaveChanges
             Application::Word => call(document, "Close", vec![Arg::Int(0)]),
             Application::PowerPoint => call(document, "Close", vec![]),
-        };
+        }?;
+        Ok(())
     }
 }
 

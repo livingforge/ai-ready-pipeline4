@@ -21,7 +21,7 @@ repository/
       mappings.yml                  構造操作・構造修正と、既定と異なる原本位置への対応
       formation.json・prompt.txt    成形時の判断記録
       review.json                   現在内容のレビュー
-      assets/                       原本から取り出した画像。EMF・WMF は圧縮して `<名前>.gz` で置く
+      assets/                       原本から取り出した画像。EMF・WMF は原本にだけあり、置かない
     changes/<文書ID>/               取込・再取込候補。文書ごとに1つで、採用時に削除
     extractions/<ハッシュ>.json      原本の抽出結果（documents extraction-read で読む。原本のパス・ハッシュは持たない）。
                                     内容が同じ原本の文書・候補は1つのファイルを共有する
