@@ -502,7 +502,7 @@ fn stored_text(dir: &Path, planned: &Planned) -> Result<String> {
 /// and the layout of it.
 pub(super) fn read_stored(dir: &Path, planned: &Planned) -> Result<Stored> {
     stored_text(dir, planned)
-        .and_then(|text| Stored::parse(&text))
+        .and_then(|text| Stored::parse(&text).context("layout.yml"))
         .context("Document element bindings missing; re-import the original")
 }
 
@@ -1050,7 +1050,7 @@ fn resolved(sheet: &LayoutSheet) -> Result<Vec<Meta>> {
 /// the `extraction` of that version, and its element metadata complete. Its
 /// elements keep only the fonts stored.
 pub(super) fn placed(text: &str, extraction: &Extraction, mappings: &Value) -> Result<Layout> {
-    let mut layout = Stored::parse(text)?.layout;
+    let mut layout = Stored::parse(text).context("layout.yml")?.layout;
     layout.readings = std::sync::Arc::new(super::visual_readings::Readings::of(
         extraction,
         &mappings["interpretation"],
@@ -1788,7 +1788,7 @@ impl Store {
     ) -> Result<super::elements::GridPage> {
         let path = under(dir, name)?;
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        runtime_grid(&text, layout, extraction)
+        runtime_grid(&text, layout, extraction).with_context(|| name.to_owned())
     }
 }
 

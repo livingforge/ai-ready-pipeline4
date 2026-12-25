@@ -42,7 +42,7 @@
 | <code>/properties/elements/items/oneOf/1/properties/formula</code> | <code>{"type":"string"}</code> |
 | <code>/properties/elements/items/oneOf/2</code> | <code>{"additionalProperties":false,"required":["table"],"type":"object"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table</code> | <code>{"additionalProperties":false,"required":["rows"],"type":"object"}</code> |
-| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns</code> | <code>{"description":"見出しの記録のセルの値を、セルのある列の名前をキーにしたマップ。見出しの記録が1つならマップ、複数なら上の記録から順にマップのリスト。見出しが続く複数の列にかかる（結合した見出しなど）ときは、キーを最初と最後の列の名前で「B:C」と書く。rows のノードのキー（列の名前）の見出しは、その列を含むキーの値。値は編集でき、元のセルへ書き戻す"}</code> |
+| <code>/properties/elements/items/oneOf/2/properties/table/properties/columns</code> | <code>{"description":"見出しの記録のセルの値を、セルのある列の名前をキーにしたマップ。見出しの記録が1つならマップ、複数なら上の記録から順にマップのリスト。見出しが続く複数の列にかかる（結合した見出しなど）ときは、キーを最初と最後の列の名前で「B:C」と書く（同じ記録に同じ範囲の見出しが複数あれば、それぞれのセルのある列の名前のまま）。rows のノードのキー（列の名前）の見出しは、その列を含むキーの値。値は編集でき、元のセルへ書き戻す"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/0</code> | <code>{"$ref":"#/$defs/heading"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1</code> | <code>{"minItems":2,"type":"array"}</code> |
 | <code>/properties/elements/items/oneOf/2/properties/table/properties/columns/anyOf/1/items</code> | <code>{"$ref":"#/$defs/heading"}</code> |
@@ -110,7 +110,7 @@
 | <code>/$defs/diagram_reading/properties/graph/properties/nodes</code> | <code>{"description":"どの関係にも現れないノードの label","minItems":1,"type":"array"}</code> |
 | <code>/$defs/diagram_reading/properties/graph/properties/nodes/items</code> | <code>{"type":"string"}</code> |
 | <code>/$defs/diagram_reading/properties/state</code> | <code>{"description":"構造解釈での読取状態。not_examined は機械の読みのままで、まだ誰も確認していない","enum":["not_examined","read","unreadable"]}</code> |
-| <code>/$defs/heading</code> | <code>{"description":"見出しの記録1つ。キーはセルのある列の名前、続く複数の列にかかる見出しは最初と最後の列の名前を「:」でつないだもの（B:C）","type":"object"}</code> |
+| <code>/$defs/heading</code> | <code>{"description":"見出しの記録1つ。キーはセルのある列の名前、続く複数の列にかかる見出しは最初と最後の列の名前を「:」でつないだもの（B:C）。同じ範囲になる見出しが複数あれば、それぞれのセルのある列の名前","type":"object"}</code> |
 | <code>/$defs/heading/additionalProperties</code> | <code>{"type":["string","number","boolean","null"]}</code> |
 | <code>/$defs/node</code> | <code>{"description":"表の1記録、または区分。記録のキーはセルのある列の名前（A、B など）で、その列の見出しは表の columns でその列を含むキーの値。1列に積んだ見出しの下段（論理名の下の物理名など）の下の値は、列の名前にその見出しの文字を添えたキー（C(物理名)）で持つ。区分は、縦に結合するか先頭の記録の行だけに書いて複数の記録の見出しとなるセルで、記録と同じ規則のキーでその値を持ち、範囲の記録を children に持つ。区分のセルは先頭の記録のノードに置かず、区分の下の空のセルはどのノードにも置かない。値はセルの値で、キーと木の形は編集しない。children を持たず、複数行の文字を持たない短いノードは1行（{A: 1, B: 受注}）で書く","type":"object"}</code> |
 | <code>/$defs/node/properties/blank_records</code> | <code>{"description":"何も書かないノード（値が上のノードの fill_down の数式だけの記録など）が同じ並びで続く数。このメンバーだけを持つノードは、その数の空のノード {} を表す。2ノード以上続くときに使う","minimum":2,"type":"integer"}</code> |

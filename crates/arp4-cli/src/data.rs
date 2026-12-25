@@ -933,7 +933,8 @@ pub fn read(path: &Path, schema: Option<&str>) -> Result<Value> {
     let value = parse(
         text.strip_prefix('\u{feff}').unwrap_or(&text),
         path.extension().is_some_and(|s| s == "json"),
-    )?;
+    )
+    .with_context(|| path.display().to_string())?;
     if let Some(name) = schema {
         validate(name, &value)?
     }
@@ -2451,6 +2452,21 @@ mod tests {
         let value = json!({"cells":(0..=1_000_000).collect::<Vec<_>>(),"text":"x".repeat(65 * 1024 * 1024)});
         write(&path, &value).unwrap();
         assert!(read(&path, None).unwrap() == value);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.yml", "a: 1\na: 2\n"), ("a.json", "{\"a\":1,\"a\":2}")] {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            let error = format!("{:#}", read(&path, None).unwrap_err());
+            assert!(
+                error.starts_with(&format!("{}: ", path.display()))
+                    && error.contains("duplicate key"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

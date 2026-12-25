@@ -211,15 +211,16 @@ impl Store {
             // Held typed: as JSON, the rows of a page took several times its values.
             let page = match planned.get(&name) {
                 Some(Some(bytes)) => {
-                    identity::runtime_grid(std::str::from_utf8(bytes)?, &layout, &extraction)?
+                    identity::runtime_grid(std::str::from_utf8(bytes)?, &layout, &extraction)
                 }
                 _ => identity::runtime_grid(
                     &fs::read_to_string(&path)
                         .with_context(|| format!("read {}", path.display()))?,
                     &layout,
                     &extraction,
-                )?,
-            };
+                ),
+            }
+            .with_context(|| name.clone())?;
             page_files.insert(string(&page.fields["page_id"])?.to_owned(), name);
             content_pages.push(page);
         }

@@ -252,11 +252,16 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             let _swept = mutate.then(|| UnnamedExtractions(root.clone()));
             if let DocumentCommand::Init { sources } = command {
                 Store::init(&root, &sources)?;
+                response::set_skills_outdated(arp4_cli::skills::outdated(&root));
                 output.emit(json!({"state":"initialized","root":root}), true);
                 return Ok(true);
             }
             if initialized {
                 Store::init(&root, DEFAULT_SOURCES)?;
+                // No project was there to look in before the command ran:
+                // skills left by an earlier build are told now, not by the
+                // command after this one.
+                response::set_skills_outdated(arp4_cli::skills::outdated(&root));
             }
             let store = Store::open(&root)?;
             exportable_after(&store, &export)?;

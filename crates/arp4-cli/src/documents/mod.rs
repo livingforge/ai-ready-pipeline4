@@ -980,7 +980,8 @@ fn read_planned(name: &str, path: &Path, planned: &Planned, schema: &str) -> Res
     let Some(Some(bytes)) = planned.get(name) else {
         return read(path, Some(schema));
     };
-    let value = parse(std::str::from_utf8(bytes)?, name.ends_with(".json"))?;
+    let value = parse(std::str::from_utf8(bytes)?, name.ends_with(".json"))
+        .with_context(|| name.to_owned())?;
     validate(schema, &value)?;
     Ok(value)
 }
@@ -1393,7 +1394,8 @@ impl ElementValues {
             let path = dir.join(name);
             let text =
                 fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let grid = identity::runtime_grid(&text, layout, &inspected.extraction)?;
+            let grid = identity::runtime_grid(&text, layout, &inspected.extraction)
+                .with_context(|| name.clone())?;
             pages.insert(page.clone(), grid);
         }
         Ok(Self { pages })

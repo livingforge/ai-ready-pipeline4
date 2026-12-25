@@ -419,7 +419,9 @@ impl<'a> Table<'a> {
     /// of the columns it heads, as `B:C`, where it heads several following
     /// each other: those the table's `labels` give it, as a heading merged
     /// over two columns a record holds cells of both of, and those it spans,
-    /// as a heading over the headings of a lower heading record.
+    /// as a heading over the headings of a lower heading record. Headings of
+    /// a record that head the same columns, as two whose values were corrected
+    /// to each name the other's, keep the names of their own columns.
     fn heading_keys(&self) -> Result<Vec<Vec<String>>> {
         let columns = self.element.columns().unwrap_or_default();
         let order: HashMap<&str, usize> = columns
@@ -437,6 +439,7 @@ impl<'a> Table<'a> {
         for record in 0..self.headings {
             let mut seen: foldhash::HashSet<&str> = Default::default();
             let mut record_keys = vec![];
+            let mut ranges: HashMap<(usize, usize), usize> = HashMap::default();
             for cell in self.cells(record)? {
                 let column = cell.column()?;
                 ensure!(
@@ -459,6 +462,7 @@ impl<'a> Table<'a> {
                 held.dedup();
                 let (first, last) = (held[0], held[held.len() - 1]);
                 record_keys.push(if last > first && last - first + 1 == held.len() {
+                    *ranges.entry((first, last)).or_default() += 1;
                     format!(
                         "{}:{}",
                         column_name(&columns[first]),
@@ -467,6 +471,18 @@ impl<'a> Table<'a> {
                 } else {
                     name
                 });
+            }
+            for ((first, last), _) in ranges.into_iter().filter(|&(_, count)| count > 1) {
+                let range = format!(
+                    "{}:{}",
+                    column_name(&columns[first]),
+                    column_name(&columns[last])
+                );
+                for (key, cell) in record_keys.iter_mut().zip(self.cells(record)?) {
+                    if *key == range {
+                        *key = column_name(cell.column()?);
+                    }
+                }
             }
             keys.push(record_keys);
         }
@@ -3151,6 +3167,36 @@ title: t
         let edited = join_json(&body, &metadata).unwrap();
         assert_eq!(edited[0]["rows"][1]["cells"][0]["value"], "物理名称");
         assert_eq!(edited[0]["rows"][3]["cells"][0]["value"], "ORDER_NO");
+    }
+
+    #[test]
+    fn headings_over_the_same_columns_are_keyed_by_their_own() {
+        // The values of B are under the heading in C, and those of C under
+        // the one in B: both headings head B and C.
+        let rows = vec![
+            json!({"id":"r1","cells":[cell(1, "A", json!("名前")), cell(1, "B", json!("数量")), cell(1, "C", json!("単価"))]}),
+            json!({"id":"r2","cells":[cell(2, "A", json!("りんご")), cell(2, "B", json!(1)), cell(2, "C", json!(100))]}),
+        ];
+        let elements = json!([{"id":"t","type":"table","headings":1,
+            "labels":{"A":"A1","B":"C1","C":"B1"},
+            "columns":[{"id":"A"},{"id":"B"},{"id":"C"}],"rows":rows}]);
+        let (body, metadata) = split_json(elements.clone()).unwrap();
+        assert_eq!(
+            body[0]["table"]["columns"],
+            json!({"A":"名前","B":"数量","C":"単価"})
+        );
+        assert_eq!(join_json(&body, &metadata).unwrap(), elements);
+        let page = json!({"elements":body,"page_id":"p","schema_version":"11","title":"t"});
+        let typed = crate::documents::metadata_from(metadata).unwrap();
+        let text = String::from_utf8(yaml(&page, &typed, &Diagrams::default()).unwrap()).unwrap();
+        assert_eq!(
+            read_written(&text, &typed).unwrap(),
+            ["名前", "数量", "単価", "りんご"]
+                .map(Value::from)
+                .into_iter()
+                .chain([json!(1), json!(100)])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

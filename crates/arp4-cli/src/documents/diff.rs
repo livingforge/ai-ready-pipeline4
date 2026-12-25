@@ -535,7 +535,7 @@ impl Store {
             // The extraction the committed document named, among those
             // committed with it.
             if let Some(DiffFile::Text(meta)) = before.get("document.yml") {
-                let meta = parse(meta, false)?;
+                let meta = parse(meta, false).context("document.yml at HEAD")?;
                 let store = under(&self.arp, crate::extraction::STORE)?;
                 let file = crate::extraction::file_in(&store, string(&meta["extraction"])?)?;
                 let file = file

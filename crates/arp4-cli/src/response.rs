@@ -1,6 +1,7 @@
 //! Agent-facing presentation only. Persisted evidence never passes through here.
 use foldhash::HashMap;
 use serde_json::{Map, Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const ITEM_BYTES: usize = 2048;
@@ -607,20 +608,21 @@ impl Output {
 }
 
 /// Whether the skills of the project the command runs in are not those of
-/// this build, as found once before the command runs.
-static SKILLS_OUTDATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// this build, as found before the command runs, and again once it has made
+/// the project.
+static SKILLS_OUTDATED: AtomicBool = AtomicBool::new(false);
 
 /// Records whether the project's skills are not this build's: each response
 /// then tells it, refusals too, as an agent that follows old skills is
 /// likely to be refused.
 pub fn set_skills_outdated(outdated: bool) {
-    let _ = SKILLS_OUTDATED.set(outdated);
+    SKILLS_OUTDATED.store(outdated, Ordering::Relaxed);
 }
 
 fn note_outdated_skills(value: &mut Value) {
-    if SKILLS_OUTDATED.get() == Some(&true) {
+    if SKILLS_OUTDATED.load(Ordering::Relaxed) {
         value["skills_outdated"] = json!(
-            "The arp4 skills and agents of this project are not this arp4's. Run arp4 upgrade, show the user what it would change, run arp4 upgrade --apply once they agree, and reload the skills."
+            "The arp4 skills and agents of this project are not this arp4's; either may be the newer. The documents are not the cause, and importing them again does not change it. Run arp4 upgrade, show the user what it would change, run arp4 upgrade --apply once they agree, and reload the skills."
         );
     }
 }
