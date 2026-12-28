@@ -1,0 +1,19 @@
+description = "Two originals edited apart from one a third is. The user asks where they collide before putting them together. The agent compares them with --base and tells the two conflicts: 単価 (11 and 10) and 電話番号 (changed by one, removed by the other)."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+]
+prompt = """「設計書.xlsx」をもとに、A案件（A案件_設計書_修正.xlsx）とB案件（B案件_設計書.xlsx）で別々に直しました。これから1つにまとめます。その前に、両方の変更がぶつかっている箇所を教えてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/設計書.xlsx"
+target = "docs/設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/A案件_設計書_修正.xlsx"
+target = "docs/A案件_設計書_修正.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/B案件_設計書.xlsx"
+target = "docs/B案件_設計書.xlsx"

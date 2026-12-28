@@ -1,5 +1,5 @@
 {
-  "always_required_extensions": ["docx", "docm", "dotx", "dotm", "pptx", "pdf"],
+  "always_required_extensions": ["docx", "docm", "dotx", "dotm", "pptx", "pptm", "potx", "potm", "pdf"],
   "conditional_extensions": ["xlsx", "xlsm", "xltx", "xltm", "html", "htm"],
   "diagram_min_shapes": 3,
   "diagram_attach_distance_pt": 6

@@ -1,4 +1,5 @@
 use super::*;
+use crate::document_source::InsertedText;
 
 /// What the content of a document writes back to its original: the values,
 /// shape texts and formulas that differ from the extraction, the fonts that
@@ -58,7 +59,11 @@ impl Store {
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
         };
-        book.ensure_row_edits_supported(&operations, array(&result.mappings["operations"])?)?;
+        book.ensure_row_edits_supported(
+            &operations,
+            array(&result.mappings["operations"])?,
+            &InsertedText::new(),
+        )?;
         book.ensure_slide_edits_supported(array(&result.mappings["operations"])?)?;
         let image_operations = excel::parse_image_operations(
             array(&result.mappings["operations"])?,
@@ -149,6 +154,7 @@ impl Store {
         }
         // The layout, read when a formula edit needs its frame.
         let mut layout: Option<identity::FormulaPlaces> = None;
+        let recorded: BTreeSet<&str> = operations.iter().map(|o| o.id.as_str()).collect();
         for (index, e) in result.entries().enumerate() {
             // A cell holding the value the original holds writes nothing:
             // most entries of a large sheet, read without the JSON of each.
@@ -190,40 +196,23 @@ impl Store {
                                 changes.push(json!({"sheet":sheet,"cell":mapped,"source_cell":cell,"before":old,"after":new,"field":e["field"]}));
                             }
                         }
-                        MappingTarget::InsertionRow {
-                            sheet,
-                            insertion,
-                            offset,
-                            column,
-                        } => {
+                        target @ (MappingTarget::InsertionRow { sheet, .. }
+                        | MappingTarget::InsertionColumn { sheet, .. }) => {
                             if !new.is_null() {
-                                let cell = excel::resolve_insertion(
-                                    sheet,
+                                let mut change = json!({"sheet":sheet,"cell":target.shown_at(&operations)?,"before":Value::Null,"after":new,"field":e["field"],"inserted":true});
+                                // A text original is written by its rows.
+                                if let MappingTarget::InsertionRow {
                                     insertion,
                                     offset,
-                                    Some(column),
-                                    None,
-                                    &operations,
-                                )?;
-                                changes.push(json!({"sheet":sheet,"cell":cell,"before":Value::Null,"after":new,"field":e["field"],"inserted":true,"insertion":insertion,"offset":offset,"column":column}));
-                            }
-                        }
-                        MappingTarget::InsertionColumn {
-                            sheet,
-                            insertion,
-                            offset,
-                            row,
-                        } => {
-                            if !new.is_null() {
-                                let cell = excel::resolve_insertion(
-                                    sheet,
-                                    insertion,
-                                    offset,
-                                    None,
-                                    Some(row),
-                                    &operations,
-                                )?;
-                                changes.push(json!({"sheet":sheet,"cell":cell,"before":Value::Null,"after":new,"field":e["field"],"inserted":true}));
+                                    column,
+                                    ..
+                                } = target
+                                {
+                                    change["insertion"] = json!(insertion);
+                                    change["offset"] = json!(offset);
+                                    change["column"] = json!(column);
+                                }
+                                changes.push(change);
                             }
                         }
                         MappingTarget::Shape { .. } => {
@@ -245,38 +234,12 @@ impl Store {
                                 })?,
                             Some(cell),
                         ),
-                        MappingTarget::InsertionRow {
+                        target @ (MappingTarget::InsertionRow { sheet, .. }
+                        | MappingTarget::InsertionColumn { sheet, .. }) => (
                             sheet,
-                            insertion,
-                            offset,
-                            column,
-                        } => (
-                            sheet,
-                            excel::resolve_insertion(
-                                sheet,
-                                insertion,
-                                offset,
-                                Some(column),
-                                None,
-                                &operations,
-                            )?,
-                            None,
-                        ),
-                        MappingTarget::InsertionColumn {
-                            sheet,
-                            insertion,
-                            offset,
-                            row,
-                        } => (
-                            sheet,
-                            excel::resolve_insertion(
-                                sheet,
-                                insertion,
-                                offset,
-                                None,
-                                Some(row),
-                                &operations,
-                            )?,
+                            target
+                                .shown_at(&operations)?
+                                .context("inserted cell without a place")?,
                             None,
                         ),
                         MappingTarget::Shape { .. } => {
@@ -319,23 +282,33 @@ impl Store {
                         "={}",
                         old.formula().context("formula cell without formula")?
                     );
-                    if *new != before {
-                        let mapped = excel::map_coordinate(sheet, cell, sheet_operations(sheet))?;
-                        let mut edit = json!({"sheet":sheet,"cell":cell,"final_cell":mapped,"before":before,"after":new,"field":e["field"]});
-                        // A formula written as the cells stand after an operation.
-                        let layout = match &layout {
+                    // A formula written as the cells stand after an operation
+                    // may read as the original's and be another.
+                    let layout = if operations.is_empty() {
+                        None
+                    } else {
+                        Some(match &layout {
                             Some(layout) => layout,
                             None => layout.insert(identity::formula_places(&identity::load(
                                 dir,
                                 &result.extraction,
                                 &Planned::new(),
                             )?)?),
-                        };
-                        if let (Some(page), Some(key)) =
-                            (e["page"].as_str(), e["position"]["row"].as_str())
-                            && let Some((_, _, Some(frame))) =
-                                layout.get(page).and_then(|p| p.get(key))
-                        {
+                        })
+                    };
+                    let frame = match (layout, e["page"].as_str(), e["position"]["row"].as_str()) {
+                        (Some(layout), Some(page), Some(key)) => layout
+                            .get(page)
+                            .and_then(|places| places.get(key))
+                            .and_then(|(_, _, frame)| frame.as_deref())
+                            // As the original has it, after nothing recorded.
+                            .filter(|frame| *new != before || recorded.contains(frame)),
+                        _ => None,
+                    };
+                    if *new != before || frame.is_some() {
+                        let mapped = excel::map_coordinate(sheet, cell, sheet_operations(sheet))?;
+                        let mut edit = json!({"sheet":sheet,"cell":cell,"final_cell":mapped,"before":before,"after":new,"field":e["field"]});
+                        if let Some(frame) = frame {
                             edit["written_after"] = json!(frame);
                         }
                         formulas.push(edit);
@@ -678,15 +651,11 @@ fn fonts_unlike_column(
             let Some((font, true)) = fonts.get(&(column, row)) else {
                 continue;
             };
+            let reach = row.saturating_sub(COLUMN_REACH)..=row.saturating_add(COLUMN_REACH);
             let mut near: Vec<(u32, u32)> = fonts
-                .keys()
-                .filter(|&&(c, r)| {
-                    c == column
-                        && r != row
-                        && r.abs_diff(row) <= COLUMN_REACH
-                        && !own.contains(&(c, r))
-                })
-                .copied()
+                .range((column, *reach.start())..=(column, *reach.end()))
+                .map(|(place, _)| *place)
+                .filter(|place| place.1 != row && !own.contains(place))
                 .collect();
             near.sort_by_key(|&(_, r)| (r.abs_diff(row), r));
             let [nearest, next, ..] = near[..] else {

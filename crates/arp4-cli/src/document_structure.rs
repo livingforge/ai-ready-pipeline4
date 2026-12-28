@@ -122,6 +122,14 @@ pub fn align_operations(
     align::operations(before, after)
 }
 
+/// The addresses of the headings of each cell of `sheet`, by its address, as
+/// the tables inferred from the sheet give them.
+pub(crate) fn headings(
+    sheet: &crate::extraction::Sheet,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    inference::headings(sheet)
+}
+
 /// Carries `structure`, the interpretation of the extraction `before`, onto
 /// `after`, the extraction of the original changed by `operations`. Returns
 /// the correction journal for `after`, naming its cells by `axes`, and the
@@ -176,7 +184,7 @@ pub enum StructureCommand {
         #[arg(long)]
         id: Option<String>,
         /// New PNG path in the project outside .arp/; omitted,
-        /// evidence/<document>/<region ID>.png (the reply's image_path).
+        /// evidence/<document ID>/<region ID>.png (the reply's image_path).
         #[arg(long)]
         image: Option<String>,
         /// A1 range; omitted uses the visual's cell anchors, or the element sheet's UsedRange.
@@ -185,7 +193,7 @@ pub enum StructureCommand {
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
     },
-    /// Create a read-only interpretation YAML from Excel, DOCX, PPTX or PDF extraction.
+    /// Create a read-only interpretation YAML from Excel, DOCX, PPTX, PDF or HTML extraction.
     Init {
         #[arg(long)]
         extraction: PathBuf,
@@ -471,10 +479,13 @@ fn inferred(root: &Path, extraction: &Extraction, extraction_hash: &str) -> Resu
     if crate::data::replace_cache_streamed(&path, |out| Ok(serde_json::to_writer(out, &value)?))
         .is_ok()
     {
-        crate::data::keep_newest(&directory, 16);
+        crate::data::keep_newest(&directory, INFERRED_KEPT);
     }
     Ok(value)
 }
+
+/// The inferred interpretations a project keeps.
+const INFERRED_KEPT: usize = 16;
 
 fn infer(extraction: &Extraction, extraction_hash: &str) -> Result<Structure> {
     let fields = json!({"schema_version":1,"document":extraction["document_id"],"source":{"path":extraction["source"]["path"],"sha256":extraction["source"]["sha256"]},
@@ -1014,11 +1025,7 @@ pub fn execute(root: &Path, command: StructureCommand) -> Result<Value> {
             let id = region_id(&before, &element, id)?;
             let image = match image {
                 Some(image) => image,
-                None => {
-                    let source = string(&before["source"]["path"])?.replace('\\', "/");
-                    let name = source.rsplit('/').next().unwrap_or(&source);
-                    format!("evidence/{name}/{id}.png")
-                }
+                None => default_image(string(&before["document"])?, &id),
             };
             let e = array(&before[collection])?
                 .iter()
@@ -1239,6 +1246,12 @@ fn target_collection(value: &Value, id: &str) -> Result<&'static str> {
     Ok(matches[0])
 }
 
+/// Where the image of the new region `id` of `document` goes when no path is
+/// given: by the document ID, as originals of one name lie in many folders.
+fn default_image(document: &str, id: &str) -> String {
+    format!("evidence/{document}/{id}.png")
+}
+
 /// The ID of the region a command adds to `structure` for `element`: `given`,
 /// refused when a region has it, or the element's ID with the first number
 /// no region has.
@@ -1372,6 +1385,18 @@ mod tests {
         Element::from_value(json!({"id":id,"kind":"table","sheet":"S","cells":cells.iter().map(|cell|
             json!({"id":cell,"address":"A1","role":"data","headers":[],"text_state":"read"})).collect::<Vec<_>>()}))
         .unwrap()
+    }
+
+    #[test]
+    fn images_of_originals_of_one_name_go_to_folders_of_their_own() {
+        assert_eq!(
+            default_image("販売/a.xlsx", "r1"),
+            "evidence/販売/a.xlsx/r1.png"
+        );
+        assert_ne!(
+            default_image("販売/a.xlsx", "r1"),
+            default_image("購買/a.xlsx", "r1")
+        );
     }
 
     #[test]

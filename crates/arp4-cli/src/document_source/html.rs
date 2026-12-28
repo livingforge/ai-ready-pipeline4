@@ -1827,50 +1827,98 @@ impl Block {
         Ok(edits)
     }
 
-    /// The edits of the original `text` that make the block show `after`.
-    /// The change must stay within one paragraph of a table cell; when it
-    /// spans text in several elements, the first takes the new text, as
-    /// Word's first run does.
-    fn edit(&self, text: &str, after: &str) -> Result<Vec<(Range<usize>, String)>> {
+    /// The edits of the original `text` that make the block show `after`, and
+    /// the text of other elements the new text took over. Each change must
+    /// stay within one paragraph of a table cell; when it spans text in
+    /// several elements, the first takes the new text, as Word's first run
+    /// does. The text of an element between two changes stays in it (see
+    /// [`crate::text_changes`]).
+    #[allow(clippy::type_complexity)]
+    fn edit(
+        &self,
+        tree: &Tree,
+        text: &str,
+        after: &str,
+    ) -> Result<(Vec<(Range<usize>, String)>, Vec<String>)> {
         let before = &*self.text;
         let place = &self.address();
-        let (start, end) = word::changed_range(before, after, true);
-        let inserted_end = after.len() - (before.len() - end);
-        if start == end && start == inserted_end {
-            return Ok(vec![]);
+        // Text cleared goes wherever it is, in every paragraph of a cell too.
+        if after.is_empty() {
+            let sources = self.pieces.iter().flat_map(|p| p.sources.as_slice());
+            return Ok((
+                sources.map(|s| (s.range(), String::new())).collect(),
+                vec![],
+            ));
         }
-        let inserted = &after[start..inserted_end];
-        ensure!(
-            !inserted.contains('\r'),
-            "HTML text replacement cannot contain a carriage return in {place}; write a line break as \\n"
-        );
-        ensure!(
-            self.breaks || !inserted.contains('\n'),
-            "the document title cannot take line breaks ({place})"
-        );
-        if !self.target(start).is_some_and(|p| p.pre) {
-            ensure_spaces(after, start, inserted_end, place)?;
+        // The pieces that follow each other in the original are in one element.
+        let mut units: Vec<Range<usize>> = vec![];
+        let mut origins: Vec<Option<usize>> = vec![];
+        let mut end = None;
+        for piece in &self.pieces {
+            let sources = piece.sources.as_slice();
+            match units.last_mut() {
+                Some(unit) if end.is_some() && end == sources.first().map(|s| s.start) => {
+                    unit.end = piece.text.end as usize;
+                }
+                _ => {
+                    units.push(piece.text.range());
+                    origins.push(sources.first().map(|s| s.start as usize));
+                }
+            }
+            end = sources.last().map(|s| s.end);
         }
-        let edits = self.source_edits(start, end, inserted)?;
-        // Repeated text lets the same change sit further left; refuse it when
-        // that writes the original otherwise, as Word does for runs.
-        let (left_start, left_end) = word::changed_range(before, after, false);
-        if (left_start, left_end) != (start, end)
-            && let Ok(left) = self.source_edits(
-                left_start,
-                left_end,
-                &after[left_start..after.len() - (before.len() - left_end)],
-            )
-        {
-            let ranges = edits.iter().chain(&left).map(|(r, _)| r);
-            let from = ranges.clone().map(|r| r.start).min().unwrap_or(0);
-            let to = ranges.map(|r| r.end).max().unwrap_or(0);
+        let (mut edits, mut merged) = (vec![], vec![]);
+        for change in crate::text_changes::changes(before, after, &units) {
+            let (start, end) = (change.old.start, change.old.end);
+            let inserted = &after[change.new.clone()];
             ensure!(
-                applied(text, from..to, &edits) == applied(text, from..to, &left),
-                "the edit in {place} could apply to more than one place because the text around it repeats; include unrepeated text in the change"
+                !inserted.contains('\r'),
+                "HTML text replacement cannot contain a carriage return in {place}; write a line break as \\n"
             );
+            ensure!(
+                self.breaks || !inserted.contains('\n'),
+                "the document title cannot take line breaks ({place})"
+            );
+            if !self.target(start).is_some_and(|p| p.pre) {
+                ensure_spaces(after, change.new.start, change.new.end, place)?;
+            }
+            let own = self.source_edits(start, end, inserted)?;
+            // Repeated text lets the same change sit further left; refuse it when
+            // that writes the original otherwise, as Word does for runs.
+            if let Some((left, left_new)) = &change.left
+                && let Ok(left) = self.source_edits(left.start, left.end, &after[left_new.clone()])
+            {
+                let ranges = own.iter().chain(&left).map(|(r, _)| r);
+                let from = ranges.clone().map(|r| r.start).min().unwrap_or(0);
+                let to = ranges.map(|r| r.end).max().unwrap_or(0);
+                ensure!(
+                    applied(text, from..to, &own) == applied(text, from..to, &left),
+                    "the edit in {place} could apply to more than one place because the text around it repeats; include unrepeated text in the change"
+                );
+            }
+            edits.extend(own);
+            if !inserted.is_empty() {
+                // The nodes are in the order of the original: the element
+                // that shows the text from there.
+                let element = |origin: Option<usize>| {
+                    let after = tree
+                        .nodes
+                        .partition_point(|n| Some(n.range().start) <= origin);
+                    after.checked_sub(1).and_then(|node| tree.parent(node))
+                };
+                let first = units.partition_point(|unit| unit.end <= start);
+                let own = origins.get(first).map(|origin| element(*origin));
+                let taken: String = (first + 1..units.len())
+                    .take_while(|unit| units[*unit].start < end)
+                    .filter(|unit| Some(element(origins[*unit])) != own)
+                    .map(|unit| &before[units[unit].start..units[unit].end.min(end)])
+                    .collect();
+                if !taken.trim().is_empty() {
+                    merged.push(taken);
+                }
+            }
         }
-        Ok(edits)
+        Ok((edits, merged))
     }
 }
 
@@ -1934,6 +1982,7 @@ impl Layout {
         }
         let (before_rows, after_rows) = word::original_neighbors(&placed);
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
+        let texts = word::RowTexts::new(values);
         for (index, entry) in placed.iter().enumerate() {
             let Placed::Inserted {
                 operation,
@@ -1944,10 +1993,7 @@ impl Layout {
                 continue;
             };
             let value = |column: &str| -> Result<String> {
-                let value = values
-                    .get(&(operation.clone(), *offset, column.to_owned()))
-                    .cloned()
-                    .unwrap_or_default();
+                let value = texts.of(operation, *offset, column);
                 ensure!(
                     !value.contains('\r'),
                     "HTML text cannot contain a carriage return; write a line break as \\n"
@@ -2047,6 +2093,7 @@ impl Layout {
                 })?;
             insertions.entry(position).or_default().push_str(&markup);
         }
+        texts.ensure_written()?;
         let kept: BTreeSet<usize> = placed
             .iter()
             .filter_map(|p| match p {
@@ -2120,6 +2167,7 @@ impl Layout {
 
     /// The texts of the blocks after the rows are `placed`, the blocks keyed
     /// by index in `changes` show their new text and inserted rows `values`.
+    /// A block left without text is none: its element stays, showing nothing.
     fn expected(
         &self,
         placed: &[Placed],
@@ -2132,12 +2180,10 @@ impl Layout {
                 Placed::Original(row) => {
                     for block in self.row(*row).blocks.clone() {
                         let block = block as usize;
-                        texts.push(
-                            changes
-                                .get(&block)
-                                .cloned()
-                                .unwrap_or_else(|| self.blocks[block].text.to_string()),
-                        );
+                        let text = changes.get(&block).map_or(&*self.blocks[block].text, |t| t);
+                        if !text.is_empty() {
+                            texts.push(text.to_owned());
+                        }
                     }
                 }
                 Placed::Inserted {
@@ -2168,6 +2214,10 @@ impl Layout {
     }
 }
 
+/// The cells (address in the original) and texts written in the format of
+/// another text they replace.
+type Merged = Vec<(String, String)>;
+
 /// The document `raw` with the blocks keyed by index in `changes` showing
 /// their new text and the rows `operations` insert (with `values`) and
 /// delete, read back to check that it shows what they ask.
@@ -2176,19 +2226,22 @@ pub(super) fn patch(
     operations: &[&StructuralOperation],
     changes: &BTreeMap<usize, String>,
     values: &InsertedText,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Merged)> {
     let decoded = html_parse::decode(raw)?;
     html_parse::ensure_writable(decoded.encoding)?;
     let tree = html_parse::parse(&decoded.text);
     let layout = layout(&tree, &decoded.text)?;
     let restructured = layout.restructure(&tree, &decoded.text, operations, values)?;
     let mut edits = restructured.edits;
+    let mut merged = vec![];
     for (index, after) in changes {
         let block = layout
             .blocks
             .get(*index)
             .context("text block disappeared")?;
-        for (range, new) in block.edit(&decoded.text, after)? {
+        let (own, texts) = block.edit(&tree, &decoded.text, after)?;
+        merged.extend(texts.into_iter().map(|text| (block.address(), text)));
+        for (range, new) in own {
             // The text of a deleted row goes with it. The deleted ranges are
             // in order and apart.
             let before = restructured
@@ -2228,21 +2281,20 @@ pub(super) fn patch(
             shown.get(index).map_or("(none)", String::as_str)
         );
     }
-    Ok(output)
+    Ok((output, merged))
 }
 
 /// Rejects row `operations` the document `raw` cannot take, before any
-/// output is written.
-pub(super) fn ensure_rows(raw: &[u8], operations: &[&StructuralOperation]) -> Result<()> {
+/// output is written, with the text `values` gives the rows they insert.
+pub(super) fn ensure_rows(
+    raw: &[u8],
+    operations: &[&StructuralOperation],
+    values: &InsertedText,
+) -> Result<()> {
     let decoded = html_parse::decode(raw)?;
     html_parse::ensure_writable(decoded.encoding)?;
     let tree = html_parse::parse(&decoded.text);
-    layout(&tree, &decoded.text)?.restructure(
-        &tree,
-        &decoded.text,
-        operations,
-        &InsertedText::new(),
-    )?;
+    layout(&tree, &decoded.text)?.restructure(&tree, &decoded.text, operations, values)?;
     Ok(())
 }
 
@@ -2277,6 +2329,15 @@ fn splice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn patch(
+        raw: &[u8],
+        operations: &[&StructuralOperation],
+        changes: &BTreeMap<usize, String>,
+        values: &InsertedText,
+    ) -> Result<Vec<u8>> {
+        super::patch(raw, operations, changes, values).map(|(output, _)| output)
+    }
     use crate::excel::OperationKind;
 
     fn laid(html: &str) -> Layout {
@@ -3279,9 +3340,13 @@ mod tests {
         let html =
             "<title>T</title><table><tr><td rowspan=2>a<td>b<tr><td>c</table><div>x<p>y</p></div>";
         let refused = |kind, at| {
-            ensure_rows(html.as_bytes(), &[&operation(kind, at, 1)])
-                .unwrap_err()
-                .to_string()
+            ensure_rows(
+                html.as_bytes(),
+                &[&operation(kind, at, 1)],
+                &InsertedText::new(),
+            )
+            .unwrap_err()
+            .to_string()
         };
         assert!(refused(OperationKind::DeleteRows, 1).contains("document title"));
         assert!(refused(OperationKind::DeleteRows, 2).contains("spanning rows"));
@@ -3289,7 +3354,8 @@ mod tests {
         assert!(
             ensure_rows(
                 html.as_bytes(),
-                &[&operation(OperationKind::DeleteRows, 5, 1)]
+                &[&operation(OperationKind::DeleteRows, 5, 1)],
+                &InsertedText::new()
             )
             .is_ok()
         );
@@ -3317,5 +3383,39 @@ mod tests {
         assert_eq!(out, expected);
         let changes = BTreeMap::from([(0, "機能😀".to_owned())]);
         assert!(patch(&raw, &[], &changes, &InsertedText::new()).is_err());
+    }
+
+    #[test]
+    fn elements_between_two_changes_keep_their_text() {
+        let html = "<p>通常の申請は<b>三営業日以内</b>に確認し、担当へ回す。</p>";
+        assert_eq!(
+            edited(html, 0, "至急の申請は三営業日以内に承認し、担当へ回す。").unwrap(),
+            "<p>至急の申請は<b>三営業日以内</b>に承認し、担当へ回す。</p>"
+        );
+        // Text of an element replaced with the text around it is told, not
+        // the text of the element the new text goes into.
+        let changes = BTreeMap::from([(0, "至急の申請は即日に承認し、担当へ回す。".to_owned())]);
+        let (_, merged) =
+            super::patch(html.as_bytes(), &[], &changes, &InsertedText::new()).unwrap();
+        assert_eq!(merged, [("A1".to_owned(), "三営業日以内".to_owned())]);
+    }
+
+    #[test]
+    fn a_text_no_cell_of_a_new_row_takes_is_refused() {
+        let html = "<p>x</p><table><tr><td>a<td>b</table>";
+        for (at, column) in [(2, "B"), (3, "C")] {
+            let values = InsertedText::from([(("op".into(), 0, column.into()), "値".into())]);
+            let error = patch(
+                html.as_bytes(),
+                &[&operation(OperationKind::InsertRows, at, 1)],
+                &BTreeMap::new(),
+                &values,
+            )
+            .unwrap_err();
+            assert!(
+                error.downcast_ref::<super::word::NoCell>().is_some(),
+                "{error:#}"
+            );
+        }
     }
 }

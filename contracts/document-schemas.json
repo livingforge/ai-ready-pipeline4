@@ -3,7 +3,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": false,
-    "description": "Office・PDFの既存の値・数式・本文文字列とフォントを、原本・本文の版と期待する旧値を照合して一括編集する。採用済み文書と候補（--proposal）、未適用の構造操作がある文書に使える。対象はcell（原本の抽出の番地）、shape（Excelの図形の抽出ID）、element（documents elements-readの要素ID。挿入した行・複製したスライドの値、Excelの空のセルも指定できる）のいずれかで指定する。Excelは値・既存数式・テーブル列見出し・集計ラベル・図形の文字と、原本で空のセル（表の空欄、挿入した行の未入力のセル）への値の入力に対応。数式セルのbefore/afterは=付きの数式、文字列セルの=付き文字列は文字列のまま。空のセルのbeforeはnull。Word・PowerPoint・PDFは文字列のみ。fontはフォント名・サイズ・色を要素（セル・段落・図形の文字）ごとに変え、原本のExcelのセルと図形の文字、Word・PowerPointの段落・表のセルに対応。読み取り専用のフィールド・テキスト形式（native text）は対象外。",
+    "description": "Office・PDF・HTMLの既存の値・数式・本文文字列とフォントを、原本・本文の版と期待する旧値を照合して一括編集する。採用済み文書と候補（--proposal）、未適用の構造操作がある文書に使える。対象はcell（いま表示されている番地）、shape（Excelの図形の抽出ID）、element（documents elements-readの要素ID。挿入した行・複製したスライドの値、Excelの空のセルも指定できる）のいずれかで指定する。Excelは値・既存数式・テーブル列見出し・集計ラベル・図形の文字と、原本で空のセル（表の空欄、挿入した行の未入力のセル）への値の入力に対応。数式セルのbefore/afterは=付きの数式、文字列セルの=付き文字列は文字列のまま。空のセルのbeforeはnull。Word・PowerPoint・PDF・HTMLは文字列のみ。fontはフォント名・サイズ・色を要素（セル・段落・図形の文字）ごとに変え、原本のExcelのセルと図形の文字、Word・PowerPointの段落・表のセルに対応。読み取り専用のフィールド・テキスト形式（native text）は対象外。",
     "required": [
       "base",
       "source_sha256",
@@ -34,28 +34,16 @@
         "items": {
           "type": "object",
           "additionalProperties": false,
-          "anyOf": [
-            {
-              "required": [
-                "sheet"
-              ]
-            },
-            {
-              "required": [
-                "element"
-              ]
-            }
-          ],
           "properties": {
             "sheet": {
               "type": "string",
               "minLength": 1,
-              "description": "elementで指定するときは省略でき、その要素の文字を持つページ（複数あればbeforeが現在値と一致するページ）になる。cell・atで指定するときも省略でき、ページが1つの文書ではそのページ、複数あればその番地の現在値がbeforeと一致するページになる（beforeがnullのときや、決まらなければ拒否）。シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）"
+              "description": "ページが1つの文書では省略できる。複数あるときも、対象が1つのページに決まれば省略できる: elementはその要素の文字を持つページ（複数あればbeforeが現在値と一致するページ）、cellはその番地の現在値がbeforeと一致するページ、shapeはその図形を持つシート。決まらなければ拒否する（beforeがnullのcellや、beforeを書かないfontだけの編集は、複数のページに当てはまりやすい）。シート名、Word・PowerPointのページ名（document、slide-N、notes-N、追加したスライドの操作ID）、PDFのページ名（page-N）"
             },
             "cell": {
               "type": "string",
               "pattern": "^[A-Z]+[1-9][0-9]*$",
-              "description": "セルの番地（extraction-readのaddress）。Excelでは、いま表示されている番地（記録済みの行・列・セルの操作の後の番地。documents format や rows insert の番地、描画した画像の番地と同じ）で、値のないセルや挿入した行・列のセルも指定できる。CLIが原本の番地か挿入した行・列の要素に読み替えて記録する"
+              "description": "セルの番地（extraction-readのaddress）。いま表示されている番地（記録済みの行・列・セルの操作の後の番地。documents format や rows insert の番地、描画した画像の番地と同じ）で、挿入した行・列のセルと、Excelでは値のないセルも指定できる。CLIが原本の番地か挿入した行・列の要素に読み替えて記録する"
             },
             "shape": {
               "type": "string",
@@ -91,7 +79,25 @@
             "font": {
               "type": "object",
               "additionalProperties": false,
-              "required": [],
+              "anyOf": [
+                {
+                  "required": [
+                    "before",
+                    "after"
+                  ]
+                },
+                {
+                  "required": [
+                    "range",
+                    "after"
+                  ]
+                },
+                {
+                  "required": [
+                    "clear_ranges"
+                  ]
+                }
+              ],
               "properties": {
                 "before": {
                   "type": "object",
@@ -211,10 +217,10 @@
                 },
                 "clear_ranges": {
                   "const": true,
-                  "description": "この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変える前に指定する"
+                  "description": "この値の文字の一部に付けた書式（font.ranges）をすべて外す。文字列を変えるeditに添える"
                 }
               },
-              "description": "フォントの変更。要素全体は before と after、文字の一部は range と after、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する"
+              "description": "フォントの変更。要素全体は before と after、文字の一部は range と after（1つの値の複数の範囲は、範囲ごとのeditを並べる）、文字の一部に付けた書式をすべて外すときは clear_ranges だけを指定する"
             },
             "written_after": {
               "description": "数式の参照を、原本の位置ではなく、この行・列・セルの操作（とそれより前の操作）の後のセルの位置で書く（formula: true の新しい数式と、既存の数式の編集）。exportではこれより後の操作だけが参照を動かす（documents cells copy・rows move が記録する）",
@@ -1206,7 +1212,8 @@
                   "additionalProperties": false,
                   "properties": {
                     "column": {
-                      "pattern": "^[A-Z]+$",
+                      "description": "列。原本の列は列名、挿入した列は <操作ID>-<番号>",
+                      "pattern": "^([A-Z]+|[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$",
                       "type": "string"
                     },
                     "insertion": {
@@ -1242,9 +1249,18 @@
                       "type": "integer"
                     },
                     "row": {
-                      "maximum": 1048576,
-                      "minimum": 1,
-                      "type": "integer"
+                      "anyOf": [
+                        {
+                          "maximum": 1048576,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$",
+                          "type": "string"
+                        }
+                      ],
+                      "description": "行。原本の行は行番号、挿入した行は <操作ID>-<番号>"
                     },
                     "sheet": {
                       "minLength": 1,
@@ -1329,7 +1345,8 @@
                 "style_from": {
                   "maximum": 1048576,
                   "minimum": 1,
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる"
                 },
                 "style_rows": {
                   "type": "integer",
@@ -2786,7 +2803,8 @@
                       "additionalProperties": false,
                       "properties": {
                         "column": {
-                          "pattern": "^[A-Z]+$",
+                          "description": "列。原本の列は列名、挿入した列は <操作ID>-<番号>",
+                          "pattern": "^([A-Z]+|[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$",
                           "type": "string"
                         },
                         "insertion": {
@@ -2822,9 +2840,18 @@
                           "type": "integer"
                         },
                         "row": {
-                          "maximum": 1048576,
-                          "minimum": 1,
-                          "type": "integer"
+                          "anyOf": [
+                            {
+                              "maximum": 1048576,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "行。原本の行は行番号、挿入した行は <操作ID>-<番号>"
                         },
                         "sheet": {
                           "minLength": 1,
@@ -2909,7 +2936,8 @@
                     "style_from": {
                       "maximum": 1048576,
                       "minimum": 1,
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる"
                     },
                     "style_rows": {
                       "type": "integer",
@@ -4326,7 +4354,8 @@
                       "additionalProperties": false,
                       "properties": {
                         "column": {
-                          "pattern": "^[A-Z]+$",
+                          "description": "列。原本の列は列名、挿入した列は <操作ID>-<番号>",
+                          "pattern": "^([A-Z]+|[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$",
                           "type": "string"
                         },
                         "insertion": {
@@ -4362,9 +4391,18 @@
                           "type": "integer"
                         },
                         "row": {
-                          "maximum": 1048576,
-                          "minimum": 1,
-                          "type": "integer"
+                          "anyOf": [
+                            {
+                              "maximum": 1048576,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "行。原本の行は行番号、挿入した行は <操作ID>-<番号>"
                         },
                         "sheet": {
                           "minLength": 1,
@@ -4487,7 +4525,8 @@
                     "style_from": {
                       "maximum": 1048576,
                       "minimum": 1,
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる"
                     },
                     "style_rows": {
                       "type": "integer",
@@ -6533,7 +6572,7 @@
                       },
                       "strike": {
                         "const": true,
-                        "description": "取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"
+                        "description": "取り消し線。複数文字の語、または3語以上を語間も含めて貫く線だけを記録する"
                       },
                       "underline": {
                         "const": true,
@@ -7262,6 +7301,16 @@
                 "pattern": "^[A-Z]+$"
               }
             },
+            "auto_filter": {
+              "description": "The range of the sheet's automatic filter, first cell and last; those of Excel tables are not told. Its first row is where the author put the end of the headings, which structure inference follows where the looks of the sheet tell other headings. Absent when the sheet has none.",
+              "type": "string",
+              "pattern": "^[A-Z]+[1-9][0-9]*:[A-Z]+[1-9][0-9]*$"
+            },
+            "heading_end": {
+              "description": "The last of the rows an Excel sheet both freezes at its top and prints on every page. Structure inference takes it for the end of the headings where the sheet has no automatic filter and its looks tell other headings. Absent when the sheet does only one of the two, or ends them on different rows.",
+              "type": "integer",
+              "minimum": 1
+            },
             "bordered_blanks": {
               "description": "Excel ranges holding no value or formula whose four sides all show a border line, drawn by the cell or its neighbour: empty fields of ruled tables, empty merged boxes and stamp boxes. Also the empty cells of a field holding a value written without merging, which spills over them: lines run along its top and bottom and close it at both ends, with none between. An empty merged range is listed as the merge; empty single cells are joined into rectangles. Absent when there are none. They are not cells; structure inference uses them only to see which cells a ruled table connects.",
               "type": "array",
@@ -7283,7 +7332,7 @@
                     "type": "string"
                   },
                   "header_rows": {
-                    "description": "Header rows the source tells: those of an Excel table, the rows a Word table repeats or emphasizes throughout, the thead or leading th rows of an HTML table, the rows a PDF page tags or shades. Absent when the source tells none; structure inference then reads the header from the table's cells.",
+                    "description": "Header rows the source tells: those of an Excel table, the rows a Word table repeats or emphasizes throughout, the thead or leading th rows of an HTML table, the rows the tags of a PDF page or the line under its headings mark in a table without rules. Absent when the source tells none; structure inference then reads the header from the table's cells.",
                     "type": "integer",
                     "minimum": 0
                   },
@@ -7531,6 +7580,14 @@
                           "null"
                         ],
                         "description": "回転（度）"
+                      },
+                      "group_flip": {
+                        "enum": [
+                          "h",
+                          "v",
+                          "hv"
+                        ],
+                        "description": "スライドの図形を、それを含むグループが左右（h）・上下（v）に反転する。反転しないときは持たない"
                       }
                     },
                     "required": [
@@ -9241,7 +9298,7 @@
                       },
                       "strike": {
                         "const": true,
-                        "description": "取り消し線。複数文字の語、または5語以上を語間も含めて貫く線だけを記録する"
+                        "description": "取り消し線。複数文字の語、または3語以上を語間も含めて貫く線だけを記録する"
                       },
                       "underline": {
                         "const": true,
@@ -10046,6 +10103,16 @@
                 "pattern": "^[A-Z]+$"
               }
             },
+            "auto_filter": {
+              "description": "The range of the sheet's automatic filter, first cell and last; those of Excel tables are not told. Its first row is where the author put the end of the headings, which structure inference follows where the looks of the sheet tell other headings. Absent when the sheet has none.",
+              "type": "string",
+              "pattern": "^[A-Z]+[1-9][0-9]*:[A-Z]+[1-9][0-9]*$"
+            },
+            "heading_end": {
+              "description": "The last of the rows an Excel sheet both freezes at its top and prints on every page. Structure inference takes it for the end of the headings where the sheet has no automatic filter and its looks tell other headings. Absent when the sheet does only one of the two, or ends them on different rows.",
+              "type": "integer",
+              "minimum": 1
+            },
             "bordered_blanks": {
               "description": "Excel ranges holding no value or formula whose four sides all show a border line, drawn by the cell or its neighbour: empty fields of ruled tables, empty merged boxes and stamp boxes. Also the empty cells of a field holding a value written without merging, which spills over them: lines run along its top and bottom and close it at both ends, with none between. An empty merged range is listed as the merge; empty single cells are joined into rectangles. Absent when there are none. They are not cells; structure inference uses them only to see which cells a ruled table connects.",
               "type": "array",
@@ -10067,7 +10134,7 @@
                     "type": "string"
                   },
                   "header_rows": {
-                    "description": "Header rows the source tells: those of an Excel table, the rows a Word table repeats or emphasizes throughout, the thead or leading th rows of an HTML table, the rows a PDF page tags or shades. Absent when the source tells none; structure inference then reads the header from the table's cells.",
+                    "description": "Header rows the source tells: those of an Excel table, the rows a Word table repeats or emphasizes throughout, the thead or leading th rows of an HTML table, the rows the tags of a PDF page or the line under its headings mark in a table without rules. Absent when the source tells none; structure inference then reads the header from the table's cells.",
                     "type": "integer",
                     "minimum": 0
                   },
@@ -10315,6 +10382,14 @@
                           "null"
                         ],
                         "description": "回転（度）"
+                      },
+                      "group_flip": {
+                        "enum": [
+                          "h",
+                          "v",
+                          "hv"
+                        ],
+                        "description": "スライドの図形を、それを含むグループが左右（h）・上下（v）に反転する。反転しないときは持たない"
                       }
                     },
                     "required": [
@@ -11984,7 +12059,8 @@
                   "additionalProperties": false,
                   "properties": {
                     "column": {
-                      "pattern": "^[A-Z]+$",
+                      "description": "列。原本の列は列名、挿入した列は <操作ID>-<番号>",
+                      "pattern": "^([A-Z]+|[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$",
                       "type": "string"
                     },
                     "insertion": {
@@ -12020,9 +12096,18 @@
                       "type": "integer"
                     },
                     "row": {
-                      "maximum": 1048576,
-                      "minimum": 1,
-                      "type": "integer"
+                      "anyOf": [
+                        {
+                          "maximum": 1048576,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$",
+                          "type": "string"
+                        }
+                      ],
+                      "description": "行。原本の行は行番号、挿入した行は <操作ID>-<番号>"
                     },
                     "sheet": {
                       "minLength": 1,
@@ -12111,6 +12196,7 @@
         "items": {
           "oneOf": [
             {
+              "description": "文書フォルダのassetsのPNG画像を、Excelのシートの2つのセルの間に置く（documents images add）",
               "additionalProperties": false,
               "properties": {
                 "anchor": {
@@ -13127,6 +13213,8 @@
                           "type": "string"
                         },
                         "number_format": {
+                          "maxLength": 255,
+                          "minLength": 1,
                           "type": "string"
                         }
                       }
@@ -13389,6 +13477,7 @@
               "type": "object"
             },
             {
+              "description": "Excelの行・列、またはWord・PowerPoint・HTMLの段落と表の行を挿入・削除する（documents rows insert|delete、documents columns insert|delete）",
               "additionalProperties": false,
               "properties": {
                 "at": {
@@ -13424,7 +13513,8 @@
                 "style_from": {
                   "maximum": 1048576,
                   "minimum": 1,
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる"
                 },
                 "style_rows": {
                   "type": "integer",
@@ -13452,6 +13542,7 @@
               "type": "object"
             },
             {
+              "description": "スライドを複製して、別のスライドの前後へ置く（documents slides insert）",
               "additionalProperties": false,
               "oneOf": [
                 {
@@ -13548,6 +13639,7 @@
               "description": "スライドレイアウトから新しいスライドを作り、別のスライドの前後へ置く。日付・フッター・スライド番号以外のプレースホルダーを空で持ち、その文字は操作IDの本文ページに書く"
             },
             {
+              "description": "原本のスライドを、そのノートと本文のページとともに削除する（documents slides delete）",
               "additionalProperties": false,
               "properties": {
                 "id": {
@@ -14082,29 +14174,8 @@
                 "properties": {
                   "type": "object",
                   "additionalProperties": false,
-                  "description": "スライド上の位置・大きさ（ポイント）、回転（度）、塗り・線の色（RRGGBBまたはnone）、線の太さ（ポイント）、名前",
+                  "description": "線の色（RRGGBBまたはnone）と太さ（ポイント）",
                   "properties": {
-                    "left": {
-                      "type": "number"
-                    },
-                    "top": {
-                      "type": "number"
-                    },
-                    "width": {
-                      "type": "number",
-                      "minimum": 0
-                    },
-                    "height": {
-                      "type": "number",
-                      "minimum": 0
-                    },
-                    "rotation": {
-                      "type": "number"
-                    },
-                    "fill": {
-                      "type": "string",
-                      "pattern": "^([0-9A-F]{6}|none)$"
-                    },
                     "line": {
                       "type": "string",
                       "pattern": "^([0-9A-F]{6}|none)$"
@@ -14112,16 +14183,13 @@
                     "line_weight": {
                       "type": "number",
                       "minimum": 0
-                    },
-                    "name": {
-                      "type": "string",
-                      "minLength": 1
                     }
                   }
                 }
               }
             },
             {
+              "description": "Excelの列を別の列の前後へ移動する（documents columns move）",
               "additionalProperties": false,
               "properties": {
                 "at": {
@@ -14357,6 +14425,16 @@
             "reason": {
               "type": "string",
               "pattern": "\\S"
+            },
+            "operation": {
+              "description": "この編集を自分の一部として記録した行の挿入のID（rows insert --renumber）。documents operations removeでその挿入を取り消すと、編集も元の値に戻る",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            "request": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "description": "受け取った要求全体のハッシュ。応答が届かずに同じ要求が送り直されたことの判定に使う（記録するeditは、読み替えたシート・番地を持ち、変更のないeditを省くため）。ほかのコマンドが記録した編集と、操作の取り消しでeditを除いた記録にはない"
             },
             "edits": {
               "type": "array",
@@ -14741,7 +14819,7 @@
   },
   "versions": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The decisions on the versions of one document among the originals, in .arp/versions.yml: a folder often holds 基本設計書v1.0.xlsx beside 基本設計書v1.1.xlsx. documents supersede and documents versions --separate write it; document IDs are paths below the sources folder. The file is not kept when it records nothing.",
+    "description": "The decisions on the versions of one document among the originals, in .arp/versions.yml: a folder often holds 基本設計書v1.0.xlsx beside 基本設計書v1.1.xlsx. documents supersede and documents versions --separate, --order, --made and --forget write it; document IDs are paths below the sources folder. The file is not kept when it records nothing.",
     "type": "object",
     "additionalProperties": false,
     "required": [
@@ -14771,6 +14849,23 @@
         "items": {
           "type": "string",
           "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+        }
+      },
+      "made_from": {
+        "description": "The versions each version of a document was made from, as documents versions --order and --made record them: one, or the latest of each branch it merged. documents history follows them. No version comes from itself, and each is a document or none as superseded tells. Left out when none is recorded.",
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+        },
+        "additionalProperties": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[^/\\\\:*?\"<>|]+(/[^/\\\\:*?\"<>|]+)*$"
+          }
         }
       }
     }
@@ -15605,7 +15700,8 @@
                 "style_from": {
                   "maximum": 1048576,
                   "minimum": 1,
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる"
                 },
                 "style_rows": {
                   "type": "integer",
@@ -16856,6 +16952,14 @@
                           "null"
                         ],
                         "description": "回転（度）"
+                      },
+                      "group_flip": {
+                        "enum": [
+                          "h",
+                          "v",
+                          "hv"
+                        ],
+                        "description": "スライドの図形を、それを含むグループが左右（h）・上下（v）に反転する。反転しないときは持たない"
                       }
                     },
                     "required": [
@@ -16908,9 +17012,25 @@
         "items": {
           "type": "object",
           "required": [
-            "command"
+            "command",
+            "reason"
           ],
-          "description": "1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・dry_run・base は手順に書かない。値に $<手順の番号>.<応答のメンバー>（$1.table.range など）と書くと、前の手順の応答の値に置き換わる",
+          "if": {
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "pattern": "(^|\\s)values\\s*$"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "edits"
+            ]
+          },
+          "description": "1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・dry_run・base は手順に書かない。値に $<手順の番号>.<応答のメンバー>（$1.table.range など。メンバー名は英字で始まる）と書くと、前の手順の応答の値に置き換わる。$100 や $1.50 はそのままの文字になる",
           "properties": {
             "command": {
               "type": "string",
@@ -16920,7 +17040,7 @@
             "edits": {
               "type": "array",
               "minItems": 1,
-              "description": "command が values のときの編集。documents values の要求の edits と同じ形。base と source_sha256 は、前の手順までを反映した文書から自動で入る"
+              "description": "command が values のときの編集（必須）。documents values の要求の edits と同じ形。base と source_sha256 は、前の手順までを反映した文書から自動で入る"
             },
             "reason": {
               "type": "string",

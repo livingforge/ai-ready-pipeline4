@@ -3,7 +3,9 @@
 //! validated like `check` before anything is written, and replace the
 //! document's directory in one rename.
 use super::*;
+use crate::document_source::InsertedText;
 use crate::excel::{Merges, StructuralOperation};
+use std::borrow::Cow;
 
 /// Whether an edit inserts or deletes rows or columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +13,9 @@ pub enum Axis {
     Rows,
     Columns,
 }
+
+/// The values a reply gives of each row it describes, from the left.
+const ROW_VALUES: usize = 4;
 
 /// Where inserted rows or columns go, relative to a row or column given as a
 /// number or letters of the original sheet, a key `<operation ID>-<n>` of one
@@ -60,8 +65,36 @@ pub struct SheetEdit {
     pub vba_unchanged: bool,
 }
 
+/// Refuses --vba-unchanged for a document without VBA code to accept that of.
+pub(super) fn ensure_vba(root: &Path, inspected: &super::Inspection) -> Result<()> {
+    let source = under(root, string(&inspected.meta["source"]["path"])?)?;
+    ensure!(
+        Source::has_vba_project(&source)?,
+        rejection(
+            "invalid_arguments",
+            "--vba-unchanged accepts that a workbook's VBA code keeps its cell addresses; this document has no VBA project",
+        )
+    );
+    Ok(())
+}
+
+/// The columns the keys of new rows name, each with whether it is by a
+/// heading, and the last row those headings take, a heading merged down
+/// reaching the rows of its merge; none for keys that are all letters.
+type KeyedColumns = (BTreeMap<String, (u32, bool)>, Option<u32>);
+
 pub(super) fn rejection(code: &str, message: impl Into<String>) -> anyhow::Error {
     Rejection(json!({"code":code,"message":message.into()})).into()
+}
+
+/// The refusal of the ID of an operation the original already holds.
+pub(super) fn applied_id(id: &str) -> anyhow::Error {
+    rejection(
+        "operation_id_conflict",
+        format!(
+            "operation {id} was already applied to the original; choose another --id, or omit --id to have one generated"
+        ),
+    )
 }
 
 /// The refusal of an edit planned on another content than the document's,
@@ -76,6 +109,7 @@ pub(super) fn base_changed(inspected: &super::Inspection) -> anyhow::Error {
 }
 
 /// A row or column named by the caller, before it is placed on the sheet.
+#[derive(Debug)]
 enum Anchor {
     Original(u32),
     Inserted { id: String, offset: u32 },
@@ -89,10 +123,23 @@ struct Sheet<'a> {
     operations: &'a [StructuralOperation],
     /// The original cells by column, then row.
     cells: BTreeMap<u32, BTreeMap<u32, Cell<'a>>>,
-    /// The last original row and column the sheet uses past its values.
+    /// The last row and column the sheet shows a value or formula in now.
+    last_value: (u32, u32),
+    /// Of a command run again, the place its operation is recorded at when
+    /// `last` can have named it.
+    again: Option<u32>,
+    /// The last row and column the sheet uses past its values, where the
+    /// recorded operations leave them.
     extent: (u32, u32),
+    /// The last column in use as `extent` gives it, but by the widths set,
+    /// which a sheet may set for every column it can have.
+    reach: u32,
     /// The merges of the original sheet.
     merges: Vec<Merge>,
+    /// Of a document whose paragraphs and tables are laid out as rows one
+    /// after the other, the first and last rows of its tables; none of a
+    /// workbook, whose tables stand apart.
+    tables: Option<Vec<(u32, u32)>>,
 }
 
 /// A merge of the original sheet: its first and last rows and columns.
@@ -120,12 +167,36 @@ fn merges(sheet: &Value) -> Result<Vec<Merge>> {
         .collect()
 }
 
-/// The last row and column of the extraction `sheet` that its merges,
-/// bordered blanks, comments, drawings and set row heights and column widths
-/// reach: places beside empty cells Excel takes rows and columns at, as
-/// widening a merged remarks column or making room beside a drawing does.
-fn used_extent(sheet: &Value) -> Result<(u32, u32)> {
-    let (mut rows, mut columns) = (0, 0);
+/// The first and last rows of the tables of the extraction `sheet`.
+fn table_rows(sheet: &crate::extraction::Sheet) -> Vec<(u32, u32)> {
+    sheet
+        .items("tables")
+        .filter_map(|table| {
+            let range = table["range"].as_str()?;
+            let (first, last) = range.split_once(':').unwrap_or((range, range));
+            Some((
+                excel::coordinate(first).ok()?.1,
+                excel::coordinate(last).ok()?.1,
+            ))
+        })
+        .collect()
+}
+
+/// The last row and column of the extraction `sheet` that its `cells`, by
+/// column, then row, empty texts among them, its merges, bordered blanks,
+/// comments and drawings reach: places beside empty cells Excel takes rows
+/// and columns at, as widening a merged remarks column or making room beside
+/// a drawing does.
+fn held_extent(
+    sheet: &Value,
+    cells: &BTreeMap<u32, BTreeMap<u32, Cell<'_>>>,
+) -> Result<(u32, u32)> {
+    let mut columns = cells.keys().next_back().copied().unwrap_or(0);
+    let mut rows = cells
+        .values()
+        .filter_map(|column| column.keys().next_back().copied())
+        .max()
+        .unwrap_or(0);
     let mut reach = |address: &str| -> Result<()> {
         let (column, row) = excel::coordinate(address)?;
         rows = rows.max(row);
@@ -159,6 +230,11 @@ fn used_extent(sheet: &Value) -> Result<(u32, u32)> {
             }
         }
     }
+    Ok((rows, columns))
+}
+
+/// [`held_extent`] with the rows and columns whose height or width is set.
+fn used_extent(sheet: &Value, (mut rows, mut columns): (u32, u32)) -> Result<(u32, u32)> {
     for (key, last) in [("rows", &mut rows), ("columns", &mut columns)] {
         for span in sheet["grid"][key].as_array().into_iter().flatten() {
             if let Some(end) = span[1].as_u64() {
@@ -171,6 +247,230 @@ fn used_extent(sheet: &Value) -> Result<(u32, u32)> {
         }
     }
     Ok((rows, columns))
+}
+
+/// The last row (`rows`) or column of `sheet` in use after `operations`,
+/// `last` being the last in use before them: what they insert past it is in
+/// use too.
+fn extent_after(sheet: &str, last: u32, operations: &[StructuralOperation], rows: bool) -> u32 {
+    let mut last = last;
+    for operation in operations
+        .iter()
+        .filter(|o| o.sheet == sheet && o.row_operation() == rows && o.whole())
+    {
+        let end = operation.at + operation.count - 1;
+        if operation.insertion() {
+            last = if operation.at <= last {
+                last + operation.count
+            } else {
+                end
+            };
+        } else if matches!(
+            operation.kind,
+            excel::OperationKind::DeleteRows | excel::OperationKind::DeleteColumns
+        ) && operation.at <= last
+        {
+            last -= end.min(last) - operation.at + 1;
+        }
+    }
+    last
+}
+
+/// The last row and column that the recorded operations `values` of `sheet`
+/// reach now by what they format, paste, place or set on cells.
+fn recorded_extent(
+    values: &[Value],
+    sheets: &[crate::extraction::Sheet],
+    sheet: &str,
+) -> Result<(u32, u32)> {
+    let (mut rows, mut columns) = (0, 0);
+    for (_, cells) in excel::recorded_on_rows(values, sheets, sheet, (1, u32::MAX))? {
+        for part in cells.split_whitespace() {
+            // Whole rows and columns, named without the others, reach no cell.
+            if let Ok((column, row)) = excel::coordinate(part.rsplit(':').next().unwrap_or(part)) {
+                rows = rows.max(row);
+                columns = columns.max(column);
+            }
+        }
+    }
+    Ok((rows, columns))
+}
+
+/// The cells of the sheet that hold a value or a formula now, where the
+/// recorded operations show them: those of the original as the edits leave
+/// them, and those written to empty cells and to inserted rows and columns.
+struct Shown<'p> {
+    page: &'p elements::GridPage,
+    /// The row and the column of each, and its index in the page, in order.
+    cells: Vec<(u32, u32, usize)>,
+    /// The last row and column holding one, 0 on an empty sheet.
+    last: (u32, u32),
+}
+
+impl<'p> Shown<'p> {
+    /// Those of `page`, whose rows and columns are placed by `layout`, or by
+    /// `before`, the sheet's name and the operations recorded before the one
+    /// a command run again names.
+    fn new(
+        page: &'p elements::GridPage,
+        layout: &Layout,
+        page_id: &str,
+        before: Option<(&str, &[StructuralOperation])>,
+    ) -> Result<Self> {
+        let sheet = layout.sheet(page_id)?;
+        let positions = |axis: &str| -> HashMap<&str, u32> {
+            sheet
+                .axis(axis)
+                .iter()
+                .filter_map(|(_, line)| {
+                    let position = match before {
+                        Some((name, operations)) => {
+                            excel::key_position(name, &line.key, operations, axis == "rows")?
+                        }
+                        None => u32::try_from(line.position?).ok()?,
+                    };
+                    Some((line.key.as_str(), position))
+                })
+                .collect()
+        };
+        let (rows, columns) = (positions("rows"), positions("columns"));
+        let formulas = identity::formula_places(layout)?
+            .remove(page_id)
+            .unwrap_or_default();
+        let mut cells = vec![];
+        for (index, value) in page.values.iter().enumerate() {
+            if value.value.is_null() || value.value == "" {
+                continue;
+            }
+            let (row, column) = match &*value.block {
+                "table-1" => (&*value.row, &*value.column),
+                "formulas" => match formulas.get(&*value.row) {
+                    Some((row, column, _)) => (row.as_str(), column.as_str()),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if let (Some(&row), Some(&column)) = (rows.get(row), columns.get(column)) {
+                cells.push((row, column, index));
+            }
+        }
+        cells.sort_unstable();
+        let last = (
+            cells.last().map_or(0, |cell| cell.0),
+            cells.iter().map(|cell| cell.1).max().unwrap_or(0),
+        );
+        Ok(Self { page, cells, last })
+    }
+
+    /// The last row (`rows`) or column holding one that the original `cells`,
+    /// by column, then row, hold too.
+    fn last_kept(&self, cells: &BTreeMap<u32, BTreeMap<u32, Cell<'_>>>, rows: bool) -> u32 {
+        self.cells
+            .iter()
+            .filter(|(_, _, index)| {
+                let value = &self.page.values[*index];
+                excel::original_line(&value.row, true)
+                    .zip(excel::original_line(&value.column, false))
+                    .and_then(|(row, column)| cells.get(&column)?.get(&row))
+                    .is_some()
+            })
+            .map(|cell| if rows { cell.0 } else { cell.1 })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// By column, the rows that hold a value, in order, each with the type of
+    /// the value where it is one recorded in a cell the original (`cells`, by
+    /// column, then row) leaves empty or gives a value of another type.
+    fn recorded(
+        &self,
+        cells: &BTreeMap<u32, BTreeMap<u32, Cell<'_>>>,
+    ) -> HashMap<u32, Vec<(u32, Option<&'static str>)>> {
+        let mut found: HashMap<u32, Vec<_>> = HashMap::default();
+        for &(row, column, index) in &self.cells {
+            let value = &self.page.values[index];
+            let original = excel::original_line(&value.row, true)
+                .zip(excel::original_line(&value.column, false))
+                .and_then(|(row, column)| cells.get(&column)?.get(&row));
+            let kind = value_kind(&value.value);
+            let kept = &*value.block == "formulas"
+                || original.is_some_and(|cell| cell.kind().as_str() == kind);
+            found
+                .entry(column)
+                .or_default()
+                .push((row, (!kept).then_some(kind)));
+        }
+        found
+    }
+
+    /// The columns and values of the row `row`, from the left; a formula
+    /// without the result it shows is none of a text or number.
+    fn row(&self, row: u32) -> impl Iterator<Item = (u32, &'p Value)> {
+        let start = self.cells.partition_point(|cell| cell.0 < row);
+        let page = self.page;
+        self.cells[start..]
+            .iter()
+            .take_while(move |cell| cell.0 == row)
+            .map(move |&(_, column, index)| {
+                let value = &page.values[index];
+                let shown = if &*value.block == "formulas" {
+                    &Value::Null
+                } else {
+                    &value.value
+                };
+                (column, shown)
+            })
+    }
+
+    /// The rows from `row` up that hold something, the nearest first.
+    fn rows_up(&self, row: u32) -> impl Iterator<Item = u32> {
+        let end = self.cells.partition_point(|cell| cell.0 <= row);
+        let mut last = None;
+        self.cells[..end]
+            .iter()
+            .rev()
+            .map(|cell| cell.0)
+            .filter(move |&row| last.replace(row) != Some(row))
+    }
+
+    /// The columns and texts of the row `row`.
+    fn texts(&self, row: u32) -> Vec<(u32, &'p str)> {
+        self.row(row)
+            .filter_map(|(column, value)| Some((column, value.as_str()?.trim())))
+            .filter(|(_, text)| !text.is_empty())
+            .collect()
+    }
+
+    /// The columns of the row `row` with what heads them in a heading row:
+    /// their texts, and whole numbers as text (2024), told apart.
+    fn heads(&self, row: u32) -> Vec<(u32, Cow<'p, str>, Head)> {
+        self.row(row)
+            .filter_map(|(column, value)| {
+                if let Some(text) = value.as_str() {
+                    let text = text.trim();
+                    return (!text.is_empty()).then_some((column, text.into(), Head::Text));
+                }
+                let number = value.as_f64().filter(|number| number.fract() == 0.0)?;
+                let head = if YEARS.contains(&number) {
+                    Head::Year
+                } else {
+                    Head::Number
+                };
+                Some((column, format!("{number:.0}").into(), head))
+            })
+            .collect()
+    }
+}
+
+/// The numbers that head columns as years do.
+const YEARS: std::ops::RangeInclusive<f64> = 1900.0..=2100.0;
+
+/// What a cell of a heading row holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Head {
+    Text,
+    Year,
+    Number,
 }
 
 impl<'a> Sheet<'a> {
@@ -187,102 +487,107 @@ impl<'a> Sheet<'a> {
     }
 
     /// Where an original row or column is after the recorded operations, if kept.
-    fn placed(&self, position: u32, rows: bool) -> Result<Option<u32>> {
-        let address = if rows {
-            format!("A{position}")
-        } else {
-            format!("{}1", excel::column_name(position)?)
+    fn placed(&self, position: u32, rows: bool) -> Option<u32> {
+        excel::line_position(self.name, position, self.operations, rows)
+    }
+
+    /// The number by which `--style-from` names the original row `row` now.
+    fn row_now(&self, row: u32) -> u32 {
+        self.placed(row, true).unwrap_or(row)
+    }
+
+    /// The column of the original whose format the column at `column` has:
+    /// its own, and for one an operation inserted that of the nearest to its
+    /// left, as Excel gives it.
+    fn format_column(&self, column: u32) -> Result<Option<u32>> {
+        for column in (1..=column).rev() {
+            if let Some(original) = excel::original_line(&self.key_at(column, false)?, false) {
+                return Ok(Some(original));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The cell of the original, by column and row, left of the one at the
+    /// column `at` in the row keyed `row`: a new column takes its format.
+    fn column_before(&self, at: u32, row: &str) -> Result<Option<(u32, u32)>> {
+        let Some(row) = excel::key_position(self.name, row, self.operations, true) else {
+            return Ok(None);
         };
-        Ok(
-            match excel::map_coordinate(self.name, &address, self.operations)? {
-                Some(mapped) => {
-                    let (column, row) = excel::coordinate(&mapped)?;
-                    Some(if rows { row } else { column })
-                }
-                None => None,
-            },
-        )
+        for column in (1..at).rev() {
+            match excel::origin_of(self.name, (column, row), self.operations)? {
+                excel::Origin::Original(address) => return excel::coordinate(&address).map(Some),
+                // A column inserted has the format of the one to its left.
+                excel::Origin::Inserted { operation, .. }
+                    if self
+                        .operations
+                        .iter()
+                        .any(|o| o.id == operation && !o.row_operation() && o.whole()) => {}
+                excel::Origin::Inserted { .. } => break,
+            }
+        }
+        Ok(None)
     }
 
-    /// Where the `offset`-th row or column an operation inserted is now.
-    fn inserted(&self, id: &str, offset: u32, rows: bool) -> Result<u32> {
-        let (column, row) = if rows {
-            (Some("A"), None)
+    /// The rows `first` to `last` of the original as `--style-from` names
+    /// them now: `9:10`, or `9`.
+    fn rows_now(&self, first: u32, last: u32) -> String {
+        let (first, last) = (self.row_now(first), self.row_now(last));
+        if first == last {
+            first.to_string()
         } else {
-            (None, Some(1))
-        };
-        let address =
-            excel::resolve_insertion(self.name, id, offset, column, row, self.operations)?;
-        let (column, row) = excel::coordinate(&address)?;
-        Ok(if rows { row } else { column })
-    }
-
-    /// The last original row or column holding a value.
-    fn last_original(&self, rows: bool) -> u32 {
-        if rows {
-            self.cells
-                .values()
-                .filter_map(|column| column.keys().next_back())
-                .max()
-                .copied()
-                .unwrap_or(0)
-        } else {
-            self.cells.keys().next_back().copied().unwrap_or(0)
+            format!("{first}:{last}")
         }
     }
 
-    /// The last row or column holding a value or added by an operation, after
-    /// the recorded operations; 0 on an empty sheet.
-    fn last(&self, rows: bool) -> Result<u32> {
-        let mut last = 0;
-        if rows {
-            let occupied: BTreeSet<u32> = self
-                .cells
-                .values()
-                .flat_map(|cells| cells.keys().copied())
-                .collect();
-            for row in occupied {
-                if let Some(placed) = self.placed(row, true)? {
-                    last = last.max(placed);
-                }
-            }
-        } else {
-            for &column in self.cells.keys() {
-                if let Some(placed) = self.placed(column, false)? {
-                    last = last.max(placed);
-                }
-            }
-        }
-        for operation in self.own(rows) {
-            if operation.insertion() {
-                for offset in 0..operation.count {
-                    if let Ok(position) = self.inserted(&operation.id, offset, rows) {
-                        last = last.max(position);
-                    }
-                }
-            }
-        }
-        Ok(last)
-    }
-
-    /// The recorded operations on this sheet's rows or columns.
-    fn own(&self, rows: bool) -> impl Iterator<Item = &StructuralOperation> {
+    /// The rows or columns the recorded operations inserted, where they are
+    /// now, each with its operation.
+    fn inserted(&self, rows: bool) -> BTreeMap<u32, &StructuralOperation> {
         self.operations
             .iter()
-            .filter(move |o| o.sheet == self.name && o.row_operation() == rows)
+            .filter(|o| {
+                o.sheet == self.name && o.row_operation() == rows && o.insertion() && o.whole()
+            })
+            .flat_map(|operation| {
+                (0..operation.count).filter_map(move |offset| {
+                    let position = excel::inserted_line(
+                        self.name,
+                        &operation.id,
+                        offset,
+                        self.operations,
+                        rows,
+                    )?;
+                    Some((position, operation))
+                })
+            })
+            .collect()
+    }
+
+    /// The last row or column holding a value or added by an operation, as
+    /// the sheet shows it now; 0 on an empty sheet.
+    fn last(&self, rows: bool) -> u32 {
+        let value = if rows {
+            self.last_value.0
+        } else {
+            self.last_value.1
+        };
+        let inserted = self.inserted(rows).keys().next_back().copied();
+        value.max(inserted.unwrap_or(0))
     }
 
     /// The key of the row or column the sheet shows at `position` now:
     /// `r<n>` or the letters of the original's, or `<operation ID>-<n>` of
     /// one an operation inserted.
     fn key_at(&self, position: u32, rows: bool) -> Result<String> {
-        let own: Vec<StructuralOperation> = self
-            .operations
-            .iter()
-            .filter(|operation| operation.sheet == self.name)
-            .cloned()
-            .collect();
-        excel::axis_key(position, &own, rows)
+        excel::line_key(self.name, position, self.operations, rows)
+    }
+
+    /// The letters of the column with `key` as the sheet shows it now.
+    fn letters(&self, key: &str) -> Result<String> {
+        match excel::key_position(self.name, key, self.operations, false) {
+            Some(column) => excel::column_name(column),
+            None => Ok(key.to_owned()),
+        }
     }
 
     fn parse(&self, spec: &str, rows: bool) -> Result<Anchor> {
@@ -322,7 +627,13 @@ impl<'a> Sheet<'a> {
         }
         if let Some((id, number)) = spec.rsplit_once('-')
             && let Ok(number) = number.parse::<u32>()
-            && let Some(operation) = self.own(rows).find(|o| o.id == id && o.insertion())
+            && let Some(operation) = self.operations.iter().find(|o| {
+                o.id == id
+                    && o.sheet == self.name
+                    && o.row_operation() == rows
+                    && o.insertion()
+                    && o.whole()
+            })
             && (1..=operation.count).contains(&number)
         {
             return Ok(Anchor::Inserted {
@@ -344,44 +655,97 @@ impl<'a> Sheet<'a> {
         ))
     }
 
-    /// The position of `anchor` after the recorded operations. An original row
-    /// or column must lie within the sheet's values or its extent, and still exist.
+    /// The position of `anchor` after the recorded operations. It must be of
+    /// a row or column that still exists.
     fn place(&self, anchor: &Anchor, rows: bool) -> Result<u32> {
+        let (placed, name) = match anchor {
+            Anchor::Last => return Ok(self.last(rows)),
+            Anchor::Inserted { id, offset } => (
+                excel::inserted_line(self.name, id, *offset, self.operations, rows),
+                format!("{id}-{}", offset + 1),
+            ),
+            Anchor::Original(position) => (
+                self.placed(*position, rows),
+                format!(
+                    "{}{}",
+                    if rows { "r" } else { "" },
+                    Self::label(*position, rows)?
+                ),
+            ),
+        };
+        placed.ok_or_else(|| {
+            rejection(
+                "invalid_position",
+                format!(
+                    "{} {name} of {} is deleted by a recorded operation",
+                    Self::axis_name(rows),
+                    self.name
+                ),
+            )
+        })
+    }
+
+    /// Refuses a row or column at `position` past the last the sheet uses:
+    /// a number mistaken. `advice` is what to give instead.
+    fn within(&self, position: u32, rows: bool, advice: &str) -> Result<()> {
         let axis = Self::axis_name(rows);
-        match anchor {
-            Anchor::Last => self.last(rows),
-            Anchor::Inserted { id, offset } => self.inserted(id, *offset, rows),
-            Anchor::Original(position) => {
-                let last =
-                    self.last_original(rows)
-                        .max(if rows { self.extent.0 } else { self.extent.1 });
-                if *position > last {
-                    return Err(rejection(
-                        "invalid_position",
-                        format!(
-                            "{axis} {} of {} is past the last {axis} the sheet uses with a value, merge, border, drawing or set size ({}); use last to add after the last value",
-                            Self::label(*position, rows)?,
-                            self.name,
-                            if last == 0 {
-                                "the sheet has none".to_owned()
-                            } else {
-                                Self::label(last, rows)?
-                            }
-                        ),
-                    ));
-                }
-                self.placed(*position, rows)?.ok_or_else(|| {
-                    rejection(
-                        "invalid_position",
-                        format!(
-                            "{axis} {} of {} is deleted by a recorded operation",
-                            Self::label(*position, rows).unwrap_or_default(),
-                            self.name
-                        ),
-                    )
-                })
+        let used = if rows { self.extent.0 } else { self.extent.1 };
+        let used = used.max(self.last(rows));
+        // The first is there on an empty sheet too.
+        if position <= used.max(1) {
+            return Ok(());
+        }
+        let last = match used {
+            0 => "the sheet uses none".to_owned(),
+            used => format!("the last is {}", Self::label(used, rows)?),
+        };
+        Err(rejection(
+            "invalid_position",
+            format!(
+                "{axis} {} of {}, as it is shown now, is past the last {axis} the sheet uses with a value, merge, border, format, drawing or set size ({last}){advice}",
+                Self::label(position, rows)?,
+                self.name,
+            ),
+        ))
+    }
+
+    /// Where the row or column `spec` names for an insertion or a move is.
+    fn target(&self, spec: &str, rows: bool) -> Result<u32> {
+        let anchor = self.parse(spec, rows)?;
+        let placed = self.place(&anchor, rows)?;
+        if !matches!(anchor, Anchor::Last) {
+            self.within(placed, rows, "; use last to add after the last value")?;
+        }
+        Ok(placed)
+    }
+
+    /// Where an insertion `after` or before the row or column `spec` goes.
+    /// `last` of a command run again is what it was then: values recorded
+    /// since may have made another row or column the last.
+    fn insertion(&self, spec: &str, after: bool, rows: bool) -> Result<u32> {
+        if spec == "last"
+            && let Some(at) = self.again
+        {
+            return Ok(at);
+        }
+        let placed = self.target(spec, rows)?;
+        Ok(if after { placed + 1 } else { placed.max(1) })
+    }
+
+    /// The rows a merge of the original down several rows puts together, by
+    /// its first column, where the sheet shows them now.
+    fn merged_down(&self) -> BTreeMap<u32, Vec<(u32, u32)>> {
+        let mut down: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for merge in self.merges.iter().filter(|m| m.rows.0 < m.rows.1) {
+            if let (Some(first), Some(last), Some(column)) = (
+                self.placed(merge.rows.0, true),
+                self.placed(merge.rows.1, true),
+                self.placed(merge.columns.0, false),
+            ) {
+                down.entry(column).or_default().push((first, last));
             }
         }
+        down
     }
 
     /// The records `values`, the items of rows inserted, make when laid
@@ -389,7 +753,8 @@ impl<'a> Sheet<'a> {
     /// columns that record merges down continues the record above it, as
     /// its own rows below its first do, and so does one writing there only
     /// what the record's first row writes (one record written again on
-    /// each of its rows, `repeated`); any other starts a record. Gives the
+    /// each of its rows, `repeated`); any other starts a record. The columns
+    /// are those the sheet shows now, the rows those of the original. Gives the
     /// size of each record, the letters of the merged columns, the size of
     /// them all when they are of one, and the rows of a record of that
     /// size to lay them out like.
@@ -397,14 +762,14 @@ impl<'a> Sheet<'a> {
         &self,
         (top, bottom): (u32, u32),
         values: &[Value],
-        headings: Option<&BTreeMap<String, (u32, bool)>>,
+        columns: &BTreeMap<String, (u32, bool)>,
     ) -> Result<Records> {
         let rows = bottom - top + 1;
         let merged: BTreeSet<u32> = self
             .merges
             .iter()
             .filter(|m| m.rows.0 < m.rows.1 && top <= m.rows.0 && m.rows.1 <= bottom)
-            .map(|m| m.columns.0)
+            .filter_map(|m| self.placed(m.columns.0, false))
             .collect();
         // What each row of the values writes in the columns the
         // record merges down.
@@ -415,12 +780,10 @@ impl<'a> Sheet<'a> {
                 if value.is_null() {
                     continue;
                 }
-                let number = match &headings {
-                    Some(headings) => headings.get(name).map(|column| column.0),
-                    None => excel::column_number(&name.to_ascii_uppercase()).ok(),
-                };
-                if let Some(number) = number.filter(|n| merged.contains(n)) {
-                    fields.insert(number, value.to_string());
+                if let Some((number, _)) = columns.get(name)
+                    && merged.contains(number)
+                {
+                    fields.insert(*number, value.to_string());
                 }
             }
             written.push(fields);
@@ -477,10 +840,6 @@ impl<'a> Sheet<'a> {
         })
     }
 
-    /// The original row whose formatting a row inserted next to `anchor` takes
-    /// by default (like Excel, the row above), and whether the new row gets
-    /// its merges by default: a row inserted next to one inserted earlier
-    /// gets them as that one did.
     /// The nearest row of the table holding the record laid out over rows
     /// `top`..=`bottom` whose merges lie in that row alone and span the same
     /// columns as the record's merges, its fields formatted as the record's
@@ -569,167 +928,350 @@ impl<'a> Sheet<'a> {
             .min_by_key(|&(from, _)| from.abs_diff(top))
     }
 
-    fn default_style(&self, anchor: &Anchor, after: bool) -> Result<(Option<u32>, bool)> {
-        Ok(match anchor {
-            Anchor::Original(row) if after => (Some(*row), true),
-            Anchor::Original(row) => {
-                let above = row - 1;
-                let adjacent = above > 0
-                    && match (self.placed(above, true)?, self.placed(*row, true)?) {
-                        (Some(above), Some(row)) => above + 1 == row,
-                        _ => false,
-                    };
-                (adjacent.then_some(above), true)
+    /// The original row whose formatting rows inserted at `at` take by default
+    /// (like Excel, the row above), and whether they get its merges by
+    /// default: rows under one inserted earlier get them as that one did.
+    fn default_style(&self, at: u32) -> Result<(Option<u32>, bool)> {
+        if at <= 1 {
+            return Ok((None, true));
+        }
+        Ok(match self.parse(&self.key_at(at - 1, true)?, true)? {
+            Anchor::Original(row) => (Some(row), true),
+            Anchor::Inserted { id, offset } => {
+                self.operations
+                    .iter()
+                    .find(|o| o.id == id)
+                    .map_or((None, true), |o| {
+                        let row = o.style_from.map(|row| row + offset % o.style_rows.max(1));
+                        (row, o.merges)
+                    })
             }
-            Anchor::Inserted { id, .. } => self
-                .operations
-                .iter()
-                .find(|o| &o.id == id)
-                .map_or((None, true), |o| (o.style_from, o.merges)),
-            Anchor::Last => {
-                let last = self.last(true)?;
-                let operations: Vec<_> = self.own(true).collect();
-                let mut style = excel::original_position(last, &operations, true)
-                    .filter(|row| *row > 0 && *row <= self.last_original(true));
-                let mut merges = true;
-                if style.is_none() {
-                    for operation in self.own(true).filter(|o| o.insertion()) {
-                        if (0..operation.count).any(|offset| {
-                            self.inserted(&operation.id, offset, true).ok() == Some(last)
-                        }) {
-                            style = operation.style_from;
-                            merges = operation.merges;
-                        }
-                    }
-                }
-                (style, merges)
-            }
+            Anchor::Last => (None, true),
         })
     }
 
-    /// The columns of `names` by the nearest original row at or above `from`
-    /// whose text cells hold every one of them: the heading row of the table
-    /// new rows go in, so a new row can be written by its headings. A name
-    /// spelled as a column letter (`letters`) the row does not hold names
-    /// that column, when the sheet uses it: a column with no heading, such as
-    /// the change marks beside a table, is keyed by its letter among the
-    /// headings. Each column comes with whether the row holds its name.
-    fn heading_columns(
+    /// The row of the original shown at `row` now, or the last above it, as an
+    /// operation may have inserted that one; 0 when none is.
+    fn original_above(&self, row: u32) -> u32 {
+        (1..=row)
+            .rev()
+            .find_map(|row| excel::original_line(&self.key_at(row, true).ok()?, true))
+            .unwrap_or(0)
+    }
+
+    /// The first row the headings of rows inserted at `at` can stand in: the
+    /// top of their table where the tables follow each other ([`Sheet::tables`]),
+    /// and `at` itself for paragraphs, which have none.
+    fn table_top(&self, at: u32) -> u32 {
+        let Some(tables) = &self.tables else {
+            return 1;
+        };
+        // The nearest row above that the original has tells the table.
+        let above = self.original_above(at.saturating_sub(1));
+        tables
+            .iter()
+            .filter(|(first, last)| (*first..=*last).contains(&above))
+            .max_by_key(|(first, _)| *first)
+            .and_then(|(first, last)| (*first..=*last).find_map(|row| self.placed(row, true)))
+            .unwrap_or(at)
+    }
+
+    /// The columns the keys `names` of rows inserted at `at` give, as `shown`
+    /// shows them, each with whether it is a heading. A key is a heading of
+    /// the table the rows go in, or the letters of a column the sheet uses:
+    /// among headings, those of one with none, such as the change marks beside
+    /// a table. The headings are those of the nearest row above holding every
+    /// key that is no letters of a column in use (`No` and `ID` are letters of
+    /// columns too, far from any table). Keys that are all letters of columns
+    /// in use are headings when all of them stand over other columns of the
+    /// table, and none may be where only some do. The last row the headings
+    /// take comes with them, where some key is one.
+    fn key_columns(
         &self,
+        shown: &Shown<'_>,
         names: &BTreeSet<String>,
-        from: u32,
-        letters: impl Fn(&str) -> bool,
-    ) -> Result<BTreeMap<String, (u32, bool)>> {
-        let mut rows: BTreeMap<u32, Vec<(&str, u32)>> = BTreeMap::new();
-        for (column, cells) in &self.cells {
-            for (row, cell) in cells.range(..=from) {
-                if let CellValue::String(text) = cell.value() {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        rows.entry(*row).or_default().push((text, *column));
-                    }
-                }
+        at: u32,
+    ) -> Result<KeyedColumns> {
+        let refuse = |message: String| rejection("invalid_values", message);
+        let used = self.last_value.1;
+        let letters: BTreeMap<&String, u32> = names
+            .iter()
+            .filter_map(|name| {
+                let column = name.trim().to_ascii_uppercase();
+                column
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase())
+                    .then(|| excel::column_number(&column).ok())
+                    .flatten()
+                    .map(|column| (name, column))
+            })
+            .collect();
+        let worded: Vec<&String> = names.iter().filter(|n| !letters.contains_key(n)).collect();
+        let beyond: Vec<&String> = names
+            .iter()
+            .filter(|name| letters.get(name).is_none_or(|column| *column > used))
+            .collect();
+        let top = self.table_top(at);
+        let row_of = |wanted: &[&String]| -> Option<u32> {
+            if wanted.is_empty() {
+                return None;
             }
-        }
-        let headings: BTreeSet<&String> = names.iter().filter(|name| !letters(name)).collect();
-        let used = self.cells.keys().next_back().copied().unwrap_or(0);
-        for (row, texts) in rows.iter().rev() {
-            if !headings
-                .iter()
-                .all(|name| texts.iter().any(|(text, _)| *text == name.trim()))
-            {
-                continue;
-            }
-            let mut columns = BTreeMap::new();
-            for name in names {
-                let found: Vec<u32> = texts
+            let mut above = shown
+                .rows_up(at.saturating_sub(1))
+                .take_while(|row| *row >= top);
+            above.find(|&row| {
+                let heads = shown.heads(row);
+                let held: Option<Vec<Head>> = wanted
                     .iter()
-                    .filter(|(text, _)| *text == name.trim())
-                    .map(|(_, column)| *column)
+                    .map(|name| {
+                        let found = heads.iter().find(|(_, text, _)| *text == name.trim());
+                        found.map(|(_, _, head)| *head)
+                    })
                     .collect();
-                if found.is_empty() {
-                    let column = excel::column_number(&name.to_ascii_uppercase())?;
-                    if column > used {
-                        return Err(rejection(
-                            "invalid_values",
-                            format!(
-                                "row {row} holds no heading {name}, and the sheet uses no column {}; key the new row by the headings of row {row} exactly as the sheet writes them, or by column letters (A, B, ...)",
-                                name.to_ascii_uppercase()
-                            ),
-                        ));
-                    }
-                    columns.insert(name.clone(), (column, false));
-                    continue;
+                // Numbers alone may be the values of a record.
+                held.is_some_and(|held| {
+                    held.contains(&Head::Text) || held.iter().all(|head| *head == Head::Year)
+                })
+            })
+        };
+        let row = row_of(&beyond).or_else(|| row_of(&worded));
+        if row.is_none() && !worded.is_empty() {
+            // The row holding the most of them, the nearest of those, is the
+            // one most likely meant: the keys it lacks are told.
+            // Letters past the columns in use are read as headings too (No).
+            let mut nearest: Option<(u32, Vec<&str>)> = None;
+            for row in shown
+                .rows_up(at.saturating_sub(1))
+                .take_while(|row| *row >= top)
+            {
+                let heads = shown.heads(row);
+                let lacking: Vec<&str> = beyond
+                    .iter()
+                    .map(|name| name.as_str())
+                    .filter(|name| !heads.iter().any(|(_, text, _)| *text == name.trim()))
+                    .collect();
+                let least = nearest
+                    .as_ref()
+                    .map_or(beyond.len(), |(_, held)| held.len());
+                if lacking.len() < least {
+                    nearest = Some((row, lacking));
                 }
-                if found.len() > 1 {
-                    return Err(rejection(
-                        "invalid_values",
-                        format!(
-                            "row {row} holds the heading {name} in more than one column; key the new row by column letters (A, B, ...)"
-                        ),
-                    ));
-                }
-                columns.insert(name.clone(), (found[0], true));
             }
-            return Ok(columns);
-        }
-        Err(rejection(
-            "invalid_values",
-            format!(
-                "no row at or above row {from} holds every heading of --values ({}); key the new row by those headings exactly as the sheet writes them, or by column letters (A, B, ...)",
-                headings
+            let lacks = nearest.map_or_else(String::new, |(row, lacking)| {
+                format!(": row {row} lacks {}", lacking.join(", "))
+            });
+            let uses = match used.max(self.reach) {
+                0 | 1 => "column A only".to_owned(),
+                last => format!("columns A to {}", excel::column_name(last)?),
+            };
+            return Err(refuse(format!(
+                "no row above the new rows, which start at row {at}, holds every heading of --values ({}){lacks}; the sheet uses {uses}. Key the new row by those headings exactly as the sheet writes them, or by the letters of the columns the sheet uses",
+                beyond
                     .iter()
                     .map(|name| name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
+            )));
+        }
+        // Keys that read as letters throughout: the headings of the table
+        // tell whether they are meant as such.
+        let by_letters = row.is_none();
+        let row = row.or_else(|| {
+            let named: BTreeSet<u32> = letters.values().copied().filter(|c| *c <= used).collect();
+            Self::heading_row(shown, (top, at), &named)
+        });
+        let heads = row.map(|row| shown.heads(row)).unwrap_or_default();
+        let mut columns = BTreeMap::new();
+        let mut elsewhere = vec![];
+        let mut repeated = false;
+        for name in names {
+            let mut found = heads
+                .iter()
+                .filter(|(_, text, _)| *text == name.trim())
+                .map(|(column, _, _)| *column);
+            let letter = letters.get(name).copied();
+            let heading = found.next();
+            let again = found.next().is_some();
+            if again && !by_letters {
+                return Err(refuse(format!(
+                    "row {} holds the heading {name} in more than one column; key the new row by column letters (A, B, ...)",
+                    row.unwrap_or(0)
+                )));
+            }
+            if by_letters && let (Some(heading), Some(letter)) = (heading, letter) {
+                if heading != letter {
+                    elsewhere.push((name, letter, heading));
+                    repeated |= again;
+                }
+                columns.insert(name.clone(), (letter, false));
+                continue;
+            }
+            if let Some(column) = heading {
+                columns.insert(name.clone(), (column, true));
+                continue;
+            }
+            // A sheet holding nothing takes a table anywhere.
+            let Some(column) = letter.filter(|column| used == 0 || *column <= used.max(self.reach))
+            else {
+                let column = letter.map_or(Ok(name.clone()), excel::column_name)?;
+                return Err(refuse(format!(
+                    "{} no heading {name}, and the sheet uses no column {column} (the last is {}); key the new row by the headings exactly as the sheet writes them, or by the letters of columns the sheet uses{}",
+                    match row {
+                        Some(row) => format!("row {row} holds"),
+                        None => "the rows above the new ones hold".to_owned(),
+                    },
+                    excel::column_name(used.max(self.reach).max(1))?,
+                    // A page of text has no cells past those of its tables.
+                    if self.tables.is_some() {
+                        ""
+                    } else {
+                        ". A value past them is written once the rows are in, with documents values at the address the sheet shows then"
+                    },
+                )));
+            };
+            columns.insert(name.clone(), (column, false));
+        }
+        // A heading merged down reaches the rows of its merge.
+        let with_rows = |columns: BTreeMap<String, (u32, bool)>| -> KeyedColumns {
+            let named: BTreeSet<u32> = columns
+                .values()
+                .filter(|(_, heading)| *heading)
+                .map(|(column, _)| *column)
+                .collect();
+            let bottom = row
+                .filter(|_| !named.is_empty())
+                .map(|row| Self::merged_to(&self.merged_down(), row, &named));
+            (columns, bottom)
+        };
+        if elsewhere.is_empty() {
+            return Ok(with_rows(columns));
+        }
+        if repeated || elsewhere.len() < names.len() {
+            let (name, letter, heading) = elsewhere[0];
+            return Err(refuse(format!(
+                "{name} is the letters of column {} and the heading in row {} of column {}; key every column by its heading, and write one that has none with documents values once the rows are in",
+                excel::column_name(letter)?,
+                row.unwrap_or(0),
+                excel::column_name(heading)?,
+            )));
+        }
+        Ok(with_rows(
+            elsewhere
+                .into_iter()
+                .map(|(name, _, heading)| (name.clone(), (heading, true)))
+                .collect(),
         ))
     }
 
-    /// The headings of the table whose record the original row `from` is, by
-    /// column. The table is the rows around `from` up to an empty row; its
-    /// heading row is the first of them that holds text in every column of
-    /// `written` and no number, and the rows under it holding nothing in
-    /// those columns add their texts (the second row of a heading over two
-    /// rows). None when no row is such a heading.
-    fn headings_over(&self, from: u32, written: &BTreeSet<u32>) -> Option<BTreeMap<u32, String>> {
-        let mut rows: BTreeMap<u32, BTreeMap<u32, Cell<'a>>> = BTreeMap::new();
-        for (column, cells) in &self.cells {
-            for (row, cell) in cells.range(..from) {
-                rows.entry(*row).or_default().insert(*column, *cell);
-            }
-        }
-        let text = |cell: &Cell<'a>| match cell.value() {
-            CellValue::String(text) if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        };
-        let mut first = from;
-        while first > 1 && rows.contains_key(&(first - 1)) {
-            first -= 1;
-        }
-        let (top, _) = rows.range(first..from).find(|(_, cells)| {
-            written
-                .iter()
-                .all(|column| cells.get(column).and_then(text).is_some())
-                && !cells
-                    .values()
-                    .any(|cell| matches!(cell.value(), CellValue::Number(_)))
-        })?;
-        let mut headings: BTreeMap<u32, String> = BTreeMap::new();
-        for (row, cells) in rows.range(top..&from) {
-            if row != top && written.iter().any(|column| cells.contains_key(column)) {
+    /// The last row the cells of the row `row` in `columns` are merged down
+    /// to by the merges `merged` ([`Self::merged_down`]): `row` where none is.
+    fn merged_to(
+        merged: &BTreeMap<u32, Vec<(u32, u32)>>,
+        row: u32,
+        columns: &BTreeSet<u32>,
+    ) -> u32 {
+        columns
+            .iter()
+            .filter_map(|column| merged.get(column))
+            .flatten()
+            .filter(|(first, _)| *first == row)
+            .map(|(_, last)| *last)
+            .max()
+            .unwrap_or(row)
+    }
+
+    /// The heading row of the table rows inserted at `at` go in, as `shown`
+    /// shows it: of the rows above `at` up to an empty row, the first that
+    /// holds something in every column of `written` and no number but years.
+    /// A row of one cell on a sheet of several columns is the title of the
+    /// table, and one with years over a longer row of texts a line of it.
+    /// None stands above the row `top` ([`Self::table_top`]).
+    fn heading_row(
+        shown: &Shown<'_>,
+        (top, at): (u32, u32),
+        written: &BTreeSet<u32>,
+    ) -> Option<u32> {
+        let mut first = at;
+        for row in shown.rows_up(at.saturating_sub(1)) {
+            if row + 1 != first || row < top {
                 break;
             }
-            for (column, cell) in cells {
-                if let Some(text) = text(cell) {
-                    headings
-                        .entry(*column)
-                        .and_modify(|heading| {
-                            heading.push_str(" / ");
-                            heading.push_str(text);
-                        })
-                        .or_insert_with(|| text.to_owned());
+            first = row;
+        }
+        let several = shown.last.1 > 1;
+        // Whether a row may be the heading: with how many cells, and how
+        // many of them years.
+        let heading = |row: u32| -> Option<(usize, usize)> {
+            let mut held = BTreeSet::new();
+            let mut years = 0;
+            for (column, value) in shown.row(row) {
+                match (value.as_f64(), value.as_str()) {
+                    (Some(number), _) if YEARS.contains(&number) => years += 1,
+                    (Some(_), _) => return None,
+                    (None, None | Some("")) => continue,
+                    (None, Some(_)) => {}
                 }
+                held.insert(column);
+            }
+            let titled = several && held.len() < 2;
+            (!titled && written.is_subset(&held)).then_some((held.len(), years))
+        };
+        for row in first..at {
+            match heading(row) {
+                None => {}
+                Some((cells, years))
+                    if years > 0
+                        && row + 1 < at
+                        && heading(row + 1)
+                            .is_some_and(|(below, years)| years == 0 && below > cells) =>
+                {
+                    return Some(row + 1);
+                }
+                Some(_) => return Some(row),
+            }
+        }
+        None
+    }
+
+    /// The headings of the table rows inserted at `at` go in, by column as
+    /// `shown` shows them: those of its [`Self::heading_row`], and the rows
+    /// under it holding nothing in the columns of `written` add their texts
+    /// when they are of the heading: one of those columns is merged down to
+    /// them (`merged`), or they name a column it leaves out (the second row
+    /// of a heading over two rows). None when no row is such a heading.
+    fn headings_over(
+        shown: &Shown<'_>,
+        merged: &BTreeMap<u32, Vec<(u32, u32)>>,
+        (top, at): (u32, u32),
+        written: &BTreeSet<u32>,
+    ) -> Option<BTreeMap<u32, String>> {
+        let top = Self::heading_row(shown, (top, at), written)?;
+        let bottom = Self::merged_to(merged, top, written);
+        let mut headings: BTreeMap<u32, String> = BTreeMap::new();
+        for row in top..at {
+            // A further row of the heading divides a heading spread over
+            // columns: it names a column that has none. A record does not.
+            if row != top
+                && (shown.row(row).any(|(column, _)| written.contains(&column))
+                    || row > bottom
+                        && shown
+                            .texts(row)
+                            .iter()
+                            .all(|(column, _)| headings.contains_key(column)))
+            {
+                break;
+            }
+            for (column, text, head) in shown.heads(row) {
+                if row != top && head != Head::Text {
+                    continue;
+                }
+                headings
+                    .entry(column)
+                    .and_modify(|heading| {
+                        heading.push_str(" / ");
+                        heading.push_str(&text);
+                    })
+                    .or_insert_with(|| text.into_owned());
             }
         }
         Some(headings)
@@ -746,7 +1288,7 @@ impl<'a> Sheet<'a> {
 }
 
 /// Excel's serial day number for a date written `YYYY/M/D` or `YYYY-M-D`.
-pub(super) fn date_serial(text: &str, date1904: bool) -> Option<i64> {
+pub(crate) fn date_serial(text: &str, date1904: bool) -> Option<i64> {
     let parts: Vec<&str> = text.trim().split(['/', '-']).collect();
     let [year, month, day] = parts.as_slice() else {
         return None;
@@ -796,10 +1338,139 @@ pub(super) fn date_serial(text: &str, date1904: bool) -> Option<i64> {
     (serial >= 0).then_some(serial)
 }
 
-/// Whether an Excel number format shows a date: a day or year code outside
-/// quoted text, escapes and bracketed sections.
-pub(super) fn date_format(format: &str) -> bool {
-    let mut plain = String::new();
+/// Whether `text` is written as a date or a time, which a cell showing those
+/// takes as one.
+pub fn typed_date(text: &str) -> bool {
+    Moment::of(text).is_some()
+}
+
+/// The seconds of a day.
+const DAY: u32 = 86_400;
+
+/// A date, a time or a date with a time written as text, as Excel takes one
+/// typed into a cell: `2026/1/2`, `2026-01-02`, `2026年1月2日`, `9:30`,
+/// `9:30:15`, `2026/1/2 9:30`, or hours past a day, `25:30`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Moment {
+    /// The date written `YYYY/M/D`.
+    date: Option<String>,
+    /// The seconds of the day, or of the hours written without a date.
+    seconds: Option<u32>,
+}
+
+impl Moment {
+    pub(super) fn of(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (date, time) = match text.split_once(char::is_whitespace) {
+            Some((date, time)) => (Some(date), Some(time.trim_start())),
+            None if text.contains(':') => (None, Some(text)),
+            None => (Some(text), None),
+        };
+        let date = match date {
+            Some(date) => {
+                let written = date
+                    .strip_suffix('日')
+                    .map(|date| date.replacen(['年', '月'], "/", 2));
+                let date = written.unwrap_or_else(|| date.replace('-', "/"));
+                date_serial(&date, false)?;
+                Some(date)
+            }
+            None => None,
+        };
+        let seconds = match time {
+            Some(time) => {
+                let parts: Vec<&str> = time.split(':').collect();
+                // Excel takes at most 9999 hours.
+                if !(2..=3).contains(&parts.len())
+                    || !(1..=4).contains(&parts[0].len())
+                    || parts[1..].iter().any(|part| part.len() != 2)
+                    || !parts.concat().bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let number = |at: usize| parts.get(at).map_or(Some(0), |p| p.parse::<u32>().ok());
+                let (hours, minutes, seconds) = (number(0)?, number(1)?, number(2)?);
+                if hours > 23 && date.is_some() || minutes > 59 || seconds > 59 {
+                    return None;
+                }
+                Some(hours * 3600 + minutes * 60 + seconds)
+            }
+            None => None,
+        };
+        Some(Self { date, seconds })
+    }
+
+    /// Excel's serial number for it: whole days, and the time as the part of
+    /// a day.
+    pub(super) fn serial(&self, date1904: bool) -> Option<Value> {
+        let days = match &self.date {
+            Some(date) => date_serial(date, date1904)?,
+            None => 0,
+        };
+        Some(match self.seconds {
+            Some(seconds) if seconds > 0 => {
+                json!(days as f64 + f64::from(seconds) / f64::from(DAY))
+            }
+            _ => json!(days),
+        })
+    }
+
+    /// Whether a cell of the number format `format` shows it as one.
+    pub(super) fn fits(&self, format: &str) -> bool {
+        if self.date.is_some() {
+            date_format(format)
+        } else if self.within_day() {
+            time_format(format)
+        } else {
+            // h:mm shows 25:30 as 1:30, [h]:mm as it is.
+            elapsed_format(format)
+        }
+    }
+
+    /// Whether its time is one of a day.
+    pub(super) fn within_day(&self) -> bool {
+        self.seconds.is_none_or(|seconds| seconds < DAY)
+    }
+
+    pub(super) fn has_date(&self) -> bool {
+        self.date.is_some()
+    }
+
+    /// The formula giving it, in whichever system the workbook counts days.
+    pub(super) fn formula(&self) -> String {
+        let mut formula = self
+            .date
+            .as_ref()
+            .map(|date| {
+                let parts: Vec<String> = date
+                    .split('/')
+                    .map(|part| part.trim_start_matches('0').to_owned())
+                    .collect();
+                format!("DATE({})", parts.join(","))
+            })
+            .unwrap_or_default();
+        if let Some(seconds) = self.seconds {
+            if seconds >= DAY {
+                formula = (seconds / DAY).to_string();
+            }
+            if !formula.is_empty() {
+                formula.push('+');
+            }
+            formula.push_str(&format!(
+                "TIME({},{},{})",
+                seconds % DAY / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            ));
+        }
+        formula
+    }
+}
+
+/// The codes of an Excel number format outside quoted text and escapes, in
+/// lower case, and those of its bracketed sections.
+fn format_codes(format: &str) -> (String, String) {
+    let (mut plain, mut bracketed) = (String::new(), String::new());
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
         match c {
@@ -811,10 +1482,12 @@ pub(super) fn date_format(format: &str) -> bool {
                 }
             }
             '[' => {
+                bracketed.push('[');
                 for c in chars.by_ref() {
                     if c == ']' {
                         break;
                     }
+                    bracketed.push(c.to_ascii_lowercase());
                 }
             }
             '\\' => {
@@ -823,7 +1496,42 @@ pub(super) fn date_format(format: &str) -> bool {
             c => plain.push(c.to_ascii_lowercase()),
         }
     }
+    (plain, bracketed)
+}
+
+/// Whether an Excel number format shows a date: a day or year code outside
+/// quoted text, escapes and bracketed sections.
+pub(super) fn date_format(format: &str) -> bool {
+    let (plain, _) = format_codes(format);
     plain.contains('y') || plain.contains('d')
+}
+
+/// The type of `value`, named as that of an original cell is.
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        _ => "null",
+    }
+}
+
+/// Whether an Excel number format shows a time: an hour or second code
+/// outside quoted text and escapes, or elapsed hours, minutes or seconds.
+fn time_format(format: &str) -> bool {
+    let (plain, _) = format_codes(format);
+    elapsed_format(format) || plain != "general" && (plain.contains('h') || plain.contains('s'))
+}
+
+/// Whether an Excel number format shows elapsed hours, minutes or seconds,
+/// `[h]:mm`.
+fn elapsed_format(format: &str) -> bool {
+    let (_, bracketed) = format_codes(format);
+    bracketed.split('[').any(|section| {
+        ["h", "m", "s"]
+            .iter()
+            .any(|code| section.starts_with(code) && section.trim_start_matches(*code).is_empty())
+    })
 }
 
 /// The value converted to the type of the reference cell of its column, so a
@@ -849,7 +1557,7 @@ fn converted(
         rejection(
             "value_type_mismatch",
             format!(
-                "{place}: {value} does not fit the {expected} values of row {row} in the same column"
+                "{place}: {value} does not fit the {expected} values of row r{row} in the same column"
             ),
         )
     };
@@ -859,9 +1567,12 @@ fn converted(
         ("string", Value::Number(number)) => json!(number.to_string()),
         ("string", Value::Bool(_)) => return Err(mismatch("text")),
         ("number", Value::String(text)) => {
-            let date = date_format(cell.number_format());
-            if date && let Some(serial) = date_serial(text, date1904) {
-                json!(serial)
+            let format = cell.number_format();
+            if let Some(serial) = Moment::of(text)
+                .filter(|moment| moment.fits(format))
+                .and_then(|moment| moment.serial(date1904))
+            {
+                serial
             } else if let Ok(integer) = text.trim().parse::<i64>() {
                 json!(integer)
             } else if let Some(number) = text
@@ -872,8 +1583,10 @@ fn converted(
                 .and_then(serde_json::Number::from_f64)
             {
                 Value::Number(number)
-            } else if date {
+            } else if date_format(format) {
                 return Err(mismatch("date (write YYYY/MM/DD)"));
+            } else if time_format(format) {
+                return Err(mismatch("time (write HH:MM)"));
             } else {
                 return Err(mismatch("number"));
             }
@@ -887,7 +1600,7 @@ fn converted(
         ("boolean", Value::Number(_)) => return Err(mismatch("true/false")),
         ("formula", _) => {
             warnings.push(format!(
-                "{place}: row {row} of this column holds a formula; the new cell gets the value, not a formula"
+                "{place}: row r{row} of this column holds a formula; the new cell gets the value, not a formula"
             ));
             value.clone()
         }
@@ -901,6 +1614,11 @@ type Addition<T = Value> = (String, String, T);
 struct Plan {
     operation: Value,
     additions: Vec<Addition>,
+    /// The additions whose text reads as a date or a time where no value of
+    /// the column tells their type, each by its place in `additions` with the
+    /// cell of the original (column and row) the new one takes its format of
+    /// and the name of its own.
+    undated: Vec<(usize, (u32, u32), String)>,
     /// The formulas given to cells of the rows or columns inserted, by row
     /// and column key, as `{formula: =...}` values give them.
     formulas: Vec<Addition<String>>,
@@ -916,10 +1634,83 @@ struct Plan {
     span: (u32, u32),
 }
 
+/// How an edit of rows or columns is made as part of another command.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PartOf {
+    /// The command found the columns and the style rows itself: the keys of
+    /// the values of new rows are the letters of columns and no headings, and
+    /// a style row may be one deleted since.
+    pub(super) lettered: bool,
+    /// The command writes its edits together to a scratch copy after this
+    /// one, which then writes none itself.
+    pub(super) tried_after: bool,
+    /// The rows inserted take the format of no row, as the empty rows of the
+    /// sheet have none.
+    pub(super) plain: bool,
+    /// The last row the headings of the table the rows go in are on, as the
+    /// sheet shows it: what they and the rows above hold tells no type of the
+    /// table's values.
+    pub(super) headings: Option<u32>,
+}
+
+/// What the formulas given may name.
+struct FormulasOf {
+    /// Whether one may reach outside the workbook.
+    outside: bool,
+    /// The sheets of the workbook.
+    sheets: excel::SheetNames,
+}
+
+impl Plan {
+    /// Makes the dates and times of the additions no value tells the type of
+    /// (`undated`) numbers, where the cell of the original they take their
+    /// format of, on `sheet` of the workbook at `source`, shows such.
+    fn date_by_format(&mut self, source: &Path, sheet: &str, date1904: bool) -> Result<()> {
+        let undated: Vec<(usize, (u32, u32), String, Moment)> = std::mem::take(&mut self.undated)
+            .into_iter()
+            .filter_map(|(index, like, place)| {
+                let moment = Moment::of(self.additions[index].2.as_str()?)?;
+                Some((index, like, place, moment))
+            })
+            .collect();
+        if undated.is_empty() {
+            return Ok(());
+        }
+        let parts = excel::Workbook::parts_of(&fs::read(source)?)?;
+        let places: Vec<(&str, (u32, u32))> =
+            undated.iter().map(|(_, like, ..)| (sheet, *like)).collect();
+        let formats = excel::number_formats_at(&parts, &places)?;
+        for ((index, _, place, moment), format) in undated.iter().zip(formats) {
+            let Some(serial) = format
+                .filter(|format| moment.fits(format))
+                .and_then(|_| moment.serial(date1904))
+            else {
+                continue;
+            };
+            let value = &mut self.additions[*index].2;
+            self.conversions
+                .push(json!({"key":place,"from":value,"to":serial}));
+            *value = serial;
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     /// Inserts or deletes rows or columns of an adopted document, or of the
     /// proposal of `id`, recording the operation and its content together.
     pub fn edit_sheet(&self, id: &str, proposal: bool, edit: &SheetEdit) -> Result<Value> {
+        self.edit_sheet_as(id, proposal, edit, PartOf::default())
+    }
+
+    /// [`Store::edit_sheet`] as `part` of another command.
+    pub(super) fn edit_sheet_as(
+        &self,
+        id: &str,
+        proposal: bool,
+        edit: &SheetEdit,
+        part: PartOf,
+    ) -> Result<Value> {
         // Rows are moved as the operations that make Excel's move.
         if let (
             Axis::Rows,
@@ -958,11 +1749,7 @@ impl Store {
                 },
             );
         }
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         // The layout the inspection loads is kept: the edit reads it and
         // changes a copy of it. So is the page of the sheet, which it edits.
         let keep = inspection::Keep {
@@ -1035,11 +1822,11 @@ impl Store {
         {
             let layout = &current_layout;
             let history = array(&layout["history"])?;
-            if let Some(id) = &edit.id {
-                ensure!(
-                    repeated.is_some() || !history.iter().any(|o| o["id"] == *id),
-                    "operation ID was already applied; choose a fresh --id"
-                );
+            if let Some(id) = &edit.id
+                && repeated.is_none()
+                && history.iter().any(|o| o["id"] == *id)
+            {
+                return Err(applied_id(id));
             }
             reserved.extend(history.iter().cloned());
         }
@@ -1052,32 +1839,85 @@ impl Store {
             let (column, row) = excel::coordinate(cell.address())?;
             cells.entry(column).or_default().insert(row, cell);
         }
+        let page_id = identity::page_id(&sheets[index].fields, index);
+        let page_name = inspected
+            .page_files
+            .get(&page_id)
+            .cloned()
+            .context("the sheet has no content page")?;
+        let page = match kept.pages.remove(&page_id) {
+            Some(page) => page,
+            None => self.read_content_grid_with(&dir, &page_name, extraction, &current_layout)?,
+        };
+        let shown = Shown::new(
+            &page,
+            &current_layout,
+            &page_id,
+            repeated.map(|_| (edit.sheet.as_str(), prior.as_slice())),
+        )?;
+        let rows = edit.axis == Axis::Rows;
+        let again = repeated
+            .and_then(|index| u32::try_from(recorded[index]["at"].as_u64()?).ok())
+            .filter(|&at| {
+                let after = matches!(
+                    &edit.kind,
+                    EditKind::Insert {
+                        position: Position::After(_),
+                        ..
+                    }
+                );
+                at >= shown.last_kept(&cells, rows) + u32::from(after)
+            });
+        let (held, used, recorded_there) = if laid_out {
+            let held = held_extent(&Value::Null, &cells)?;
+            (held, held, (0, 0))
+        } else {
+            let fields = &sheets[index].fields;
+            let held = held_extent(fields, &cells)?;
+            (
+                held,
+                used_extent(fields, held)?,
+                recorded_extent(prior_values, sheets, &edit.sheet)?,
+            )
+        };
+        let extent = (
+            extent_after(&edit.sheet, used.0, &prior, true).max(recorded_there.0),
+            extent_after(&edit.sheet, used.1, &prior, false).max(recorded_there.1),
+        );
         let sheet = Sheet {
             name: &edit.sheet,
-            page: sheets[index]["page"]
-                .as_str()
-                .map_or_else(|| format!("sheet-{}", index + 1), str::to_owned),
+            page: page_id,
             operations: &prior,
             cells,
             merges: merges(&sheets[index].fields)?,
-            extent: if laid_out {
-                (0, 0)
-            } else {
-                used_extent(&sheets[index].fields)?
-            },
+            last_value: shown.last,
+            again,
+            extent,
+            reach: extent_after(&edit.sheet, held.1, &prior, false).max(recorded_there.1),
+            tables: laid_out.then(|| table_rows(&sheets[index])),
         };
         let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         // The original is opened only once the content the inspection read is
         // let go (below); whether it has VBA is read from its parts' names.
-        if edit.vba_unchanged && !Source::has_vba_project(&source)? {
-            return Err(rejection(
-                "invalid_arguments",
-                "--vba-unchanged accepts that a workbook's VBA code keeps its cell addresses; this document has no VBA project",
-            ));
+        if edit.vba_unchanged {
+            ensure_vba(&self.root, &inspected)?;
         }
         // As the extraction records it of the original, which is current.
         let date1904 = extraction["date1904"] == true;
-        let plan = plan(&sheet, edit, &op_id, date1904, laid_out)?;
+        let formulas_of = FormulasOf {
+            outside: self.external_references()? == crate::project::ExternalReferences::Allow,
+            sheets: super::object_edit::sheet_names(&inspected),
+        };
+        let mut plan = plan(
+            &sheet,
+            &shown,
+            edit,
+            (&op_id, part),
+            &formulas_of,
+            date1904,
+            laid_out,
+        )?;
+        plan.date_by_format(&source, &edit.sheet, date1904)?;
         if laid_out && plan.operation.get("style_rows").is_some() {
             return Err(rejection(
                 "unsupported_format",
@@ -1088,15 +1928,6 @@ impl Store {
         // Inspection already resolved page IDs to files. Only read pages this
         // operation may change or needs for its preview.
         let mut pages = BTreeMap::new();
-        let page_name = inspected
-            .page_files
-            .get(&sheet.page)
-            .cloned()
-            .context("the sheet has no content page")?;
-        let page = match kept.pages.remove(&sheet.page) {
-            Some(page) => page,
-            None => self.read_content_grid_with(&dir, &page_name, extraction, &current_layout)?,
-        };
         pages.insert(page_name.clone(), page);
         let mut new_values = prior_values.to_vec();
         new_values.push(plan.operation.clone());
@@ -1179,6 +2010,10 @@ impl Store {
         }
         if !plan.additions.is_empty() {
             let page = pages.get_mut(&page_name).unwrap();
+            if !page.titles.contains_key("table-1") && !laid_out {
+                // The first values of an empty worksheet.
+                page.titles.insert("table-1".into(), json!("本文"));
+            }
             if !page.titles.contains_key("table-1") {
                 return Err(rejection(
                     "invalid_values",
@@ -1192,38 +2027,38 @@ impl Store {
             changed.insert(page_name.clone());
         }
         // Values a merge grown by the insertion would hide.
-        let merges = excel::merges_after(&sheets[index].fields, &operations)?;
+        let merging = excel::parse_merge_operations(&new_values, sheets)?;
+        let merges =
+            excel::WrittenMerges::new(&sheets[index].fields, &operations, &merging, false)?
+                .into_value();
         let merges = Merges::new(&merges)?;
+        // A cell the merges copied or grown hide is none to write into.
+        for (row, empty) in &mut plan.left_empty {
+            let Some(row) = excel::key_position(&edit.sheet, row, &operations, true) else {
+                continue;
+            };
+            if let Some(empty) = empty.as_object_mut() {
+                empty.retain(|column, _| {
+                    merges
+                        .ensure_not_hidden(&edit.sheet, &format!("{column}{row}"))
+                        .is_ok()
+                });
+            }
+        }
+        plan.left_empty
+            .retain(|_, empty| empty.as_object().is_none_or(|e| !e.is_empty()));
         for (row, column, _) in &plan.additions {
-            let (axis_key, offset_key, row_axis) = match edit.axis {
-                Axis::Rows => (row, column, true),
-                Axis::Columns => (column, row, false),
+            let (axis_key, offset_key) = match edit.axis {
+                Axis::Rows => (row, column),
+                Axis::Columns => (column, row),
             };
             let offset = axis_key
                 .rsplit_once('-')
                 .and_then(|(_, n)| n.parse::<u32>().ok())
                 .context("inserted key")?
                 - 1;
-            let address = if row_axis {
-                excel::resolve_insertion(
-                    &edit.sheet,
-                    &op_id,
-                    offset,
-                    Some(offset_key),
-                    None,
-                    &operations,
-                )?
-            } else {
-                let original_row = offset_key.trim_start_matches('r').parse::<u32>()?;
-                excel::resolve_insertion(
-                    &edit.sheet,
-                    &op_id,
-                    offset,
-                    None,
-                    Some(original_row),
-                    &operations,
-                )?
-            };
+            let address =
+                excel::resolve_insertion(&edit.sheet, &op_id, offset, offset_key, &operations)?;
             if let Err(error) = merges.ensure_not_hidden(&edit.sheet, &address) {
                 return Err(rejection(
                     "merged_non_anchor",
@@ -1231,11 +2066,30 @@ impl Store {
                 ));
             }
         }
+        // What the new rows of a document of text hold.
+        let mut texts = InsertedText::new();
+        if edit.axis == Axis::Rows && !identity::is_excel(extraction) {
+            for (row, column, value) in &plan.additions {
+                let offset = row
+                    .rsplit_once('-')
+                    .and_then(|(_, n)| n.parse::<u32>().ok())
+                    .context("inserted key")?
+                    - 1;
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    value => value.to_string(),
+                };
+                texts.insert((op_id.clone(), offset, column.clone()), text);
+            }
+        }
         match &book {
-            Some(book) => book.ensure_row_edits_supported(&operations, &new_values),
-            None => Source::ensure_word_row_edits_supported(&source, &operations),
+            Some(book) => book.ensure_row_edits_supported(&operations, &new_values, &texts),
+            None => Source::ensure_word_row_edits_supported(&source, &operations, &texts),
         }
         .map_err(|error| {
+            if let Some(no_cell) = error.downcast_ref::<crate::document_source::NoCell>() {
+                return rejection("invalid_values", no_cell.to_string());
+            }
             if error.downcast_ref::<excel::VbaNotUpdated>().is_some() {
                 Rejection(
                     json!({"code":"vba_not_updated","message":format!("{error:#}"),"vba":vba}),
@@ -1271,6 +2125,24 @@ impl Store {
                 operated_extraction(extraction, &mappings["operations"])?.as_ref(),
                 &operations,
             )?;
+        }
+        // A value past the rows and columns the sheet's cells reach gives its
+        // row or column the identity it lacks.
+        {
+            let sheet = layout.sheet_mut(&page_id)?;
+            let mut lines = identity::KeyLines::new(sheet);
+            let added = plan.additions.iter().map(|(row, column, _)| (row, column));
+            let formulas = plan.formulas.iter().map(|(row, column, _)| (row, column));
+            for (row, column) in added.chain(formulas) {
+                for (axis, key, rows) in [("rows", row, true), ("columns", column, false)] {
+                    if lines.get(axis, key).is_none()
+                        && let Some(position) =
+                            excel::key_position(&edit.sheet, key, &operations, rows)
+                    {
+                        lines.line(sheet, axis, key, position);
+                    }
+                }
+            }
         }
         // The formulas given to the new cells are formulas of the page.
         if !plan.formulas.is_empty() {
@@ -1319,9 +2191,29 @@ impl Store {
             "layout.yml".into(),
             Some(identity::stored(layout, extraction)?),
         );
-        let result = self
-            .inspect_with(&dir, false, &planned)
-            .map_err(|error| rejection("validation_failed", format!("{error:#}")))?;
+        // A table made of cells is written over the cells the edit leaves.
+        let made: Vec<&Value> = prior_values
+            .iter()
+            .filter(|o| o["kind"] == "make_table" && o["sheet"] == edit.sheet.as_str())
+            .collect();
+        if !made.is_empty() {
+            let texts: BTreeSet<(&str, &str)> = plan
+                .additions
+                .iter()
+                .filter(|(_, _, value)| value.is_string())
+                .map(|(row, column, _)| (row.as_str(), column.as_str()))
+                .collect();
+            let given =
+                |row: &str, at: u32| texts.contains(&(row, format!("{op_id}-{at}").as_str()));
+            ensure_made_tables_kept(array(&mappings["operations"])?, sheets, &given)?;
+        }
+        let result = if laid_out || part.tried_after {
+            self.inspect_with(&dir, false, &planned)
+                .map_err(|error| rejection("validation_failed", format!("{error:#}")))?
+        } else {
+            self.try_operations(&dir, &planned)
+                .map_err(|error| beside_made_tables(error, &made))?
+        };
 
         let mut report = json!({
             "operation":plan.operation,
@@ -1335,6 +2227,7 @@ impl Store {
         });
         // The values written, by the row or column they went into: agents
         // read the sheet again to see them.
+        // Columns are named by their letters as the sheet shows them.
         let mut written: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
         let added = plan
             .additions
@@ -1346,13 +2239,16 @@ impl Store {
             .map(|(row, column, formula)| (row, column, json!({"formula": formula})));
         for (row, column, value) in added.chain(formulas) {
             let (line, cell) = match edit.axis {
-                Axis::Rows => (row, column),
-                Axis::Columns => (column, row),
+                Axis::Rows => (
+                    row,
+                    match excel::key_position(&edit.sheet, column, &operations, false) {
+                        Some(column) => excel::column_name(column)?,
+                        None => column.clone(),
+                    },
+                ),
+                Axis::Columns => (column, row.clone()),
             };
-            written
-                .entry(line.clone())
-                .or_default()
-                .insert(cell.clone(), value);
+            written.entry(line.clone()).or_default().insert(cell, value);
         }
         if !written.is_empty() {
             report["written"] = json!(written);
@@ -1447,6 +2343,116 @@ impl Store {
     }
 }
 
+/// Refuses the last of the operations `values` where it takes the headings
+/// off a table an operation before it makes of cells, or gives the table a
+/// column without a heading: the table could not be written. `given` tells
+/// whether the edit gives the row (as the page keys it) a text in the n-th
+/// column it inserts.
+pub(super) fn ensure_made_tables_kept(
+    values: &[Value],
+    sheets: &[impl crate::extraction::Fields],
+    given: &dyn Fn(&str, u32) -> bool,
+) -> Result<()> {
+    let operations = excel::parse_operations(values, sheets)?;
+    let Some(new) = operations.last() else {
+        return Ok(());
+    };
+    let refused = |message: String| Err(rejection("structural_edit_unsupported", message));
+    let mut recorded = 0;
+    for value in values {
+        if excel::is_structural(value) {
+            recorded += 1;
+        }
+        if value["kind"] != "make_table" || value["sheet"] != new.sheet.as_str() {
+            continue;
+        }
+        let (id, range) = (string(&value["id"])?, string(&value["range"])?);
+        let ((left, right), (top, _)) = super::copy_edit::bounds(range)?;
+        let before = excel::CoordinateMap::new(&operations[recorded..operations.len() - 1]);
+        let mut headings = vec![];
+        for column in left..=right {
+            let cell = format!("{}{top}", excel::column_name(column)?);
+            headings.extend(before.map_point(&new.sheet, &cell)?);
+        }
+        let last = std::slice::from_ref(new);
+        let after = excel::CoordinateMap::new(last);
+        let mut kept = false;
+        for (column, row) in &headings {
+            let cell = format!("{}{row}", excel::column_name(*column)?);
+            kept |= after.map_point(&new.sheet, &cell)?.is_some();
+        }
+        let Some(&(_, row)) = headings.first() else {
+            continue;
+        };
+        if !kept {
+            return refused(format!(
+                "row {row} holds the headings of the table {id} makes of {range}, and a table has headings; keep that row, or take the table back first (documents operations remove <document> {id})"
+            ));
+        }
+        let columns = headings.iter().map(|(column, _)| *column);
+        let (first, last) = (columns.clone().min(), columns.max());
+        let across = new.band.is_none_or(|(from, to)| from <= row && row <= to);
+        if new.insertion()
+            && !new.row_operation()
+            && across
+            && first.is_some_and(|first| first < new.at)
+            && last.is_some_and(|last| new.at <= last)
+        {
+            let own: Vec<excel::StructuralOperation> = operations[..operations.len() - 1]
+                .iter()
+                .filter(|operation| operation.sheet == new.sheet)
+                .cloned()
+                .collect();
+            let key = excel::axis_key(row, &own, true)?;
+            if (1..=new.count).all(|at| given(&key, at)) {
+                continue;
+            }
+            return refused(if new.band.is_none() {
+                format!(
+                    "the columns go into the table {id} makes of {range}, whose columns each have a heading in row {row}; give each its heading with --values, such as [{{\"{row}\": \"<heading>\"}}]"
+                )
+            } else {
+                format!(
+                    "the cells go into the table {id} makes of {range}, whose columns each have a heading in row {row}, and get none; take the table back first (documents operations remove <document> {id}), insert them, give them headings and make the table again (documents tables convert)"
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The refusal `error` of the trial write of an edit of rows, columns or
+/// cells on a sheet with the tables `made`, naming those.
+pub(super) fn beside_made_tables(error: anyhow::Error, made: &[&Value]) -> anyhow::Error {
+    if made.is_empty() {
+        return error;
+    }
+    let Some(Rejection(payload)) = error.downcast_ref::<Rejection>() else {
+        return error;
+    };
+    if payload["code"] != "writeback_refused" {
+        return error;
+    }
+    let tables: Vec<String> = made
+        .iter()
+        .map(|table| {
+            format!(
+                "{} makes a table of {}",
+                table["id"].as_str().unwrap_or_default(),
+                table["range"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    rejection(
+        "structural_edit_unsupported",
+        format!(
+            "{}. On this sheet {}: where the edit takes part of a table away, take the table back first (documents operations remove)",
+            payload["message"].as_str().unwrap_or_default(),
+            tables.join(", ")
+        ),
+    )
+}
+
 /// `add-rows-1`, `del-cols-2`, ...: the first number no recorded operation uses.
 fn generated_id(recorded: &[Value], edit: &SheetEdit) -> String {
     let prefix = match (&edit.kind, edit.axis) {
@@ -1469,8 +2475,10 @@ fn span(plan: &Plan, axis: Axis) -> Result<Value> {
 
 fn plan(
     sheet: &Sheet<'_>,
+    shown: &Shown<'_>,
     edit: &SheetEdit,
-    id: &str,
+    (id, part): (&str, PartOf),
+    formulas_of: &FormulasOf,
     date1904: bool,
     laid_out: bool,
 ) -> Result<Plan> {
@@ -1489,6 +2497,7 @@ fn plan(
         operation["vba_unchanged"] = json!(true);
     }
     let mut additions = vec![];
+    let mut undated = vec![];
     let mut formulas = vec![];
     let mut conversions = vec![];
     let mut warnings = vec![];
@@ -1506,12 +2515,13 @@ fn plan(
         } => {
             ensure!(!rows && *count > 0, "column move count must be positive");
             let at = sheet.place(&sheet.parse(from, false)?, false)?;
+            sheet.within(at, false, "")?;
             let (anchor, after) = match position {
                 Position::After(s) => (s, true),
                 Position::Before(s) => (s, false),
             };
-            let destination = sheet.place(&sheet.parse(anchor, false)?, false)? + u32::from(after);
-            let last = sheet.last(false)?;
+            let destination = sheet.target(anchor, false)? + u32::from(after);
+            let last = sheet.last(false);
             let source_end = at
                 .checked_add(*count)
                 .filter(|end| *end <= last + 1)
@@ -1546,9 +2556,7 @@ fn plan(
                 Position::After(spec) => (spec, true),
                 Position::Before(spec) => (spec, false),
             };
-            let anchor = sheet.parse(spec, rows)?;
-            let placed = sheet.place(&anchor, rows)?;
-            let at = if after { placed + 1 } else { placed.max(1) };
+            let at = sheet.insertion(spec, after, rows)?;
             let values = match values {
                 None => vec![],
                 Some(Value::Array(items)) => items.clone(),
@@ -1564,7 +2572,11 @@ fn plan(
             let (style_spec, style_rows) = match style_from.as_deref().map(|s| s.split_once(':')) {
                 Some(Some((first, last))) if rows => {
                     let row = |spec: &str| match sheet.parse(spec, true) {
-                        Ok(Anchor::Original(row)) => Ok(row),
+                        Ok(Anchor::Original(row)) if part.lettered => Ok(row),
+                        Ok(anchor @ Anchor::Original(row)) => {
+                            sheet.within(sheet.place(&anchor, true)?, true, "")?;
+                            Ok(row)
+                        }
                         _ => Err(rejection(
                             "invalid_position",
                             format!(
@@ -1580,7 +2592,7 @@ fn plan(
                             "--style-from names its first row first (9:10)"
                         )
                     );
-                    (Some(first.to_string()), last - first + 1)
+                    (Some(format!("r{first}")), last - first + 1)
                 }
                 _ => (style_from.clone(), 1),
             };
@@ -1606,7 +2618,11 @@ fn plan(
             let (mut style, merges) = if rows {
                 match &style_spec {
                     Some(spec) => match sheet.parse(spec, true)? {
-                        Anchor::Original(row) => (Some(row), true),
+                        Anchor::Original(row) if part.lettered => (Some(row), true),
+                        anchor @ Anchor::Original(row) => {
+                            sheet.within(sheet.place(&anchor, true)?, true, "")?;
+                            (Some(row), true)
+                        }
                         _ => {
                             return Err(rejection(
                                 "invalid_position",
@@ -1614,7 +2630,8 @@ fn plan(
                             ));
                         }
                     },
-                    None => sheet.default_style(&anchor, after)?,
+                    None if part.plain => (None, false),
+                    None => sheet.default_style(at)?,
                 }
             } else {
                 ensure!(
@@ -1669,29 +2686,26 @@ fn plan(
                     cut = Some((first, last, top, bottom));
                 }
             }
-            // A new row is keyed by column letters, or else by the headings
-            // of the table it goes in: the nearest row above holding them all,
-            // with the letters of columns that have no heading among them.
-            let letters = |name: &str| {
-                let column = name.to_ascii_uppercase();
-                column.bytes().all(|b| b.is_ascii_uppercase())
-                    && excel::column_number(&column).is_ok()
-            };
-            let mut keys = BTreeSet::new();
-            for item in &values {
-                if let Some(item) = item.as_object() {
-                    keys.extend(item.keys().cloned());
-                }
-            }
-            let headings = if rows && !keys.iter().all(|name| letters(name)) {
-                let from = style.unwrap_or_else(|| match &anchor {
-                    Anchor::Original(row) => *row,
-                    _ => sheet.last_original(true),
-                });
-                Some(sheet.heading_columns(&keys, from, letters)?)
+            // The columns the keys of new rows name.
+            let keys: BTreeSet<String> = values
+                .iter()
+                .filter_map(Value::as_object)
+                .flat_map(|item| item.keys().cloned())
+                .collect();
+            let (columns, headings) = if !rows {
+                Default::default()
+            } else if part.lettered {
+                let columns = keys
+                    .into_iter()
+                    .map(|key| Ok((key.clone(), (excel::column_number(&key)?, false))))
+                    .collect::<Result<_>>()?;
+                (columns, None)
             } else {
-                None
+                sheet.key_columns(shown, &keys, at)?
             };
+            // The headings tell no type of the values under them.
+            let headings = headings.max(part.headings);
+            let original_headings = headings.map_or(0, |last| sheet.original_above(last));
             // Without --style-from, the row next to the new rows, which
             // Excel would take, can cut a record laid out over several rows.
             // When the values make records of one size that the sheet lays out
@@ -1703,15 +2717,11 @@ fn plan(
                 && !values.is_empty()
                 && let Some((first, _, top, bottom)) = cut
             {
-                let records = sheet.records((top, bottom), &values, headings.as_ref())?;
+                let records = sheet.records((top, bottom), &values, &columns)?;
                 if let (false, Some(size), Some((from, to))) =
                     (records.repeated, records.size, records.like)
                 {
-                    let like = if from == to {
-                        format!("{from}")
-                    } else {
-                        format!("{from}:{to}")
-                    };
+                    let like = sheet.rows_now(from, to);
                     style = Some(from);
                     style_rows = to - from + 1;
                     cut = None;
@@ -1733,7 +2743,9 @@ fn plan(
                         _ => operation["merges"] = json!(true),
                     }
                     style_chosen = Some(format!(
-                        "row {first} next to the new rows cuts the record laid out over rows {top}:{bottom}; the values make {} record(s) of {size} row(s), so the new rows take the formats and merges of rows {like}, a record of {size} row(s). Give --style-from to take other rows",
+                        "row {} next to the new rows cuts the record laid out over rows {}; the values make {} record(s) of {size} row(s), so the new rows take the formats and merges of rows {like}, a record of {size} row(s). Give --style-from to take other rows",
+                        sheet.row_now(first),
+                        sheet.rows_now(top, bottom),
                         records.sizes.len()
                     ));
                 }
@@ -1754,13 +2766,13 @@ fn plan(
                 // a record of that size, not padded with empty rows.
                 if let Some(first) = style.filter(|_| rows && !laid_out && !values.is_empty()) {
                     let last = first + style_rows - 1;
-                    let records = sheet.records((first, last), &values, headings.as_ref())?;
+                    let records = sheet.records((first, last), &values, &columns)?;
                     if !records.letters.is_empty() {
                         match (records.size, records.like) {
                             (Some(size), Some((from, to))) => {
-                                let style = if from == to { format!("{from}") } else { format!("{from}:{to}") };
+                                let style = sheet.rows_now(from, to);
                                 message.push_str(&format!(
-                                    ": the values make {} record(s) of {size} row(s) (a row writing none of the columns the record merges down, {}, continues the record above it), laid out like rows {from}:{to}; give --style-from {style} rather than adding empty rows",
+                                    ": the values make {} record(s) of {size} row(s) (a row writing none of the columns the record merges down, {}, continues the record above it), laid out like rows {style}; give --style-from {style} rather than adding empty rows",
                                     records.sizes.len(),
                                     records.letters,
                                 ));
@@ -1787,9 +2799,11 @@ fn plan(
                     letters,
                     size,
                     like,
-                } = sheet.records((top, bottom), &values, headings.as_ref())?;
+                } = sheet.records((top, bottom), &values, &columns)?;
                 let mut warning = format!(
-                    "the style rows {first}:{last} cut merges down rows {top}:{bottom}, a record laid out over {rows} rows; the new rows get neither those merges nor the formats of the record's other rows. Take this operation back (documents operations remove) and insert again"
+                    "the style rows {} cut merges down rows {}, a record laid out over {rows} rows; the new rows get neither those merges nor the formats of the record's other rows. Take this operation back (documents operations remove) and insert again",
+                    sheet.rows_now(first, last),
+                    sheet.rows_now(top, bottom),
                 );
                 if repeated {
                     warning.push_str(&format!(
@@ -1798,19 +2812,27 @@ fn plan(
                 }
                 match (size, like) {
                     (Some(size), Some((from, to))) => {
-                        let style = if from == to { format!("{from}") } else { format!("{from}:{to}") };
+                        let style = sheet.rows_now(from, to);
                         warning.push_str(&format!(
-                            "{}the values make {} record(s) of {size} row(s) (a row writing none of the columns the record merges down, {letters}, continues the record above it), laid out like rows {from}:{to}; give --style-from {style}",
+                            "{}the values make {} record(s) of {size} row(s) (a row writing none of the columns the record merges down, {letters}, continues the record above it), laid out like rows {style}; give --style-from {style}",
                             if repeated { ", " } else { ": " },
                             sizes.len(),
                         ));
                     }
                     _ => warning.push_str(&format!(
-                        " with --style-from of the rows of a record laid out as the new one is, as --style-from {top}:{bottom} for a record of {rows} rows: an item each row, the record's fields ({letters}) in its first"
+                        " with --style-from of the rows of a record laid out as the new one is, as --style-from {} for a record of {rows} rows: an item each row, the record's fields ({letters}) in its first",
+                        sheet.rows_now(top, bottom)
                     )),
                 }
                 warnings.push(warning);
             }
+            // A value of the type of the one recorded nearest to it is of that
+            // table, not of the original one further up.
+            let recorded = if rows && !values.is_empty() {
+                shown.recorded(&sheet.cells)
+            } else {
+                HashMap::default()
+            };
             for (index, item) in values.iter().enumerate() {
                 let key = format!("{id}-{}", index + 1);
                 let Some(item) = item.as_object() else {
@@ -1819,50 +2841,68 @@ fn plan(
                         format!("--values item {}: expected an object", index + 1),
                     ));
                 };
+                let style_at = reference_row(index)
+                    .filter(|_| rows)
+                    .and_then(|row| sheet.place(&Anchor::Original(row), true).ok());
+                // The key that gave each column or row its value.
+                let mut named: BTreeMap<String, &String> = BTreeMap::new();
                 for (name, value) in item {
                     if value.is_null() {
                         continue;
                     }
+                    let mut recorded_above = None;
                     let (row_key, column_key, reference) = if rows {
-                        let number = match &headings {
-                            Some(headings) => headings[name].0,
-                            None => excel::column_number(&name.to_ascii_uppercase())?,
-                        };
-                        let column = excel::column_name(number)?;
-                        if sheet.placed(number, false)?.is_none() {
-                            return Err(rejection(
-                                "invalid_values",
-                                format!(
-                                    "{key}/{column}: column {column} is deleted by a recorded operation"
-                                ),
-                            ));
-                        }
-                        let reference =
-                            reference_row(index).and_then(|row| sheet.reference(number, row));
+                        let number = columns[name].0;
+                        let column = sheet.key_at(number, false)?;
+                        // The value recorded nearest above among the records.
+                        recorded_above = style_at.and_then(|row| {
+                            let held = recorded.get(&number)?;
+                            let end = held.partition_point(|(found, _)| *found <= row);
+                            held[..end]
+                                .last()
+                                .copied()
+                                .filter(|(found, _)| headings.is_none_or(|last| *found > last))
+                        });
+                        let of_recorded = recorded_above.and_then(|(_, kind)| kind);
+                        let reference = excel::original_line(&column, false)
+                            .zip(reference_row(index))
+                            .filter(|_| of_recorded != Some(value_kind(value)))
+                            .and_then(|(column, row)| sheet.reference(column, row))
+                            .filter(|(_, held)| *held > original_headings);
                         (key.clone(), column, reference)
                     } else {
                         let row = match sheet.parse(name, true) {
-                            Ok(Anchor::Original(row)) => row,
+                            Ok(anchor @ (Anchor::Original(_) | Anchor::Inserted { .. })) => {
+                                let row = sheet.place(&anchor, true).map_err(|error| {
+                                    rejection("invalid_values", format!("{key}/{name}: {error:#}"))
+                                })?;
+                                sheet.key_at(row, true)?
+                            }
                             _ => {
                                 return Err(rejection(
                                     "invalid_values",
                                     format!(
-                                        "{key}/{name}: an inserted column takes values by the numbers of rows of the original as the sheet shows them now (8), or their keys (r8)"
+                                        "{key}/{name}: an inserted column takes values by the numbers of rows as the sheet shows them now (8), or their keys (r8)"
                                     ),
                                 ));
                             }
                         };
-                        if sheet.placed(row, true)?.is_none() {
-                            return Err(rejection(
-                                "invalid_values",
-                                format!(
-                                    "{key}/r{row}: row {row} is deleted by a recorded operation"
-                                ),
-                            ));
-                        }
-                        (format!("r{row}"), key.clone(), None)
+                        (row, key.clone(), None)
                     };
-                    let place = format!("{row_key}/{column_key}");
+                    let place = if rows {
+                        format!("{row_key}/{}", sheet.letters(&column_key)?)
+                    } else {
+                        format!("{row_key}/{column_key}")
+                    };
+                    let line = if rows { &column_key } else { &row_key };
+                    if let Some(other) = named.insert(line.clone(), name) {
+                        return Err(rejection(
+                            "invalid_values",
+                            format!(
+                                "{place}: the keys {other} and {name} name the same cell; give it one value"
+                            ),
+                        ));
+                    }
                     // A formula given as {formula: =...} goes in as one.
                     if let Some(formula) = value.as_object().and_then(|object| {
                         (object.len() == 1).then(|| object.get("formula")).flatten()
@@ -1876,9 +2916,11 @@ fn plan(
                                     format!("{place}: a formula is text starting with =, such as {{formula: \"=ROW()-4\"}}"),
                                 )
                             })?;
-                        excel::check_formula(&text[1..]).map_err(|error| {
-                            rejection("invalid_values", format!("{place}: {error:#}"))
-                        })?;
+                        inspection::check_formula(&text[1..], formulas_of.outside)
+                            .and_then(|()| formulas_of.sheets.check(&text[1..]))
+                            .map_err(|error| {
+                                rejection("invalid_values", format!("{place}: {error:#}"))
+                            })?;
                         if laid_out {
                             return Err(rejection(
                                 "invalid_values",
@@ -1888,7 +2930,33 @@ fn plan(
                         formulas.push((row_key, column_key, text.to_owned()));
                         continue;
                     }
+                    // A text that reads as a date or a time, where the style
+                    // row holds no value to tell its type by.
+                    if value.as_str().and_then(Moment::of).is_some() && !laid_out {
+                        let like = if rows {
+                            // A text recorded there keeps it one.
+                            let text = recorded_above.is_some_and(|(found, kind)| {
+                                Some(found) == style_at && kind == Some("string")
+                            });
+                            reference_row(index)
+                                .filter(|row| {
+                                    !text && reference.is_none_or(|(_, held)| held != *row)
+                                })
+                                .zip(sheet.format_column(columns[name].0)?)
+                                .map(|(row, column)| (column, row))
+                        } else {
+                            sheet.column_before(at, &row_key)?
+                        };
+                        if let Some(like) = like {
+                            undated.push((additions.len(), like, place.clone()));
+                        }
+                    }
                     let stored = converted(value, reference, date1904, &place, &mut warnings)?;
+                    if let Some(text) = stored.as_str().filter(|_| !laid_out) {
+                        excel::ensure_cell_text(text).map_err(|error| {
+                            rejection("invalid_values", format!("{place}: {error:#}"))
+                        })?;
+                    }
                     if stored != *value {
                         conversions.push(json!({"key":place,"from":value,"to":stored}));
                     }
@@ -1898,43 +2966,50 @@ fn plan(
             // The columns a new row leaves empty, named by the headings of
             // its table: a value asked for under a heading the row was not
             // given is seen missing there.
-            if let Some(first) = style.filter(|_| rows && !values.is_empty()) {
-                for index in 0..values.len() {
-                    let key = format!("{id}-{}", index + 1);
-                    let written: BTreeSet<u32> = additions
-                        .iter()
-                        .map(|(row, column, _)| (row, column))
-                        .chain(formulas.iter().map(|(row, column, _)| (row, column)))
-                        .filter(|(row, _)| **row == key)
-                        .filter_map(|(_, column)| excel::column_number(column).ok())
-                        .collect();
-                    if written.is_empty() {
-                        continue;
+            if rows && !values.is_empty() {
+                let mut written: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+                let added = additions.iter().map(|(row, column, _)| (row, column));
+                for (row, column) in
+                    added.chain(formulas.iter().map(|(row, column, _)| (row, column)))
+                {
+                    if let Some(column) =
+                        excel::key_position(sheet.name, column, sheet.operations, false)
+                    {
+                        written.entry(row).or_default().insert(column);
                     }
+                }
+                let merged = sheet.merged_down();
+                let top = sheet.table_top(at);
+                // The headings over each set of columns written, found once.
+                let mut over: BTreeMap<BTreeSet<u32>, Option<BTreeMap<u32, String>>> =
+                    BTreeMap::new();
+                for (key, written) in written {
                     // Keyed by headings, the columns keyed by letters may
                     // have none.
-                    let headed: BTreeSet<u32> = match &headings {
-                        Some(keyed) => keyed
-                            .values()
-                            .filter(|(column, held)| *held && written.contains(column))
-                            .map(|(column, _)| *column)
-                            .collect(),
-                        None => written.clone(),
-                    };
+                    let by_heading = columns.values().any(|(_, heading)| *heading);
+                    let headed: BTreeSet<u32> = columns
+                        .values()
+                        .filter(|(column, heading)| {
+                            (*heading || !by_heading) && written.contains(column)
+                        })
+                        .map(|(column, _)| *column)
+                        .collect();
                     if headed.is_empty() {
                         continue;
                     }
-                    let Some(headings) = sheet.headings_over(first, &headed) else {
+                    let Some(headings) = over.entry(headed).or_insert_with_key(|headed| {
+                        Sheet::headings_over(shown, &merged, (top, at), headed)
+                    }) else {
                         continue;
                     };
                     let mut empty = serde_json::Map::new();
                     for (column, heading) in headings {
-                        if !written.contains(&column) {
-                            empty.insert(excel::column_name(column)?, json!(heading));
+                        if !written.contains(column) {
+                            empty.insert(excel::column_name(*column)?, json!(heading));
                         }
                     }
                     if !empty.is_empty() {
-                        left_empty.insert(key, Value::Object(empty));
+                        left_empty.insert(key.to_owned(), Value::Object(empty));
                     }
                 }
             }
@@ -1963,25 +3038,24 @@ fn plan(
                     .filter(|(_, item)| blank(item))
                     .filter_map(|(index, _)| {
                         let row = first + u32::try_from(index).unwrap_or(0) % style_rows;
-                        holds(row).then(|| format!("item {} (style row {row})", index + 1))
+                        holds(row).then(|| {
+                            format!("item {} (style row {})", index + 1, sheet.row_now(row))
+                        })
                     })
                     .collect();
                 let written: Vec<Value> =
                     values.iter().filter(|item| !blank(item)).cloned().collect();
                 if !padded.is_empty() && !written.is_empty() {
                     let mut warning = format!(
-                        "{} of --values write nothing, though the style rows they take hold values: the new rows pad a record laid out like rows {first}:{last} with empty rows. Unless the record is to show them empty, take this operation back (documents operations remove) and insert only the items that write",
-                        padded.join(", ")
+                        "{} of --values write nothing, though the style rows they take hold values: the new rows pad a record laid out like rows {} with empty rows. Unless the record is to show them empty, take this operation back (documents operations remove) and insert only the items that write",
+                        padded.join(", "),
+                        sheet.rows_now(first, last)
                     );
-                    let records = sheet.records((first, last), &written, headings.as_ref())?;
+                    let records = sheet.records((first, last), &written, &columns)?;
                     if let (Some(size), Some((from, to))) = (records.size, records.like)
                         && (from, to) != (first, last)
                     {
-                        let style = if from == to {
-                            format!("{from}")
-                        } else {
-                            format!("{from}:{to}")
-                        };
+                        let style = sheet.rows_now(from, to);
                         warning.push_str(&format!(
                             ": they make {} record(s) of {size} row(s), laid out like rows {style}; give --style-from {style}",
                             records.sizes.len()
@@ -1997,31 +3071,22 @@ fn plan(
                 *count >= 1,
                 rejection("invalid_count", "--count must be at least 1")
             );
-            let Anchor::Original(first) = sheet.parse(from, rows)? else {
+            let at = sheet.place(&sheet.parse(from, rows)?, rows)?;
+            sheet.within(at, rows, "")?;
+            let end = at
+                .checked_add(count - 1)
+                .filter(|end| *end <= if rows { 1_048_576 } else { 16_384 })
+                .context("deletion runs past the sheet")?;
+            if let Some((position, operation)) = sheet.inserted(rows).range(at..=end).next() {
                 return Err(rejection(
                     "invalid_position",
                     format!(
-                        "--from names a {axis} an operation inserted; to take back inserted {axis}s, remove their operation (documents operations remove)"
+                        "{axis} {} of {}, as it is shown now, is one the operation {} inserted; to take back inserted {axis}s, remove their operation (documents operations remove), and delete the {axis}s around them in separate steps",
+                        Sheet::label(*position, rows)?,
+                        sheet.name,
+                        operation.id,
                     ),
                 ));
-            };
-            let at = sheet.place(&Anchor::Original(first), rows)?;
-            for offset in 0..*count {
-                let position = first
-                    .checked_add(offset)
-                    .filter(|p| *p <= if rows { 1_048_576 } else { 16_384 })
-                    .context("deletion runs past the sheet")?;
-                if sheet.placed(position, rows)? != Some(at + offset) {
-                    return Err(rejection(
-                        "invalid_position",
-                        format!(
-                            "{axis}s {}..{} of {} are not adjacent on the sheet: a recorded operation inserted or deleted {axis}s between them; delete them in separate steps",
-                            Sheet::label(first, rows)?,
-                            Sheet::label(position, rows)?,
-                            sheet.name
-                        ),
-                    ));
-                }
             }
             operation["at"] = json!(at);
             operation["count"] = json!(count);
@@ -2031,6 +3096,7 @@ fn plan(
     Ok(Plan {
         operation,
         additions,
+        undated,
         formulas,
         conversions,
         warnings,
@@ -2087,20 +3153,9 @@ fn deleted_content(
      -> Result<bool> {
         Ok(match target {
             MappingTarget::Cell { sheet: name, cell } => coordinates.map(name, cell)?.is_none(),
-            MappingTarget::InsertionRow {
-                sheet: name,
-                insertion,
-                offset,
-                column,
-            } => excel::resolve_insertion(name, insertion, *offset, Some(column), None, operations)
-                .is_err(),
-            MappingTarget::InsertionColumn {
-                sheet: name,
-                insertion,
-                offset,
-                row,
-            } => excel::resolve_insertion(name, insertion, *offset, None, Some(*row), operations)
-                .is_err(),
+            MappingTarget::InsertionRow { .. } | MappingTarget::InsertionColumn { .. } => {
+                target.shown_at(operations).is_err()
+            }
             // A shape's anchor moves with the cells; its text stays unless
             // the shape goes with the cells holding it.
             MappingTarget::Shape { shape, .. } => drawings.contains(*shape),
@@ -2186,56 +3241,48 @@ fn neighbors(
     };
     let mut placed = BTreeMap::new();
     for &(key, values) in &rows {
-        let row = if let Some(number) = key.strip_prefix('r').and_then(|n| n.parse::<u32>().ok()) {
-            excel::map_coordinate(sheet.name, &format!("A{number}"), operations)?
-                .map(|address| excel::coordinate(&address).map(|(_, row)| row))
-                .transpose()?
-        } else if let Some((op, number)) = key.rsplit_once('-')
-            && op != id
-            && let Ok(number) = number.parse::<u32>()
-        {
-            excel::resolve_insertion(sheet.name, op, number - 1, Some("A"), None, operations)
-                .ok()
-                .map(|address| excel::coordinate(&address).map(|(_, row)| row))
-                .transpose()?
-        } else {
-            None
-        };
+        // Of the rows of the insertion itself, none is a neighbor.
+        if key.rsplit_once('-').is_some_and(|(op, _)| op == id) {
+            continue;
+        }
+        let row = excel::key_position(sheet.name, key, operations, true);
         if let Some(row) = row {
             placed.insert(row, (key, values));
         }
     }
-    let describe = |(row, (key, values)): (&u32, &(&str, &[elements::GridValue]))| {
-        // The first values from the left, which name the row, rather than the
-        // first of the columns' identities in text order (A, AC, AF, ...).
-        let mut values: Vec<_> = values.iter().collect();
-        values.sort_by_cached_key(|value| {
-            (
-                excel::column_number(&value.column).unwrap_or(u32::MAX),
-                value.column.to_string(),
-            )
-        });
-        let values: serde_json::Map<String, Value> = values
-            .into_iter()
-            .take(4)
-            .map(|elements::GridValue { column, value, .. }| {
-                let value = match value.as_str() {
-                    Some(text) if text.chars().count() > 40 => {
-                        json!(format!("{}…", text.chars().take(40).collect::<String>()))
-                    }
-                    _ => value.clone(),
-                };
-                (column.to_string(), value)
-            })
-            .collect();
-        json!({"row":row,"key":key,"values":values})
-    };
+    let describe =
+        |(row, (key, values)): (&u32, &(&str, &[elements::GridValue]))| -> Result<Value> {
+            // The first values from the left, which name the row, by the letters
+            // the sheet shows their columns by now.
+            let mut values: Vec<(u32, &elements::GridValue)> = values
+                .iter()
+                .filter_map(|value| {
+                    let column = excel::key_position(sheet.name, &value.column, operations, false)?;
+                    Some((column, value))
+                })
+                .collect();
+            values.sort_by_key(|(column, _)| *column);
+            let values: serde_json::Map<String, Value> = values
+                .into_iter()
+                .take(ROW_VALUES)
+                .map(|(column, elements::GridValue { value, .. })| {
+                    let value = match value.as_str() {
+                        Some(text) if text.chars().count() > 40 => {
+                            json!(format!("{}…", text.chars().take(40).collect::<String>()))
+                        }
+                        _ => value.clone(),
+                    };
+                    Ok((excel::column_name(column)?, value))
+                })
+                .collect::<Result<_>>()?;
+            Ok(json!({"row":row,"key":key,"values":values}))
+        };
     let mut result = json!({});
     if let Some(above) = placed.range(..span.0).next_back() {
-        result["above"] = describe(above);
+        result["above"] = describe(above)?;
     }
     if let Some(below) = placed.range(span.1 + 1..).next() {
-        result["below"] = describe(below);
+        result["below"] = describe(below)?;
     }
     Ok(result)
 }
@@ -2275,15 +3322,44 @@ mod tests {
             page: "sheet-1".to_owned(),
             operations: &operations,
             cells,
+            last_value: (900_000, 1),
+            again: None,
             extent: (0, 0),
+            reach: 0,
             merges: vec![],
+            tables: None,
         };
         let start = Instant::now();
-        assert_eq!(
-            black_box(sheet.default_style(&Anchor::Last, true).unwrap()).0,
-            None
-        );
+        assert_eq!(black_box(sheet.default_style(900_002).unwrap()).0, None);
         eprintln!("sparse_last_row_style_us={}", start.elapsed().as_micros());
+    }
+
+    /// The row above is the one shown there, inserted or beside one deleted.
+    #[test]
+    fn rows_take_the_format_of_the_row_shown_above() {
+        use super::super::test_project::Project;
+        let styled = |position: Position, before: &dyn Fn(&Project)| {
+            let project = Project::orders();
+            before(&project);
+            let report = project.insert_rows("new", position, 1).unwrap();
+            report["operation"]["style_from"].clone()
+        };
+        let before = |row: &str| Position::Before(row.into());
+        assert_eq!(styled(before("3"), &|_| ()), 2);
+        assert_eq!(styled(before("1"), &|_| ()), Value::Null);
+        assert_eq!(
+            styled(before("4"), &|project| {
+                let after = Position::After("2".into());
+                project.insert_rows("first", after, 1).unwrap();
+            }),
+            2
+        );
+        assert_eq!(
+            styled(before("2"), &|project| {
+                project.delete_rows("gone", "2", 1).unwrap();
+            }),
+            1
+        );
     }
 
     #[test]
@@ -2326,46 +3402,18 @@ mod tests {
         );
     }
 
+    /// A cell holding an empty text shows no value, and rows go after it.
     #[test]
-    #[ignore = "manual sheet position performance measurement"]
-    fn measure_last_occupied_row() {
-        use std::{hint::black_box, time::Instant};
-
-        let extraction = number_cell();
+    fn a_cell_holding_an_empty_text_is_in_use() {
+        let extraction = crate::extraction::sample(
+            json!({"sheets":[{"name":"S","cells":[{"address":"C12","value":""}]}]}),
+        );
         let value = extraction.sheets[0].cells.get(0).unwrap();
-        let cells: BTreeMap<_, _> = (1..=20)
-            .map(|column| (column, (1..=2000).map(|row| (row, value)).collect()))
-            .collect();
-        let sheet = Sheet {
-            name: "S",
-            page: "sheet-1".to_owned(),
-            operations: &[],
-            cells,
-            extent: (0, 0),
-            merges: vec![],
-        };
-        let mut original = Vec::new();
-        let mut optimized = Vec::new();
-        for _ in 0..5 {
-            let start = Instant::now();
-            let mut last = 0;
-            for cells in sheet.cells.values() {
-                for row in cells.keys() {
-                    if let Some(placed) = sheet.placed(*row, true).unwrap() {
-                        last = last.max(placed);
-                    }
-                }
-            }
-            original.push(start.elapsed().as_secs_f64() * 1000.0);
-            let start = Instant::now();
-            assert_eq!(black_box(sheet.last(true).unwrap()), last);
-            optimized.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        original.sort_by(f64::total_cmp);
-        optimized.sort_by(f64::total_cmp);
-        eprintln!(
-            "sheet_last_original_ms={:.3} optimized_ms={:.3}",
-            original[2], optimized[2]
+        let cells = BTreeMap::from([(3, BTreeMap::from([(12, value)]))]);
+        assert_eq!(held_extent(&Value::Null, &cells).unwrap(), (12, 3));
+        assert_eq!(
+            held_extent(&json!({"merges":["A2:E4"]}), &cells).unwrap(),
+            (12, 5)
         );
     }
 
@@ -2410,6 +3458,59 @@ mod tests {
         assert_eq!(date_serial("1904/1/1", true), Some(0));
         assert_eq!(date_serial("2024/1/1", true), Some(45_292 - 1_462));
         assert_eq!(date_serial("1903/12/31", true), None);
+    }
+
+    #[test]
+    fn a_date_or_time_typed_is_read_with_its_format() {
+        for (text, serial, format, formula) in [
+            ("2026/1/2", json!(46024), "yyyy/mm/dd", "DATE(2026,1,2)"),
+            ("2026-01-02", json!(46024), "m/d", "DATE(2026,1,2)"),
+            (
+                "2026年1月2日",
+                json!(46024),
+                "[$-411]ggge\\.m\\.d",
+                "DATE(2026,1,2)",
+            ),
+            ("9:30", json!(34_200.0 / 86_400.0), "h:mm", "TIME(9,30,0)"),
+            (
+                "09:30:15",
+                json!(34_215.0 / 86_400.0),
+                "[h]:mm:ss",
+                "TIME(9,30,15)",
+            ),
+            ("0:00", json!(0), "[mm]:ss", "TIME(0,0,0)"),
+            ("25:30", json!(1.0625), "[h]:mm", "1+TIME(1,30,0)"),
+            (
+                "2026/1/2 12:00",
+                json!(46024.5),
+                "yyyy/m/d h:mm",
+                "DATE(2026,1,2)+TIME(12,0,0)",
+            ),
+        ] {
+            let moment = Moment::of(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(moment.serial(false), Some(serial), "{text}");
+            assert!(moment.fits(format), "{text} {format}");
+            assert!(!moment.fits("General") && !moment.fits("#,##0") && !moment.fits("@"));
+            assert_eq!(moment.formula(), formula);
+        }
+        assert!(!Moment::of("9:30").unwrap().fits("yyyy/m/d"));
+        assert!(!Moment::of("2026/1/2").unwrap().fits("h:mm"));
+        assert!(!Moment::of("25:30").unwrap().fits("h:mm"));
+        for text in [
+            "",
+            "12",
+            "1/2",
+            "2026/13/1",
+            "10000:00",
+            "2026/1/2 24:00",
+            "9:3",
+            "9:75",
+            "2026年1月",
+            "x 9:30",
+            "2026/1/2 x",
+        ] {
+            assert_eq!(Moment::of(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -2471,7 +3572,7 @@ mod tests {
         }
         for (value, held, expected) in [
             (json!(true), &text, "the text values"),
-            (json!("五"), &number, "the number values of row 3"),
+            (json!("五"), &number, "the number values of row r3"),
             (json!("nan"), &number, "the number values"),
             (json!(true), &number, "the number values"),
             (json!("明日"), &date, "write YYYY/MM/DD"),
@@ -2504,7 +3605,9 @@ mod tests {
 
     #[test]
     fn a_sheet_reaches_past_its_values_to_what_stands_on_it() {
-        let extent = |sheet: Value| used_extent(&sheet).unwrap();
+        let extent = |sheet: Value| {
+            used_extent(&sheet, held_extent(&sheet, &BTreeMap::new()).unwrap()).unwrap()
+        };
         assert_eq!(extent(json!({})), (0, 0));
         assert_eq!(extent(json!({"merges":["B2:D4"]})), (4, 4));
         assert_eq!(extent(json!({"bordered_blanks":["A7:B9","F1"]})), (9, 6));

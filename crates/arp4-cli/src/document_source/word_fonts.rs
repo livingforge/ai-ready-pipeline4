@@ -48,6 +48,19 @@ fn word_child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a,
     node.children().find(|n| n.has_tag_name((WORD, name)))
 }
 
+/// The properties `name` of a paragraph or table, looked for before its content,
+/// where they stand: each run asks for them, and one without them would have
+/// all its runs or rows gone over each time.
+fn properties_of<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    node.children()
+        .take_while(|n| {
+            !["r", "hyperlink", "ins", "del", "sdt", "tr"]
+                .iter()
+                .any(|content| n.has_tag_name((WORD, *content)))
+        })
+        .find(|n| n.has_tag_name((WORD, name)))
+}
+
 fn word_value<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     node.attribute((WORD, "val"))
 }
@@ -235,7 +248,7 @@ impl WordStyles {
         let paragraph_node = run.ancestors().find(|n| n.has_tag_name((WORD, "p")));
         let paragraph = self.style(
             paragraph_node
-                .and_then(|p| word_child(p, "pPr"))
+                .and_then(|p| properties_of(p, "pPr"))
                 .and_then(|p| word_child(p, "pStyle"))
                 .and_then(word_value)
                 .or(self.default_paragraph.as_deref()),
@@ -264,7 +277,7 @@ impl WordStyles {
     /// formats its look (`tblLook`) turns on, rows over columns, then the
     /// whole table.
     fn table(&self, table: Node<'_, '_>, place: &TablePlace) -> RunFont {
-        let properties = word_child(table, "tblPr");
+        let properties = properties_of(table, "tblPr");
         let id = properties
             .and_then(|p| word_child(p, "tblStyle"))
             .and_then(word_value)
@@ -524,8 +537,9 @@ pub(super) fn ensure_word_edit(edit: &FontEdit) -> Result<()> {
 
 /// The edits giving the ranges of `ranges` of the text of `block` their
 /// fonts: a run a range takes whole gets the properties, and one it parts
-/// is written as a run for each part. A run holding more than its text, or
-/// written again for older readers, is not parted.
+/// is written as a run for each part, with the tabs and line breaks of that
+/// part. A run holding anything else, or written again for older readers, is
+/// not parted.
 pub(super) fn ranged_run_edits<'a, 'input>(
     source: &str,
     block: &Block<'a, 'input>,
@@ -539,11 +553,27 @@ pub(super) fn ranged_run_edits<'a, 'input>(
         .filter(|(_, _, chars)| !chars.is_empty())
         .map(|(run, _, chars)| (run, chars))
         .collect();
-    let length = placed.iter().map(|(_, chars)| chars.end).max().unwrap_or(0);
+    let length = block.text.chars().count();
     ensure!(
         ranges.iter().all(|range| range.chars.end <= length),
         "a font range ends past the text"
     );
+    // The texts, tabs and line breaks of each run, with their characters.
+    let mut pieces: BTreeMap<usize, Vec<(Node<'a, 'input>, std::ops::Range<usize>)>> =
+        BTreeMap::new();
+    let mut at = 0;
+    for segment in &block.segments {
+        let start = at;
+        at += block.text[segment.range.clone()].chars().count();
+        if let Some(node) = segment.node
+            && let Some(run) = node.parent()
+        {
+            pieces
+                .entry(run.range().start)
+                .or_default()
+                .push((node, start..at));
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut edits = vec![];
     for (run, chars) in &placed {
@@ -560,10 +590,12 @@ pub(super) fn ranged_run_edits<'a, 'input>(
                     == 1,
             "a run of the text shows it in more than one place; set the font of a range of it in Word"
         );
-        let text = word_child(*run, "t");
-        if let Some(text) = text {
+        let pieces = pieces
+            .get(&run.range().start)
+            .map_or(&[][..], Vec::as_slice);
+        for (piece, _) in pieces {
             ensure!(
-                hidden_copies(text, format, cache)?.is_empty(),
+                hidden_copies(*piece, format, cache)?.is_empty(),
                 "the text is written again for older readers; set the font of a range of it in Word"
             );
         }
@@ -588,28 +620,44 @@ pub(super) fn ranged_run_edits<'a, 'input>(
             }
             continue;
         }
-        let plain = run.has_tag_name((WORD, "r"))
-            && run
-                .children()
-                .filter(Node::is_element)
-                .all(|n| Some(n) == properties || Some(n) == text);
-        let (true, Some(text)) = (plain, text) else {
-            bail!(
-                "a range ends inside a run holding more than text (a tab, a break or a field); give a range of whole runs, or set the font in Word"
-            );
-        };
+        // Word marks where a page began when it last laid the text out, and
+        // does again.
+        let held = run.children().filter(|n| {
+            n.is_element()
+                && Some(*n) != properties
+                && !n.has_tag_name((WORD, "lastRenderedPageBreak"))
+        });
+        ensure!(
+            run.has_tag_name((WORD, "r")) && held.eq(pieces.iter().map(|(piece, _)| *piece)),
+            "a range ends inside a run holding more than text, tabs and line breaks (a field, a picture or a page break); give a range of whole runs, or set the font in Word"
+        );
         let opening = crate::fonts::opening_tag(source, *run)?;
-        let text_name = crate::fonts::qualified_name(source, text);
-        let shown = text.text().unwrap_or_default();
         let mut rebuilt = String::new();
         for (stretch, taking) in &parts {
-            let part = stretch.start - chars.start..stretch.end - chars.start;
             rebuilt.push_str(&format!(
-                "{opening}>{}<{text_name} xml:space=\"preserve\">{}</{text_name}></{name}>",
+                "{opening}>{}",
                 crate::fonts::folded_properties(written, &declaration, taking, &apply)?
-                    .unwrap_or_default(),
-                crate::fonts::element_text(&crate::fonts::characters(shown, &part))
+                    .unwrap_or_default()
             ));
+            for (piece, chars) in pieces {
+                let (start, end) = (chars.start.max(stretch.start), chars.end.min(stretch.end));
+                if start >= end {
+                    continue;
+                }
+                if !piece.has_tag_name((WORD, "t")) {
+                    rebuilt.push_str(&source[piece.range()]);
+                    continue;
+                }
+                let text_name = crate::fonts::qualified_name(source, *piece);
+                rebuilt.push_str(&format!(
+                    "<{text_name} xml:space=\"preserve\">{}</{text_name}>",
+                    crate::fonts::element_text(&crate::fonts::characters(
+                        piece.text().unwrap_or_default(),
+                        &(start - chars.start..end - chars.start)
+                    ))
+                ));
+            }
+            rebuilt.push_str(&format!("</{name}>"));
         }
         edits.push((run.range(), rebuilt));
     }
@@ -1061,6 +1109,24 @@ mod tests {
         let font = font_of(&styles, &plain, "cell", Some(&TablePlace::default()));
         assert_eq!(font.latin.as_deref(), Some("Plain Latin"));
         assert_eq!(font.size, Some(10.0));
+    }
+
+    #[test]
+    fn properties_are_found_before_the_content_and_past_a_bookmark() {
+        let text = format!(
+            r#"<w:body xmlns:w="{WORD}"><w:tbl><w:bookmarkStart w:id="0" w:name="b"/><w:tblPr/><w:tblGrid/><w:tr/></w:tbl><w:tbl><w:tr/><w:tr/></w:tbl><w:p><w:pPr/><w:r/></w:p><w:p><w:r/></w:p></w:body>"#
+        );
+        let xml = Document::parse(&text).unwrap();
+        let found: Vec<bool> = xml
+            .root_element()
+            .children()
+            .map(|n| {
+                properties_of(n, "tblPr")
+                    .or(properties_of(n, "pPr"))
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(found, [true, false, true, false]);
     }
 
     #[test]

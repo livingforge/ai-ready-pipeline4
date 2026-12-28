@@ -255,6 +255,59 @@ fn content((sheet, cell): SourceCell<'_>) -> Result<Value> {
     Ok(content)
 }
 
+/// How a carried cell differs between two extractions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Difference {
+    None,
+    /// Its font, style or number format alone.
+    Format,
+    /// Its value or formula.
+    Value,
+}
+
+/// How the cell `now` differs from `then`, the cell it was before the
+/// `operations`. A formula apply wrote with its references where the cells
+/// they name went is the formula it was: its result, which the original no
+/// longer holds until Excel calculates it, is not read.
+fn difference(
+    then: SourceCell<'_>,
+    now: SourceCell<'_>,
+    operations: &[StructuralOperation],
+    carrier: Carrier,
+) -> Result<Difference> {
+    let (mut before, mut after) = (content(then)?, content(now)?);
+    if before == after {
+        return Ok(Difference::None);
+    }
+    if carrier == Carrier::Apply
+        && let (Some(was), Some(is)) = (then.1.formula(), now.1.formula())
+        && crate::excel::rewrite_formula(was, string(&then.0["name"])?, operations)? == is
+    {
+        for content in [&mut before, &mut after] {
+            if let Some(fields) = content.as_object_mut() {
+                for key in ["formula", "value", "cached"] {
+                    fields.remove(key);
+                }
+            }
+        }
+        if before == after {
+            return Ok(Difference::None);
+        }
+    }
+    for content in [&mut before, &mut after] {
+        if let Some(fields) = content.as_object_mut() {
+            for key in ["font", "style", "number_format"] {
+                fields.remove(key);
+            }
+        }
+    }
+    Ok(if before == after {
+        Difference::Format
+    } else {
+        Difference::Value
+    })
+}
+
 /// The cells of each sheet by address, with the sheet they are on.
 fn sheet_cells(extraction: &Extraction) -> Result<BTreeMap<(String, String), SourceCell<'_>>> {
     let mut cells = BTreeMap::new();
@@ -316,6 +369,7 @@ pub(super) fn carry(
     let mut reasons: Vec<String> = vec![];
     let mut moved = 0usize;
     let mut changed = 0usize;
+    let mut reformatted = 0usize;
     // What happened to each element's cells, by element ID and kind of change.
     let mut effects: Effects = BTreeMap::new();
     let mut affected: Vec<Value> = vec![];
@@ -373,9 +427,14 @@ pub(super) fn carry(
                 }
                 Some(origin) => {
                     let then = before_cells.get(&(sheet.clone(), origin.clone()));
+                    let differs = match (then, now) {
+                        (Some(&then), Some(&now)) => difference(then, now, operations, carrier)?,
+                        (None, None) => Difference::None,
+                        _ => Difference::Value,
+                    };
                     match (then, now) {
                         (None, None) => {}
-                        (Some(&then), Some(&now)) if content(then)? == content(now)? => {}
+                        _ if differs == Difference::None => {}
                         (Some(_), None) => {
                             effect(&mut effects, &element_id, "changed", &id);
                             changed += 1;
@@ -391,7 +450,11 @@ pub(super) fn carry(
                                 json!("not_examined")
                             };
                             effect(&mut effects, &element_id, "changed", &id);
-                            changed += 1;
+                            if differs == Difference::Format {
+                                reformatted += 1;
+                            } else {
+                                changed += 1;
+                            }
                         }
                     }
                 }
@@ -635,6 +698,11 @@ pub(super) fn carry(
     if changed > 0 {
         reasons.push(format!(
             "{changed} cells changed in value; check that their elements still read them right"
+        ));
+    }
+    if reformatted > 0 {
+        reasons.push(format!(
+            "{reformatted} cells changed in format; check that their elements still read them right"
         ));
     }
     // Recorded operations are facts; aligned ones are a reading of the two

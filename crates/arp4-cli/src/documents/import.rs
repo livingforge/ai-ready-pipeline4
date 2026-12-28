@@ -388,6 +388,9 @@ impl Store {
             result["version_candidates"] = json!(candidates);
             result["detail"] = json!(versions::CANDIDATES_DETAIL);
         }
+        if let Some(history) = self.version_histories(&ids, 1)? {
+            result["version_history"] = history;
+        }
         if !findings.is_empty() {
             result["findings"] = json!(findings);
         }
@@ -870,7 +873,7 @@ impl Store {
     /// The protection that keeps the original at `path`, of the document
     /// `id`, from being read. A PDF is loaded to find out, unless the document
     /// or its proposal was imported from these bytes.
-    fn protection_of(&self, path: &Path, id: &str) -> Result<Option<Protected>> {
+    pub(super) fn protection_of(&self, path: &Path, id: &str) -> Result<Option<Protected>> {
         let ext = extension(path);
         if crate::document_source::is_office(&ext) {
             return Ok(office_protection(path)?.map(Protected::office));
@@ -1142,6 +1145,9 @@ impl Store {
         if let Some(candidate) = self.versions_of(&id)? {
             result["version_candidates"] = json!([candidate]);
             result["detail"] = json!(versions::CANDIDATES_DETAIL);
+        }
+        if let Some(history) = self.version_histories(&[id], 1)? {
+            result["version_history"] = history;
         }
         if let Some(record) = converted {
             result["converted"] = record;

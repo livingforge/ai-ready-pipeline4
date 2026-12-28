@@ -16,6 +16,8 @@ pub(super) struct Stamp {
     pub content: String,
 }
 pub(in crate::documents) const READ_BUFFER_SIZE: usize = 64 * 1024;
+/// The threads that read documents for their stamps at most.
+const MOST_READERS: usize = 4;
 
 fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<String> {
     let mut file = fs::File::open(path)?;
@@ -83,7 +85,7 @@ impl Store {
         }
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4)
+            .min(MOST_READERS)
             .min(ids.len());
         std::thread::scope(|scope| {
             let handles: Vec<_> = ids

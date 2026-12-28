@@ -3,6 +3,10 @@ use super::*;
 use foldhash::HashMap;
 use std::cell::OnceCell;
 
+/// The sources a partition is given as context: the first of its sheet, and
+/// the last before it.
+const CONTEXT_SOURCES: usize = 8;
+
 pub fn reply_schema() -> Value {
     reply_schema_for(false)
 }
@@ -131,8 +135,8 @@ fn region(sheet: &[&Value], start: usize, end: usize) -> Value {
     let targets: BTreeSet<_> = sheet[start..end].iter().map(|r| r[0].to_string()).collect();
     let context: BTreeSet<_> = sheet
         .iter()
-        .take(8)
-        .chain(sheet[start.saturating_sub(8)..start].iter())
+        .take(CONTEXT_SOURCES)
+        .chain(sheet[start.saturating_sub(CONTEXT_SOURCES)..start].iter())
         .map(|r| r[0].to_string())
         .filter(|r| !targets.contains(r))
         .collect();

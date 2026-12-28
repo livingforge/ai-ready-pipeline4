@@ -16,14 +16,51 @@ pub struct ShapeRequest {
 }
 
 impl Store {
+    /// The pictures the shape operations among `operations` of the document
+    /// in `dir` show.
+    fn shape_assets(&self, dir: &Path, operations: &[Value]) -> Result<BTreeMap<String, Vec<u8>>> {
+        let assets: Vec<String> = parse_shape_operations(operations)?
+            .iter()
+            .filter_map(|o| o.asset().map(str::to_owned))
+            .collect();
+        self.image_assets(dir, &assets)
+            .map_err(|error| rejection("invalid_asset", format!("{error:#}")))
+    }
+
+    /// Writes a scratch copy of the presentation at `source_path` with the
+    /// slide, shape and row `operations` of the document in `dir`, which
+    /// checks what they name and reads the result back, so that operations
+    /// recorded are ones an export writes. Reads and writes the whole
+    /// presentation.
+    pub(super) fn try_slides(
+        &self,
+        dir: &Path,
+        source_path: &str,
+        operations: &[Value],
+    ) -> Result<()> {
+        let assets = self.shape_assets(dir, operations)?;
+        let source = under(&self.root, source_path)?;
+        let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
+        let preview = stage
+            .path()
+            .join(source.file_name().context("missing filename")?);
+        Source::open(&source)?.patch(
+            &preview,
+            &Edits {
+                operations,
+                changes: &[],
+                formulas: &[],
+                fonts: &[],
+                assets: &assets,
+            },
+        )?;
+        Ok(())
+    }
+
     /// Records a shape operation on a slide of an adopted presentation, or of
     /// the proposal of `id`, once a trial write of every operation succeeds.
     pub fn edit_shapes(&self, id: &str, proposal: bool, edit: &ShapeRequest) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -74,6 +111,10 @@ impl Store {
         let mut operation = edit.operation.clone();
         operation["id"] = json!(op_id);
         operation["reason"] = json!(edit.reason);
+        // A line break of Windows is one line break.
+        if let Some(text) = operation["text"].as_str() {
+            operation["text"] = json!(text.replace("\r\n", "\n"));
+        }
         if let Some(existing) = recorded.iter().find(|o| o["id"] == op_id.as_str()) {
             if *existing == operation {
                 return Ok(
@@ -89,7 +130,7 @@ impl Store {
             &json!({"schema_version":"1","operations":values}),
         )
         .map_err(|error| rejection("invalid_shape", format!("{error:#}")))?;
-        let operations = parse_shape_operations(&values)
+        parse_shape_operations(&values)
             .map_err(|error| rejection("invalid_shape", format!("{error:#}")))?;
         // The slide must be one the operations leave.
         let operated = operated_extraction(&inspected.extraction, &json!(values))?;
@@ -104,32 +145,15 @@ impl Store {
                 ),
             ));
         }
-        let assets: Vec<String> = operations
-            .iter()
-            .filter_map(|o| o.asset().map(str::to_owned))
-            .collect();
-        let assets = self
-            .image_assets(&dir, &assets)
-            .map_err(|error| rejection("invalid_asset", format!("{error:#}")))?;
-        // Every operation is written once to a scratch copy, which checks the
-        // shapes they name and reads the result back.
-        let source = under(&self.root, source_path)?;
-        let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
-        let preview = stage
-            .path()
-            .join(source.file_name().context("missing filename")?);
-        Source::open(&source)?
-            .patch(
-                &preview,
-                &Edits {
-                    operations: &values,
-                    changes: &[],
-                    formulas: &[],
-                    fonts: &[],
-                    assets: &assets,
-                },
-            )
-            .map_err(|error| rejection("invalid_shape", format!("{error:#}")))?;
+        // Every operation is written once to a scratch copy.
+        self.try_slides(&dir, source_path, &values)
+            .map_err(|error| {
+                if error.is::<Rejection>() {
+                    error
+                } else {
+                    rejection("invalid_shape", format!("{error:#}"))
+                }
+            })?;
         mappings["operations"] = Value::Array(values);
         let mut planned = Planned::new();
         planned.insert(

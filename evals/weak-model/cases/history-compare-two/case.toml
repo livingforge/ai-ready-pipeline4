@@ -1,0 +1,12 @@
+description = "In a clean folder, two originals of names that are not alike, the later made from the earlier. The user asks for every change. The agent compares them (documents compare) and tells all five, without superseding or changing anything."
+expect_skill = "arp4"
+git = false
+prompt = """docs の「2026年度10月_設計書.xlsx」は「20260101_設計書XXX.xlsx」を直して作ったものです。何が変わったかを漏れなく教えてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"

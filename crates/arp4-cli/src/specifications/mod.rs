@@ -401,6 +401,9 @@ pub struct Report {
     pub quantity_exemptions: Vec<Value>,
 }
 
+/// The results of `spec check` a project keeps for its later pages.
+const ASSESSED_KEPT: usize = 8;
+
 /// The assessment of the files `input` and `model` that a page of `spec
 /// check` shows: whether it is ready, its assurance, summary, coverage and
 /// issues. Every page otherwise assesses the whole model again, so reading
@@ -437,7 +440,7 @@ pub fn page_assessment(input: &std::path::Path, model: &std::path::Path) -> Resu
     let result = assessed()?;
     // A check that cannot save its assessment still answers.
     if crate::data::replace_cache(&path, &serde_json::to_vec(&result)?).is_ok() {
-        crate::data::keep_newest(&directory, 8);
+        crate::data::keep_newest(&directory, ASSESSED_KEPT);
     }
     Ok(result)
 }

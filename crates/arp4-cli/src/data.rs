@@ -829,6 +829,15 @@ pub fn parse(text: &str, is_json: bool) -> Result<Value> {
         yaml::parse(text)
     }
 }
+/// [`parse`] of values keyed by row numbers or headings, where a key YAML
+/// reads as a number (`8: 備考`) is its text.
+pub fn parse_keyed(text: &str, is_json: bool) -> Result<Value> {
+    if is_json {
+        parse(text, is_json)
+    } else {
+        yaml::parse_keyed(text)
+    }
+}
 /// The compiled validator of document schema `name`. Inspection validates every
 /// content page, so each schema is parsed and compiled once.
 fn validator(name: &str) -> Result<std::sync::Arc<jsonschema::Validator>> {
@@ -1317,7 +1326,8 @@ pub fn remove_folder(path: &Path, what: &str) -> Result<()> {
         .with_context(|| format!("{what}: remove {}", path.display()))
 }
 /// How long [`patiently`] waits in all for a file another program holds open.
-const HELD_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const HELD_OPEN_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// `step` done again, waiting longer each time, while it fails as Windows
 /// fails a step on a file another program holds open (access denied, sharing
 /// violation, or a folder whose deleted file is still open), until

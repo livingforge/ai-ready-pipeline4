@@ -207,7 +207,7 @@ fn paging(cli: &mut Cli) -> Result<Option<Value>, clap::Error> {
     if cli.output.offset.is_some() {
         return Err(clap::Error::raw(
             ErrorKind::ArgumentConflict,
-            "--offset requires workflow read/status/history, spec check, schema without --pointer, check, status, search, search-formats, operations list, log, diff, export, extraction-read or elements-read without --out",
+            "--offset requires workflow read/status/history, spec check, schema without --pointer, check, status, search, search-formats, link-check, protected, versions, ocr-words, operations list, log, diff, compare, history, export, extraction-read or elements-read without --out",
         ));
     }
     cli.output.limit = None;
@@ -243,6 +243,8 @@ fn paged(command: &Command) -> bool {
                 }
                 | DocumentCommand::Log { .. }
                 | DocumentCommand::Diff { out: None, .. }
+                | DocumentCommand::Compare { out: None, .. }
+                | DocumentCommand::History { out: None, .. }
                 | DocumentCommand::Export { out: None, .. }
                 | DocumentCommand::ExtractionRead { out: None, .. }
                 | DocumentCommand::ElementsRead { out: None, .. },
@@ -544,13 +546,25 @@ pub fn invalid(error: &clap::Error, args: &[OsString]) -> (String, Value) {
     // Agents gave --proposal a value beside the ID, or the ID twice.
     if details.get("hint").is_none()
         && args.iter().any(|arg| arg == "--proposal")
-        && matches!(
-            error.kind(),
-            ErrorKind::ArgumentConflict | ErrorKind::UnknownArgument | ErrorKind::InvalidValue
-        )
+        && error.kind() == ErrorKind::UnknownArgument
+        && unknown
+            .as_deref()
+            .is_some_and(|word| !word.starts_with('-'))
     {
         details["hint"] = json!(
             "--proposal takes no value: give the document ID once, as the positional argument, and --proposal beside it to name its proposal"
+        );
+    }
+    // Agents asked for the export of the proposal they were editing.
+    if error.kind() == ErrorKind::ArgumentConflict
+        && args.iter().any(|arg| arg == "--proposal")
+        && args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .any(|arg| arg == "--export" || arg.starts_with("--export="))
+    {
+        details["hint"] = json!(
+            "--export writes back the adopted document: adopt the proposal first with `documents adopt <ID>` (one edited since its import is recorded before, with `documents record`), then edit the adopted document with --export and without --proposal"
         );
     }
     // diff took the adopted document with --document before it took the ID
@@ -1020,6 +1034,32 @@ mod tests {
             hint(&["documents", "status", "a.xlsx", "--proposal", "b.xlsx"])
                 .starts_with("--proposal takes no value")
         );
+        // Another mistake beside a --proposal given well is told as it is.
+        let values = [
+            "documents",
+            "values",
+            "a.xlsx",
+            "--input",
+            "x",
+            "--proposal",
+        ];
+        for (more, expected) in [
+            (&["--bogus"][..], None),
+            (&["--adopted"], None),
+            (
+                &["--export", "--reviewer", "me"],
+                Some("--export writes back the adopted document"),
+            ),
+        ] {
+            let (_, found) = details(&[&values[..], more].concat());
+            match expected {
+                Some(expected) => {
+                    let hint = found["hint"].as_str().unwrap();
+                    assert!(hint.starts_with(expected), "{found}");
+                }
+                None => assert!(found.get("hint").is_none(), "{found}"),
+            }
+        }
     }
 
     #[test]

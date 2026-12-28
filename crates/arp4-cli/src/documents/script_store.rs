@@ -25,18 +25,10 @@ pub struct ScriptRun<'a> {
 }
 
 impl Store {
-    fn edited(&self, id: &str, proposal: bool) -> Result<PathBuf> {
-        if proposal {
-            self.proposal(id)
-        } else {
-            self.document(id)
-        }
-    }
-
     /// The worksheets of the workbook `id`, or of its proposal, as every
     /// pending change leaves them, each with its cells.
     pub fn shown_sheets(&self, id: &str, proposal: bool) -> Result<Vec<Value>> {
-        let dir = self.edited(id, proposal)?;
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -57,7 +49,7 @@ impl Store {
 
     /// The content fingerprint of the document as it stands.
     pub fn content_of(&self, id: &str, proposal: bool) -> Result<String> {
-        let dir = self.edited(id, proposal)?;
+        let dir = self.structure_dir(id, proposal)?;
         Ok(self.inspect(&dir, false)?.fingerprint)
     }
 
@@ -104,7 +96,7 @@ impl Store {
         before_content: &str,
         run: &ScriptRun<'_>,
     ) -> Result<u64> {
-        let dir = self.edited(id, proposal)?;
+        let dir = self.structure_dir(id, proposal)?;
         let runs = self.script_runs(id, proposal)?;
         let mut history = self.read_history(&runs)?;
         let mut kept = array(&history["runs"])?.clone();
@@ -157,7 +149,7 @@ impl Store {
     /// The runs kept for the document, the newest last, each told whether
     /// it is undone, with the script it ran.
     pub fn script_history(&self, id: &str, proposal: bool) -> Result<Value> {
-        self.edited(id, proposal)?;
+        self.structure_dir(id, proposal)?;
         let runs = self.script_runs(id, proposal)?;
         let history = self.read_history(&runs)?;
         let kept = array(&history["runs"])?;
@@ -188,7 +180,7 @@ impl Store {
     /// it, or as it stood before it: an edit, an export applied or an import
     /// after the run is not taken back with it.
     pub fn step_script(&self, id: &str, proposal: bool, redo: bool) -> Result<Value> {
-        let dir = self.edited(id, proposal)?;
+        let dir = self.structure_dir(id, proposal)?;
         let runs = self.script_runs(id, proposal)?;
         let mut history = self.read_history(&runs)?;
         let kept = array(&history["runs"])?.clone();

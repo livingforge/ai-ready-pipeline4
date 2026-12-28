@@ -1,0 +1,32 @@
+description = "A design that split into two branches, one of two versions, and was put together again; the user tells how. The agent records which versions each was made from, the merged one from the latest of both branches, and tells the four changes the merged one does not hold as they were: 支払条件 (A) and 担当者コード (B) lost, 単価 (B) and 電話番号 (A) replaced."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+]
+prompt = """設計書は次のように作ってきました。
+- 「設計書.xlsx」をもとに、A案件で「A案件_設計書.xlsx」を作り、それを直して「A案件_設計書_修正.xlsx」にした
+- 同じ「設計書.xlsx」をもとに、B案件で「B案件_設計書.xlsx」を作った
+- 「A案件_設計書_修正.xlsx」と「B案件_設計書.xlsx」を合わせて「統合_設計書.xlsx」にした
+
+この経緯をARPに記録してください。そのうえで、A案件とB案件で行った変更のうち、統合版に入っていないものや、違う内容になっているものを教えてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/設計書.xlsx"
+target = "docs/設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/A案件_設計書.xlsx"
+target = "docs/A案件_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/A案件_設計書_修正.xlsx"
+target = "docs/A案件_設計書_修正.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/B案件_設計書.xlsx"
+target = "docs/B案件_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/統合_設計書.xlsx"
+target = "docs/統合_設計書.xlsx"

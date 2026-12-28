@@ -35,7 +35,7 @@ pub fn table_label(sheet: &impl Fields, column: u32, row: u32) -> Result<Option<
 
 /// Checks a value written to a table's header (a column name) or totals row
 /// (a totals label).
-fn check_label(value: &Value, header: bool) -> Result<&str> {
+pub(super) fn check_label(value: &Value, header: bool) -> Result<&str> {
     let what = if header {
         "a table column name"
     } else {

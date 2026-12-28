@@ -3,6 +3,7 @@
 //! give the cells that meet their rules, with their data bars, colour scales
 //! and icons. A rule whose formula is not worked out here gives nothing.
 use super::*;
+use crate::documents::date_serial;
 use crate::excel::{
     BorderSide, ConditionalLook, DifferentialLook, Rule, SheetLook, TableLook, Test, Threshold,
 };
@@ -127,12 +128,16 @@ impl Val {
 
 /// What is laid over each cell of a sheet, by (column, row). `value` gives
 /// the value a cell shows.
-pub(super) fn laid(look: &SheetLook, value: &dyn Fn(u32, u32) -> Val) -> HashMap<(u32, u32), Laid> {
+pub(super) fn laid(
+    look: &SheetLook,
+    date1904: bool,
+    value: &dyn Fn(u32, u32) -> Val,
+) -> HashMap<(u32, u32), Laid> {
     let mut cells: HashMap<(u32, u32), Laid> = HashMap::default();
     // Conditional formats first: what an earlier rule gives stays.
     let mut stopped: foldhash::HashSet<(u32, u32)> = foldhash::HashSet::default();
     for conditional in &look.conditional {
-        apply(conditional, value, &mut cells, &mut stopped);
+        apply(conditional, date1904, value, &mut cells, &mut stopped);
     }
     for table in &look.tables {
         style(table, &mut cells);
@@ -222,6 +227,7 @@ fn style(table: &TableLook, cells: &mut HashMap<(u32, u32), Laid>) {
 /// Lays what `conditional` gives over the cells of its ranges meeting it.
 fn apply(
     conditional: &ConditionalLook,
+    date1904: bool,
     value: &dyn Fn(u32, u32) -> Val,
     cells: &mut HashMap<(u32, u32), Laid>,
     stopped: &mut foldhash::HashSet<(u32, u32)>,
@@ -358,7 +364,7 @@ fn apply(
                     i64::from(place.0) - i64::from(origin.0),
                     i64::from(place.1) - i64::from(origin.1),
                 );
-                let formula = |text: &str| evaluate(text, shift, *place, value);
+                let formula = |text: &str| evaluate(text, shift, *place, date1904, value);
                 let met = match test {
                     Test::CellIs { operator, operands } => {
                         let operands: Option<Vec<Val>> =
@@ -586,7 +592,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                 tokens.push(Token::Comma);
                 i += 1;
             }
-            '<' | '>' | '=' | '+' | '-' | '*' | '/' | '&' => {
+            '<' | '>' | '=' | '+' | '-' | '*' | '/' | '&' | '%' => {
                 let pair: String = chars[i..(i + 2).min(chars.len())].iter().collect();
                 let operator = match (pair.as_str(), c) {
                     ("<=", _) => "<=",
@@ -599,6 +605,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                     (_, '-') => "-",
                     (_, '*') => "*",
                     (_, '/') => "/",
+                    (_, '%') => "%",
                     _ => "&",
                 };
                 i += operator.len();
@@ -624,11 +631,13 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
 /// The value of the formula `text`, written for the first cell of a range,
 /// at the cell `shift` columns and rows from it, which is at `place`; none
 /// for a formula with what is not worked out here (ranges, other sheets,
-/// names, most functions).
+/// names, most functions). `date1904` tells the system the workbook counts
+/// days in.
 fn evaluate(
     text: &str,
     shift: (i64, i64),
     place: (u32, u32),
+    date1904: bool,
     value: &dyn Fn(u32, u32) -> Val,
 ) -> Option<Val> {
     let tokens = tokens(text.trim().trim_start_matches('='))?;
@@ -637,6 +646,7 @@ fn evaluate(
         at: 0,
         shift,
         place,
+        date1904,
         value,
         depth: 0,
     };
@@ -649,6 +659,7 @@ struct Parser<'a> {
     at: usize,
     shift: (i64, i64),
     place: (u32, u32),
+    date1904: bool,
     value: &'a dyn Fn(u32, u32) -> Val,
     depth: usize,
 }
@@ -724,7 +735,13 @@ impl Parser<'_> {
         match self.operator(&["-", "+"]) {
             Some("-") => Some(Val::Number(-self.signed()?.number()?)),
             Some(_) => self.signed(),
-            None => self.primary(),
+            None => {
+                let mut value = self.primary()?;
+                while self.operator(&["%"]).is_some() {
+                    value = Val::Number(value.number()? / 100.0);
+                }
+                Some(value)
+            }
         }
     }
 
@@ -848,6 +865,17 @@ impl Parser<'_> {
                 }
                 Val::Number(a - b * (a / b).floor())
             }
+            "DATE" | "TIME" => {
+                let [a, b, c] = arguments else {
+                    return None;
+                };
+                let (a, b, c) = (a.number()?, b.number()?, c.number()?);
+                Val::Number(if name == "DATE" {
+                    date_serial(&format!("{a}/{b}/{c}"), self.date1904)? as f64
+                } else {
+                    (a * 3600.0 + b * 60.0 + c) / 86_400.0
+                })
+            }
             "ROW" if arguments.is_empty() => Val::Number(f64::from(self.place.1)),
             "COLUMN" if arguments.is_empty() => Val::Number(f64::from(self.place.0)),
             "IF" => {
@@ -886,7 +914,8 @@ mod tests {
             ((2, 2), Val::Number(3.0)),
         ];
         let value = values(&cells);
-        let at = |text: &str, row: u32| evaluate(text, (0, i64::from(row) - 1), (2, row), &value);
+        let at =
+            |text: &str, row: u32| evaluate(text, (0, i64::from(row) - 1), (2, row), false, &value);
         assert_eq!(at(r#"$A1="済""#, 1), Some(Val::Bool(true)));
         assert_eq!(at(r#"$A1="済""#, 2), Some(Val::Bool(false)));
         assert_eq!(at("AND($B1>=10,LEN($A1)>0)", 1), Some(Val::Bool(true)));
@@ -896,6 +925,9 @@ mod tests {
         assert_eq!(at(r#"A1&"-"&B1"#, 2), Some(Val::Text("未-3".into())));
         // An empty cell is zero to a number and nothing to a text.
         assert_eq!(at(r#"OR(C1=0,C1="")"#, 1), Some(Val::Bool(true)));
+        // Dates and times, as the values a rule compares with are written.
+        assert_eq!(at("DATE(2026,1,2)", 1), Some(Val::Number(46024.0)));
+        assert_eq!(at("TIME(18,0,0)+50%", 1), Some(Val::Number(1.25)));
         // What is not worked out gives nothing, rather than a guess.
         assert_eq!(at("SUM(A1:B1)>0", 1), None);
         assert_eq!(at("Sheet2!A1=1", 1), None);
@@ -963,7 +995,7 @@ mod tests {
                 },
             ),
         ] {
-            apply(&conditional, &value, &mut laid, &mut stopped);
+            apply(&conditional, false, &value, &mut laid, &mut stopped);
         }
         // Over 30: the format, and nothing of the rules after it.
         assert_eq!(laid[&(4, 1)].fill.as_deref(), Some("FFFF00"));
@@ -1057,7 +1089,13 @@ mod tests {
         };
         let mut laid = HashMap::default();
         let mut stopped = foldhash::HashSet::default();
-        apply(&conditional, &values(&cells), &mut laid, &mut stopped);
+        apply(
+            &conditional,
+            false,
+            &values(&cells),
+            &mut laid,
+            &mut stopped,
+        );
         assert!(stopped.is_empty());
         let mut places: Vec<u32> = laid.keys().map(|(column, _)| *column).collect();
         places.sort_unstable();
@@ -1193,7 +1231,13 @@ mod tests {
         };
         let mut laid = HashMap::default();
         let mut stopped = foldhash::HashSet::default();
-        apply(&conditional, &values(&cells), &mut laid, &mut stopped);
+        apply(
+            &conditional,
+            false,
+            &values(&cells),
+            &mut laid,
+            &mut stopped,
+        );
         (1..=5)
             .map(|column| laid.remove(&(column, 1)).unwrap_or_default())
             .collect()

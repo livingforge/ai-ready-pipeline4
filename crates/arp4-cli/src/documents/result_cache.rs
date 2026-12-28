@@ -10,7 +10,7 @@ use super::*;
 
 /// The results of a paged command kept of each kind; saving another removes
 /// the oldest.
-const KEPT: usize = 8;
+pub(super) const KEPT: usize = 8;
 
 impl Store {
     /// The result `compute` gives for `inputs`, the stamps of what it is made
@@ -90,9 +90,40 @@ impl Store {
 
     /// The plan [`Store::export`] gives without an output, for a page of it:
     /// saved while the document, its original and the configuration are the
-    /// same.
+    /// same. Not in `.arp/cache/export`: the files exports wrote are there,
+    /// which saving a plan must not remove.
     pub fn export_plan(&self, id: &str) -> Result<Value> {
         let inputs = json!({"document":id,"own":self.stamp_of(&self.document(id)?)?});
-        self.cached_result("export", &inputs, KEPT, || self.export(id, None, false))
+        self.cached_result("export-plan", &inputs, KEPT, || {
+            self.export(id, None, false)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_project::*;
+    use super::*;
+
+    /// Files exports wrote stay however many plans are saved after them.
+    #[test]
+    fn plans_of_exports_remove_no_exported_file() {
+        let project = Project::orders();
+        let folder = project.store.arp.join("cache/export");
+        fs::create_dir_all(&folder).unwrap();
+        for number in 0..=KEPT {
+            fs::write(folder.join(format!("order-{number}.xlsx")), "x").unwrap();
+        }
+        let mut before = 2;
+        for after in 10..12 + KEPT as i64 {
+            project
+                .values(json!([{"sheet":"S","cell":"B2","before":before,"after":after}]))
+                .unwrap();
+            before = after;
+            project.store.export_plan(BOOK).unwrap();
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), KEPT + 1);
+        let plans = project.store.arp.join("cache/export-plan");
+        assert_eq!(fs::read_dir(plans).unwrap().count(), KEPT);
     }
 }

@@ -8,6 +8,10 @@ use super::sheet_edit::rejection;
 use super::*;
 use crate::picture::png_size;
 
+/// How much, in hundredths, the proportions of an image may differ from those
+/// of the one it replaces before it is told to be stretched.
+const STRETCHED: u32 = 1;
+
 pub struct PictureRequest {
     pub sheet: String,
     /// The picture's extraction ID, `<drawing part>#<cNvPr id>`.
@@ -45,11 +49,7 @@ impl Store {
             base: edit.base.as_deref(),
             dry_run: edit.dry_run,
         };
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let mut images = json!({});
         let settings = |inspected: &Inspection, operation: &mut Value| -> Result<()> {
             let values = array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice);
@@ -185,7 +185,7 @@ impl Store {
                         f64::from(w) / f64::from(h),
                         f64::from(old_w) / f64::from(old_h),
                     );
-                    if (ratio / old_ratio - 1.0).abs() > 0.01 {
+                    if (ratio / old_ratio - 1.0).abs() > f64::from(STRETCHED) / 100.0 {
                         images["stretched"] = json!(true);
                     }
                 }

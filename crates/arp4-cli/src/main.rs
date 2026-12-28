@@ -7,10 +7,12 @@ use arp4_cli::{
     data::*,
     document_source::SlidePosition,
     documents::{
-        Axis, Batch, CellRequest, CopyRequest, DrawingAddRequest, DrawingRequest, EditKind,
-        FormatRequest, ImageRequest, ObjectRequest, PictureRequest, Position, RecordsRequest,
-        ShapeRequest, SheetEdit, SlideEdit, SlideEditKind, Store, TableRequest, command_word,
-        invalid_rule, list_formula, rule_formula,
+        Axis, Batch, CellRequest, CellSetting, Compared, CopyRequest, DrawingAddRequest,
+        DrawingRequest, EditKind, FormatRequest, ImageRequest, Left, ObjectRequest, PictureRequest,
+        Position, RecordsRequest, SettingBatch, ShapeRequest, SheetEdit, SlideEdit, SlideEditKind,
+        Store, TableRequest, Unwritten, changes_counted, command_word, comparison_report,
+        history_report, invalid_rule, list_formula, rule_formula, sides_counted, three_way_report,
+        typed_date,
     },
     project::DEFAULT_SOURCES,
 };
@@ -24,6 +26,9 @@ use cli::*;
 use response::{Output, omit_hashes};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
+
+/// The version of the form of the responses, which `doctor` tells.
+const RESPONSE_VERSION: u32 = 1;
 
 /// Takes the lock of the commands that change the documents of the project
 /// at `root`, held until the file is closed.
@@ -49,7 +54,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
         Command::Spec { command } => return spec_command::execute(command, output),
         Command::Doctor { names } => {
             let mut report = arp4_cli::capabilities();
-            report["cli"] = json!({"response_version":1,"format":"json","max_response_bytes":response::MAX_RESPONSE_BYTES,"default_limit":20,"max_limit":100});
+            report["cli"] = json!({"response_version":RESPONSE_VERSION,"format":"json","max_response_bytes":response::MAX_RESPONSE_BYTES,"default_limit":response::DEFAULT_ITEMS,"max_limit":response::MOST_ITEMS});
             // The prose limitations duplicate the skill text; capabilities stay.
             if !output.full {
                 report.as_object_mut().unwrap().remove("limitations");
@@ -408,7 +413,17 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         responses.push(result);
                     }
                     let (documents, tables) = tables.into_values();
-                    let result = if query.len() == 1 {
+                    // Hits in several versions of a document do not tell which
+                    // came first.
+                    let named: Vec<String> = documents
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|documents| documents.values())
+                        .filter_map(|document| document["document_id"].as_str())
+                        .map(str::to_owned)
+                        .collect();
+                    let history = store.version_histories(&named, 2)?;
+                    let mut result = if query.len() == 1 {
                         let mut result = responses.pop().unwrap();
                         result["documents"] = documents;
                         result["tables"] = tables;
@@ -423,6 +438,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         }
                         result
                     };
+                    if let Some(history) = history {
+                        result["version_history"] = history;
+                    }
                     if query.len() > 1 {
                         match output.fit_search_batch(result) {
                             Ok(result) => output.emit(result, ok),
@@ -552,7 +570,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     let mut result = store.edit_values(id, proposal, &request, dry_run)?;
                     // The request gave each edit's before, and it was checked.
                     if !output.full
-                        && let Some(edits) = result["written"]["edits"].as_array_mut()
+                        && let Some(edits) = result
+                            .pointer_mut("/written/edits")
+                            .and_then(Value::as_array_mut)
                     {
                         for edit in edits {
                             edit.as_object_mut().map(|edit| edit.remove("before"));
@@ -955,17 +975,32 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     actor,
                     reason,
                 } => store.relocate(&from, &to, &actor, &reason)?,
-                DocumentCommand::Versions { source, separate } => {
+                DocumentCommand::Versions {
+                    source,
+                    separate,
+                    order,
+                    made,
+                    from,
+                    forget,
+                } => {
                     if !separate.is_empty() {
                         store.separate_versions(&separate)?
+                    } else if !order.is_empty() {
+                        store.order_versions(&order)?
+                    } else if let Some(id) = made {
+                        store.made_from(&id, &from)?
+                    } else if let Some(id) = forget {
+                        store.forget_made_from(&id)?
                     } else {
                         let mut found = store.versions(source.as_deref())?;
                         let candidates = found["candidates"].take();
                         let mut result = output.page(serde_json::from_value(candidates)?);
-                        result["superseded"] = found["superseded"].take();
+                        for key in ["superseded", "made_from"] {
+                            result[key] = found[key].take();
+                        }
                         if result["page"]["total"] != 0 {
                             result["detail"] = json!(
-                                "Changes nothing. Ask the user which is current unless they said; then documents supersede <earlier> --by <current> (its original stays), or documents versions --separate <ID>... for documents of their own."
+                                "Changes nothing. To compare versions or keep their change history: documents compare, or documents versions --order <earliest>... <latest>, then documents history. To leave earlier ones out of searches, ask the user which is current unless they said; then documents supersede <earlier> --by <current> (its original stays), or documents versions --separate <ID>... for documents of their own."
                             );
                         }
                         output.emit(result, true);
@@ -1384,6 +1419,79 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     };
                     return Ok(true);
                 }
+                DocumentCommand::Compare {
+                    before,
+                    after,
+                    base,
+                    format,
+                    out,
+                } => {
+                    ensure!(
+                        out.is_some() || matches!(format, Format::Json),
+                        "--format markdown requires --out; stdout is JSON"
+                    );
+                    let mut result = match &base {
+                        Some(base) => store.compare_with_base(base, &before, &after)?,
+                        None => store.compare_originals(&before, &after)?,
+                    };
+                    let changes = array(&result["changes"])?;
+                    let summary = match base {
+                        Some(_) => sides_counted(changes),
+                        None => changes_counted(changes),
+                    };
+                    if let Some(path) = out {
+                        let path = save_report(&store, path, &format, &result, || match base {
+                            Some(_) => three_way_report(&result),
+                            None => comparison_report(&result),
+                        })?;
+                        output.emit(
+                            json!({"state":"saved","report":path,"summary":summary}),
+                            true,
+                        );
+                    } else {
+                        let changes = result["changes"].take();
+                        let mut page = output.page(serde_json::from_value(changes)?);
+                        for key in ["base", "a", "b", "before", "after", "detail"] {
+                            if let Some(value) = result.get(key) {
+                                page[key] = value.clone();
+                            }
+                        }
+                        page["summary"] = summary;
+                        output.emit(page, true);
+                    }
+                    return Ok(true);
+                }
+                DocumentCommand::History {
+                    originals,
+                    by,
+                    format,
+                    out,
+                } => {
+                    ensure!(
+                        out.is_some() || matches!(format, Format::Json),
+                        "--format markdown requires --out; stdout is JSON"
+                    );
+                    let mut result = store.version_history(&originals, by)?;
+                    if let Some(path) = out {
+                        let path = save_report(&store, path, &format, &result, || {
+                            history_report(&result, by)
+                        })?;
+                        output.emit(
+                            json!({"state":"saved","report":path,"versions":result["versions"]}),
+                            true,
+                        );
+                    } else {
+                        let changes = result["changes"].take();
+                        let mut page = output.page(serde_json::from_value(changes)?);
+                        for key in ["versions", "other_versions"] {
+                            if let Some(value) = result.get(key) {
+                                page[key] = value.clone();
+                            }
+                        }
+                        output.emit(page, true);
+                    }
+                    return Ok(true);
+                }
                 command @ (DocumentCommand::Rows { .. }
                 | DocumentCommand::Columns { .. }
                 | DocumentCommand::Sheets { .. }
@@ -1578,7 +1686,7 @@ fn compact_search_state(item: &mut Value) {
     if state.get("content_differs_from_extraction") == Some(&json!(true)) {
         state.insert(
             "detail".into(),
-            json!("hits read the original as extracted: their rows, addresses and values are those before the edits recorded since. Read the cells as they stand now, at the addresses edits name them by, with documents extraction-read"),
+            json!("hits read the original as extracted: their rows, addresses and values are those before the edits recorded since, and a hit's address may be another row now. To edit, read the sheet with documents extraction-read --sheet <sheet>, not the hit's address with --cell, and find the row there by its name"),
         );
     }
 }
@@ -1782,24 +1890,7 @@ fn insert_kind(
         (None, Some(before)) => Position::Before(before),
         (None, None) => unreachable!("clap requires --after or --before"),
     };
-    let values = values
-        .map(|path| {
-            let (text, json) = if path.as_os_str() == "-" {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-                (text, false)
-            } else {
-                let text = fs::read_to_string(&path)
-                    .with_context(|| format!("read {}", path.display()))?;
-                (text, path.extension().is_some_and(|e| e == "json"))
-            };
-            // Windows PowerShell 5.1 writes UTF-8 files with a byte order mark.
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            parse(text, json).map_err(|error| {
-                anyhow::Error::new(Rejection(json!({"code":"invalid_values","message":format!("--values is not valid YAML or JSON: {error:#}")})))
-            })
-        })
-        .transpose()?;
+    let values = values.map(|path| values_file(&path)).transpose()?;
     Ok(EditKind::Insert {
         position,
         count,
@@ -1969,38 +2060,40 @@ fn edit_slides(store: &Store, command: SlideCommand, include_hashes: bool) -> Re
 
 /// Runs a shape edit and reports it with the check state it leaves.
 fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Result<Value> {
-    let properties =
-        |place: Option<&ShapePlace>, look: Option<&ShapeLook>, name: Option<&String>| {
-            let mut properties = serde_json::Map::new();
-            if let Some(place) = place {
-                for (key, value) in [
-                    ("left", place.left),
-                    ("top", place.top),
-                    ("width", place.width),
-                    ("height", place.height),
-                    ("rotation", place.rotation),
-                ] {
-                    if let Some(value) = value {
-                        properties.insert(key.into(), json!(value));
-                    }
+    let properties = |place: Option<&ShapePlace>,
+                      fill: Option<&String>,
+                      line: Option<&ShapeLine>,
+                      name: Option<&String>| {
+        let mut properties = serde_json::Map::new();
+        if let Some(place) = place {
+            for (key, value) in [
+                ("left", place.left),
+                ("top", place.top),
+                ("width", place.width),
+                ("height", place.height),
+                ("rotation", place.rotation),
+            ] {
+                if let Some(value) = value {
+                    properties.insert(key.into(), json!(value));
                 }
             }
-            if let Some(look) = look {
-                if let Some(fill) = &look.fill {
-                    properties.insert("fill".into(), json!(fill));
-                }
-                if let Some(line) = &look.line {
-                    properties.insert("line".into(), json!(line));
-                }
-                if let Some(weight) = look.line_weight {
-                    properties.insert("line_weight".into(), json!(weight));
-                }
+        }
+        if let Some(fill) = fill {
+            properties.insert("fill".into(), json!(fill));
+        }
+        if let Some(line) = line {
+            if let Some(color) = &line.line {
+                properties.insert("line".into(), json!(color));
             }
-            if let Some(name) = name {
-                properties.insert("name".into(), json!(name));
+            if let Some(weight) = line.line_weight {
+                properties.insert("line_weight".into(), json!(weight));
             }
-            Value::Object(properties)
-        };
+        }
+        if let Some(name) = name {
+            properties.insert("name".into(), json!(name));
+        }
+        Value::Object(properties)
+    };
     let (target, operation) = match command {
         ShapeCommand::Update {
             target,
@@ -2009,7 +2102,12 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             look,
             name,
         } => {
-            let properties = properties(Some(&place), Some(&look), name.as_ref());
+            let properties = properties(
+                Some(&place),
+                look.fill.as_ref(),
+                Some(&look.line),
+                name.as_ref(),
+            );
             (
                 target,
                 json!({"kind":"update_shape","shape":shape,"properties":properties}),
@@ -2023,7 +2121,7 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             look,
             text,
         } => {
-            let mut operation = json!({"kind":"add_shape","shape_type":shape_type,"name":name,"properties":properties(Some(&place), Some(&look), None)});
+            let mut operation = json!({"kind":"add_shape","shape_type":shape_type,"name":name,"properties":properties(Some(&place), look.fill.as_ref(), Some(&look.line), None)});
             if let Some(text) = text {
                 operation["text"] = json!(text);
             }
@@ -2039,7 +2137,7 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             description,
             place,
         } => {
-            let mut operation = json!({"kind":"add_picture","asset":asset,"name":name,"properties":properties(Some(&place), None, None)});
+            let mut operation = json!({"kind":"add_picture","asset":asset,"name":name,"properties":properties(Some(&place), None, None, None)});
             if let Some(description) = description {
                 operation["description"] = json!(description);
             }
@@ -2061,12 +2159,12 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             from_site,
             to,
             to_site,
-            look,
+            line,
         } => (
             target,
             json!({"kind":"add_connector","connector_type":connector_type,"name":name,
                 "begin":{"shape":from,"site":from_site},"end":{"shape":to,"site":to_site},
-                "properties":properties(None, Some(&look), None)}),
+                "properties":properties(None, None, Some(&line), None)}),
         ),
     };
     let mut operation = operation;
@@ -2154,7 +2252,106 @@ fn add_image(store: &Store, command: ImageCommand, include_hashes: bool) -> Resu
     edit_report(store, id, proposal, result, include_hashes)
 }
 
-fn format_cells(store: &Store, args: FormatArgs, include_hashes: bool) -> Result<Value> {
+/// Which document an edit is of, as its command names it.
+struct SettingTarget {
+    document: String,
+    proposal: bool,
+    adopted: bool,
+}
+
+/// Whether [`cell_setting`] reads `command`.
+fn is_cell_setting(command: &DocumentCommand) -> bool {
+    matches!(
+        command,
+        DocumentCommand::Format(_)
+            | DocumentCommand::Links { .. }
+            | DocumentCommand::Notes { .. }
+            | DocumentCommand::Validations { .. }
+            | DocumentCommand::ConditionalFormats { .. }
+            | DocumentCommand::Cells {
+                command: CellCommand::Copy { .. },
+            }
+            | DocumentCommand::Tables {
+                command: TableCommand::Convert { .. },
+            }
+    )
+}
+
+/// The edit of a command that sets formats, links, notes, validations or
+/// conditional formats, copies cells or makes a table of them, and the
+/// document it is of.
+fn cell_setting(command: DocumentCommand) -> Result<(SettingTarget, CellSetting)> {
+    let (cells, kind, settings) = match command {
+        DocumentCommand::Format(args) => return Ok(format_edit(args)),
+        DocumentCommand::Links { command } => link_settings(*command),
+        DocumentCommand::Notes { command } => note_settings(*command),
+        DocumentCommand::Validations { command } => validation_settings(*command)?,
+        DocumentCommand::ConditionalFormats { command } => conditional_format_settings(*command)?,
+        DocumentCommand::Cells {
+            command:
+                CellCommand::Copy {
+                    cells,
+                    to,
+                    formats_only,
+                    values_only,
+                },
+        } => {
+            if cells.vba_unchanged {
+                return Err(arp4_cli::documents::invalid_rule(
+                    "--vba-unchanged applies to row, column and cell shifts; a copy moves no cell",
+                ));
+            }
+            let target = SettingTarget {
+                document: cells.document,
+                proposal: cells.proposal,
+                adopted: cells.adopted,
+            };
+            let request = CopyRequest {
+                sheet: cells.sheet,
+                range: cells.range,
+                to,
+                formats: !values_only,
+                values: !formats_only,
+                id: cells.id,
+                reason: cells.reason,
+                base: cells.base,
+                dry_run: cells.dry_run,
+            };
+            return Ok((target, CellSetting::Copy(Box::new(request))));
+        }
+        DocumentCommand::Tables {
+            command: TableCommand::Convert { cells, name, style },
+        } => {
+            let settings = given(&[
+                ("name", name.map(Value::from)),
+                ("style", style.map(Value::from)),
+            ]);
+            (cells, "make_table", settings)
+        }
+        _ => anyhow::bail!("the command sets no format or object of cells"),
+    };
+    let (target, request) = object_request(cells, kind, settings);
+    Ok((target, CellSetting::Object(Box::new(request))))
+}
+
+/// Records the edit of a command [`cell_setting`] reads.
+fn record_cell_setting(
+    store: &Store,
+    target: &SettingTarget,
+    edit: &CellSetting,
+    include_hashes: bool,
+) -> Result<Value> {
+    let id = target.document.as_str();
+    let proposal = store.names_proposal(id, target.proposal, target.adopted)?;
+    let result = match edit {
+        CellSetting::Format(request) => store.format_cells(id, proposal, request)?,
+        CellSetting::Object(request) => store.edit_cell_objects(id, proposal, request)?,
+        CellSetting::Copy(request) => store.copy_cells(id, proposal, request)?,
+    };
+    edit_report(store, id, proposal, result, include_hashes)
+}
+
+fn format_edit(args: FormatArgs) -> (SettingTarget, CellSetting) {
     let request = FormatRequest {
         sheet: args.sheet,
         range: args.range,
@@ -2178,21 +2375,19 @@ fn format_cells(store: &Store, args: FormatArgs, include_hashes: bool) -> Result
         base: args.base,
         dry_run: args.dry_run,
     };
-    let (id, proposal) = (
-        args.document.as_str(),
-        store.names_proposal(&args.document, args.proposal, args.adopted)?,
-    );
-    let result = store.format_cells(id, proposal, &request)?;
-    edit_report(store, id, proposal, result, include_hashes)
+    let target = SettingTarget {
+        document: args.document,
+        proposal: args.proposal,
+        adopted: args.adopted,
+    };
+    (target, CellSetting::Format(Box::new(request)))
 }
 
-fn edit_cell_objects(
-    store: &Store,
+fn object_request(
     cells: ObjectArgs,
     kind: &str,
     settings: Value,
-    include_hashes: bool,
-) -> Result<Value> {
+) -> (SettingTarget, ObjectRequest) {
     let request = ObjectRequest {
         sheet: cells.sheet,
         range: cells.range,
@@ -2203,12 +2398,12 @@ fn edit_cell_objects(
         base: cells.base,
         dry_run: cells.dry_run,
     };
-    let (id, proposal) = (
-        cells.document.as_str(),
-        store.names_proposal(&cells.document, cells.proposal, cells.adopted)?,
-    );
-    let result = store.edit_cell_objects(id, proposal, &request)?;
-    edit_report(store, id, proposal, result, include_hashes)
+    let target = SettingTarget {
+        document: cells.document,
+        proposal: cells.proposal,
+        adopted: cells.adopted,
+    };
+    (target, request)
 }
 
 /// The settings a JSON object records, those given only.
@@ -2273,6 +2468,30 @@ fn operator(name: &str) -> &'static str {
     }
 }
 
+/// The formulas of the values `value1` and `value2` a rule compares with by
+/// `compared`, the choice of an option: two for a range, else one.
+fn compared_values(
+    of: Compared,
+    (option, compared): (&str, &str),
+    value1: Option<&str>,
+    value2: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut values = vec![of.value(value1.unwrap_or_default(), "--value1")?];
+    match (matches!(compared, "between" | "not-between"), value2) {
+        (true, Some(value)) => values.push(of.value(value, "--value2")?),
+        (true, None) => {
+            return Err(invalid_rule(format!("{option} {compared} needs --value2")));
+        }
+        (false, Some(_)) => {
+            return Err(invalid_rule(format!(
+                "{option} {compared} compares with --value1 alone; --value2 goes with between and not-between"
+            )));
+        }
+        (false, None) => {}
+    }
+    Ok(values)
+}
+
 fn validation_settings(command: ValidationCommand) -> Result<(ObjectArgs, &'static str, Value)> {
     let ValidationArgs {
         cells,
@@ -2306,28 +2525,26 @@ fn validation_settings(command: ValidationCommand) -> Result<(ObjectArgs, &'stat
         rule["formula1"] = json!(list_formula(&items)?);
     } else if let Some(source) = source {
         rule["type"] = json!("list");
-        rule["formula1"] = json!(rule_formula(&source, "--source")?);
+        rule["formula1"] = json!(rule_formula(&source, "--source", true)?);
     } else if let Some(formula) = formula {
         rule["type"] = json!("custom");
-        rule["formula1"] = json!(rule_formula(&formula, "--formula")?);
+        rule["formula1"] = json!(rule_formula(&formula, "--formula", false)?);
     } else if let Some(kind) = kind {
         rule["type"] = json!(if kind == "text-length" {
             "textLength"
         } else {
             kind.as_str()
         });
-        rule["operator"] = json!(operator(&compared));
-        rule["formula1"] = json!(rule_formula(
-            value1.as_deref().unwrap_or_default(),
-            "--value1"
-        )?);
-        if matches!(compared.as_str(), "between" | "not-between") {
-            let Some(value2) = &value2 else {
-                return Err(invalid_rule(format!(
-                    "--operator {compared} needs --value2"
-                )));
-            };
-            rule["formula2"] = json!(rule_formula(value2, "--value2")?);
+        let compared = compared.as_deref().unwrap_or("between");
+        rule["operator"] = json!(operator(compared));
+        let values = compared_values(
+            Compared::of_type(&kind),
+            ("--operator", compared),
+            value1.as_deref(),
+            value2.as_deref(),
+        )?;
+        for (key, value) in ["formula1", "formula2"].into_iter().zip(values) {
+            rule[key] = json!(value);
         }
     } else {
         return Err(invalid_rule("give --list, --source, --type or --formula"));
@@ -2386,21 +2603,16 @@ fn conditional_format_settings(
     let mut rule = json!({"format":format});
     if let Some(formula) = formula {
         rule["type"] = json!("expression");
-        rule["formulas"] = json!([rule_formula(&formula, "--formula")?]);
+        rule["formulas"] = json!([rule_formula(&formula, "--formula", false)?]);
     } else if let Some(compared) = cell_is {
         rule["type"] = json!("cellIs");
         rule["operator"] = json!(operator(&compared));
-        let mut formulas = vec![rule_formula(
-            value1.as_deref().unwrap_or_default(),
-            "--value1",
-        )?];
-        if matches!(compared.as_str(), "between" | "not-between") {
-            let Some(value2) = &value2 else {
-                return Err(invalid_rule(format!("--cell-is {compared} needs --value2")));
-            };
-            formulas.push(rule_formula(value2, "--value2")?);
-        }
-        rule["formulas"] = json!(formulas);
+        rule["formulas"] = json!(compared_values(
+            Compared::Cell,
+            ("--cell-is", &compared),
+            value1.as_deref(),
+            value2.as_deref(),
+        )?);
     }
     if stop {
         rule["stop"] = json!(true);
@@ -2412,34 +2624,9 @@ fn shift_cells(store: &Store, command: CellCommand, include_hashes: bool) -> Res
     let (cells, insertion, shift) = match command {
         CellCommand::Insert { cells, shift } => (cells, true, shift),
         CellCommand::Delete { cells, shift } => (cells, false, shift),
-        CellCommand::Copy {
-            cells,
-            to,
-            formats_only,
-            values_only,
-        } => {
-            if cells.vba_unchanged {
-                return Err(arp4_cli::documents::invalid_rule(
-                    "--vba-unchanged applies to row, column and cell shifts; a copy moves no cell",
-                ));
-            }
-            let request = CopyRequest {
-                sheet: cells.sheet,
-                range: cells.range,
-                to,
-                formats: !values_only,
-                values: !formats_only,
-                id: cells.id,
-                reason: cells.reason,
-                base: cells.base,
-                dry_run: cells.dry_run,
-            };
-            let (id, proposal) = (
-                cells.document.as_str(),
-                store.names_proposal(&cells.document, cells.proposal, cells.adopted)?,
-            );
-            let result = store.copy_cells(id, proposal, &request)?;
-            return edit_report(store, id, proposal, result, include_hashes);
+        copy @ CellCommand::Copy { .. } => {
+            let (target, edit) = cell_setting(DocumentCommand::Cells { command: copy })?;
+            return record_cell_setting(store, &target, &edit, include_hashes);
         }
     };
     let request = CellRequest {
@@ -2475,6 +2662,9 @@ fn edit_result(store: &Store, command: DocumentCommand, include_hashes: bool) ->
                 target.document.as_str(),
                 store.names_proposal(&target.document, target.proposal, target.adopted)?,
             );
+            if renumber.is_some() {
+                store.ensure_numbered_rows(id, proposal)?;
+            }
             let mut result = store.edit_sheet(id, proposal, &edit)?;
             // Numbers written by hand into the running numbers of a table are
             // checked against the records around them; the rows are in
@@ -2545,28 +2735,41 @@ fn edit_result(store: &Store, command: DocumentCommand, include_hashes: bool) ->
         DocumentCommand::Slides { command } => edit_slides(store, command, include_hashes)?,
         DocumentCommand::Shapes { command } => edit_shapes(store, command, include_hashes)?,
         DocumentCommand::Images { command } => add_image(store, command, include_hashes)?,
-        DocumentCommand::Format(args) => format_cells(store, args, include_hashes)?,
         DocumentCommand::Cells { command } => shift_cells(store, command, include_hashes)?,
-        DocumentCommand::Links { command } => {
-            let (cells, kind, settings) = link_settings(*command);
-            edit_cell_objects(store, cells, kind, settings, include_hashes)?
-        }
-        DocumentCommand::Notes { command } => {
-            let (cells, kind, settings) = note_settings(*command);
-            edit_cell_objects(store, cells, kind, settings, include_hashes)?
-        }
-        DocumentCommand::Validations { command } => {
-            let (cells, kind, settings) = validation_settings(*command)?;
-            edit_cell_objects(store, cells, kind, settings, include_hashes)?
-        }
-        DocumentCommand::ConditionalFormats { command } => {
-            let (cells, kind, settings) = conditional_format_settings(*command)?;
-            edit_cell_objects(store, cells, kind, settings, include_hashes)?
+        command @ (DocumentCommand::Format(_)
+        | DocumentCommand::Links { .. }
+        | DocumentCommand::Notes { .. }
+        | DocumentCommand::Validations { .. }
+        | DocumentCommand::ConditionalFormats { .. }) => {
+            let (target, edit) = cell_setting(command)?;
+            record_cell_setting(store, &target, &edit, include_hashes)?
         }
         DocumentCommand::Drawings { command } => place_drawing(store, command, include_hashes)?,
         DocumentCommand::Tables { command } => add_table(store, command, include_hashes)?,
         _ => anyhow::bail!("the command edits no layout, format or object of a document"),
     })
+}
+
+/// The command `step` names with its options, on the document `named`; a
+/// reference in it is to the `results` of the steps before, none for a
+/// command that is no step of a plan.
+fn edit_command(
+    step: &Value,
+    named: &[String],
+    results: Option<&[Value]>,
+) -> Result<DocumentCommand> {
+    let (_, arguments) = edit_steps::command_line(step, named, results)?;
+    let cli = <Cli as clap::Parser>::try_parse_from(&arguments).map_err(|error| {
+        let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+        let (message, mut details) = arguments::invalid(&error, &given);
+        details["code"] = json!("invalid_arguments");
+        details["message"] = json!(message);
+        anyhow::Error::new(Rejection(details))
+    })?;
+    let Command::Documents { command, .. } = cli.command else {
+        anyhow::bail!("a step is a documents command");
+    };
+    Ok(command)
 }
 
 /// The most steps one plan runs.
@@ -2610,30 +2813,71 @@ fn run_steps(
     };
     let before = store.snapshot_files(id, is_proposal)?;
     let mut results: Vec<Value> = vec![];
+    // The edits of the steps waiting to be recorded together, and the step
+    // each is of.
+    let mut batch: Option<SettingBatch> = None;
+    let mut waiting: Vec<usize> = vec![];
+    let record = |batch: &mut Option<SettingBatch>,
+                  waiting: &mut Vec<usize>,
+                  results: &mut Vec<Value>,
+                  now: usize| {
+        let steps = std::mem::take(waiting);
+        match batch.take().map(|batch| store.record_batch(&batch)) {
+            None => Ok(()),
+            Some(Ok(told)) => {
+                for (edit, notices) in told {
+                    add_notices(&mut results[steps[edit]], notices);
+                }
+                Ok(())
+            }
+            Some(Err(refusal)) => {
+                Err((refusal.edit.map_or(now, |edit| steps[edit]), refusal.error))
+            }
+        }
+    };
+    let mut refused: Option<(usize, anyhow::Error)> = None;
     for (index, step) in steps.iter().enumerate() {
         let name = step["command"].as_str().unwrap_or_default().to_owned();
-        let outcome = (|| -> Result<Value> {
+        let outcome = (|| -> Result<Value, (usize, anyhow::Error)> {
+            let of_this = |error: anyhow::Error| (index, error);
             // Values take their edits here, based on the document as the
             // steps before leave it.
             if name.split_whitespace().next_back() == Some("values") {
-                let (base, source) = store.edit_bases(id, is_proposal)?;
+                record(&mut batch, &mut waiting, &mut results, index)?;
+                let (base, source) = store.edit_bases(id, is_proposal).map_err(of_this)?;
                 let request = json!({"base":base,"source_sha256":source,
                     "actor":step["actor"].as_str().unwrap_or("documents edit"),
                     "reason":step["reason"],"edits":step["edits"]});
-                return store.edit_values(id, is_proposal, &request, false);
+                return store
+                    .edit_values(id, is_proposal, &request, false)
+                    .map_err(of_this);
             }
-            let (_, arguments) = edit_steps::command_line(step, &named, &results)?;
-            let cli = <Cli as clap::Parser>::try_parse_from(&arguments).map_err(|error| {
-                let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
-                let (message, mut details) = arguments::invalid(&error, &given);
-                details["code"] = json!("invalid_arguments");
-                details["message"] = json!(message);
-                anyhow::Error::new(Rejection(details))
-            })?;
-            let Command::Documents { command, .. } = cli.command else {
-                anyhow::bail!("a step is a documents command");
-            };
-            edit_result(store, command, false)
+            let command = edit_command(step, &named, Some(&results)).map_err(of_this)?;
+            if is_cell_setting(&command) {
+                let (target, edit) = cell_setting(command).map_err(of_this)?;
+                if edit.waits() {
+                    loop {
+                        if batch.is_none() {
+                            let new = store.setting_batch(id, is_proposal, &edit);
+                            batch = Some(new.map_err(of_this)?);
+                        }
+                        let gathered = batch.as_mut().expect("made above");
+                        let added = gathered.add(store, &edit, &Unwritten::new());
+                        let Some(result) = added.map_err(of_this)? else {
+                            record(&mut batch, &mut waiting, &mut results, index)?;
+                            continue;
+                        };
+                        if result["state"] == "written" {
+                            waiting.push(index);
+                        }
+                        return Ok(result);
+                    }
+                }
+                record(&mut batch, &mut waiting, &mut results, index)?;
+                return record_cell_setting(store, &target, &edit, false).map_err(of_this);
+            }
+            record(&mut batch, &mut waiting, &mut results, index)?;
+            edit_result(store, command, false).map_err(of_this)
         })();
         match outcome {
             Ok(mut result) => {
@@ -2646,27 +2890,44 @@ fn run_steps(
                 result["command"] = json!(name);
                 results.push(result);
             }
-            Err(error) => {
-                store.restore_files(id, is_proposal, &before)?;
-                let mut refused = rejection(&error).cloned().unwrap_or_else(
-                    || json!({"code":"operation_failed","message":format!("{error:#}")}),
-                );
-                // A file a step names by a relative path is read from the
-                // folder arp4 runs in, not from the folder of the steps file.
-                let missing = error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                });
-                if missing && let Ok(folder) = std::env::current_dir() {
-                    refused["paths"] = json!(format!(
-                        "a relative path in a step is read from the folder arp4 runs in, {}, not from the folder of the steps file: give the path from there, or an absolute path",
-                        folder.display()
-                    ));
-                }
-                return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":refused,"completed":index})).into());
+            Err(refusal) => {
+                // An edit of a step before that still waits may be refused
+                // too: the first refusal is the one told.
+                let earlier = record(&mut batch, &mut waiting, &mut results, index).err();
+                refused = Some(earlier.unwrap_or(refusal));
+                break;
             }
         }
+    }
+    if refused.is_none() {
+        refused = record(
+            &mut batch,
+            &mut waiting,
+            &mut results,
+            steps.len().saturating_sub(1),
+        )
+        .err();
+    }
+    if let Some((index, error)) = refused {
+        store.restore_files(id, is_proposal, &before)?;
+        let name = steps[index]["command"].as_str().unwrap_or_default();
+        let mut payload = rejection(&error)
+            .cloned()
+            .unwrap_or_else(|| json!({"code":"operation_failed","message":format!("{error:#}")}));
+        // A file a step names by a relative path is read from the
+        // folder arp4 runs in, not from the folder of the steps file.
+        let missing = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        });
+        if missing && let Ok(folder) = std::env::current_dir() {
+            payload["paths"] = json!(format!(
+                "a relative path in a step is read from the folder arp4 runs in, {}, not from the folder of the steps file: give the path from there, or an absolute path",
+                folder.display()
+            ));
+        }
+        return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":payload,"completed":index})).into());
     }
     if dry_run {
         store.restore_files(id, is_proposal, &before)?;
@@ -2679,6 +2940,13 @@ fn run_steps(
     }
     let result = json!({"state":if dry_run {"planned"} else {"written"},"steps":results});
     edit_report(store, id, is_proposal, result, include_hashes)
+}
+
+/// Adds to the `result` of an edit what the trial write told of it.
+fn add_notices(result: &mut Value, notices: Value) {
+    if let (Some(result), Value::Object(notices)) = (result.as_object_mut(), notices) {
+        result.extend(notices);
+    }
 }
 
 /// The characters of what a script printed that its response keeps.
@@ -2708,11 +2976,35 @@ struct ScriptHost<'a> {
     sheets: Option<Vec<Value>>,
     /// The value edits not written yet, and where each cell's edit is.
     pending: Vec<Value>,
-    placed: std::collections::BTreeMap<(String, String), usize>,
+    placed: Unwritten,
     /// What was written: the value edits, and the results of the commands.
     values: usize,
     written: Vec<Value>,
+    /// The edits written that `written` does not list: the reply to each
+    /// request lists the first ones alone.
+    unlisted: usize,
     commands: Vec<Value>,
+    /// The edits of commands waiting to be recorded together, and for each
+    /// the number of its call and the place of its result in `commands`.
+    batch: Option<SettingBatch>,
+    waiting: Vec<(usize, usize)>,
+    /// The calls that gave such an edit.
+    asked: usize,
+    gathering: Gathering,
+    /// The call whose edit the trial write refused, after the script went
+    /// on: the script is run again to refuse it there.
+    refused: Option<(usize, Value)>,
+}
+
+/// How a run of a script records the edits that can wait for others.
+enum Gathering {
+    /// Together, as late as what the script reads allows.
+    Together,
+    /// Together, but for the one of the call numbered so, which is refused
+    /// for the reason a run before found.
+    Refusing(usize, Value),
+    /// Each when it is given: the script went on after a refusal.
+    OneByOne,
 }
 
 impl ScriptHost<'_> {
@@ -2735,8 +3027,110 @@ impl ScriptHost<'_> {
         })
     }
 
-    /// Writes the value edits waiting, as one request.
+    /// Whether the values waiting are of after the edits waiting: one of
+    /// those depends on the values of its cells as it was given.
+    fn values_after(&self) -> bool {
+        self.batch.as_ref().is_some_and(SettingBatch::reads)
+    }
+
+    /// Writes the edits waiting, then the values waiting: those given before
+    /// an edit that depends on them were written when it was given, and a
+    /// date is read with the number format an edit waiting gives its cell.
     fn flush(&mut self) -> Result<()> {
+        self.flush_batch()?;
+        self.flush_values()
+    }
+
+    /// Records the edits waiting, together.
+    fn flush_batch(&mut self) -> Result<()> {
+        let Some(batch) = self.batch.take() else {
+            return Ok(());
+        };
+        let calls = std::mem::take(&mut self.waiting);
+        if batch.pastes() {
+            self.sheets = None;
+        }
+        match self.store.record_batch(&batch) {
+            Ok(told) => {
+                for (edit, notices) in told {
+                    if let Some(result) = self.commands.get_mut(calls[edit].1) {
+                        add_notices(result, notices);
+                    }
+                }
+                Ok(())
+            }
+            Err(refusal) => {
+                if let (Some(edit), Some(payload)) = (refusal.edit, rejection(&refusal.error)) {
+                    self.refused = Some((calls[edit].0, payload.clone()));
+                }
+                Err(refusal.error)
+            }
+        }
+    }
+
+    /// Writes what waits that changes the cells a script reads: the values,
+    /// and the edits that give cells values or are of before them.
+    fn flush_cells(&mut self) -> Result<()> {
+        if self.batch.as_ref().is_some_and(SettingBatch::pastes) {
+            return self.flush();
+        }
+        self.flush_given()
+    }
+
+    /// Writes the values waiting, and before them the edits waiting that
+    /// they are of after: one that depends on the values of its cells, or
+    /// for a date any, as its cell may be given its number format.
+    fn flush_given(&mut self) -> Result<()> {
+        let dates = |edit: &Value| edit["after"].as_str().is_some_and(typed_date);
+        if self.batch.is_some()
+            && !self.pending.is_empty()
+            && (self.values_after() || self.pending.iter().any(dates))
+        {
+            return self.flush();
+        }
+        self.flush_values()
+    }
+
+    /// Records `edit`, or lets it wait for others.
+    fn setting(&mut self, target: &SettingTarget, edit: &CellSetting) -> Result<Value> {
+        let call = self.asked;
+        self.asked += 1;
+        if let Gathering::Refusing(refused, payload) = &self.gathering
+            && *refused == call
+        {
+            return Err(Rejection(payload.clone()).into());
+        }
+        if matches!(self.gathering, Gathering::OneByOne) || !edit.waits() {
+            self.flush()?;
+            if edit.pastes() {
+                self.sheets = None;
+            }
+            return record_cell_setting(self.store, target, edit, false);
+        }
+        if edit.reads() && !self.values_after() {
+            self.flush_given()?;
+        }
+        let mut result = loop {
+            if self.batch.is_none() {
+                self.batch = Some(self.store.setting_batch(self.id, self.proposal, edit)?);
+            }
+            let batch = self.batch.as_mut().expect("made above");
+            match batch.add(self.store, edit, &self.placed)? {
+                Some(result) => break result,
+                None => self.flush()?,
+            }
+        };
+        if result["state"] == "written" {
+            self.waiting.push((call, self.commands.len()));
+        }
+        if self.proposal {
+            result["proposal"] = json!(true);
+        }
+        Ok(result)
+    }
+
+    /// Writes the value edits waiting, as one request.
+    fn flush_values(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -2750,6 +3144,7 @@ impl ScriptHost<'_> {
         if let Some(edits) = result["written"]["edits"].as_array() {
             self.written.extend(edits.iter().cloned());
         }
+        self.unlisted += result["written"]["more"].as_u64().unwrap_or(0) as usize;
         self.pending.clear();
         self.placed.clear();
         self.sheets = None;
@@ -2768,6 +3163,14 @@ impl ScriptHost<'_> {
     /// What the cell `address` of `sheet` holds now: its formula, or else
     /// its value.
     fn held(&mut self, sheet: &str, address: &str) -> Result<Value> {
+        // What a copy waiting left in the cell is not in the document yet.
+        if let Some(batch) = &self.batch {
+            match batch.left_at(sheet, arp4_cli::excel::coordinate(address)?) {
+                Left::Holds(value) => return Ok(value.clone()),
+                Left::Unsettled => self.flush()?,
+                Left::Nothing => {}
+            }
+        }
         let found = array(&self.sheet(sheet)?["cells"])?
             .iter()
             .find(|cell| cell["address"] == address);
@@ -2792,7 +3195,8 @@ impl ScriptHost<'_> {
                 format!("the value for {address} is a text, a number, True, False or None"),
             ));
         }
-        let key = (sheet.to_owned(), address.clone());
+        let (column, row) = arp4_cli::excel::coordinate(&address)?;
+        let key = (sheet.to_owned(), (row, column));
         if let Some(&index) = self.placed.get(&key) {
             self.pending[index]["after"] = value.clone();
             if formula {
@@ -2951,11 +3355,10 @@ impl ScriptHost<'_> {
             return Err(Self::refusal(
                 "invalid_command",
                 format!(
-                    "run takes an edit command of documents, such as run(\"rows insert\", sheet=.., after=..) or run(\"format\", sheet=.., cells=.., bold=True); values are written with write() and update(), not {command}"
+                    "run takes an edit command of documents, such as run(\"rows insert\", sheet=.., after=..) or run(\"format\", sheet=.., range=.., bold=True); values are written with write() and update(), not {command}"
                 ),
             ));
         }
-        self.flush()?;
         let mut step = options.clone();
         step["command"] = json!(name);
         if step.get("reason").is_none() && edit_steps::takes(&name, "reason") {
@@ -2970,18 +3373,17 @@ impl ScriptHost<'_> {
             }
             .into(),
         ];
-        let (_, arguments) = edit_steps::command_line(&step, &named, &[])?;
-        let cli = <Cli as clap::Parser>::try_parse_from(&arguments).map_err(|error| {
-            let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
-            let (message, mut details) = arguments::invalid(&error, &given);
-            details["code"] = json!("invalid_arguments");
-            details["message"] = json!(message);
-            anyhow::Error::new(Rejection(details))
-        })?;
-        let Command::Documents { command, .. } = cli.command else {
-            anyhow::bail!("run takes a documents command");
+        let command = edit_command(&step, &named, None)?;
+        // An edit of cells that moves none waits for others to be recorded
+        // with; the others change where the cells the script reads are.
+        let mut result = if is_cell_setting(&command) {
+            let (target, edit) = cell_setting(command)?;
+            self.setting(&target, &edit)?
+        } else {
+            self.flush()?;
+            self.sheets = None;
+            edit_result(self.store, command, false)?
         };
-        let mut result = edit_result(self.store, command, false)?;
         if let Some(members) = result.as_object_mut() {
             for key in [
                 "check",
@@ -2995,12 +3397,14 @@ impl ScriptHost<'_> {
             }
         }
         result["command"] = json!(name);
-        self.sheets = None;
         self.commands.push(result.clone());
         Ok(result)
     }
 
     fn serve(&mut self, function: &str, given: &Value) -> Result<Value> {
+        // An edit given before was refused: the script is run again to be
+        // told so at that call, and what it does now is not kept.
+        anyhow::ensure!(self.refused.is_none(), "an edit given before was refused");
         Ok(match function {
             "sheets" => self
                 .sheets()?
@@ -3008,7 +3412,7 @@ impl ScriptHost<'_> {
                 .map(|sheet| sheet["name"].clone())
                 .collect(),
             "cells" => {
-                self.flush()?;
+                self.flush_cells()?;
                 let cells = array(&self.sheet(string(&given["sheet"])?)?["cells"])?;
                 let mut shown = vec![];
                 for cell in cells {
@@ -3026,7 +3430,7 @@ impl ScriptHost<'_> {
                 Value::Array(shown)
             }
             "table" => {
-                self.flush()?;
+                self.flush_cells()?;
                 self.table(string(&given["sheet"])?, &given["header"])?
             }
             "write" => {
@@ -3093,7 +3497,8 @@ fn run_script(
     );
     let before = store.snapshot_files(id, is_proposal)?;
     let before_content = store.content_of(id, is_proposal)?;
-    let mut host = ScriptHost {
+    let arguments = Value::Object(arguments);
+    let host_for = |gathering: Gathering| ScriptHost {
         store,
         id,
         proposal: is_proposal,
@@ -3104,22 +3509,47 @@ fn run_script(
         placed: Default::default(),
         values: 0,
         written: vec![],
+        unlisted: 0,
         commands: vec![],
+        batch: None,
+        waiting: vec![],
+        asked: 0,
+        gathering,
+        refused: None,
     };
-    let outcome = {
-        let mut serve = |function: &str, given: Value| host.serve(function, &given);
-        script::evaluate(&name, source, &Value::Object(arguments), &mut serve)
-    }
-    .and_then(|printed| {
-        // The edits waiting when the script ends are written last.
-        host.flush().map_err(|error| {
-            let refused = rejection(&error).cloned().unwrap_or_else(
-                || json!({"code":"operation_failed","message":format!("{error:#}")}),
-            );
-            anyhow::Error::new(Rejection(json!({"code":"script_failed","message":format!("the values the script set were refused, so nothing is recorded: {}", refused["message"].as_str().unwrap_or_default()),"error":refused})))
-        })?;
-        Ok(printed)
-    });
+    let mut host = host_for(Gathering::Together);
+    let outcome = loop {
+        let outcome = {
+            let mut serve = |function: &str, given: Value| host.serve(function, &given);
+            script::evaluate(&name, source, &arguments, &mut serve)
+        }
+        .and_then(|printed| {
+            // The edits waiting when the script ends are written last.
+            host.flush().map_err(|error| {
+                let refused = rejection(&error).cloned().unwrap_or_else(
+                    || json!({"code":"operation_failed","message":format!("{error:#}")}),
+                );
+                anyhow::Error::new(Rejection(json!({"code":"script_failed","message":format!("the values the script set were refused, so nothing is recorded: {}", refused["message"].as_str().unwrap_or_default()),"error":refused})))
+            })?;
+            Ok(printed)
+        });
+        // Where the script failed with edits waiting, one of them may be
+        // refused: that comes before what failed later.
+        if outcome.is_err() && host.refused.is_none() {
+            host.flush().ok();
+        }
+        // An edit recorded with others was refused once the script had gone
+        // on. Run again, the script is refused it where it gave it, as it is
+        // when each edit is recorded at once.
+        let Some((call, payload)) = host.refused.take() else {
+            break outcome;
+        };
+        store.restore_files(id, is_proposal, &before)?;
+        host = host_for(match host.gathering {
+            Gathering::Together => Gathering::Refusing(call, payload),
+            _ => Gathering::OneByOne,
+        });
+    };
     let printed = match outcome {
         Ok(printed) => printed,
         Err(error) => {
@@ -3133,7 +3563,7 @@ fn run_script(
         // A condition that chose too many cells or too few: nothing is
         // recorded, and the first values written tell which were chosen.
         store.restore_files(id, is_proposal, &before)?;
-        host.written.truncate(10);
+        host.written.truncate(WRITTEN_LISTED);
         return Err(Rejection(json!({
             "code":"values_differ",
             "message":format!("the script wrote {} values, not the {expected} --expect-values names, so nothing is recorded: change the condition that chooses the cells, or --expect-values when the request names another number", host.values),
@@ -3150,8 +3580,8 @@ fn run_script(
         "commands":host.commands,
     });
     if !host.written.is_empty() {
-        let more = host.written.len().saturating_sub(10);
-        host.written.truncate(10);
+        let more = host.written.len().saturating_sub(WRITTEN_LISTED) + host.unlisted;
+        host.written.truncate(WRITTEN_LISTED);
         result["written"] = json!({"edits":host.written});
         if more > 0 {
             result["written"]["more"] = json!(more);
@@ -3308,6 +3738,7 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
         reason,
         base,
         dry_run,
+        vba_unchanged,
     ) = match command {
         TableCommand::Add {
             document,
@@ -3322,9 +3753,21 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
             reason,
             base,
             dry_run,
+            vba_unchanged,
         } => (
-            document, proposal, adopted, sheet, at, values, like, make_room, id, reason, base,
+            document,
+            proposal,
+            adopted,
+            sheet,
+            at,
+            values,
+            like,
+            make_room,
+            id,
+            reason,
+            base,
             dry_run,
+            vba_unchanged,
         ),
         TableCommand::Append {
             document,
@@ -3337,18 +3780,9 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
             reason,
             base,
             dry_run,
+            vba_unchanged,
         } => {
-            let given =
-                request_file(std::path::Path::new(&values)).map_err(|error| {
-                    match rejection(&error) {
-                        Some(payload) => {
-                            let mut payload = payload.clone();
-                            payload["code"] = json!("invalid_values");
-                            anyhow::Error::new(Rejection(payload))
-                        }
-                        None => error,
-                    }
-                })?;
+            let given = values_file(std::path::Path::new(&values))?;
             let records = given
                     .get("records")
                     .unwrap_or(&given)
@@ -3371,6 +3805,7 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
                 reason,
                 base,
                 dry_run,
+                vba_unchanged,
             };
             let (id, proposal) = (
                 document.as_str(),
@@ -3379,15 +3814,9 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
             let result = store.add_records(id, proposal, &request)?;
             return edit_report(store, id, proposal, result, include_hashes);
         }
-        TableCommand::Convert { cells, name, style } => {
-            let mut settings = json!({});
-            if let Some(name) = name {
-                settings["name"] = json!(name);
-            }
-            if let Some(style) = style {
-                settings["style"] = json!(style);
-            }
-            return edit_cell_objects(store, cells, "make_table", settings, include_hashes);
+        convert @ TableCommand::Convert { .. } => {
+            let (target, edit) = cell_setting(DocumentCommand::Tables { command: convert })?;
+            return record_cell_setting(store, &target, &edit, include_hashes);
         }
     };
     let invalid = |message: String| {
@@ -3395,18 +3824,7 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
             json!({"code":"invalid_values","message":message}),
         ))
     };
-    let (text, json) = if values == "-" {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-        (text, false)
-    } else {
-        let text = fs::read_to_string(&values).with_context(|| format!("read {values}"))?;
-        (text, values.ends_with(".json"))
-    };
-    // Windows PowerShell 5.1 writes UTF-8 files with a byte order mark.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let table = parse(text, json)
-        .map_err(|error| invalid(format!("--values is not valid YAML or JSON: {error:#}")))?;
+    let table = values_file(std::path::Path::new(&values))?;
     let shape = "--values gives {columns: [heading, ..], rows: [[value, ..], ..]}, a value for each heading in every row";
     let columns = table["columns"]
         .as_array()
@@ -3435,6 +3853,7 @@ fn add_table(store: &Store, command: TableCommand, include_hashes: bool) -> Resu
         reason,
         base,
         dry_run,
+        vba_unchanged,
     };
     let (id, proposal) = (
         document.as_str(),
@@ -3768,7 +4187,7 @@ const INTERNAL_RECORDS: [&str; 2] = ["document.yml", "layout.yml"];
 /// Replace an export report's detail arrays with counts under `summary` and drop
 /// verification hashes unless requested; the full report stays in `.report.json`.
 /// Returns the detail entries so a planning export can page through them.
-/// The most changes an apply reply lists of those it wrote.
+/// The most changes a reply of `apply` or `script` lists of those it wrote.
 const WRITTEN_LISTED: usize = 10;
 
 /// The first changes of values and formulas an apply wrote to its original,
@@ -3853,6 +4272,25 @@ fn summarize_export(report: &mut Value, include_hashes: bool) -> Result<Vec<Valu
     report["summary"] = counts;
     report.as_object_mut().unwrap().remove("schema_version");
     Ok(items)
+}
+
+/// Saves the complete `result` as the new report `path`: as JSON, or as the
+/// Markdown `markdown` gives.
+fn save_report(
+    store: &Store,
+    path: PathBuf,
+    format: &Format,
+    result: &Value,
+    markdown: impl FnOnce() -> Result<String>,
+) -> Result<PathBuf> {
+    let rendered = match format {
+        Format::Json => serde_json::to_string(result)?,
+        Format::Markdown => markdown()?,
+    };
+    let path = report_path(store, path)?;
+    ensure!(!path.exists(), "report already exists");
+    immutable(&path, rendered.as_bytes())?;
+    Ok(path)
 }
 
 /// Where a report given as `path` goes: resolved from the working directory,
@@ -4413,7 +4851,7 @@ fn with_base(
             json!([{"sheet":"<the name of the cell's sheet>","cell":"<the cell's address>","before":"<its value now>","after":"<the new value>"}])
         }
         ReadTarget::Element => {
-            json!([{"element":"<the element's ID>","before":"<its value now>","after":"<the new value>"}])
+            json!([{"sheet":"<the name of the element's page>","element":"<the element's ID>","before":"<its value now>","after":"<the new value>"}])
         }
     };
     if let Value::Object(members) = base {
@@ -4455,6 +4893,10 @@ fn first_import(store: &Store, document: Option<&str>, rows: &Value) -> Result<O
     }
     store.first_import()
 }
+
+/// The documents and proposals a page of check and status takes unless
+/// --limit gives another number: a row is short.
+const STATUS_ITEMS: u32 = 100;
 
 fn emit_status(
     output: &Output,
@@ -4511,7 +4953,7 @@ fn emit_status(
         // A row is short: a page takes up to a hundred of them, within the
         // size of a response.
         let pager = Output {
-            limit: output.limit.or(Some(100)),
+            limit: output.limit.or(Some(STATUS_ITEMS)),
             offset: output.offset,
             ..Output::default()
         };
@@ -4574,6 +5016,24 @@ fn list_by_state(page: &mut Value) {
 /// The request a command reads from the file `path`, or from standard input
 /// for `-`: JSON for a .json file, otherwise YAML (of which JSON is a part).
 fn request_file(path: &std::path::Path) -> Result<Value> {
+    let (text, json) = given_text(path)?;
+    parse(&text, json).map_err(|error| {
+        anyhow::Error::new(Rejection(json!({"code":"invalid_request","message":format!("{} is not valid YAML or JSON: {error:#}", path.display())})))
+    })
+}
+
+/// The values --values gives, by the numbers of rows, the letters of columns
+/// or the headings of a table: a key written as a number is its text.
+fn values_file(path: &std::path::Path) -> Result<Value> {
+    let (text, json) = given_text(path)?;
+    parse_keyed(&text, json).map_err(|error| {
+        anyhow::Error::new(Rejection(json!({"code":"invalid_values","message":format!("--values is not valid YAML or JSON: {error:#}")})))
+    })
+}
+
+/// The text of the file `path`, or of the standard input for `-`, and
+/// whether it is JSON by its name.
+fn given_text(path: &std::path::Path) -> Result<(String, bool)> {
     let (text, json) = if path.as_os_str() == "-" {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
@@ -4583,9 +5043,9 @@ fn request_file(path: &std::path::Path) -> Result<Value> {
         (text, path.extension().is_some_and(|e| e == "json"))
     };
     // Windows PowerShell 5.1 writes UTF-8 files with a byte order mark.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    parse(text, json).map_err(|error| {
-        anyhow::Error::new(Rejection(json!({"code":"invalid_request","message":format!("{} is not valid YAML or JSON: {error:#}", path.display())})))
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => (rest.to_owned(), json),
+        None => (text, json),
     })
 }
 

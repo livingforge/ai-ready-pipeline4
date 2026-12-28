@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::BTreeMap, ops::Range};
 
+/// The most lines of a TXT or Markdown original.
+const MOST_LINES: usize = 1_048_576;
+/// The most columns of a record, and the most fields in all, of a CSV or TSV
+/// original.
+const MOST_COLUMNS: usize = 16_384;
+const MOST_FIELDS: usize = 1_048_576;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TextPosition {
@@ -131,7 +138,7 @@ impl Cells {
 pub fn lines(raw: &str) -> Result<Sheet> {
     let text = Text::new(raw);
     ensure!(
-        text.starts.len() - usize::from(text.starts.last() == Some(&text.body.len())) <= 1_048_576,
+        text.starts.len() - usize::from(text.starts.last() == Some(&text.body.len())) <= MOST_LINES,
         "text document exceeds line budget"
     );
     let mut cells = Cells::new("text", "text:lines");
@@ -154,7 +161,7 @@ pub fn lines(raw: &str) -> Result<Sheet> {
 pub fn markdown(raw: &str) -> Result<Sheet> {
     let text = Text::new(raw);
     ensure!(
-        text.starts.len() - usize::from(text.starts.last() == Some(&text.body.len())) <= 1_048_576,
+        text.starts.len() - usize::from(text.starts.last() == Some(&text.body.len())) <= MOST_LINES,
         "text document exceeds line budget"
     );
     let parser = Parser::new_ext(
@@ -327,14 +334,14 @@ fn field_ranges(body: &str, delimiter: u8) -> Result<Vec<Vec<Range<usize>>>> {
         if b == delimiter || b == b'\r' || b == b'\n' {
             fields.push(start..i);
             ensure!(
-                fields.len() <= 16_384,
+                fields.len() <= MOST_COLUMNS,
                 "delimited text exceeds column/cell budget"
             );
             if b != delimiter {
                 if fields.len() != 1 || !fields[0].is_empty() {
                     count += fields.len();
                     ensure!(
-                        count <= 1_048_576,
+                        count <= MOST_FIELDS,
                         "delimited text exceeds column/cell budget"
                     );
                     records.push(std::mem::take(&mut fields));
@@ -362,7 +369,7 @@ fn field_ranges(body: &str, delimiter: u8) -> Result<Vec<Vec<Range<usize>>>> {
         fields.push(start..bytes.len());
         count += fields.len();
         ensure!(
-            fields.len() <= 16_384 && count <= 1_048_576,
+            fields.len() <= MOST_COLUMNS && count <= MOST_FIELDS,
             "delimited text exceeds column/cell budget"
         );
         records.push(fields);

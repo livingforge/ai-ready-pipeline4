@@ -1,6 +1,6 @@
 # 意味判断に絞った設計書生成
 
-分類理由・検証方法の省略、抽出後の関連付け、参考・実績表の原表保持については [出力項目の方針](semantic-output-policy.md) を参照してください。
+分類理由・検証方法の省略、抽出後の関連付け、参考・実績・見込みの原表保持については [出力項目の方針](semantic-output-policy.md) を参照してください。
 
 各段階の実行・再開・レビュー再利用・成果物保存をまとめて管理する場合は [進行管理ワークフロー](../guides/semantic-workflow.md) を使います。以下は個別コマンドの説明です。
 
@@ -91,7 +91,7 @@ arp4 spec semantic review-packet --input input.json --model assembled/model.json
 
 ワークフローでは文書別をreview、全体をglobal-reviewの段階として管理します。入力は共通の項目キーをcolumns/rowsへ、重複する引用をspan_tableへまとめた可逆形式が標準です。`review-packet --expanded` で展開形式も出せます。どちらも内容のfingerprintは同一です。文書別には使用するモジュールと関係文書の未解決事項だけを渡し、直接参照する要件・関連項目と外部根拠は依存情報として残します。カタログの `open_issue_documents` に各未解決事項の対象文書を明示します。全体共通の課題は空配列を指定し、対応の欠落は拒否します。
 
-返信は `packet`, `document`, `audits`, `findings`。auditsには実際に確認した短い出典参照と理由を記します。同じ理由で確認できた複数出典だけをグループにできます。globalではauditsは空です。変更されたタスクに対する古いレビューは拒否します。findingsが残る返信、原文のレビュー漏れ、全体レビューの欠落は保存できますが、`ready` はfalseとなりfinalizeできません。
+返信は `packet`, `document`, `audits`, `findings`。auditsには実際に確認した短い出典参照と理由を記します。同じ理由で確認できた複数出典だけをグループにできます。globalではauditsは空です。変更されたタスクに対する古いレビューは拒否します。`improvement` 以外のfindingsが残る返信、原文のレビュー漏れ、全体レビューの欠落は保存できますが、`ready` はfalseとなりfinalizeできません。
 
 ```powershell
 arp4 spec semantic review-apply --input input.json --model assembled/model.json --catalog assembled/catalog.json --review review-a.reply.json review-b.reply.json review-global.reply.json --reviewer claude-opus-5-independent --out reviewed.json

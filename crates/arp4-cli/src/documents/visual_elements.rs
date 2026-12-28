@@ -339,7 +339,7 @@ pub(super) fn drawing_changes(
     before: &[Value],
     after: &[Value],
 ) -> Result<Option<Value>> {
-    const LISTED: usize = 10;
+    const CELLS_LISTED: usize = 10;
     let Some(source) = sheets.iter().find(|source| source["name"] == sheet) else {
         return Ok(None);
     };
@@ -409,13 +409,13 @@ pub(super) fn drawing_changes(
     }
     let mut changes = serde_json::Map::new();
     for (name, list) in lists {
-        if list.len() > LISTED {
-            changes.insert(format!("more_{name}"), json!(list.len() - LISTED));
+        if list.len() > CELLS_LISTED {
+            changes.insert(format!("more_{name}"), json!(list.len() - CELLS_LISTED));
         }
         if !list.is_empty() {
             changes.insert(
                 name.to_owned(),
-                json!(list.into_iter().take(LISTED).collect::<Vec<_>>()),
+                json!(list.into_iter().take(CELLS_LISTED).collect::<Vec<_>>()),
             );
         }
     }

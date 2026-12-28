@@ -4,7 +4,7 @@
 
 読み取り・事前検証は共有ロック、更新は排他ロックを使います。競合時はCLIが最大30秒待機します。期限超過時は稼働プロセスを確認し、待機ループを重ねたりロックファイルを削除したりしません。共通分類が分かる場合は抽出前の `init --modules <語彙.json>` で共有します。新規モジュールの名前衝突は診断として返し、Agentが意味を判断して修正します。
 
-抽出返信の省略可能項目、抽出後の `link` 段階、参考・実績表の保持は [出力項目の方針](../reference/semantic-output-policy.md) を参照してください。
+抽出返信の省略可能項目、抽出後の `link` 段階、参考・実績・見込みの表の保持は [出力項目の方針](../reference/semantic-output-policy.md) を参照してください。
 
 ## Agentが読む資料の形式
 
@@ -61,9 +61,9 @@ handoffは予約を行いません。親が同じtaskの重複割当を防ぎま
 
 担当タスクの全文を読んだら返信を検証・提出して次へ進みます。全タスクの原文を先にダンプせず、共通語彙はmodule_vocabularyを使い、文書間の関連はlink・レビュー工程で判断します。
 
-`read --task <ID>` はinstructions、packet、context、scope、reply_schema、module_vocabulary、references、previous_error、previous_reply、draft、reply_templateをこの順に返します。
+`read --task <ID>` が返す節は順に、instructions、packet、context、scope、reply_schema、module_vocabulary、references、previous_error、previous_reply、draft、reply_templateです。
 
-`entries` の各要素は `pointer` と実際の `value` を持ちます。大きなobjectや配列の子要素はCLIが自動展開して同じページ列へ含めるため、子pointerの探索は不要です。空配列・空object・nullも値として保持します。長い文字列は `string_offset` と `string_total_bytes`（UTF-8 bytes）付きの連続した断片です。pointerは本文の位置を示すラベルです。
+`entries` の各要素は `pointer` と実際の `value` を持ちます。大きなobjectや配列の子要素はCLIが自動展開して同じページ列へ含めるため、子pointerの探索は不要です。空配列・空object・nullも値として保持します。大きな配列は、連続した要素を `array_offset`（先頭の0始まり添字）と `array_total`（配列全体の要素数）付きでまとめます。長い文字列は `string_offset` と `string_total_bytes`（UTF-8 bytes）付きの連続した断片です。pointerは本文の位置を示すラベルです。
 
 `page.unit` は常にfragmentsで、offsetは文字数や配列添字ではありません。`--limit 1..10000`（既定10000）は必要な場合だけ断片数を制限します。
 
@@ -91,7 +91,7 @@ CLIが結合後の返信全体を再検証し、合格した場合だけタス�
 
 返信のUTF-8 BOM、外側の空白、返信全体を囲む単一のJSONコードフェンスは入力経路によらず除去します。task IDの英字大小も吸収します。JSONの重複キー、末尾カンマ、前後の説明文は拒否し、引用文・数量・条件・型は自動修正しません。
 
-返信は `validate-reply --task <ID> --json '<JSON>'` / `submit --task <ID> --json '<JSON>' --origin interactive-agent --actor <担当>` で直接渡せます。CLIが把握している `packet`・`document`（reviewの `sheet`/`scope`、repairの `base`、restructureの `bases`）は省略でき、タスクから補って検証・保存します。指定した場合は一致を検証します。`items` や `links` などの作業項目は補いません。長い返信は既存のUTF-8 stdin `--reply -`、または返信ファイルを使います。JSONの表示加工・結合・修正適用スクリプトは不要です。シェルの引用規則に従って渡してください。
+返信は `validate-reply --task <ID> --json '<JSON>'` / `submit --task <ID> --json '<JSON>' --origin interactive-agent --actor <担当>` で直接渡せます。CLIが把握している `packet`・`document`（reviewの `sheet`/`scope`、repairの `base`、restructureの `bases`）は省略でき、タスクから補って検証・保存します（global-reviewの `document` は補われないので `null` を書きます）。指定した場合は一致を検証します。`items` や `links` などの作業項目は補いません。長い返信は既存のUTF-8 stdin `--reply -`、または返信ファイルを使います。JSONの表示加工・結合・修正適用スクリプトは不要です。シェルの引用規則に従って渡してください。
 
 サブエージェントには同じCLI・作業設定と担当task_idを渡します。担当者はreadから始めて返信を提出できます。親Agentによる原文コピーや返信結合は不要です。`next` は占有しないので、親がstatusから別々のIDを割り当てます。独立レビューは抽出とは別担当が実施します。`next: null` の場合はstatus/next_actionsで完了・停止・適用待ちを区別します。failedタスクもreadで確認して修正返信を提出します。
 
@@ -203,7 +203,7 @@ restructureは `{"defer":{"kind":"information_required","reason":"具体的な�
 
 ## 大きなシートをさらに分割する
 
-既定のレビュー単位はadaptiveです。小さい文書は文書単位にまとめ、大きい文書はシート単位に分割します。`init --review-granularity document` または `sheet` で固定できます。シートより細かい範囲を使う場合は、原文構造を確認したregion計画を `init --regions regions.json` で指定します。見出し・単位・注記を共通文脈として明示できるため、表の境界を機械的に推測して例外を落とすことを避けられます。
+既定のレビュー単位はadaptiveです。見出しのあるMarkdownは大きさによらず節単位、それ以外は、小さい文書を文書単位にまとめ、大きい文書をシート単位に分割します。`init --review-granularity document` または `sheet` で固定できます。シートより細かい範囲を使う場合は、原文構造を確認したregion計画を `init --regions regions.json` で指定します。見出し・単位・注記を共通文脈として明示できるため、表の境界を機械的に推測して例外を落とすことを避けられます。
 
 以下は出典がs1〜s3だけの文書の例です。s1を共通見出しとして各範囲に渡します。s1自体も別の範囲で監査します。
 
@@ -230,7 +230,7 @@ CLI単体でも `review-packet --document doc-a --source s2 --context-source s1`
 
 ## 実行の失敗・外部修正・再開
 
-既定では失敗した有料呼び出しを自動再試行しません。`run --max-retries N` を指定した場合だけ、一時障害・JSON不正・返信検証違反を `--max-calls` の範囲内で再試行します。プロセス中断時には実行中の状態を残します。
+既定では失敗した有料呼び出しを自動再試行しません。`run --max-retries N` を指定した場合だけ、一時障害（`command` の非ゼロ終了を除く）・JSON不正・診断付きの返信検証違反を `--max-calls` の範囲内で再試行します。プロセス中断時には実行中の状態を残します。
 
 ```powershell
 arp4 spec workflow --root C:/my-project recover --task <ID>
@@ -254,11 +254,11 @@ arp4 spec workflow --root C:/my-project run --provider claude-code --executable 
 |---|---|
 | state.json | 現在の段階、採用返信、レビュー、未解決事項、呼び出し記録への参照 |
 | objects/ | 内容ハッシュごとに１つだけ保存する原文・タスク・モデル・返信・ログ |
-| archive.zip | 過去の状態・旧成果物・ログの圧縮保存。ハッシュで読み取り可能 |
+| archive.zip | 使わなくなったタスク・返信・旧成果物・ログの圧縮保存。ハッシュで読み取り可能 |
 | work/ | モデル実行中の一時ファイル。記録の保存・照合後に重複コピーを除去 |
-| latest/ | 正式生成成功時の設計書・モデル・台帳・分類とmanifest |
+| latest/ | 正式生成成功時の設計書・モデル・台帳・分類・改善候補（`improvements.json`）・生成経緯（`provenance.json`）とmanifest |
 | read-cache/ | 回答待ちタスクを `read` でページ分割した結果。タスク・採用返信・参照・表示形式・CLIのいずれかが変わると作り直す。回答待ちでなくなったタスクの分は、次に `read` がページ分割するときに削除。消しても次の `read` で再作成 |
-| status-cache/ | `status` の結果（`--summary` の有無ごとに1件）。ページ送りのたびに懸念事項・品質・provenanceを作り直さないよう保存し、state.json・実行ディレクトリ・CLIのいずれかが変わると作り直す。消しても次の `status` で再作成 |
+| status-cache/ | `status` の結果（`--summary` の有無ごとに1件）と、CLIの内容ハッシュ（`binary.json`）。ページ送りのたびに懸念事項・品質・provenanceを作り直さないよう保存し、state.json・実行ディレクトリ・CLIのいずれかが変わると作り直す。消しても次の `status` で再作成 |
 | AGENT_BRIEF.md | 担当Agent向けの共通ブリーフ |
 | unresolved.json | 変更なしのrepair・restructureの保留など、未解決の記録 |
 | draft/ | `needs_decision` 時の草稿・報告・`open-issues.json` |
@@ -269,7 +269,7 @@ arp4 spec workflow --root C:/my-project run --provider claude-code --executable 
 arp4 spec workflow --root C:/my-project compact
 ```
 
-アーカイブ内容を検証してから、同じ内容の展開済みファイルだけを除去します。監査ログ・失敗記録・過去の状態は失いません。必要な過去のレビューはarchiveからそのまま読み出し、余分な展開コピーを作りません。容量が無限に一定になる仕組みではなく、固有の履歴は圧縮して保持します。
+アーカイブ内容を検証してから、同じ内容の展開済みファイルだけを除去します。監査ログ・失敗記録・過去の返信は失いません（state.jsonの以前の版は、もともと保存しません）。必要な過去のレビューはarchiveからそのまま読み出し、余分な展開コピーを作りません。容量が無限に一定になる仕組みではなく、固有の履歴は圧縮して保持します。
 
 ## 実行状態
 
@@ -281,9 +281,9 @@ arp4 spec workflow --root C:/my-project compact
 
 `submit` とrunnerは、スキーマ、原文引用、必須項目、参照先を検証してから受理します。修正はbaseの一時コピーで検査し、無効な返信で採用データを置き換えません。独立して検査できるスキーマ違反・項目ごとの引用違反をまとめて返します。JSONの解析や全体整合性の検査は、最初の検出で停止する場合があります。
 
-拒否されたsubmit返信と診断は履歴に残り、同じtaskへ修正返信をsubmitできます。スキーマ・意味診断の拒否応答は `error.code: reply_validation_failed` と構造化した `error.diagnostics` で、応答の上限に収まらない分は末尾から丸ごと省いて `diagnostics_omitted` に件数を返します。形状・参照範囲などの検査ではdiagnosticsがなく、submitは `validation_or_provider_failure`、validate-replyは `operation_failed` と `message` を返します。保存された診断は `read --pointer previous_error`（diagnostics配列は `previous_error/diagnostics`）でページ単位に読めます。`update` の検証失敗では採用状態を保存しません。`status.next_actions` と `run_id` が同じルート（`--root` と `--run-id`）での再開方法を示します。フォルダの複製やstate.jsonの手編集は必要ありません。
+受理条件の検証で拒否されたsubmit返信と診断は履歴に残り、同じtaskへ修正返信をsubmitできます。解析できないJSON、別タスク・別実行の参照、タスク識別情報の不一致、重複キーは検証の前に `operation_failed` で拒否し、履歴・下書きに残しません。スキーマ・意味診断の拒否応答は `error.code: reply_validation_failed` と構造化した `error.diagnostics` で、応答の上限に収まらない分は末尾から丸ごと省いて `diagnostics_omitted` に件数を返します。監査範囲・参照先などの検査ではdiagnosticsがなく、submitは `validation_or_provider_failure`、validate-replyは `operation_failed` と `message` を返します。保存された診断は `read --pointer previous_error`（diagnostics配列は `previous_error/diagnostics`）でページ単位に読めます。`update` の検証失敗では採用状態を保存しません。`status.next_actions` と `run_id` が同じルート（`--root` と `--run-id`）での再開方法を示します。フォルダの複製やstate.jsonの手編集は必要ありません。
 
-`status` の `tasks` は各タスクのtask_ref・段階・状態・文書と、拒否時の構造化診断だけを返し、`--limit/--offset` でページ送りします。内部ID・packet・返信のハッシュはstate.jsonと履歴にあり、応答には含めません。`next_actions` は同じ操作のタスクを1件にまとめ、`tasks` にtask_ref（先頭20件）と `count` を返します。空の `blocked`・`exports`・`drafts` などは省略します（`deferred` はhistoryで確認します）。原本由来の `notices` は同じ警告を文書一覧付きで1件にまとめます。
+`status` の `tasks` は各タスクのtask_ref・段階・状態・文書と、あれば分割番号（`partition`）・失敗の分類（`failure_class`）・再試行の理由（`retry_reason`）・拒否時の構造化診断を返し（`--summary` では診断の代わりに `has_diagnostics`、割り当てられるタスクには `handoff`）、`--limit/--offset` でページ送りします。内部ID・packet・返信のハッシュはstate.jsonと履歴にあり、応答には含めません。`next_actions` は同じ操作のタスクを1件にまとめ、`tasks` にtask_ref（先頭20件）と `count` を返します。空の `blocked`・`exports`・`drafts` などは省略します（`deferred` はhistoryで確認します）。原本由来の `notices` は同じ警告を文書一覧付きで1件にまとめます。
 
 除外範囲と項目の根拠、または除外範囲同士が重なる返信は、個別の `validate-reply` / `submit` で `excluded_span_overlap` として拒否します。診断には文書、競合する項目・JSONパス、文字範囲を含みます。`"s26"` はそのソース全文を指すため、同じセルの記号だけを除外する場合は、根拠を記号と重ならない正確な引用に絞ってください。
 

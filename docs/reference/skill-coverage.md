@@ -6,8 +6,8 @@
 
 スキルとカスタム Agent の本文がコードとして挙げるコマンドを、コマンドラインの定義と突き合わせた結果です。本文が定義にないコマンドやオプションを挙げていると、この文書の生成（`sync_docs`）が失敗します。
 
-- コマンド（末端）: 130 件
-- 本文が挙げているもの: 108 件（83%）
+- コマンド（末端）: 132 件
+- 本文が挙げているもの: 110 件（83%）
 - 本文が挙げていないもの: 22 件。使い方は [コマンド一覧](commands.md) と `--help` で確認します。
 
 挙げていないコマンドは、モデルにスキルを使わせる評価（[評価](../../evals/weak-model/README.md)）の対象にもなりません。
@@ -15,7 +15,7 @@
 | コマンド | 案内している本文 |
 | --- | --- |
 | `doctor` | `skills/arp4/references/import.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/value-edits.md` |
-| `documents adopt` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/writeback.md` |
+| `documents adopt` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/versions.md`、`skills/arp4/references/writeback.md` |
 | `documents apply` | `skills/arp4/body.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/writeback.md` |
 | `documents approve` | — |
 | `documents cells copy` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/writeback.md` |
@@ -23,21 +23,23 @@
 | `documents cells insert` | `skills/arp4/references/excel-edits.md` |
 | `documents check` | `skills/arp4/references/import.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents columns delete` | `skills/arp4/references/layout-edits.md` |
-| `documents columns insert` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md` |
+| `documents columns insert` | `skills/arp4/references/layout-edits.md` |
 | `documents columns move` | `skills/arp4/references/layout-edits.md` |
+| `documents compare` | `skills/arp4/body.md`、`skills/arp4/references/versions.md` |
 | `documents conditional-formats add` | `skills/arp4/references/excel-edits.md` |
 | `documents conditional-formats clear` | — |
 | `documents convert` | `skills/arp4/references/formats.md`、`skills/arp4/references/import.md` |
-| `documents diff` | `skills/arp4/references/formats.md`、`skills/arp4/references/import.md`、`skills/arp4/references/responses.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/writeback.md` |
-| `documents discard` | `skills/arp4/references/import.md`、`skills/arp4/references/upgrade.md` |
+| `documents diff` | `skills/arp4/references/formats.md`、`skills/arp4/references/import.md`、`skills/arp4/references/responses.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/versions.md`、`skills/arp4/references/writeback.md` |
+| `documents discard` | `skills/arp4/references/import.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/versions.md` |
 | `documents drawings add` | `skills/arp4/references/excel-edits.md` |
 | `documents drawings delete` | `skills/arp4/references/excel-edits.md` |
 | `documents drawings place` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/value-edits.md` |
 | `documents edit` | `skills/arp4/references/layout-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents elements-read` | `skills/arp4/body.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/value-edits.md` |
-| `documents export` | `skills/arp4/body.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
-| `documents extraction-read` | `agents/arp4-structure-worker/body.md`、`skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
+| `documents export` | `skills/arp4/body.md`、`skills/arp4/references/formats.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
+| `documents extraction-read` | `agents/arp4-structure-worker/body.md`、`skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/formats.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents format` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
+| `documents history` | `skills/arp4/body.md`、`skills/arp4/references/versions.md` |
 | `documents images add` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/formats.md` |
 | `documents images replace` | `skills/arp4/references/excel-edits.md` |
 | `documents import` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/responses.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
@@ -50,11 +52,11 @@
 | `documents notes clear` | — |
 | `documents notes set` | `skills/arp4/references/excel-edits.md` |
 | `documents ocr-words` | — |
-| `documents operations list` | `skills/arp4/references/layout-edits.md`、`skills/arp4/references/writeback.md` |
+| `documents operations list` | `skills/arp4/references/layout-edits.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents operations remove` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/writeback.md` |
 | `documents protected` | `skills/arp4/references/formats.md`、`skills/arp4/references/import.md` |
 | `documents record` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md` |
-| `documents remove` | `skills/arp4/references/import.md` |
+| `documents remove` | `skills/arp4/references/import.md`、`skills/arp4/references/versions.md` |
 | `documents render` | `skills/arp4/references/formats.md`、`skills/arp4/references/writeback.md` |
 | `documents review` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md` |
 | `documents rows delete` | `skills/arp4/references/formats.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/writeback.md` |
@@ -84,10 +86,10 @@
 | `documents slides insert` | `skills/arp4/references/slide-edits.md` |
 | `documents slides move` | `skills/arp4/references/slide-edits.md` |
 | `documents slides show` | `skills/arp4/references/slide-edits.md` |
-| `documents status` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/writeback.md` |
+| `documents status` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/structure.md`、`skills/arp4/references/upgrade.md`、`skills/arp4/references/versions.md`、`skills/arp4/references/writeback.md` |
 | `documents structure-read` | `skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
 | `documents structure-save` | `skills/arp4/references/reading.md`、`skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
-| `documents supersede` | `skills/arp4/references/import.md`、`skills/arp4/references/structure.md` |
+| `documents supersede` | `skills/arp4/references/structure.md`、`skills/arp4/references/versions.md` |
 | `documents tables add` | `skills/arp4/references/excel-edits.md` |
 | `documents tables append` | `skills/arp4/references/excel-edits.md`、`skills/arp4/references/layout-edits.md` |
 | `documents tables convert` | `skills/arp4/references/excel-edits.md` |
@@ -96,14 +98,14 @@
 | `documents validations clear` | — |
 | `documents validations set` | `skills/arp4/references/excel-edits.md` |
 | `documents values` | `skills/arp4/body.md`、`skills/arp4/references/excel-edits.md`、`skills/arp4/references/formats.md`、`skills/arp4/references/layout-edits.md`、`skills/arp4/references/reading.md`、`skills/arp4/references/script-edits.md`、`skills/arp4/references/slide-edits.md`、`skills/arp4/references/value-edits.md`、`skills/arp4/references/writeback.md` |
-| `documents versions` | `skills/arp4/references/import.md` |
+| `documents versions` | `skills/arp4/body.md`、`skills/arp4/references/versions.md` |
 | `documents view` | `skills/arp4/body.md`、`skills/arp4/references/reading.md` |
 | `skills install` | `skills/arp4/references/import.md`、`skills/arp4/references/orchestration.md`、`skills/arp4/references/structure-interpretation.md` |
 | `spec assign-ids` | `skills/arp4/references/spec-cli.md` |
 | `spec capture` | `skills/arp4/references/import.md`、`skills/arp4/references/spec-cli.md`、`skills/arp4/references/structure-interpretation.md`、`skills/arp4/references/structure.md` |
 | `spec check` | `skills/arp4/references/spec-cli.md` |
 | `spec prompt` | `skills/arp4/references/spec-cli.md` |
-| `spec registry apply` | `skills/arp4/references/import.md`、`skills/arp4/references/registry.md`、`skills/arp4/references/spec-cli.md` |
+| `spec registry apply` | `skills/arp4/references/import.md`、`skills/arp4/references/registry.md`、`skills/arp4/references/spec-cli.md`、`skills/arp4/references/versions.md` |
 | `spec registry check` | `skills/arp4/references/registry.md` |
 | `spec registry init` | `skills/arp4/references/registry.md` |
 | `spec registry preflight` | — |
@@ -143,4 +145,4 @@
 | `spec workflow submit` | — |
 | `spec workflow update` | — |
 | `spec workflow validate-reply` | — |
-| `upgrade` | `skills/arp4/body.md`、`skills/arp4/references/upgrade.md` |
+| `upgrade` | `skills/arp4/body.md`、`skills/arp4/references/import.md`、`skills/arp4/references/upgrade.md` |

@@ -18,6 +18,47 @@ fn skipped_sheet_kind(relationship_type: &str) -> Option<&'static str> {
 /// A worksheet as (name, part, state).
 type Worksheet = (String, String, String);
 
+/// Excel's own number formats by their numbers (`numFmtId`).
+static BUILT_IN_FORMATS: std::sync::LazyLock<BTreeMap<u32, String>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../../contracts/excel-number-formats.json"
+        ))
+        .expect("the contract lists number formats")
+    });
+
+/// The number of Excel's own number format `code`. Those of money, years and
+/// accounts (5 to 8 and 23 to 44) look as the system of the reader has them,
+/// which is not what the code says; they get none. The short date
+/// (`mm-dd-yy`) and date-time (`m/d/yy h:mm`) of the system have no other
+/// spelling, and `documents` shows them so.
+pub(super) fn built_in_format(code: &str) -> Option<u32> {
+    BUILT_IN_FORMATS
+        .iter()
+        .filter(|(id, _)| matches!(id, 0..=4 | 9..=22 | 45..=49))
+        .find(|(_, built_in)| *built_in == code)
+        .map(|(id, _)| *id)
+}
+
+/// The number formats of a workbook by their numbers (`numFmtId`): Excel's
+/// own and those its `styles` add.
+pub(super) fn number_format_codes(styles: Option<&Document<'_>>) -> Result<BTreeMap<u32, String>> {
+    let mut formats = BUILT_IN_FORMATS.clone();
+    let added = styles.and_then(|styles| child(styles.root_element(), "numFmts"));
+    for f in added
+        .into_iter()
+        .flat_map(|list| list.children().filter(Node::is_element))
+    {
+        formats.insert(
+            f.attribute("numFmtId")
+                .context("missing format ID")?
+                .parse()?,
+            f.attribute("formatCode").context("missing format")?.into(),
+        );
+    }
+    Ok(formats)
+}
+
 /// Returns worksheets and the non-worksheet sheets as {name, kind}.
 pub(super) fn sheet_parts(
     parts: &BTreeMap<String, Vec<u8>>,
@@ -574,8 +615,9 @@ impl Workbook {
         let package = crate::document_source::office_package(raw)?;
         let mut archive = ZipArchive::new(Cursor::new(&*package))?;
         ensure!(
-            archive.len() <= 10000
-                && crate::document_source::uncompressed_size(&mut archive)? <= 512 * 1024 * 1024,
+            archive.len() <= crate::document_source::MAX_PARTS
+                && crate::document_source::uncompressed_size(&mut archive)?
+                    <= crate::document_source::MAX_BYTES as u128,
             "Excel archive exceeds size budget"
         );
         // ZipArchive indexes by name; inspect the directory before duplicate entries can be hidden.
@@ -603,7 +645,7 @@ impl Workbook {
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             ensure!(
-                entry.size() <= 256 * 1024 * 1024,
+                entry.size() <= crate::document_source::MAX_PART_BYTES,
                 "Excel part exceeds size budget"
             );
             let name = entry.name()?.into_owned();
@@ -634,15 +676,7 @@ impl Workbook {
                 shared.push((texts(item), palette.runs(item)));
             }
         }
-        let builtin: Value = serde_json::from_str(include_str!(
-            "../../../../contracts/excel-number-formats.json"
-        ))?;
-        let mut formats: BTreeMap<u32, String> = builtin
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.parse().unwrap(), v.as_str().unwrap().into()))
-            .collect();
+        let formats = number_format_codes(styles.as_ref())?;
         let mut cell_formats = vec![CellFormat {
             number_format: "General".to_owned(),
             appearance: json!({"bold":false,"fill":0,"border":0,"strike":false}),
@@ -650,16 +684,6 @@ impl Workbook {
             sides: [false; 4],
         }];
         if let Some(doc) = &styles {
-            if let Some(n) = child(doc.root_element(), "numFmts") {
-                for f in n.children().filter(Node::is_element) {
-                    formats.insert(
-                        f.attribute("numFmtId")
-                            .context("missing format ID")?
-                            .parse()?,
-                        f.attribute("formatCode").context("missing format")?.into(),
-                    );
-                }
-            }
             // The sides each border draws; a side without a style draws no line.
             let border_sides: Vec<[bool; 4]> = child(doc.root_element(), "borders")
                 .map(|n| {
@@ -783,6 +807,7 @@ impl Workbook {
             .is_some_and(|flag| matches!(flag, "1" | "true" | "on"));
         let cell_pictures = visuals::cell_pictures(&parts);
         let (worksheets, skipped_sheets) = sheet_parts(&parts)?;
+        let titled = titled_rows(&workbook);
         let persons = visuals::persons(&parts)?;
         let dxfs = super::cell_objects::differential_formats(
             parts.get("xl/styles.xml").map(Vec::as_slice),
@@ -941,6 +966,17 @@ impl Workbook {
             if !boxes.is_empty() {
                 sheet["bordered_blanks"] = json!(boxes);
             }
+            if let Some(filter) = child(doc.root_element(), "autoFilter")
+                .and_then(|filter| filter.attribute("ref"))
+                .and_then(filter_range)
+            {
+                sheet["auto_filter"] = json!(filter);
+            }
+            if let Some(end) = frozen_rows(doc.root_element())
+                && titled.get(&name) == Some(&end)
+            {
+                sheet["heading_end"] = json!(end);
+            }
             Ok(SheetRead {
                 fields: sheet,
                 cells: crate::data::exact(cells),
@@ -1039,6 +1075,63 @@ impl Workbook {
             other_images,
         })
     }
+}
+
+/// The range of an automatic filter as the extraction keeps it, first cell and
+/// last: without `$`, and none for one that is no range, which tells nothing.
+fn filter_range(written: &str) -> Option<String> {
+    let bare = written.replace('$', "");
+    let (first, last) = bare.split_once(':').unwrap_or((&bare, &bare));
+    let (left, top) = coordinate(first).ok()?;
+    let (right, bottom) = coordinate(last).ok()?;
+    (left <= right && top <= bottom).then(|| format!("{first}:{last}"))
+}
+
+/// The last of the rows that a sheet (`root`) keeps in view above those that
+/// scroll, `None` where it freezes none.
+fn frozen_rows(root: Node<'_, '_>) -> Option<u32> {
+    let view = child(child(root, "sheetViews")?, "sheetView")?;
+    let pane = child(view, "pane")?;
+    let frozen = matches!(pane.attribute("state"), Some("frozen" | "frozenSplit"));
+    let rows = pane.attribute("ySplit")?.parse::<f64>().ok()?;
+    if !frozen || !(1.0..1_048_576.0).contains(&rows) {
+        return None;
+    }
+    // The rows kept are counted from the first in view, not from row 1.
+    let first = view
+        .attribute("topLeftCell")
+        .and_then(|cell| coordinate(cell).ok())
+        .map_or(1, |(_, row)| row);
+    Some(first + rows as u32 - 1)
+}
+
+/// The last of the rows printed on top of every page, by the name of each
+/// sheet that has some.
+fn titled_rows(workbook: &Document<'_>) -> HashMap<String, u32> {
+    let root = workbook.root_element();
+    let members = |list: &str, member: &'static str| {
+        child(root, list)
+            .into_iter()
+            .flat_map(|n| n.children())
+            .filter(move |n| n.has_tag_name((NS, member)))
+    };
+    let names: Vec<Option<&str>> = members("sheets", "sheet")
+        .map(|sheet| sheet.attribute("name"))
+        .collect();
+    members("definedNames", "definedName")
+        .filter(|n| n.attribute("name") == Some("_xlnm.Print_Titles"))
+        .filter_map(|n| {
+            let sheet: usize = n.attribute("localSheetId")?.parse().ok()?;
+            // Columns, rows or both, as `S!$A:$B,S!$1:$9`.
+            let end = n.text()?.split('!').skip(1).find_map(|area| {
+                let rows = area.split(',').next()?.replace('$', "");
+                let (first, last) = rows.split_once(':')?;
+                first.parse::<u32>().ok()?;
+                last.parse::<u32>().ok()
+            })?;
+            Some(((*names.get(sheet)?)?.to_owned(), end))
+        })
+        .collect()
 }
 
 /// Ranges whose cells Excel fills from a formula or a pivot table: array formulas
@@ -1340,6 +1433,27 @@ fn bordered_blanks(
 mod tests {
     use super::*;
 
+    /// A format is one of Excel's own only where it looks as its code says
+    /// on every system, and the dates of the system by their one spelling.
+    #[test]
+    fn a_format_of_excels_own_keeps_its_number() {
+        for (code, id) in [
+            ("General", Some(0)),
+            ("mm-dd-yy", Some(14)),
+            ("m/d/yy h:mm", Some(22)),
+            ("@", Some(49)),
+            ("yyyy/mm/dd", None),
+        ] {
+            assert_eq!(built_in_format(code), id, "{code}");
+        }
+        // Those of money are the system's.
+        for id in (5..=8).chain(23..=44) {
+            if let Some(code) = BUILT_IN_FORMATS.get(&id) {
+                assert_ne!(built_in_format(code), Some(id), "{code}");
+            }
+        }
+    }
+
     #[test]
     fn the_cells_merged_ranges_cover_are_those_within_them_but_their_first() {
         let merged: HashMap<(u32, u32), (u32, u32)> = [
@@ -1458,5 +1572,49 @@ mod tests {
         }
         let text = format!(r#"<worksheet xmlns="{NS}"><sheetData> </sheetData></worksheet>"#);
         assert_eq!(parted(&text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn rows_frozen_and_printed_to_the_same_row_end_the_headings() {
+        use crate::excel::test_workbook::Package;
+        let worksheet = |view: &str, pane: &str| {
+            format!(
+                r#"<worksheet xmlns="{NS}"><sheetViews><sheetView{view} workbookViewId="0">{pane}</sheetView></sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#
+            )
+        };
+        let frozen =
+            |rows: &str| format!(r#"<pane ySplit="{rows}" topLeftCell="A10" state="frozen"/>"#);
+        // The end told of the second sheet, whose name holds `!` and `,`.
+        let told = |view: &str, pane: &str, titles: &str| {
+            let titles = titles.replace('S', "'a!b,c'");
+            let raw = Package::sheet(worksheet("", &frozen("3")))
+                .and_sheet("a!b,c", worksheet(view, pane))
+                .workbook_content(&format!(
+                    r#"<definedNames><definedName name="_xlnm.Print_Titles" localSheetId="1">{titles}</definedName><definedName name="_xlnm.Print_Area" localSheetId="0">S!$A$1:$B$3</definedName></definedNames>"#
+                ))
+                .bytes();
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("S.xlsx");
+            std::fs::write(&path, raw).unwrap();
+            let sheets = Workbook::open(&path).unwrap().sheets;
+            assert_eq!(sheets[0].get("heading_end"), None);
+            sheets[1].get("heading_end").and_then(Value::as_u64)
+        };
+        assert_eq!(told("", &frozen("9"), "S!$1:$9"), Some(9));
+        assert_eq!(told("", &frozen("9"), "S!$4:$9"), Some(9));
+        assert_eq!(told("", &frozen("9"), "S!$A:$B,S!$1:$9"), Some(9));
+        // Frozen while the rows from 3 on were in view.
+        assert_eq!(
+            told(r#" topLeftCell="A3""#, &frozen("7"), "S!$1:$9"),
+            Some(9)
+        );
+        assert_eq!(told("", &frozen("8"), "S!$1:$9"), None);
+        assert_eq!(told("", &frozen("9"), "S!$A:$B"), None);
+        assert_eq!(told("", "", "S!$1:$9"), None);
+        // Split rather than frozen: the size is in points, not in rows.
+        assert_eq!(
+            told("", r#"<pane ySplit="9" topLeftCell="A10"/>"#, "S!$1:$9"),
+            None
+        );
     }
 }

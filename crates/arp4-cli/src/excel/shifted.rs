@@ -12,8 +12,10 @@ use super::*;
 enum Slot<'a> {
     /// A cell of the original.
     Cell(Node<'a, 'a>),
-    /// A cell an insertion formats, holding only that format (`s`).
-    Styled(String),
+    /// A cell an insertion formats, holding only that format (`s`), and the
+    /// original cell of the style row it was made like, when a later
+    /// operation deletes that row.
+    Styled(Option<String>, Option<Node<'a, 'a>>),
 }
 
 /// A row of the laid-out sheet: the original row's opening tag, or the one
@@ -31,19 +33,21 @@ impl<'a> Layout<'a> {
     fn style(&self, place: (u32, u32)) -> Option<String> {
         match self.cells.get(&place)? {
             Slot::Cell(cell) => cell.attribute("s").map(str::to_owned),
-            Slot::Styled(style) => Some(style.clone()),
+            Slot::Styled(style, _) => style.clone(),
         }
         .filter(|style| style != "0")
     }
 
     /// Applies one operation of the sheet; `style_rows` gives an inserted
-    /// row's tag from the original row its style comes from, and `done` are
-    /// the operations applied before.
+    /// row's tag from the original row its style comes from, `done` are the
+    /// operations applied before, and `deleted` whether an original row is
+    /// deleted by any.
     fn apply(
         &mut self,
         operation: &StructuralOperation,
         style_rows: &BTreeMap<u32, &str>,
         done: &[StructuralOperation],
+        deleted: impl Fn(u32) -> bool,
         borders: &mut super::writeback::SharedBorders<'_>,
     ) -> Result<()> {
         ensure!(
@@ -144,15 +148,23 @@ impl<'a> Layout<'a> {
                     } else {
                         source
                     };
-                    let styled: Vec<(u32, String)> = self
+                    let moves = template.is_some_and(&deleted);
+                    let styled: Vec<(u32, Slot<'a>)> = self
                         .cells
                         .range((source, 0)..=(source, u32::MAX))
-                        .filter_map(|(&(_, column), _)| {
-                            Some((column, self.style((source, column))?))
+                        .filter_map(|(&(_, column), slot)| {
+                            let held = match slot {
+                                Slot::Cell(cell) => Some(*cell),
+                                Slot::Styled(_, held) => *held,
+                            }
+                            .filter(|_| moves);
+                            let style = self.style((source, column));
+                            (style.is_some() || held.is_some())
+                                .then_some((column, Slot::Styled(style, held)))
                         })
                         .collect();
-                    for (column, style) in styled {
-                        self.cells.insert((row, column), Slot::Styled(style));
+                    for (column, slot) in styled {
+                        self.cells.insert((row, column), slot);
                     }
                 }
                 return Ok(());
@@ -170,7 +182,8 @@ impl<'a> Layout<'a> {
                 } else {
                     (*across, along)
                 };
-                self.cells.insert(place, Slot::Styled(style.clone()));
+                self.cells
+                    .insert(place, Slot::Styled(Some(style.clone()), None));
             }
         }
         Ok(())
@@ -221,6 +234,7 @@ pub(super) fn shifted_rows(
             operation,
             &style_rows,
             &context.operations[..index],
+            |row| transform_index(row, context.operations, true).is_none(),
             borders,
         )?;
     }
@@ -276,8 +290,16 @@ pub(super) fn shifted_rows(
                     render_cell(context.original, *cell, &address, value, context.shared)?
                 }
                 (Some(Slot::Cell(cell)), None) => rewrite_cell(*cell, &address, context)?,
-                (Some(Slot::Styled(style)), Some(value)) => {
-                    render_new_cell(&address, value, prefix, Some(style))?
+                (Some(Slot::Styled(style, held)), Some(value)) => {
+                    let own = held
+                        .map(|cell| own_text(cell, context.original, context.shared))
+                        .transpose()?
+                        .flatten();
+                    let style = match style {
+                        Some(style) => Some(style.clone()),
+                        None => formats.style(&row, column),
+                    };
+                    render_moved_cell(&address, value, prefix, style.as_deref(), own.as_ref())?
                 }
                 (None, Some(value)) => render_new_cell(
                     &address,
@@ -287,7 +309,13 @@ pub(super) fn shifted_rows(
                 )?,
                 (slot, None) => {
                     let style: Option<String> = match slot {
-                        Some(Slot::Styled(style)) => Some(style.clone()),
+                        Some(Slot::Styled(Some(style), _)) => Some(style.clone()),
+                        // Made for the text alone, which is not written there.
+                        Some(Slot::Styled(None, _))
+                            if !table_formulas.contains_key(&(number, column)) =>
+                        {
+                            continue;
+                        }
                         _ => formats.style(&row, column),
                     };
                     let style = style

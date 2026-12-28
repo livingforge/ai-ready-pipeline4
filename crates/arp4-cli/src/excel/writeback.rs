@@ -51,6 +51,9 @@ impl Workbook {
         if operations.is_empty() {
             return Ok(());
         }
+        for sheet in &self.sheets {
+            ensure_filled_ranges_whole(sheet, operations)?;
+        }
         let mut reasons = vec![];
         let unaccepted: Vec<String> = if self.has_vba_project() {
             operations
@@ -282,7 +285,7 @@ impl Workbook {
                 request_full_calculation(original)?.into_bytes(),
             );
         }
-        apply_shape_texts(&self.parts, &mut patched, shapes)?;
+        let merged = apply_shape_texts(&self.parts, &mut patched, shapes)?;
         for sheet in &self.sheets {
             let part = string(&sheet["part"])?;
             if let Some(after) = patched.get(part) {
@@ -312,9 +315,11 @@ impl Workbook {
         let reread = Workbook::open(destination)?;
         self.ensure_package_kept(&reread, &patched)?;
         ensure_read_back(&reread, changes, formulas, shapes, &[])?;
-        Ok(
-            json!({"changed_parts":patched.keys().collect::<Vec<_>>(),"requires_excel_recalculation":recalc,"non_edit_preservation_verified":true,"layout_review_required":true}),
-        )
+        let mut report = json!({"changed_parts":patched.keys().collect::<Vec<_>>(),"requires_excel_recalculation":recalc,"non_edit_preservation_verified":true,"layout_review_required":true});
+        if !merged.is_empty() {
+            report["merged_formats"] = json!(merged);
+        }
+        Ok(report)
     }
 
     pub fn patch_with_operations(
@@ -370,7 +375,7 @@ impl Workbook {
                     && super::parse_shape_additions(operation_values, &self.sheets)?.is_empty(),
                 "apply image and shape operations before moving columns"
             );
-            return self.patch_column_moves(destination, &operations, changes, formulas, &shapes);
+            return self.patch_moved_columns(destination, &operations, changes, formulas, &shapes);
         }
         self.ensure_structural_parts_supported(&operations)?;
         let image_operations = parse_image_operations(operation_values, &self.sheets)?;
@@ -386,9 +391,13 @@ impl Workbook {
                 .any(|n| n.to_lowercase().starts_with("_xmlsignatures/")),
             "signed Excel cannot be modified"
         );
+        let merging = super::parse_merge_operations(operation_values, &self.sheets)?;
         let mut merges = BTreeMap::new();
         for sheet in &self.sheets {
-            merges.insert(string(&sheet["name"])?, merges_after(sheet, &operations)?);
+            merges.insert(
+                string(&sheet["name"])?,
+                super::WrittenMerges::new(sheet, &operations, &merging, false)?.into_value(),
+            );
         }
         let final_merges = merges
             .iter()
@@ -617,6 +626,10 @@ impl Workbook {
                 })
                 .collect();
             let mut original_rows: BTreeMap<u32, String> = BTreeMap::new();
+            // The text with formats of its own in the style rows that are
+            // deleted, by column: the rows made like them take their places,
+            // as rows moved do.
+            let mut own_texts: BTreeMap<u32, Vec<(u32, OwnText)>> = BTreeMap::new();
             // Moves the rows under `sheet_data`, an element of `text`.
             let mut move_rows = |sheet_data: Node<'_, '_>, text: &str| -> Result<()> {
                 for row in sheet_data
@@ -629,6 +642,20 @@ impl Workbook {
                         original_rows
                             .entry(original_row)
                             .or_insert_with(|| text[row.range()].to_owned());
+                        if transform_index(original_row, &sheet_operations, true).is_none() {
+                            let own = own_texts.entry(original_row).or_default();
+                            for cell in row.children().filter(|n| n.has_tag_name((NS, "c"))) {
+                                let (column, _) = coordinate(
+                                    cell.attribute("r").context("missing cell address")?,
+                                )?;
+                                if let Some(column) =
+                                    transform_index(column, &sheet_operations, false)
+                                    && let Some(held) = own_text(cell, text, &shared)?
+                                {
+                                    own.push((column, held));
+                                }
+                            }
+                        }
                     }
                     let Some(final_row) = transform_index(original_row, &sheet_operations, true)
                     else {
@@ -670,20 +697,17 @@ impl Workbook {
                 None if !banded => move_rows(sheet_data, original)?,
                 None => {}
             }
+            let mut carried: BTreeMap<(u32, u32), &OwnText> = BTreeMap::new();
             for operation in sheet_operations.iter().filter(|_| !banded) {
                 if !matches!(operation.kind, OperationKind::InsertRows) {
                     continue;
                 }
                 for offset in 0..operation.count {
-                    let address = resolve_insertion(
-                        name,
-                        &operation.id,
-                        offset,
-                        Some("A"),
-                        None,
-                        &operations,
-                    )?;
-                    let (_, row) = coordinate(&address)?;
+                    // A row a later operation deletes is written nowhere.
+                    let Some(row) = inserted_line(name, &operation.id, offset, &operations, true)
+                    else {
+                        continue;
+                    };
                     // The style rows are taken in turn.
                     let style_from = operation
                         .style_from
@@ -692,6 +716,9 @@ impl Workbook {
                         .and_then(|number| original_rows.get(&number).map(String::as_str));
                     if let Some(style_from) = style_from {
                         formats.template(row, style_from);
+                        for (column, own) in own_texts.get(&style_from).into_iter().flatten() {
+                            carried.insert((row, *column), own);
+                        }
                     }
                     rows.push(new_row(template, row, &prefix));
                 }
@@ -724,7 +751,13 @@ impl Workbook {
                         .transpose()?;
                     additions.push((
                         *change_column,
-                        render_new_cell(&address, value, &prefix, style.as_deref())?,
+                        render_moved_cell(
+                            &address,
+                            value,
+                            &prefix,
+                            style.as_deref(),
+                            carried.get(&(row.number, *change_column)).copied(),
+                        )?,
                     ));
                     existing.insert(*change_column);
                 }
@@ -922,7 +955,7 @@ impl Workbook {
             let result = request_full_calculation(original)?;
             patched.insert("xl/workbook.xml".into(), result.into_bytes());
         }
-        apply_shape_texts(&self.parts, &mut patched, &shapes)?;
+        let merged = apply_shape_texts(&self.parts, &mut patched, &shapes)?;
         if preserving {
             self.ensure_new_cells_only(&patched, changes, &formula_edits, recalc)?;
         }
@@ -939,6 +972,9 @@ impl Workbook {
         });
         if preserving {
             report["non_edit_preservation_verified"] = json!(true);
+        }
+        if !merged.is_empty() {
+            report["merged_formats"] = json!(merged);
         }
         Ok(report)
     }
@@ -1062,6 +1098,40 @@ impl Workbook {
         }
         Ok(())
     }
+}
+
+/// Refuses `operations` that delete some cells of a range one formula fills
+/// (an array formula or its spill, a What-If data table) or insert cells into
+/// it, as Excel refuses them, whichever of its cells holds the formula. All
+/// of it deleted together goes.
+fn ensure_filled_ranges_whole(sheet: &Value, operations: &[StructuralOperation]) -> Result<()> {
+    let name = string(&sheet["name"])?;
+    let own = sheet_operations(name, operations);
+    if own.is_empty() {
+        return Ok(());
+    }
+    for computed in sheet["computed"].as_array().into_iter().flatten() {
+        let what = match string(&computed["kind"])? {
+            "array" => "array formula",
+            "data_table" => "data table",
+            // Pivot tables are checked as they are relocated.
+            _ => continue,
+        };
+        let range = string(&computed["range"])?;
+        let area = Area::parse(range)?;
+        let mut current = area;
+        for operation in operations_meeting(area, &own, &format!("the {what}"))? {
+            let Some(mapped) = map_area(current, &[&operation])? else {
+                break;
+            };
+            ensure!(
+                same_size(area, mapped),
+                "row/column changes cannot cut through {what} {name}!{range}; change it in Excel"
+            );
+            current = mapped;
+        }
+    }
+    Ok(())
 }
 
 /// A piece of a worksheet parsed on its own: the sheet without its rows, or
@@ -1335,7 +1405,7 @@ impl WorksheetEdits<'_> {
 
 /// Each cell of `book` by sheet name and address, so that checking many
 /// changes does not scan the sheet's cells for each one.
-fn cells_by_address(book: &Workbook) -> BTreeMap<(&str, &str), &Cell> {
+pub(super) fn cells_by_address(book: &Workbook) -> BTreeMap<(&str, &str), &Cell> {
     let mut cells = BTreeMap::new();
     for (sheet, list) in book.sheets.iter().zip(&book.cells) {
         let Some(name) = sheet["name"].as_str() else {
@@ -1415,12 +1485,14 @@ impl<'a> SheetChecks<'a> {
 }
 
 /// Writes the new text of the shapes of `shapes` (`shape` is the extraction ID
-/// `<drawing part>#<id>`) into their drawings as `patched` leaves them.
+/// `<drawing part>#<id>`) into their drawings as `patched` leaves them;
+/// returns the text of another format the new text took over.
 fn apply_shape_texts(
     parts: &BTreeMap<String, Vec<u8>>,
     patched: &mut BTreeMap<String, Vec<u8>>,
     shapes: &[Value],
-) -> Result<()> {
+) -> Result<Vec<Value>> {
+    let mut merged = vec![];
     let mut by_part: BTreeMap<&str, BTreeMap<String, (String, String)>> = BTreeMap::new();
     for change in shapes {
         let (part, id) = string(&change["shape"])?
@@ -1441,11 +1513,14 @@ fn apply_shape_texts(
             .get(part)
             .or_else(|| parts.get(part))
             .with_context(|| format!("drawing part {part} is missing"))?;
-        let edited =
+        let (edited, texts) =
             crate::document_source::edit_shape_texts(std::str::from_utf8(drawing)?, &texts)?;
         patched.insert(part.to_owned(), edited.into_bytes());
+        for (id, text) in texts {
+            merged.push(json!({"shape":format!("{part}#{id}"),"text":text}));
+        }
     }
-    Ok(())
+    Ok(merged)
 }
 
 /// Re-opens the written workbook and checks that every change reads back, and
@@ -1635,13 +1710,13 @@ impl<'s> SharedBorders<'s> {
 }
 
 /// The formatting Excel gives a cell ARP creates: an inserted row's cell is
-/// formatted like the cell above it and an inserted column's like the cell to its
-/// left; otherwise the row's format applies, then the column's.
+/// formatted like the cell of the row's `style_from` and an inserted column's
+/// like the cell to its left; otherwise the row's format applies, then the
+/// column's.
 pub(super) struct CellFormats<'a> {
     cells: BTreeMap<(u32, u32), String>,
     columns: Vec<(u32, u32, String)>,
     operations: Vec<&'a StructuralOperation>,
-    inserted_rows: InsertedIntervals,
     inserted_columns: InsertedIntervals,
     /// The original `style_from` row of each inserted row that names one.
     templates: BTreeMap<u32, u32>,
@@ -1668,7 +1743,6 @@ impl<'a> CellFormats<'a> {
         let mut formats = Self {
             cells: BTreeMap::new(),
             columns,
-            inserted_rows: InsertedIntervals::new(&own, true),
             inserted_columns: InsertedIntervals::new(&own, false),
             operations: own,
             templates: BTreeMap::new(),
@@ -1720,7 +1794,7 @@ impl<'a> CellFormats<'a> {
         self.inserted_columns
             .inheriting()
             .filter_map(|column| {
-                let style = self.cells.get(&(source_row, self.source(column, false)?))?;
+                let style = self.cells.get(&(source_row, self.source_column(column)?))?;
                 (style != "0").then_some((column, style.as_str()))
             })
             .collect()
@@ -1753,25 +1827,20 @@ impl<'a> CellFormats<'a> {
         self.templates
             .get(&row)
             .copied()
-            .or_else(|| self.source(row, true))
+            .or_else(|| original_position(row, &self.operations, true))
     }
 
-    /// The original position a final row or column is, or takes its format from.
-    fn source(&self, position: u32, row: bool) -> Option<u32> {
-        let inserted = if row {
-            &self.inserted_rows
-        } else {
-            &self.inserted_columns
-        };
-        original_position(position, &self.operations, row).or_else(|| {
-            inserted
-                .inherited_from(position)
-                .and_then(|from| original_position(from, &self.operations, row))
+    /// The original column a final one is, or takes its format from.
+    fn source_column(&self, column: u32) -> Option<u32> {
+        original_position(column, &self.operations, false).or_else(|| {
+            self.inserted_columns
+                .inherited_from(column)
+                .and_then(|from| original_position(from, &self.operations, false))
         })
     }
 
     pub(super) fn style(&self, row: &RowOutput, column: u32) -> Option<String> {
-        let source_column = self.source(column, false);
+        let source_column = self.source_column(column);
         let source_row = self.source_row(row.number);
         if let (Some(source_row), Some(source_column)) = (source_row, source_column)
             && let Some(style) = self.cells.get(&(source_row, source_column))

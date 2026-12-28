@@ -11,6 +11,11 @@ repository/
     .gitattributes                  改行を変換させない（* -text）
   .arp/
     config.yml                      共有設定
+    versions.yml                    版の組についての利用者の回答（あるときだけ）
+    search-synonyms.yml             検索の用語辞書（利用者が作る）
+    ocr-words.yml                   画像の文字を読むための語（documents ocr-words --add）
+    skills.json                     導入したスキルの設定（--shell など）
+    local.yml                       このマシンだけの設定（Git対象外）
     README.md                       このフォルダの読み方・検索・変更のコマンドを示す案内（init が作り、利用者の変更は保つ）
     .gitignore
     .gitattributes                  改行を変換させない（* -text）
@@ -31,10 +36,11 @@ repository/
       evidence/*.json               現在項目・判断が参照する抽出入力
       archive/judgments.json        初回抽出時の除外・監査・判断
     log/
-      operations-<年>-<月>.jsonl    操作ログ。文書を変更したコマンドを1行ずつ追記（documents log で読む）
-      .gitattributes                ブランチ間で両方の行を残して併合する（merge=union）
+      operations-<年>-<月>.jsonl    操作ログ。文書を変更したコマンドを1行ずつ追記（documents log で読む。Git対象外）
     cache/                          出力・閲覧用文書・画像の読み取り結果など（Git対象外）
     work/                           実行状態・一時処理（Git対象外）
+    view/                           documents view のページ（Git対象外）
+    approvals/                      documents approve の承認（Git対象外）
     *.lock                          更新の排他に使うロック（rust-documents.lock・skills.lock・registry.lock。Git対象外）
 ```
 
@@ -64,7 +70,7 @@ repository/
 
 Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）と、既存の文書と大文字小文字だけが異なるパスは取込時に拒否します。
 
-パスの長さは、その clone の実際の場所で判定します。ARP自体は長さの制限なく読み書きします。制限するのは、WindowsでGit管理下にあり、Gitが長いパスを有効にしていない（`core.longpaths` が `true` でない）場合だけです。このとき、原本または記録（`.arp/documents/<文書ID>/` 以下）の絶対パスがファイル258文字・フォルダ247文字（UTF-16の単位数）を超える原本は取込を拒否し、シート・スライドの追加も `path_too_long` で拒否します。これはGit for Windows 2.45で測った、`git add` とチェックアウトが扱える長さです。超えたファイルは警告1行だけでコミットから漏れるか、取り出せません。Gitの管理外の `.arp/cache/` 等は判定しません。
+パスの長さは、その clone の実際の場所で判定します。ARP自体は長さの制限なく読み書きします。制限するのは、WindowsでGit管理下にあり、Gitが長いパスを有効にしていない（`core.longpaths` が `true` でない）場合だけです。このとき、原本または記録（`.arp/documents/<文書ID>/` 以下）の絶対パスがファイル258文字・フォルダ247文字（UTF-16の単位数）を超える原本は取込と `documents move` を拒否し、シート・スライドの追加も `path_too_long` で拒否します。これはGit for Windows 2.45で測った、`git add` とチェックアウトが扱える長さです。超えたファイルは警告1行だけでコミットから漏れるか、取り出せません。Gitの管理外の `.arp/cache/` 等は判定しません。
 
 判定は今の clone の場所によるため、より長いフォルダに clone する利用者は取り出せないことがあります。Windowsで共有するプロジェクトでは、各 clone で `git config core.longpaths true` を設定してください（Git for Windowsのインストール時に長いパスを有効にした場合は、システム設定で有効になっています）。Officeでの描画と数式の計算は書き出し候補を一時フォルダへコピーして開くため、プロジェクトの場所に左右されません。IRM・秘密度ラベルの解除は原本を `.arp/work/` にコピーしてOfficeで開くため、プロジェクトが深い場所にあると、Officeが開けるパスの長さを超えて失敗することがあります。
 
@@ -72,7 +78,7 @@ Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）
 要件・仕様の解釈、除外理由、レビューは機械的に再生成できるとは限らないため、共有データとして保持します。
 
 原本・コード・`.arp/` の共有データをGit管理します。過去版の全体コピー、原本スナップショット、独自の変更履歴配列は保存しません。現在の項目または判断が参照する抽出入力は根拠として必要なため保持します。過去状態の根拠はそのGitコミットで確認します。
-ARPは自動コミットしません。`work/` の実行ログ・再開情報はローカル作業状態で、共有すべき判断の唯一の保存先にしないでください。
+ARPは自動コミットしません。`work/` の実行ログ・再開情報と `log/` の操作ログはローカルの記録で、共有すべき判断の唯一の保存先にしないでください。
 
 ## 操作ログ
 
@@ -95,16 +101,21 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 | `actor` | 実行者。`--reviewer`・`--actor`・`--approved-by` の値、なければ環境変数 `ARP4_ACTOR` |
 | `session`・`session_source` | 一連の作業のコマンドをまとめて追うための ID。すべての記録に入ります。呼び出し側が環境変数 `ARP4_SESSION` を設定していればその値（`session_source` は `given`）、設定していなければ CLI が発行した ID（`issued`）です |
 | `run` | `spec workflow` のコマンドが再開した実行（`--run-id`、省略時は `current`）。その実行の履歴（`spec workflow history`）と突き合わせる鍵です |
-| `outcome` | `done`（成功）、`refused`（理由を示して拒否し、何も書いていない）、`failed`（エラーで終了） |
+| `outcome` | `done`（成功）、`refused`（理由を示して拒否し、何も書いていない）、`failed`（エラーで終了、または `ok: false` の応答） |
+| `code`・`detail` | 拒否のコードと、失敗の説明（あるときだけ） |
+| `milliseconds` | 実行にかかった時間（ミリ秒） |
+| `schema_version`・`id` | 記録の形式の版と、記録のID |
 | `version` | 実行した arp4 の版 |
 
-- 記録するのは、取り込み、編集、採用、レビュー、承認、書き戻し、移動、削除、保護の解除、スキルの導入と更新です。`spec` のコマンドのうち、構造解釈を変えるもの（`spec structure` の init・render・region・review・edit）、workflow の実行を進めるもの（`spec workflow` の init・advance・submit・update・run・export）、台帳を変えるもの（`spec registry` の init・apply）も記録します。拒否や失敗で終わった試みも残します。
+- 記録するのは、初期化、取り込み、形式の変換、編集、採用、レビュー、承認、書き戻し、移動、削除、候補の破棄、版の組の回答と引き継ぎ、OCRの語の追加、保護の解除、スキルの導入と更新です。`spec` のコマンドのうち、構造解釈を変えるもの（`spec structure` の init・render・region・review・edit）、workflow の実行を進めるもの（`spec workflow` の init・advance・submit・update・run・recover・retry・record-usage・compact・export）、台帳を変えるもの（`spec registry` の init・apply）も記録します。拒否や失敗で終わった試みも残します。
 - 検索や読み取りだけのコマンドと `--dry-run` は記録しません。
 - パスワードは標準入力から読むので、コマンドラインにもログにも残りません。
-- 文書の本文、数式、返信、外部プログラムへの引数を運ぶオプション（`--text`・`--formula`・`--value1`・`--value2`・`--tooltip`・`--description`・`--list`・`--prompt`・`--prompt-title`・`--error`・`--error-title`・`--json`・`--arg`）の値は、文字数と SHA-256 の先頭（`<22 characters, sha256 …>`）に置き換えて記録します。同じ値なら同じ表記になるので、値を知っていれば照合できます。`--url` の値は、スキームとホストだけを残します。対象や実行者を名指しするオプションと `--reason` の値は、そのまま記録します。
+- 文書の本文、数式、返信、外部プログラムへの引数を運ぶオプション（`--text`・`--formula`・`--value1`・`--value2`・`--tooltip`・`--description`・`--json`・`--arg`・`--list`・`--prompt`・`--prompt-title`・`--error`・`--error-title`）の値は、文字数と SHA-256 の先頭（`<22 characters, sha256 …>`）に置き換えて記録します。同じ値なら同じ表記になるので、値を知っていれば照合できます。`--url` の値は、スキームとホストだけを残します。対象や実行者を名指しするオプションと `--reason` の値は、そのまま記録します。
 - CLI が発行するセッションは、前のコマンドの終了から30分以内に次のコマンドが終われば引き継ぎ、それを過ぎると新しい ID にします。前の記録が呼び出し側の指定したセッション（`given`）だった場合は引き継ぎません。自動の実行など、作業の区切りを確実に分けたいときは `ARP4_SESSION` を設定してください。
 - 変更された内容そのものはログに持ちません。内容の差分は Git の履歴で確かめます。ログは、その差分をコマンドと実行者に結び付けます。
-- ログは Git で管理します。行を追記するだけなので、別々のブランチで増えた行は併合時に両方残ります。
+- ログは Git の対象外です。`.arp/.gitignore` の `/log/` で外します。この行は `documents init` が書き、以前に作ったプロジェクトでも、次に記録を書くときに追加します。ログはコマンドを実行した作業フォルダにだけ残り、ほかの利用者の clone には届きません。
+- 以前の版でコミットしたログは、`git rm -r --cached .arp/log` で管理から外します。外すまでは、コミット済みのファイルへの追記が Git の差分に出ます。
+- ログを Git で共有するプロジェクトでは、`.arp/.gitignore` の `/log/` より後ろに `!/log/` の行を足します（`/log/` の行を消しても、次の記録で追加されます）。別々のブランチで増えた行を併合時に両方残すには、`.arp/.gitattributes` に `/log/*.jsonl merge=union` も足します。
 - 形式は `operation-record` 契約です（`arp4 documents schema operation-record`）。
 
 意味抽出 workflow は、これとは別に実行ごとの履歴を持ちます（`spec workflow history`）。モデルの呼び出しと、外部からの提出を記録します。操作ログの `run` が同じ実行を指すので、どのコマンドがその履歴を進めたかを突き合わせられます。
@@ -149,13 +160,15 @@ agent_read_format: toon
 
 作成する `config.yml` には、変更できる設定をすべて既定値で書き出します。内容は契約 `project-config` の `default` から組み立てるので、契約に設定を追加すると初期の `config.yml` にも現れます。既存の `config.yml` は書き換えません。書かれていない設定は既定値で動作します。
 
+<!-- generated:initial-config:start -->
+
 ```yaml
 # documents init が作成する .arp/config.yml
 agent_read_format: toon
+apply_approval: reviewer
 assets:
   max_aspect_ratio: 20
   max_picture_mib: 256
-apply_approval: reviewer
 binary_originals: skip
 exclude: []
 external_references: refuse
@@ -167,6 +180,30 @@ schema_version: "1"
 sources: docs
 ```
 
+<!-- generated:initial-config:end -->
+
+各設定に書ける値と既定値は次のとおりです。働きは以下の各段落を、`ocr_engine` は [構造解釈](document-structure.md) を参照してください。設定の説明の全文は [文書保存形式の契約](../reference/document-contracts.md) の `project-config` にあります。
+
+<!-- generated:settings:start -->
+
+| 設定 | 値 | 既定値 |
+| --- | --- | --- |
+| `agent_read_format` | `toon`・`json` | `toon` |
+| `apply_approval` | `reviewer`・`person` | `reviewer` |
+| `assets.max_aspect_ratio` | 1 以上の数値、または `null` | `20` |
+| `assets.max_picture_mib` | 1〜512 の数値 | `256` |
+| `binary_originals` | `skip`・`convert` | `skip` |
+| `exclude` | 文字列のリスト | `[]` |
+| `external_references` | `refuse`・`allow` | `refuse` |
+| `max_text_original_mib` | 1〜512 の数値 | `128` |
+| `ocr_engine` | `auto`・`windows`・`ppocr` | `auto` |
+| `picture_folders` | 文字列のリスト | `[]` |
+| `protected_originals` | `skip`・`unprotect` | `skip` |
+| `schema_version` | `"1"` |  |
+| `sources` | 文字列 | `documents init` の `--sources` |
+
+<!-- generated:settings:end -->
+
 原本へ書き戻す前に人の承認を求めるかどうかは `apply_approval` で決めます。既定の `reviewer` では、`documents apply` に確認者・理由・レイアウト確認済みを指定すれば書き戻せます。Agentがレビューから書き戻しまで続けて行えます。`person` にすると、書き戻しの前に利用者の承認が必要になります。利用者が自分の端末で `arp4 documents approve <文書ID> --approved-by <名前>` を実行し、表示に従って文書IDを入力します。このコマンドは端末のないプロセスからは拒否されるので、Agentは利用者に実行を依頼して待ちます。承認はその時点の内容に対するもので、承認後に編集すると無効になり、書き戻しに使うと消えます。承認の記録は `.arp/approvals/` に置き、Gitでは管理しません（承認コマンドの実行は操作ログに残ります）。利用者が判断して設定し、Agentには書き換えさせません。
 
 ```yaml
@@ -174,7 +211,7 @@ sources: docs
 apply_approval: person   # 既定は reviewer
 ```
 
-文書の外へ届く編集の扱いは `external_references` で決めます。既定の `refuse` では、別のブックを読む数式、DDEのリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルからURLへのリンクを書く編集を、保存前に拒否します。開いた人のマシンから情報が送られる経路になるためです。原本に元からある数式とリンクはそのまま残ります。`allow` にすると、これらを書けます。利用者が判断して設定し、Agentには書き換えさせません。
+文書の外へ届く編集の扱いは `external_references` で決めます。既定の `refuse` では、別のブックを読む数式、DDEのリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルからURLへのリンクを書く編集を、保存前に拒否します。開いた人のマシンから情報が送られる経路になるためです。原本に元からある数式とリンクはそのまま残り、行の移動にも付いていきます。`allow` にすると、これらを書けます。利用者が判断して設定し、Agentには書き換えさせません。
 
 ```yaml
 # .arp/config.yml
@@ -214,12 +251,13 @@ sourcesには、同じ文書の版違いが並ぶことがあります（`基本
 
 取り込みは版違いの候補を挙げますが、どれが現行かは決めません。名前の版や日付が新しくても、承認済みの版が古いほうであったり、派生した別の文書であったりするためです。
 
-- `documents import` の応答の `version_candidates`（フォルダでは範囲内の全候補、ファイルではその原本を含む組）と `arp4 documents versions [フォルダ]` が、候補の組を返します。組にするのは、形式が同じで、パスの違いが版の表記だけの原本です。版の表記は、`v1.1`・`ver2`・`rev.B`・`1.2`（区切りに挟まれた小数点つきの数）・`第2版`・`初版`・`最新`・`最終`・`確定`・`修正`・`訂正`・`暫定`・`改訂`・`旧`・`新`・`仮`・`案`・`ドラフト`・`コピー`・`(1)`・`final`・`draft`・`old`・`new`・`latest`・`bak`・`backup`・`copy`・日付（`20240401`、`2024-04-01`、`2024年4月1日`）と、名前全体が版の表記であるフォルダ（`旧版`・`old`・`v1.0`・`20240401`）および `archive`・`history`・`過去`・`履歴`・`アーカイブ`・`保管` のフォルダです。全角・半角と大文字・小文字は区別しません。`資料1` と `資料2` のような番号や、`最終報告書`・`旧システム移行計画` のような題名の一部は版の表記として扱いません。
+- `documents import` の応答の `version_candidates`（フォルダでは範囲内の全候補、ファイルではその原本を含む組）と `arp4 documents versions [フォルダ]` が、候補の組を返します。組にするのは、形式が同じで、パスの違いが版の表記だけの原本です。版の表記は、`v1.1`・`ver2`・`rev.B`・`1.2`（区切りに挟まれた小数点つきの数）・`第2版`・`第2稿`・`初版`・`初稿`・`最新`・`最終`・`確定`・`修正`・`訂正`・`暫定`・`改訂`・`改定`・`旧`・`新`・`仮`・`案`・`ドラフト`・`コピー`・`バックアップ`・`(1)`・`final`・`fix`・`draft`・`old`・`new`・`latest`・`bak`・`backup`・`copy`・日付（`20240401`、`2024-04-01`、`2024年4月1日`）と、名前全体が版の表記であるフォルダ（`旧版`・`old`・`v1.0`・`20240401`）および `archive`・`archives`・`history`・`過去`・`過去分`・`過去版`・`履歴`・`アーカイブ`・`保管` のフォルダです。全角・半角と大文字・小文字は区別しません。`資料1` と `資料2` のような番号や、`最終報告書`・`旧システム移行計画` のような題名の一部は版の表記として扱いません。
 - 各組は `documents`（文書ID、見つけた表記 `markers`、取り込み済みか `imported`）と `basis` を持ちます。`basis` は、違いが日付だけなら `date`、それ以外は `version` です。日付だけが違う名前は連番の別文書（議事録、月報）にも使われるので、取り込み済みの文書の本文が半分以上違う組は候補にしません。取り込み済みの文書が2つ以上あれば `similarity`（隣り合う2文書が共通して持つ本文の行の割合の最小値、0〜1）も返します。
+- 版の間で何が変わったかは `arp4 documents compare <旧版> <新版>` で調べます。名前が似ていない原本も、取り込んでいない原本も比べられます（[2つの原本の比較](documents.md#2つの原本の比較)）。同じ版から別々に編集した2つは、`--base <もとの版>` を付けて比べます。版が3つ以上あるときは、`arp4 documents versions --order <最も古い版>... <最新版>`（枝を合わせた版は `--made <版> --from <もとの版>...`）でもとの版を記録し、`arp4 documents history <版>` でまとめて調べます（[版をまたぐ変更履歴](documents.md#版をまたぐ変更履歴)）。
 - 現行版を決めたら `arp4 documents supersede <旧版> --by <現行版>`（文書IDまたはパス）で記録します。旧版の原本はそのまま残ります。以後、旧版は `exclude` に一致する原本と同じ扱いです。フォルダの取り込みは飛ばして `skipped` にも挙げず、直接の取り込みと、その場所への `documents move` は拒否します。3つ以上の版があるときは、旧版ごとに現行版を指定します。
 - 旧版の採用済み文書が、取り込み直しでは戻らない作業を持つ場合は、その文書を現行版の文書にします。作業とは、記録した構造解釈（`structure`）、現在の内容へのレビュー（`review`）、担当による成形（`formation`）、registryからの引用（`registry`）で、応答の `carried` が該当するものを挙げます。
   - 記録は現行版の文書IDへ移り、registryの引用も現行版を指します（引用があるときは `--actor` と `--reason` が必要で、registryの改訂に記録します）。
-  - 現行版の原本は、その文書の候補として取り込みます。採用済みの内容は旧版のままなので、`documents diff <現行版> --proposal` が版の間の変更を示します。確認してrecord・adoptします。
+  - 現行版の原本は、その文書の候補として取り込みます。採用済みの内容は旧版のままなので、`documents diff <現行版> --proposal` が版の間の変更を示します。確認してadoptします（候補を編集しなければrecordは不要）。
   - 構造解釈は、2つの版の行・列を値で照合して引き継ぎます（応答の `structure`。照合の方法と引き継ぐ内容は[構造解釈の手引き](document-structure.md)）。Excelでは行・列の識別IDも同じ照合で引き継ぎ、応答の `alignment` が `aligned` になります。シートの名前や並びが違う場合は照合できないので `not_aligned` と理由を返し、識別IDは位置から付け直し、構造解釈の修正記録はセル番地で照合します。
   - 現行版が先に取り込まれていた場合、作業を持たないその記録は旧版の記録に置き換わります。現行版も作業を持つとき、旧版に未採用の候補があるとき、2つの版の形式が違うときは拒否し、何も変えません。
 - 旧版の採用済み文書が作業を持たない場合は、文書と候補を削除します。`--discard` を付けると、作業を持つ文書も削除します（registryがその文書を引用していれば `registry_entries` に挙げます）。
@@ -277,7 +315,7 @@ ARPは原本と `.arp/` の記録をバイト列のハッシュで照合しま�
 
 設定と保存済み原本参照はリポジトリルートからの相対パスです。絶対パスや `../` による外部の参照は設定に保存しません（マシンごとの `.arp/local.yml` は例外で、Gitで共有しません）。リポジトリを移動しても内部の参照が成立します。CLIに直接指定する実行ファイル等には絶対パスも使えます。
 
-`documents`・`spec workflow`・`spec registry` の `--root` はリポジトリルートです。省略時は `.arp/config.yml` を親へ探索し、Gitルート（worktreeの `.git` ファイルも含む）を越えません。
+`documents`・`spec workflow`・`spec registry`・`spec semantic` の `--root` はリポジトリルートです。省略時は `.arp/config.yml` を親へ探索し、Gitルート（worktreeの `.git` ファイルも含む）を越えません。`spec structure` の `--root` は省略時に現在のフォルダで、親へは探索しません。
 importの相対パスはリポジトリ基準で、そこに存在しない場合は設定のsourcesを基準に探します。原本はsourcesの中に置きます。sourcesの外のファイルは取り込めません。prompt・outやspecの入力引数は起動位置が基準です。管理対象のパスはリンクや外部への脱出を拒否します。
 
 workflowの作業先は `.arp/work/workflow/<run-id>/`、既定IDはcurrentです。出力は `.arp/cache/output/` に固定します。別worktreeとは作業状態を共有しません。
@@ -285,17 +323,17 @@ workflowの作業先は `.arp/work/workflow/<run-id>/`、既定IDはcurrentで�
 ## 原本への変更反映
 
 1. importで原本を抽出し、`.arp/changes/<文書ID>/` の候補のYAMLと対応表を確認・編集します。
-2. record・adopt後は `.arp/documents/<文書ID>/` を使用します。採用した候補は削除します。採用時点では未レビューで、確認後にreviewを記録します。
+2. adopt（候補を編集した場合はrecordしてからadopt）の後は `.arp/documents/<文書ID>/` を使用します。採用した候補は削除します。採用時点では未レビューで、確認後にreviewを記録します。
 3. 現在データをGitへコミットし、以後の文書差分は `documents diff <ID>` でHEADと比較します。候補のdiffは現在データとの比較です。
 4. `documents export <ID>` で反映計画を確認します。`--reviewer <担当> --out <出力>` でレビューを記録して出力し、描画された画像（または出力）を開いてレイアウトを確認したら、`documents apply <ID> --reviewer <担当> --reason <確認した範囲・結果> --layout-reviewed` で原本へ反映します。
-5. `documents apply <ID>` で確認した候補を元ファイルへ反映し（未確認なら拒否）、再抽出候補を作ります。候補を確認してrecord・adoptします。出力が原本と同じなら原本を書き換えず候補も作らず、`unchanged` を返します。applyだけでは再抽出内容をレビュー済みにしません。
+5. `documents apply <ID>` で確認した候補を元ファイルへ反映し（未確認なら拒否）、再抽出した内容をそのまま採用します（`state` は `adopted`。record・adoptは不要）。採用できなかったときは候補を残し、理由を応答の `adoption` に示すので、解決してから `documents adopt` を実行します。出力が原本と同じなら原本を書き換えず候補も作らず、`unchanged` を返します。再抽出した内容は、レビューを引き継げた場合（`review: "kept"`）を除いて未レビューです。
 
 原本ハッシュが変わっていたら古い対応で書き戻しません。未対応・曖昧な対応は未反映として扱います。原本を変えずに出力する場合は `export --out <repo>/.arp/cache/export/<新規名>` を使います。
 要件・仕様の現在版は `spec registry apply --change <JSON>` で更新し、Gitへコミットします。生成した閲覧文書は `spec registry render` で `.arp/cache/registry/` に出力します。
 
 ## 契約の版
 
-製品は `1.0.0-alpha.1` です。各保存形式の版は契約の `schema_version` が正本で、本文（`content`）は7、`layout.yml`（`document-layout`）は14、抽出結果（`extraction`）は4、構造解釈の修正記録は2、ほかの保存形式・入力・モデル・workflow状態・Agent向け契約は1です。一覧は [文書保存形式の契約](../reference/document-contracts.md) を参照してください。共有設定は `.arp/config.yml` を使用します。semantic finalizeの直接採用は `--registry --project <名称>` を使い、実行ディレクトリから探索したプロジェクトの `.arp/registry/` に保存します。
+製品は `1.0.0-alpha.1` です。各保存形式の版は契約の `schema_version` が正本で、本文（`content`）は11、`layout.yml`（`document-layout`）は14、抽出結果（`extraction`）は8、構造解釈の修正記録は2、レビュー（`review`）は2、ほかの保存形式・入力・モデル・workflow状態・Agent向け契約は1です。一覧は [文書保存形式の契約](../reference/document-contracts.md) を参照してください。共有設定は `.arp/config.yml` を使用します。semantic finalizeの直接採用は `--registry --project <名称>` を使い、実行ディレクトリから探索したプロジェクトの `.arp/registry/` に保存します。
 
 ## 対応範囲
 

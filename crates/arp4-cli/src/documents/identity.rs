@@ -176,20 +176,6 @@ const DEFAULTS: [&str; 4] = ["formulas", "visuals", "fonts", "block_titles"];
 /// pending deletions removed, which [`stored`] keeps.
 const WITHDRAWN: &str = "withdrawn";
 
-/// The position a row key or identity `r<n>`, or column letters, names.
-fn numbered(name: &str, rows: bool) -> Option<u32> {
-    if rows {
-        let number: u32 = name.strip_prefix('r')?.parse().ok()?;
-        (number > 0 && name == format!("r{number}")).then_some(number)
-    } else if !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase()) {
-        excel::coordinate(&format!("{name}1"))
-            .ok()
-            .map(|(column, _)| column)
-    } else {
-        None
-    }
-}
-
 /// The row key `r<n>` or column letters of `position`.
 fn name_of(position: u32, rows: bool) -> Result<String> {
     if rows {
@@ -208,7 +194,7 @@ fn name_of(position: u32, rows: bool) -> Result<String> {
 fn stored_axis(keys: &BTreeMap<&str, &str>, rows: bool) -> Result<Value> {
     let mut keyed = BTreeMap::new();
     for (&id, &key) in keys {
-        match numbered(key, rows) {
+        match excel::original_line(key, rows) {
             Some(position) => ensure!(keyed.insert(position, id).is_none(), "duplicate layout key"),
             None => ensure!(key == id, "layout key {key} names no position"),
         }
@@ -230,7 +216,7 @@ fn stored_axis(keys: &BTreeMap<&str, &str>, rows: bool) -> Result<Value> {
         Ok(())
     };
     for (position, id) in keyed {
-        match numbered(id, rows) {
+        match excel::original_line(id, rows) {
             Some(number) => {
                 let offset = i64::from(position) - i64::from(number);
                 match run {
@@ -275,7 +261,7 @@ fn sheet_axes<'a>(
         let mut lines = [vec![], vec![]];
         for (line, (axis, rows)) in lines.iter_mut().zip([(rows, true), (columns, false)]) {
             for (id, entry) in axis.iter() {
-                if let Some(position) = numbered(&entry.key, rows) {
+                if let Some(position) = excel::original_line(&entry.key, rows) {
                     line.push((position, id.as_str()));
                 }
             }
@@ -506,6 +492,13 @@ pub(super) fn read_stored(dir: &Path, planned: &Planned) -> Result<Stored> {
         .context("Document element bindings missing; re-import the original")
 }
 
+/// The row, column and cell operations the layout of `dir` names: those
+/// applied to the original and those recorded. Reads the whole layout.
+pub(super) fn applied_operations(dir: &Path) -> Result<Vec<Value>> {
+    let layout = read_stored(dir, &Planned::new())?.layout;
+    Ok(array(&layout["history"])?.clone())
+}
+
 /// The identities of an axis with their keys, from its [`stored_axis`] form.
 fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
     let mut entries = vec![];
@@ -524,7 +517,7 @@ fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
         if let Some((id, key)) = item.split_once('=') {
             member_identifier(id)?;
             ensure!(
-                numbered(key, rows).is_some(),
+                excel::original_line(key, rows).is_some(),
                 "layout key {key} names no position"
             );
             add(id.to_owned(), key.to_owned())?;
@@ -535,7 +528,10 @@ fn expand_axis(stored: &Value, rows: bool) -> Result<Lines> {
             None => (item, 0),
         };
         let (first, last) = names.split_once("..").unwrap_or((names, names));
-        let (Some(first), Some(last)) = (numbered(first, rows), numbered(last, rows)) else {
+        let (Some(first), Some(last)) = (
+            excel::original_line(first, rows),
+            excel::original_line(last, rows),
+        ) else {
             bail!("invalid layout run {item}");
         };
         ensure!(first <= last, "reversed layout run {item}");
@@ -680,9 +676,10 @@ fn column_runs(columns: &[String]) -> Result<String> {
     let mut i = 0;
     while i < columns.len() {
         let mut j = i;
-        if let Some(first) = numbered(&columns[i], false) {
+        if let Some(first) = excel::original_line(&columns[i], false) {
             while j + 1 < columns.len()
-                && numbered(&columns[j + 1], false) == Some(first + u32::try_from(j + 1 - i)?)
+                && excel::original_line(&columns[j + 1], false)
+                    == Some(first + u32::try_from(j + 1 - i)?)
             {
                 j += 1;
             }
@@ -758,8 +755,10 @@ fn expand_element(mut value: Value) -> Result<Meta> {
         for item in items {
             let columns = match item.split_once("..") {
                 Some((first, last)) => {
-                    let (Some(first), Some(last)) = (numbered(first, false), numbered(last, false))
-                    else {
+                    let (Some(first), Some(last)) = (
+                        excel::original_line(first, false),
+                        excel::original_line(last, false),
+                    ) else {
                         bail!("invalid table columns {item}");
                     };
                     ensure!(first < last, "reversed table columns {item}");
@@ -920,7 +919,7 @@ fn inherited_fonts<'e>(
     let numbers = |axis: &str, rows: bool| -> HashMap<String, u32> {
         let mut identities = HashMap::default();
         for (id, entry) in sheet.axis(axis).iter() {
-            if let Some(position) = numbered(&entry.key, rows) {
+            if let Some(position) = excel::original_line(&entry.key, rows) {
                 identities.insert(position, id.as_str());
             }
         }
@@ -943,7 +942,10 @@ fn inherited_fonts<'e>(
             let Some((row, column)) = shifted_place(name, cell.address(), &own)? else {
                 continue;
             };
-            let (Some(row), Some(column)) = (numbered(&row, true), numbered(&column, false)) else {
+            let (Some(row), Some(column)) = (
+                excel::original_line(&row, true),
+                excel::original_line(&column, false),
+            ) else {
                 continue;
             };
             (column, row)
@@ -1915,14 +1917,8 @@ fn place_formulas(
                 continue;
             };
             let place = if shift {
-                let (Some(number), Ok(_)) = (numbered(&row, true), excel::column_number(&column))
-                else {
-                    placed.insert(id, target);
-                    continue;
-                };
-                let Some(mapped) =
-                    excel::map_coordinate(&name, &format!("{column}{number}"), &own)?
-                else {
+                let mapped = excel::cell_position(&name, &row, &column, &own)?;
+                let Some(mapped) = mapped else {
                     aside.insert(id, target);
                     continue;
                 };
@@ -1932,28 +1928,43 @@ fn place_formulas(
                 (row, column)
             } else {
                 let (Some(y), Some(x)) = (
-                    excel::key_position(&name, &row, &own, true)?,
-                    excel::key_position(&name, &column, &own, false)?,
+                    excel::key_position(&name, &row, &own, true),
+                    excel::key_position(&name, &column, &own, false),
                 ) else {
                     placed.insert(id, target);
                     continue;
                 };
-                let Some(excel::Origin::Original(address)) = excel::origin_of(&name, (x, y), &own)?
+                let (row, column) = match excel::origin_of(&name, (x, y), &own)? {
+                    excel::Origin::Original(address) => {
+                        let (x, y) = excel::coordinate(&address)?;
+                        (format!("r{y}"), excel::column_name(x)?)
+                    }
+                    excel::Origin::Inserted {
+                        operation,
+                        offset,
+                        across,
+                    } => {
+                        let key = format!("{operation}-{}", offset + 1);
+                        if own.iter().any(|o| o.id == operation && o.row_operation()) {
+                            (key, across)
+                        } else {
+                            (across, key)
+                        }
+                    }
+                };
+                let (Some(row), Some(column)) =
+                    (lines.get("rows", &row), lines.get("columns", &column))
                 else {
-                    placed.insert(id, target);
-                    continue;
-                };
-                let (x, y) = excel::coordinate(&address)?;
-                let (Some(row), Some(column)) = (
-                    lines.get("rows", &format!("r{y}")),
-                    lines.get("columns", &excel::column_name(x)?),
-                ) else {
                     placed.insert(id, target);
                     continue;
                 };
                 (row.clone(), column.clone())
             };
-            placed.insert(id, json!({"row":place.0,"column":place.1}));
+            // The operation it is written after stays with it.
+            let mut target = target;
+            target["row"] = json!(place.0);
+            target["column"] = json!(place.1);
+            placed.insert(id, target);
         }
         if !shift {
             if let Some(set) = sheet
@@ -1976,31 +1987,82 @@ fn place_formulas(
 /// Gives the original cell `address` of the sheet of page `page`, whose rows
 /// and columns are `lines`, the row and column identities it lacks when it
 /// lies past the rows and columns the extraction's cells reach, so that a
-/// value or formula can be given to it, as Excel takes one in any cell. False
-/// when an operation deletes it.
+/// value or formula can be given to it, as Excel takes one in any cell: its
+/// own, and those of the place cells shifted within a band leave it at. None
+/// is added for a cell an operation deletes.
 pub(super) fn reach_cell(
     layout: &mut Layout,
     page: &str,
     lines: &mut KeyLines,
     address: &str,
-) -> Result<bool> {
-    let operations = layout.operations.clone();
-    let sheet = layout.sheet_mut(page)?;
-    let name = string(&sheet["name"])?.to_owned();
-    let own = sheet_operations(&name, &operations);
-    let Some(mapped) = excel::map_coordinate(&name, address, &own)? else {
-        return Ok(false);
+) -> Result<()> {
+    let (column, row) = excel::coordinate(address)?;
+    let own = (format!("r{row}"), excel::column_name(column)?);
+    let name = string(&layout.sheet(page)?["name"])?.to_owned();
+    let has = |lines: &KeyLines, (row, column): &(String, String)| {
+        lines.get("rows", row).is_some() && lines.get("columns", column).is_some()
+    };
+    let shifted = shifts_cells(&name, &layout.operations);
+    if !shifted && has(lines, &own) {
+        return Ok(());
+    }
+    let operations = &layout.operations;
+    let Some(mapped) = excel::map_coordinate(&name, address, operations)? else {
+        return Ok(());
     };
     let (column, row) = excel::coordinate(&mapped)?;
-    let (original_column, original_row) = excel::coordinate(address)?;
-    lines.line(sheet, "rows", &format!("r{original_row}"), row);
-    lines.line(
-        sheet,
-        "columns",
-        &excel::column_name(original_column)?,
-        column,
-    );
-    Ok(true)
+    let mut places = vec![own];
+    if shifted {
+        places.push((
+            excel::line_key(&name, row, operations, true)?,
+            excel::line_key(&name, column, operations, false)?,
+        ));
+    }
+    // A row or column stands where the whole ones put it, not where the cell
+    // was shifted to; one deleted since the cell left it stands nowhere.
+    let missing: Vec<(&str, String, u32)> = places
+        .into_iter()
+        .filter(|place| !has(lines, place))
+        .flat_map(|(row_key, column_key)| [("rows", row_key, row), ("columns", column_key, column)])
+        .map(|(axis, key, shown)| {
+            let line = excel::key_position(&name, &key, operations, axis == "rows");
+            (axis, key, line.unwrap_or(shown))
+        })
+        .collect();
+    let sheet = layout.sheet_mut(page)?;
+    for (axis, key, position) in missing {
+        lines.line(sheet, axis, &key, position);
+    }
+    Ok(())
+}
+
+/// Gives the row and column `element` names, as [`KeyLines::cell`] names a
+/// cell, the identities they lack on the sheet of page `page`: those of the
+/// original past the rows and columns the sheet's cells reach, crossed by a
+/// row or column an operation inserts.
+pub(super) fn reach_element(
+    layout: &mut Layout,
+    page: &str,
+    lines: &mut KeyLines,
+    element: &str,
+) -> Result<()> {
+    let Some((row, column)) = super::elements::cell_axes(element) else {
+        return Ok(());
+    };
+    for (axis, id, rows) in [("rows", row, true), ("columns", column, false)] {
+        if layout.sheet(page)?.axis(axis).contains_key(&id) {
+            continue;
+        }
+        let key = id.split('_').next().unwrap_or(&id);
+        if excel::original_line(key, rows).is_none() || lines.get(axis, key).is_some() {
+            continue;
+        }
+        let name = string(&layout.sheet(page)?["name"])?;
+        if let Some(position) = excel::key_position(name, key, &layout.operations, rows) {
+            lines.line(layout.sheet_mut(page)?, axis, key, position);
+        }
+    }
+    Ok(())
 }
 
 /// The identities of the rows and columns of a layout sheet by key, the
@@ -2017,6 +2079,18 @@ impl KeyLines {
     /// for one the sheet has none for.
     pub(super) fn get(&self, axis: &str, key: &str) -> Option<&String> {
         self.0[usize::from(axis != "rows")].get(key)
+    }
+
+    /// The element naming the cell of `sheet` in the row and the column with
+    /// the keys `row` and `column`, each by its identity or, past the rows
+    /// and columns the sheet has, by the one [`reach_element`] gives it.
+    pub(super) fn cell(&self, sheet: &LayoutSheet, row: &str, column: &str) -> String {
+        let identity = |axis: &str, key: &str| {
+            self.get(axis, key)
+                .cloned()
+                .unwrap_or_else(|| fresh_identity(sheet.axis(axis), key))
+        };
+        super::elements::cell_id(&identity("rows", row), &identity("columns", column))
     }
 
     /// The identity of the row (`axis` "rows") or column of `sheet` with
@@ -2174,21 +2248,9 @@ fn update_for(
                 .collect();
             let entries = sheet.axis_mut(axis);
             for entry in entries.values_mut() {
-                let key = &entry.key;
-                let address = if rows {
-                    format!("A{}", key.trim_start_matches('r'))
-                } else {
-                    format!("{key}1")
-                };
-                if !key.contains('-') {
-                    entry.position = match excel::map_coordinate(&name, &address, &axis_operations)?
-                    {
-                        Some(mapped) => {
-                            let (column, row) = excel::coordinate(&mapped)?;
-                            Some(u64::from(if rows { row } else { column }))
-                        }
-                        None => None,
-                    };
+                if let Some(number) = excel::original_line(&entry.key, rows) {
+                    entry.position =
+                        excel::line_position(&name, number, &axis_operations, rows).map(u64::from);
                 }
             }
             let mut removed = vec![];
@@ -2207,16 +2269,9 @@ fn update_for(
             }) {
                 for offset in 0..op.count {
                     let id = format!("{}-{}", op.id, offset + 1);
-                    let resolved = excel::resolve_insertion(
-                        &name,
-                        &op.id,
-                        offset,
-                        if rows { Some("A") } else { None },
-                        if rows { None } else { Some(1) },
-                        &axis_operations,
-                    );
-                    if let Ok(address) = resolved {
-                        let (column, row) = excel::coordinate(&address)?;
+                    if let Some(position) =
+                        excel::inserted_line(&name, &op.id, offset, &axis_operations, rows)
+                    {
                         if let Some(present) = entries.get(&id) {
                             ensure!(
                                 present.key == id,
@@ -2227,7 +2282,7 @@ fn update_for(
                             id.clone(),
                             Line {
                                 key: Short::new(&id),
-                                position: Some(u64::from(if rows { row } else { column })),
+                                position: Some(u64::from(position)),
                             },
                         );
                     } else {
@@ -2302,12 +2357,14 @@ pub(super) enum Correspondence<'a> {
 /// The reason the history gives for the operations alignment found.
 const ALIGNED: &str = "aligned with the version before";
 
-/// The refusal to import a changed original of the document or proposal in
-/// `dir` over its `pending` operations, whose rows and columns the new
-/// extraction must not be guessed to have, with the commands that take the
-/// operations back, the last first.
-fn pending_operations(dir: &Path, pending: &[Value]) -> Result<anyhow::Error> {
+/// The refusal to import the original with the hash `sha`, changed or, with
+/// --force, as it was, over the `pending` operations of the document or
+/// proposal in `dir`, whose rows and columns the new extraction must not be
+/// guessed to have, with the commands that take the operations back, the
+/// last first.
+fn pending_operations(dir: &Path, pending: &[Value], sha: &Value) -> Result<anyhow::Error> {
     let meta = read(&dir.join("document.yml"), Some("document"))?;
+    let changed = meta["source"]["sha256"] != *sha;
     let document = super::command_word(string(&meta["document_id"])?);
     let proposal = if dir.join("proposal.json").is_file() {
         " --proposal"
@@ -2329,11 +2386,22 @@ fn pending_operations(dir: &Path, pending: &[Value]) -> Result<anyhow::Error> {
         })
         .collect();
     next.push(format!(
-        "arp4 documents import {} --adopt",
-        super::command_word(string(&meta["source"]["path"])?)
+        "arp4 documents import {}{} --adopt",
+        super::command_word(string(&meta["source"]["path"])?),
+        if changed { "" } else { " --force" }
     ));
+    let recorded = ids.join(", ");
+    let message = if changed {
+        format!(
+            "the original changed while operations {recorded} are recorded on the document and not written to it, and where their rows and columns are in the changed original must not be guessed. Either put back the original they were recorded on and apply them, or take them back (the last first), import the original as it is now, and record again those still wanted; documents operations list {document}{proposal} shows what they do"
+        )
+    } else {
+        format!(
+            "operations {recorded} are recorded on the document and not written to its original, which has not changed: importing it again with --force would lose them. Leave --force out to go on with the document as it is, or write them to the original first (documents export, then documents apply), or take them back (the last first) and import again; documents operations list {document}{proposal} shows what they do"
+        )
+    };
     Ok(super::Rejection(json!({"code":"pending_operations",
-        "message":format!("the original changed while operations {} are recorded on the document and not written to it, and where their rows and columns are in the changed original must not be guessed. Either put back the original they were recorded on and apply them, or take them back (the last first), import the original as it is now, and record again those still wanted; documents operations list {document}{proposal} shows what they do", ids.join(", ")),
+        "message":message,
         "operations":ids,"next_actions":next}))
     .into())
 }
@@ -2353,7 +2421,11 @@ pub(super) fn reimport(
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
         let pending = array(&mappings["operations"])?;
         if !pending.is_empty() {
-            return Err(pending_operations(dir, pending)?);
+            return Err(pending_operations(
+                dir,
+                pending,
+                &extraction["source"]["sha256"],
+            )?);
         }
     }
     if trusted {
@@ -2510,6 +2582,10 @@ pub(super) fn reimport(
                 "formula identity {id} already used"
             );
             formulas.insert(id, json!({"row":row,"column":column}));
+        }
+        // They read as this version has them, after no operation recorded.
+        for target in formulas.values_mut().filter_map(Value::as_object_mut) {
+            target.remove("written_after");
         }
     }
     // The operations are applied: the cells are where they placed them.

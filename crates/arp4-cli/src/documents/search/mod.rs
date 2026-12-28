@@ -74,6 +74,16 @@ pub struct Near {
     pub items: Vec<Value>,
 }
 
+/// How long a refresh of the index waits for another, in seconds.
+const REFRESH_WAIT: u64 = 600;
+/// The threads that make passages at most.
+const MOST_READERS: usize = 8;
+/// The size of a page of the index file. A block of passages takes about 5 KB:
+/// a page holds three, and a search of many hits reads fewer pages. With 4 KiB
+/// pages the index of 305 real workbooks was 2% larger and a search of 20,000
+/// hits took a tenth longer.
+const PAGE_SIZE: usize = 16 * 1024;
+
 /// The passages [`Near`] shows.
 const NEAR_ITEMS: i64 = 5;
 
@@ -1313,21 +1323,17 @@ impl Store {
         let bodies = Bodies::default();
         bodies.register(&db)?;
         db.busy_timeout(if refresh {
-            std::time::Duration::from_secs(600)
+            std::time::Duration::from_secs(REFRESH_WAIT)
         } else {
             std::time::Duration::from_secs(5)
         })?;
         let signature = signature();
         if refresh {
-            // A block of passages takes about 5 KB: a 16 KiB page holds three,
-            // and a search of many hits reads fewer pages. With 4 KiB pages
-            // the index of 305 real workbooks was 2% larger and a search of
-            // 20,000 hits took a tenth longer. It applies to a new index file,
-            // and to an older one when the VACUUM below rebuilds it for a new
-            // signature.
-            db.execute_batch(
-                "PRAGMA page_size=16384; PRAGMA journal_mode=DELETE; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;",
-            )?;
+            // The page size applies to a new index file, and to an older one
+            // when the VACUUM below rebuilds it for a new signature.
+            db.execute_batch(&format!(
+                "PRAGMA page_size={PAGE_SIZE}; PRAGMA journal_mode=DELETE; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;",
+            ))?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let saved: Option<String> = tx
                 .query_row("SELECT signature FROM metadata", [], |r| r.get(0))
@@ -1470,7 +1476,7 @@ impl Store {
                 // workbook read takes hundreds of MB.
                 let workers = std::thread::available_parallelism()
                     .map_or(1, usize::from)
-                    .min(8);
+                    .min(MOST_READERS);
                 prepare::in_order_taken(
                     &planned,
                     workers,

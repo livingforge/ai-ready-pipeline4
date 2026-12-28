@@ -35,19 +35,29 @@ docs/
 | 文書 | 内容 |
 |---|---|
 | [CLI応答仕様](reference/cli.md) | JSON応答、ページ送り、状態、エラー |
-| [CLIコマンド・引数一覧](reference/commands.md) | clap 定義から自動生成 |
-| [スキルの案内とコマンドの対応](reference/skill-coverage.md) | スキル本文が挙げるコマンドと clap 定義の突き合わせから自動生成 |
-| [モデル契約](reference/model-contract.md) | モデルスキーマから自動生成 |
-| [意味抽出・レビュー返信契約](reference/semantic-contract.md) | 実行時の返信契約から自動生成 |
-| [文書保存形式](reference/document-contracts.md) | 文書スキーマから自動生成 |
-| [文書構造の契約](reference/document-structure-contract.md) | 構造解釈スキーマから自動生成 |
-| [Excel表示形式](reference/excel-number-formats.md) | 組み込み表示形式の定義から自動生成 |
-| [実装の対応機能](reference/capabilities.md) | capabilities() から自動生成 |
-| [Agent参照の契約](reference/agent-references.md) | 参照スキーマから自動生成 |
-| [workflowの使用量と指摘の契約](reference/workflow-reports.md) | レポートスキーマから自動生成 |
 | [意味判断に絞った生成](reference/semantic-generation.md) | workflow内部の各段階を個別コマンドで実行 |
 | [仕様モデル](reference/specifications.md) | 展開後のモデル、検証、採番 |
 | [出力項目の方針](reference/semantic-output-policy.md) | 分類理由、関連付け、数量、原表保持 |
+
+次のリファレンスは、正本から生成します。直接編集しません。
+
+<!-- generated:reference-pages:start -->
+
+| 文書 | 正本 |
+| --- | --- |
+| [Agent参照の契約](reference/agent-references.md) | `contracts/agent-reference-schema.json` |
+| [実装の対応機能](reference/capabilities.md) | `crates/arp4-cli/src/lib.rs` の `capabilities()` |
+| [CLI コマンド・引数一覧](reference/commands.md) | `crates/arp4-cli/src/cli.rs` と各コマンドの clap 定義 |
+| [文書保存形式の契約](reference/document-contracts.md) | `contracts/document-schemas.json`・`contracts/document-search-schemas.json` |
+| [原本を変更しない文書構造の契約](reference/document-structure-contract.md) | `contracts/document-structure-schema.json` |
+| [エラーと診断のコード](reference/error-codes.md) | `crates/arp4-cli/src` のソースコード |
+| [Excel 組み込み表示形式](reference/excel-number-formats.md) | `contracts/excel-number-formats.json` |
+| [仕様モデル契約](reference/model-contract.md) | `contracts/specification-schema.json` |
+| [意味抽出・レビュー返信契約](reference/semantic-contract.md) | `crates/arp4-cli/src/semantic_contract.rs` とモデルスキーマ |
+| [スキルの案内とコマンドの対応](reference/skill-coverage.md) | `surface/skills`・`surface/agents` の本文と clap 定義 |
+| [workflowの使用量と指摘の契約](reference/workflow-reports.md) | `contracts/workflow-reports.json` |
+
+<!-- generated:reference-pages:end -->
 
 機械向けの正本は [文書スキーマ](../contracts/document-schemas.json)、[仕様スキーマ](../contracts/specification-schema.json)、[Excel表示形式](../contracts/excel-number-formats.json) です。
 

@@ -5,7 +5,9 @@
 //! version, as candidates; it does not decide which is current. The
 //! decision is recorded in `.arp/versions.yml` (the `versions` contract):
 //! an original superseded by another is no document, as an excluded one is
-//! not, and an original marked separate is no candidate again.
+//! not, and an original marked separate is no candidate again. Which versions
+//! each was made from is recorded there too, as told by who knows it, with
+//! the branches and merges that makes: `documents history` follows it.
 use super::*;
 use std::io::Read as _;
 use std::sync::LazyLock;
@@ -231,44 +233,153 @@ pub struct Supersession<'a> {
     pub reason: &'a str,
 }
 
+/// What `.arp/versions.yml` holds.
+#[derive(Default, PartialEq, Eq)]
+struct Record {
+    /// The originals superseded, each with the document that supersedes it.
+    superseded: BTreeMap<String, String>,
+    /// The documents marked separate.
+    separate: BTreeSet<String>,
+    /// The versions each version was made from: one, or those it merged. None
+    /// comes from itself.
+    made_from: BTreeMap<String, Vec<String>>,
+}
+
+/// A version of a document, with the places of those it was made from in the
+/// list it is of.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Descent {
+    pub id: String,
+    pub from: Vec<usize>,
+}
+
+impl Record {
+    /// The versions `id` came from, each after those it was made from and the
+    /// versions of a branch together, and `id` last.
+    fn descent(&self, id: &str) -> Result<Vec<Descent>> {
+        let from = |id: &str| self.made_from.get(id).map_or(&[][..], Vec::as_slice);
+        let mut listed: Vec<Descent> = vec![];
+        // Where each is listed, none for one whose bases are being listed.
+        let mut at: BTreeMap<&str, Option<usize>> = BTreeMap::from([(id, None)]);
+        let mut open = vec![(id, 0)];
+        while let Some((id, next)) = open.last_mut() {
+            let id = *id;
+            if let Some(base) = from(id).get(*next) {
+                *next += 1;
+                match at.get(base.as_str()) {
+                    Some(Some(_)) => {}
+                    Some(None) => bail!(
+                        "{base} would come from itself: {VERSIONS} tells that {id} was made from it, and it from {id} or a version before it; take the wrong one back with documents versions --forget <version>"
+                    ),
+                    None => {
+                        at.insert(base, None);
+                        open.push((base, 0));
+                    }
+                }
+                continue;
+            }
+            open.pop();
+            at.insert(id, Some(listed.len()));
+            listed.push(Descent {
+                id: id.to_owned(),
+                from: from(id)
+                    .iter()
+                    .filter_map(|base| at.get(base.as_str()).copied().flatten())
+                    .collect(),
+            });
+        }
+        Ok(listed)
+    }
+
+    /// The versions next to each: those it was made from and those made from
+    /// it.
+    fn near(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut near: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (version, from) in &self.made_from {
+            for base in from {
+                near.entry(version).or_default().push(base);
+                near.entry(base).or_default().push(version);
+            }
+        }
+        near
+    }
+
+    /// The versions recorded together with `id` by what they were made from,
+    /// whichever way, without those `known`.
+    fn others(&self, id: &str, known: &[Descent]) -> Vec<String> {
+        let near = self.near();
+        let mut found = together(&near, id);
+        for version in known {
+            found.remove(version.id.as_str());
+        }
+        found.into_iter().map(str::to_owned).collect()
+    }
+}
+
+/// The versions of one document with `id`, itself among them, over those
+/// `near` each.
+fn together<'a>(near: &BTreeMap<&'a str, Vec<&'a str>>, id: &'a str) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::from([id]);
+    let mut open = vec![id];
+    while let Some(id) = open.pop() {
+        for other in near.get(id).into_iter().flatten() {
+            if found.insert(other) {
+                open.push(other);
+            }
+        }
+    }
+    found
+}
+
+/// Refuses versions that are not all of one application, which are compared.
+fn ensure_one_application(ids: &[String]) -> Result<()> {
+    let of = |id: &str| extension(Path::new(id));
+    for id in &ids[1..] {
+        ensure!(
+            compare::family(&of(&ids[0])) == compare::family(&of(id)),
+            "{} and {id} are in different formats, which are not compared",
+            ids[0]
+        );
+    }
+    Ok(())
+}
+
 impl Store {
-    /// The record of `.arp/versions.yml`: the originals superseded, each
-    /// with the document that supersedes it, and the documents marked
-    /// separate. Both are empty where there is no record.
-    fn version_record(&self) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    /// The record of `.arp/versions.yml`, empty where there is none.
+    fn version_record(&self) -> Result<Record> {
         let path = under(&self.root, VERSIONS)?;
         if !path.is_file() {
-            return Ok(Default::default());
+            return Ok(Record::default());
         }
         let record = read(&path, Some("versions"))?;
-        Ok((
-            serde_json::from_value(record["superseded"].clone())?,
-            serde_json::from_value(record["separate"].clone())?,
-        ))
+        Ok(Record {
+            superseded: serde_json::from_value(record["superseded"].clone())?,
+            separate: serde_json::from_value(record["separate"].clone())?,
+            made_from: match record.get("made_from") {
+                Some(made_from) => serde_json::from_value(made_from.clone())?,
+                None => BTreeMap::new(),
+            },
+        })
     }
 
     /// The bytes [`Self::version_record`] is stored as, or `None` for a
     /// record of nothing, which is not kept.
-    fn stored_versions(
-        &self,
-        superseded: &BTreeMap<String, String>,
-        separate: &BTreeSet<String>,
-    ) -> Result<Option<Vec<u8>>> {
-        if superseded.is_empty() && separate.is_empty() {
+    fn stored_versions(&self, record: &Record) -> Result<Option<Vec<u8>>> {
+        if *record == Record::default() {
             return Ok(None);
         }
-        let record = json!({"schema_version":"1","superseded":superseded,"separate":separate});
-        validate("versions", &record)?;
-        serialized(&under(&self.root, VERSIONS)?, &record).map(Some)
+        let mut stored = json!({"schema_version":"1","superseded":record.superseded,
+            "separate":record.separate});
+        if !record.made_from.is_empty() {
+            stored["made_from"] = json!(record.made_from);
+        }
+        validate("versions", &stored)?;
+        serialized(&under(&self.root, VERSIONS)?, &stored).map(Some)
     }
 
-    fn save_versions(
-        &self,
-        superseded: &BTreeMap<String, String>,
-        separate: &BTreeSet<String>,
-    ) -> Result<()> {
+    fn save_versions(&self, record: &Record) -> Result<()> {
         let path = under(&self.root, VERSIONS)?;
-        match self.stored_versions(superseded, separate)? {
+        match self.stored_versions(record)? {
             Some(bytes) => replace(&path, &bytes),
             None if path.is_file() => Ok(fs::remove_file(&path)?),
             None => Ok(()),
@@ -279,14 +390,14 @@ impl Store {
     /// each with the ID of the document that supersedes it. They are no
     /// documents: import leaves them out.
     pub fn superseded(&self) -> Result<BTreeMap<String, String>> {
-        Ok(self.version_record()?.0)
+        Ok(self.version_record()?.superseded)
     }
 
     /// Why the original `id` is read as no document, when it is superseded:
     /// the version that supersedes it is the one to read. Agents that read
     /// a superseded version were told to import it, which import refuses.
     pub(crate) fn superseded_reason(&self, id: &str) -> Option<String> {
-        let by = self.version_record().ok()?.0.remove(id)?;
+        let by = self.version_record().ok()?.superseded.remove(id)?;
         Some(format!(
             "{id} is an earlier version, superseded by {by}: it is no document; read {by}"
         ))
@@ -345,8 +456,8 @@ impl Store {
             "name two originals: the earlier version and the one that supersedes it"
         );
         ensure!(old != by, "{old} cannot supersede itself");
-        let (mut superseded, mut separate) = self.version_record()?;
-        if let Some(current) = superseded.get(&old) {
+        let mut record = self.version_record()?;
+        if let Some(current) = record.superseded.get(&old) {
             bail!(
                 "{old} is superseded by {current} already; documents supersede {old} --restore takes that back"
             );
@@ -368,12 +479,12 @@ impl Store {
             self.work_of(&old)?
         };
         let mut result = json!({"state":"superseded","document_id":old,"by":by});
-        let before = self.stored_versions(&superseded, &separate)?;
-        superseded.insert(old.clone(), by.clone());
-        separate.remove(&old);
+        let before = self.stored_versions(&record)?;
+        record.superseded.insert(old.clone(), by.clone());
+        record.separate.remove(&old);
         if !work.is_empty() {
             let carried = self.carry_version(&old, &by, &by_path, how)?;
-            self.save_versions(&superseded, &separate)?;
+            self.save_versions(&record)?;
             for (key, value) in carried.as_object().into_iter().flatten() {
                 result[key] = value.clone();
             }
@@ -405,7 +516,7 @@ impl Store {
             }
             return Ok(result);
         }
-        self.save_versions(&superseded, &separate)?;
+        self.save_versions(&record)?;
         if held(&old)? {
             match self.remove(&old, false) {
                 Ok(removed) => {
@@ -517,18 +628,18 @@ impl Store {
     /// Takes back that `old` is superseded: it is an original to import
     /// again. `old` is its document ID or its path, which need not exist.
     pub fn restore_version(&self, old: &str) -> Result<Value> {
-        let (mut superseded, separate) = self.version_record()?;
-        let id = if superseded.contains_key(old) {
+        let mut record = self.version_record()?;
+        let id = if record.superseded.contains_key(old) {
             old.to_owned()
         } else {
             self.resolve(Path::new(old))
                 .map(|(_, id)| id)
                 .unwrap_or_else(|_| old.to_owned())
         };
-        let Some(by) = superseded.remove(&id) else {
+        let Some(by) = record.superseded.remove(&id) else {
             bail!("{id} is not superseded; documents versions lists the originals that are");
         };
-        self.save_versions(&superseded, &separate)?;
+        self.save_versions(&record)?;
         let mut result = json!({"state":"restored","document_id":id,"was_superseded_by":by});
         if self.original(&self.source_path(&id)?)?.is_some() {
             result["next_actions"] = json!([format!(
@@ -543,20 +654,218 @@ impl Store {
     /// their names are those of versions of another: they are no
     /// candidates from then on.
     pub fn separate_versions(&self, ids: &[String]) -> Result<Value> {
-        let (superseded, mut separate) = self.version_record()?;
+        let mut record = self.version_record()?;
         let mut marked = vec![];
         for id in ids {
             let (path, id) = self.resolve(Path::new(id))?;
             ensure!(path.is_file(), "name originals, not folders: {id}");
             self.ensure_included(&id)?;
-            if separate.insert(id.clone()) {
+            if record.separate.insert(id.clone()) {
                 marked.push(id);
             }
         }
-        self.save_versions(&superseded, &separate)?;
+        self.save_versions(&record)?;
         Ok(
             json!({"state":if marked.is_empty() { "unchanged" } else { "separated" },"separate":marked}),
         )
+    }
+
+    /// Records that each of the originals `ids` was made from the one before
+    /// it: the versions of a document kept in one line, or a part of them.
+    pub fn order_versions(&self, ids: &[String]) -> Result<Value> {
+        let order = self.versions_named(ids)?;
+        ensure!(
+            order.len() > 1,
+            "name the versions of one document from the earliest to the latest: two or more originals"
+        );
+        let mut record = self.version_record()?;
+        let made: Vec<(String, Vec<String>)> = order
+            .windows(2)
+            .filter(|pair| {
+                // One that merged it with others stays as it is.
+                let known = record.made_from.get(&pair[1]);
+                !known.is_some_and(|from| from.contains(&pair[0]))
+            })
+            .map(|pair| (pair[1].clone(), vec![pair[0].clone()]))
+            .collect();
+        self.record_made_from(&mut record, made, &order[order.len() - 1])
+    }
+
+    /// Records that the original `id` was made from the originals `from`: one,
+    /// or the latest of each branch it merged.
+    pub fn made_from(&self, id: &str, from: &[String]) -> Result<Value> {
+        let named = [&[id.to_owned()], from].concat();
+        let mut from = self.versions_named(&named)?;
+        let id = from.remove(0);
+        ensure!(
+            !from.is_empty(),
+            "name the versions {id} was made from with --from"
+        );
+        let mut record = self.version_record()?;
+        for base in &from {
+            let earlier = record.descent(base)?;
+            let known = earlier
+                .iter()
+                .find(|version| version.id != *base && from.contains(&version.id));
+            if let Some(known) = known {
+                bail!(
+                    "{base} came from {} already: name only the latest version of each branch {id} merged",
+                    known.id
+                );
+            }
+        }
+        let made = match record.made_from.get(&id) == Some(&from) {
+            true => vec![],
+            false => vec![(id.clone(), from)],
+        };
+        self.record_made_from(&mut record, made, &id)
+    }
+
+    /// The document IDs of originals named as versions of one document.
+    fn versions_named(&self, ids: &[String]) -> Result<Vec<String>> {
+        let mut named: Vec<String> = vec![];
+        for id in ids {
+            let (path, id) = self.resolve(Path::new(id))?;
+            ensure!(path.is_file(), "name originals, not folders: {id}");
+            ensure!(!named.contains(&id), "{id} is given twice");
+            self.ensure_comparable(&path, &id)?;
+            named.push(id);
+        }
+        ensure_one_application(&named)?;
+        Ok(named)
+    }
+
+    /// Records what each of the versions `made` was made from. One recorded
+    /// before that a version would no longer come from is lost unseen: that is
+    /// refused while its original is there.
+    fn record_made_from(
+        &self,
+        record: &mut Record,
+        made: Vec<(String, Vec<String>)>,
+        latest: &str,
+    ) -> Result<Value> {
+        let mut replaced = vec![];
+        for (id, from) in &made {
+            if let Some(earlier) = record.made_from.insert(id.clone(), from.clone()) {
+                replaced.push((id, earlier));
+            }
+        }
+        for (id, _) in &made {
+            record.descent(id)?;
+        }
+        for (id, earlier) in replaced {
+            let now = record.descent(id)?;
+            for lost in earlier {
+                if now.iter().any(|version| version.id == lost) {
+                    continue;
+                }
+                ensure!(
+                    self.original(&self.source_path(&lost)?)?.is_none(),
+                    "{id} is recorded as made from {lost}, which this leaves out: name it too, or, for a version made of several branches, name the latest of each with documents versions --made {id} --from <version>...; a wrong record is taken back with documents versions --forget {id}"
+                );
+                // It is gone, and nothing is told of it any more.
+                if !record
+                    .made_from
+                    .values()
+                    .flatten()
+                    .any(|base| *base == lost)
+                {
+                    record.made_from.remove(&lost);
+                }
+            }
+        }
+        self.save_versions(record)?;
+        let told: BTreeMap<&str, &Vec<String>> = record
+            .descent(latest)?
+            .iter()
+            .filter_map(|version| record.made_from.get_key_value(&version.id))
+            .map(|(id, from)| (id.as_str(), from))
+            .collect();
+        Ok(
+            json!({"state":if made.is_empty() { "unchanged" } else { "recorded" },
+            "made_from":told,
+            "next_actions":[format!("arp4 documents history {latest}")]}),
+        )
+    }
+
+    /// Takes back what is recorded of the versions the original `id` was made
+    /// from. It need not exist.
+    pub fn forget_made_from(&self, id: &str) -> Result<Value> {
+        let mut record = self.version_record()?;
+        let id = self.recorded_id(&record, id);
+        let Some(from) = record.made_from.remove(&id) else {
+            bail!(
+                "nothing is recorded of what {id} was made from; documents versions lists the versions of which it is (made_from)"
+            );
+        };
+        self.save_versions(&record)?;
+        Ok(json!({"state":"forgotten","document_id":id,"was_made_from":from}))
+    }
+
+    /// The ID `id`, an ID or a path, names in what the record tells of the
+    /// versions made from others.
+    fn recorded_id(&self, record: &Record, id: &str) -> String {
+        let mut bases = record.made_from.values().flatten();
+        if record.made_from.contains_key(id) || bases.any(|known| known == id) {
+            return id.to_owned();
+        }
+        let resolved = self.resolve(Path::new(id));
+        resolved.map_or_else(|_| id.to_owned(), |(_, id)| id)
+    }
+
+    /// The versions the original `id` came from, and `id` last, with the
+    /// others recorded of the document: later ones, and those of branches it
+    /// does not hold.
+    pub(super) fn version_descent(&self, id: &str) -> Result<(Vec<Descent>, Vec<String>)> {
+        let record = self.version_record()?;
+        let id = self.recorded_id(&record, id);
+        let descent = record.descent(&id)?;
+        let others = record.others(&id, &descent);
+        if descent.len() == 1 && others.is_empty() {
+            // A name mistyped is told as one, not as one unrecorded.
+            self.resolve(Path::new(&id))?;
+            bail!(
+                "nothing is recorded of the versions {id} was made from: name the originals from the earliest to the latest, or record them with documents versions --order <earliest>... <latest>, and a version made of two branches with documents versions --made <version> --from <base>.... Their names and dates do not settle it: ask the user unless they said"
+            );
+        }
+        Ok((descent, others))
+    }
+
+    /// What a reply that names the documents `ids` tells of the versions
+    /// recorded of them, where it names `least` or more of one document: a
+    /// reader takes their order from the names otherwise. None without one.
+    pub fn version_histories(&self, ids: &[String], least: usize) -> Result<Option<Value>> {
+        let record = self.version_record()?;
+        let mut left: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        if record.made_from.is_empty() {
+            return Ok(None);
+        }
+        let near = record.near();
+        let bases: BTreeSet<&str> = record
+            .made_from
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let mut histories = vec![];
+        while let Some(id) = left.pop_first() {
+            if !near.contains_key(id) {
+                continue;
+            }
+            let versions = together(&near, id);
+            let named = 1 + versions.iter().filter(|id| left.remove(**id)).count();
+            if named < least {
+                continue;
+            }
+            let latest = versions.iter().filter(|id| !bases.contains(**id));
+            histories
+                .extend(latest.map(|id| format!("arp4 documents history {}", command_word(id))));
+        }
+        if histories.is_empty() {
+            return Ok(None);
+        }
+        histories.truncate(HISTORIES);
+        Ok(Some(json!({"detail":HISTORY_DETAIL,"commands":histories})))
     }
 
     /// The record of the versions as a move of `from` to `to` leaves it,
@@ -567,21 +876,27 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<Option<(PathBuf, Vec<u8>)>> {
-        let (superseded, separate) = self.version_record()?;
+        let record = self.version_record()?;
         let moved = |id: &String| match id.strip_prefix(from) {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{to}{rest}"),
             _ => id.clone(),
         };
-        let after: BTreeMap<String, String> = superseded
-            .iter()
-            .map(|(old, by)| (moved(old), moved(by)))
-            .collect();
-        let apart: BTreeSet<String> = separate.iter().map(moved).collect();
-        if after == superseded && apart == separate {
+        let superseded = record.superseded.iter();
+        let made_from = record.made_from.iter();
+        let after = Record {
+            superseded: superseded
+                .map(|(old, by)| (moved(old), moved(by)))
+                .collect(),
+            separate: record.separate.iter().map(moved).collect(),
+            made_from: made_from
+                .map(|(id, from)| (moved(id), from.iter().map(moved).collect()))
+                .collect(),
+        };
+        if after == record {
             return Ok(None);
         }
         let bytes = self
-            .stored_versions(&after, &apart)?
+            .stored_versions(&after)?
             .context("a record of versions holds one")?;
         Ok(Some((under(&self.root, VERSIONS)?, bytes)))
     }
@@ -589,7 +904,8 @@ impl Store {
     /// The originals at or below `source` (the sources folder without one)
     /// that look like versions of one document (`candidates`), and the
     /// originals superseded (`superseded`), each with the document that
-    /// supersedes it.
+    /// supersedes it, and the versions recorded as made from others
+    /// (`made_from`).
     pub fn versions(&self, source: Option<&Path>) -> Result<Value> {
         let sources = self.sources()?;
         let (dir, scope) = self.resolve(source.unwrap_or(&sources))?;
@@ -606,7 +922,8 @@ impl Store {
                     .is_some_and(|rest| rest.starts_with('/'))
         };
         let mut superseded = vec![];
-        for (old, by) in self.superseded()? {
+        let record = self.version_record()?;
+        for (old, by) in record.superseded {
             if !within(&old) && !within(&by) {
                 continue;
             }
@@ -619,7 +936,26 @@ impl Store {
             }
             superseded.push(entry);
         }
-        Ok(json!({"candidates":self.version_candidates(&ids)?,"superseded":superseded}))
+        let mut made_from = vec![];
+        for (id, from) in record.made_from {
+            if !within(&id) && !from.iter().any(|id| within(id)) {
+                continue;
+            }
+            let mut missing = vec![];
+            for id in [&id].into_iter().chain(&from) {
+                if self.original(&self.source_path(id)?)?.is_none() {
+                    missing.push(id.clone());
+                }
+            }
+            let mut entry = json!({"document_id":id,"made_from":from});
+            if !missing.is_empty() {
+                entry["missing"] = json!(missing);
+            }
+            made_from.push(entry);
+        }
+        Ok(
+            json!({"candidates":self.version_candidates(&ids)?,"superseded":superseded,"made_from":made_from}),
+        )
     }
 
     /// The groups among the originals `ids` that look like versions of one
@@ -630,7 +966,7 @@ impl Store {
     /// group's imported originals next to each other have in common.
     /// Originals marked separate are left out.
     pub(super) fn version_candidates(&self, ids: &[String]) -> Result<Vec<Value>> {
-        let separate = self.version_record()?.1;
+        let separate = self.version_record()?.separate;
         let formats = crate::document_source::input_formats();
         let mut groups: BTreeMap<Key, Vec<(&String, Named)>> = BTreeMap::new();
         for id in ids {
@@ -735,8 +1071,14 @@ impl Store {
     }
 }
 
+/// The most histories a reply names: `documents versions` lists every record.
+const HISTORIES: usize = 5;
+
+/// What a reply says of the versions recorded of the documents it names.
+const HISTORY_DETAIL: &str = "Recorded as versions of one document, each with the one it was made from; their names do not tell the order. documents history tells which version changed what, and with --by row in which versions a row was added, changed or removed.";
+
 /// What a response says of the candidates it lists.
-pub const CANDIDATES_DETAIL: &str = "version_candidates: originals named as versions of one document, all imported as documents. Ask the user which is current unless they said; then documents supersede <earlier> --by <current>, or documents versions --separate <ID>... for documents of their own.";
+pub const CANDIDATES_DETAIL: &str = "version_candidates: originals named as versions of one document, all imported as documents. To compare them or keep their change history, leave them as they are: documents compare, or documents versions --order <earliest>... <latest>, then documents history. To leave earlier ones out of searches, ask the user which is current unless they said; then documents supersede <earlier> --by <current>, or documents versions --separate <ID>... for documents of their own.";
 
 #[cfg(test)]
 mod tests {
@@ -788,6 +1130,85 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    fn record(made: &[(&str, &[&str])]) -> Record {
+        let made = made.iter().map(|(id, from)| {
+            let from = from.iter().map(|id| (*id).to_owned());
+            ((*id).to_owned(), from.collect())
+        });
+        Record {
+            made_from: made.collect(),
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn a_version_follows_those_it_was_made_from_a_branch_at_a_time() {
+        let record = record(&[
+            ("a1", &["o"]),
+            ("a2", &["a1"]),
+            ("b1", &["o"]),
+            ("c", &["b1", "a2"]),
+            ("d", &["c"]),
+            ("x", &["y"]),
+        ]);
+        let listed = |id: &str| -> Vec<(String, Vec<usize>)> {
+            let listed = record.descent(id).unwrap().into_iter();
+            listed.map(|version| (version.id, version.from)).collect()
+        };
+        let of = |id: &str, from: &[usize]| (id.to_owned(), from.to_vec());
+        assert_eq!(
+            listed("c"),
+            [
+                of("o", &[]),
+                of("b1", &[0]),
+                of("a1", &[0]),
+                of("a2", &[2]),
+                of("c", &[1, 3]),
+            ]
+        );
+        assert_eq!(listed("a1"), [of("o", &[]), of("a1", &[0])]);
+        let others = |id: &str| record.others(id, &record.descent(id).unwrap());
+        assert_eq!(others("a1"), ["a2", "b1", "c", "d"]);
+        assert!(others("d").is_empty());
+        assert_eq!(others("y"), ["x"]);
+    }
+
+    #[test]
+    fn a_reply_names_the_latest_versions_of_each_document_it_names_enough_of() {
+        let project = test_project::Project::empty();
+        let named = |ids: &[&str], least| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            let told = project.store.version_histories(&ids, least).unwrap();
+            told.map(|told| told["commands"].clone())
+        };
+        assert_eq!(named(&["a.md"], 1), None);
+        for id in ["o.md", "a.md", "b.md", "x.md", "y.md", "alone.md"] {
+            fs::write(project.temp.path().join("docs").join(id), "text\n").unwrap();
+        }
+        for (id, from) in [("a.md", "o.md"), ("b.md", "o.md"), ("y.md", "x.md")] {
+            project.store.made_from(id, &[from.to_owned()]).unwrap();
+        }
+        let of = |ids: &[&str]| {
+            let commands = ids.iter().map(|id| format!("arp4 documents history {id}"));
+            Some(commands.collect::<Value>())
+        };
+        assert_eq!(named(&["o.md", "alone.md"], 1), of(&["a.md", "b.md"]));
+        assert_eq!(named(&["o.md", "x.md"], 2), None);
+        assert_eq!(named(&["y.md", "a.md", "b.md"], 2), of(&["a.md", "b.md"]));
+        assert_eq!(named(&["x.md", "a.md"], 1), of(&["a.md", "b.md", "y.md"]));
+        assert_eq!(named(&["alone.md"], 1), None);
+    }
+
+    #[test]
+    fn a_version_does_not_come_from_itself() {
+        let record = record(&[("a", &["c"]), ("b", &["a"]), ("c", &["o", "b"])]);
+        for id in ["a", "b", "c"] {
+            let error = record.descent(id).unwrap_err().to_string();
+            assert!(error.contains("from itself"), "{error}");
+        }
+        assert_eq!(record.descent("o").unwrap().len(), 1);
     }
 
     #[test]

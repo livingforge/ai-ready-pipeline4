@@ -94,10 +94,7 @@ impl Workbook {
             })()
             .context("font range")?;
             let edit = FontEdit::parse_ranged(&change["after"])?;
-            ensure!(
-                edit.size.is_none_or(|size| size <= 409.0),
-                "Excel font size must be 1 to 409 points"
-            );
+            crate::fonts::ensure_excel_size(&edit)?;
             let ranged = RangeEdit { chars, edit };
             if let Some(shape) = change["shape"].as_str() {
                 let (part, id) = shape
@@ -271,9 +268,26 @@ impl Workbook {
             patched.insert(part.clone(), edited.into_bytes());
         }
         let written = Workbook::from_bytes(archive_bytes(&self.raw, &patched)?)?;
+        let shown = |edits: &Ranged, part: &str, target: &str, held: &Value| -> Result<()> {
+            match edits.get(part).and_then(|part| part.get(target)) {
+                Some(edits) => crate::fonts::ensure_shown(held, edits).with_context(|| {
+                    format!("the font of {part}!{target} was not written as given")
+                }),
+                None => Ok(()),
+            }
+        };
+        let mut bold = BTreeMap::new();
+        for part in shapes.keys() {
+            let drawing = std::str::from_utf8(&written.parts[part])?;
+            bold.insert(
+                part.as_str(),
+                crate::document_source::bold_shape_text(drawing)?,
+            );
+        }
         // The texts stand as they were: only their fonts are parted.
         for (old, new) in self.sheet_values().iter().zip(&written.sheet_values()) {
             let sheet = string(&old["name"])?;
+            let part = string(&old["part"])?;
             for (before, after) in array(&old["cells"])?.iter().zip(array(&new["cells"])?) {
                 ensure!(
                     before["address"] == after["address"]
@@ -282,6 +296,7 @@ impl Workbook {
                     "a font range changed the value of {sheet}!{}",
                     before["address"]
                 );
+                shown(&cells, part, string(&after["address"])?, after)?;
             }
             for (before, after) in array(&old["drawings"])?
                 .iter()
@@ -292,6 +307,15 @@ impl Workbook {
                     "a font range changed the text of shape {}",
                     before["id"]
                 );
+                if let Some((part, id)) = after["id"].as_str().and_then(|id| id.rsplit_once('#'))
+                    && let Some(bold) = bold.get(part).and_then(|part| part.get(id))
+                {
+                    // What is recorded of a shape leaves out its bold.
+                    let mut held = after.clone();
+                    held["style"]["partial"]["bold"] =
+                        bold.iter().map(|on| json!([on.start, on.end])).collect();
+                    shown(&shapes, part, id, &held)?;
+                }
             }
         }
         Ok((written, patched.into_keys().collect()))

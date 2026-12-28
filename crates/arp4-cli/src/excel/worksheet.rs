@@ -296,17 +296,34 @@ impl RowOutput {
     }
 }
 
+/// The most characters Excel keeps in a cell, counted as UTF-16 units.
+const CELL_TEXT: usize = 32_767;
+
+/// Refuses a text no cell of a workbook holds.
+pub fn ensure_cell_text(text: &str) -> Result<()> {
+    let length = text.encode_utf16().count();
+    ensure!(
+        length <= CELL_TEXT,
+        "the text has {length} characters, and an Excel cell holds at most {CELL_TEXT}: shorten it, or write it in several cells"
+    );
+    let control = |c: &char| {
+        (*c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    };
+    if let Some(at) = text.chars().position(|c| control(&c)) {
+        let found = text.chars().nth(at).map_or(0, u32::from);
+        bail!(
+            "the text holds the control character U+{found:04X} (character {} of it), which an Excel file cannot hold: leave it out",
+            at + 1
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn scalar_body(prefix: &str, value: &Value) -> Result<String> {
     Ok(match value {
         Value::Null => ">".to_owned(),
         Value::String(text) => {
-            ensure!(
-                text.encode_utf16().count() <= 32767
-                    && !text
-                        .chars()
-                        .any(|c| c < ' ' && !matches!(c, '\t' | '\n' | '\r')),
-                "unsupported Excel string"
-            );
+            ensure_cell_text(text)?;
             let text = encode_xstring(text)
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -380,6 +397,29 @@ pub(super) fn render_cell(
     Ok(format!("{opening}{body}{retained}</{tag}>"))
 }
 
+/// A cell ARP creates for `value`, with the formats and readings of its
+/// characters when it is the text `own` gives.
+pub(super) fn render_moved_cell(
+    address: &str,
+    value: &Value,
+    prefix: &str,
+    style: Option<&str>,
+    own: Option<&OwnText>,
+) -> Result<String> {
+    match own.filter(|(text, _)| value.as_str() == Some(text)) {
+        Some((_, body)) => Ok(cell_element(address, prefix, style, body)),
+        None => render_new_cell(address, value, prefix, style),
+    }
+}
+
+/// The cell at `address` with the format `style` and the content `body`.
+pub(super) fn cell_element(address: &str, prefix: &str, style: Option<&str>, body: &str) -> String {
+    let style = style
+        .map(|s| format!(" s=\"{}\"", xml_attr(s)))
+        .unwrap_or_default();
+    format!("<{prefix}c r=\"{address}\"{style}{body}</{prefix}c>")
+}
+
 /// A cell ARP creates, in the sheet's namespace `prefix`, with `style` (`s`).
 pub(super) fn render_new_cell(
     address: &str,
@@ -387,12 +427,11 @@ pub(super) fn render_new_cell(
     prefix: &str,
     style: Option<&str>,
 ) -> Result<String> {
-    let style = style
-        .map(|s| format!(" s=\"{}\"", xml_attr(s)))
-        .unwrap_or_default();
-    Ok(format!(
-        "<{prefix}c r=\"{address}\"{style}{}</{prefix}c>",
-        scalar_body(prefix, value)?
+    Ok(cell_element(
+        address,
+        prefix,
+        style,
+        &scalar_body(prefix, value)?,
     ))
 }
 
@@ -491,7 +530,18 @@ pub(super) fn rewrite_cell(
         {
             edits.push((
                 local(text_node.range()),
-                xml_attr(&context.moves.rewrite(text, Some(context.sheet))?),
+                xml_attr(
+                    &context
+                        .moves
+                        .rewrite(text, Some(context.sheet))
+                        .with_context(|| {
+                            format!(
+                                "the formula of {}!{}",
+                                context.sheet,
+                                cell.attribute("r").unwrap_or(address)
+                            )
+                        })?,
+                ),
             ));
         }
         if let Some(formula) = child(cell, "f")

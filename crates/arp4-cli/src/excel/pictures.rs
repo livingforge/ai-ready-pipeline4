@@ -147,8 +147,7 @@ fn shows_picture(text: &str, number: &str, id: &str) -> Result<bool> {
 }
 
 /// The drawing `text` with the picture `number` showing the image of the
-/// relationship `relationship`. A vector image shown in place of the
-/// picture's own goes, as it would show still.
+/// relationship `relationship`.
 fn with_image(text: &str, number: &str, relationship: &str) -> Result<String> {
     let doc = xml(text.as_bytes())?;
     let (picture, _, _) = object(&doc, number).context("picture missing")?;
@@ -156,13 +155,30 @@ fn with_image(text: &str, number: &str, relationship: &str) -> Result<String> {
         .descendants()
         .find(|n| n.has_tag_name((DRAWING, "blip")))
         .context("picture without an image")?;
+    splice(
+        text,
+        shown_image(text, blip, relationship, "Excel")?,
+        "picture",
+    )
+}
+
+/// The edits by which the image `blip` of `text`, a part of an Office file,
+/// shows the image of the relationship `relationship`: without the vector
+/// image shown in place of its own, as it would show still. An image linked
+/// to a file is left to the program `app`.
+pub(crate) fn shown_image(
+    text: &str,
+    blip: Node<'_, '_>,
+    relationship: &str,
+    app: &str,
+) -> Result<Vec<(std::ops::Range<usize>, String)>> {
     let of = |name: &str| {
         blip.attributes()
             .find(|a| a.namespace() == Some(REL) && a.name() == name)
     };
     ensure!(
         of("link").is_none(),
-        "the picture shows a linked file; replace it in Excel"
+        "the picture shows a linked file; replace it in {app}"
     );
     let embed = of("embed").context("picture without an embedded image")?;
     let name = text[embed.range()]
@@ -182,7 +198,7 @@ fn with_image(text: &str, number: &str, relationship: &str) -> Result<String> {
         let extension = vector.parent_element().context("vector image extension")?;
         edits.push((extension.range(), String::new()));
     }
-    splice(text, edits, "picture")
+    Ok(edits)
 }
 
 /// The relationship IDs the drawing `text` names.

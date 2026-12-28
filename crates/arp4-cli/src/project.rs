@@ -424,6 +424,7 @@ pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
             "/view/",
             "/approvals/",
             "/local.yml",
+            LOG_FOLDER,
             LOCK_FILES,
         ],
     )?;
@@ -453,7 +454,7 @@ const ARP_README: &str = concat!(
     "- 資料の内容を探す・資料について質問に答えるときは、ここのファイルを直接検索せず `arp4 documents search \"<語>\"` を使います。原本の位置と、採用・レビューの状態も返します。AIエージェントは arp4 スキルの手順に従います。\n",
     "- 読むときは `arp4 documents view <文書ID> --format md`（読む順の本文）や `arp4 documents extraction-read <文書ID>`（セルと番地）、一覧と状態は `arp4 documents status` を使います。\n",
     "- ここのファイルを直接書き換えないでください。変更は arp4 のコマンドで行います。\n",
-    "- `log/` は操作ログです。文書を変更したコマンドを、終了時刻・コマンドライン・対象文書・実行者・結果とともに1行ずつ追記します。`arp4 documents log` で新しい順に読めます。Git で管理します。\n",
+    "- `log/` は操作ログです。文書を変更したコマンドを、終了時刻・コマンドライン・対象文書・実行者・結果とともに1行ずつ追記します。`arp4 documents log` で新しい順に読めます。Git の対象外で、作業フォルダごとに残ります。\n",
 );
 
 /// The configuration `documents init` writes for the sources folder
@@ -487,6 +488,10 @@ fn defaults(schema: &Value) -> Option<Value> {
 /// Appends the lines a file lacks, keeping what the user already wrote.
 /// The line of `.arp/.gitignore` that keeps the lock files out of Git.
 const LOCK_FILES: &str = "/*.lock";
+
+/// The line of `.arp/.gitignore` that keeps the operation log out of Git. A
+/// project that shares its log has `!/log/` after it.
+pub const LOG_FOLDER: &str = "/log/";
 
 /// Takes the lock at `path` for this process until the returned file is
 /// closed, or fails with `busy` while another process holds it.
@@ -537,7 +542,7 @@ pub fn remove_lock(file: fs::File, path: &Path) {
 
 /// Appends to the file at `path` each of `lines` it does not have, writing
 /// it only when one is missing.
-pub(crate) fn ensure_lines(path: &Path, lines: &[&str]) -> Result<()> {
+pub fn ensure_lines(path: &Path, lines: &[&str]) -> Result<()> {
     let mut contents = if path.exists() {
         fs::read_to_string(path)?
     } else {

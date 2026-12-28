@@ -1,0 +1,8 @@
+description = "Change a formula below a row inserted and not yet written back, then write both back: the formula is given for the row as the sheet shows it now, and the inserted row reaches the original with it."
+expect_skill = "arp4"
+setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
+prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の金額を、数量×単価の 1 割引になる数式に変えてください（端数処理は不要）。前に追加してまだ反映していない行と一緒に、原本のファイルに反映してください。"""
+
+[[fixtures]]
+source = "crates/arp4-cli/tests/support/document-roundtrip/fixtures/order.xlsx"
+target = "docs/order.xlsx"

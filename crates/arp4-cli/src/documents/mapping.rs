@@ -76,9 +76,12 @@ enum DefaultKind {
     Block,
 }
 
+/// Why a value under a merge is not written back.
+pub(super) const HIDDEN_BY_MERGE: &str = "結合セルの左上以外のため書き戻し対象外";
+
 /// The texts of default entries: their blocks, writebacks and reasons. An
 /// entry holds each of its texts by its number in this list.
-const DEFAULT_TEXTS: [&str; 18] = [
+const DEFAULT_TEXTS: [&str; 19] = [
     "table-1",
     "formulas",
     "shapes",
@@ -90,7 +93,8 @@ const DEFAULT_TEXTS: [&str; 18] = [
     "配列数式・スピルの計算結果のため書き戻し対象外",
     "データテーブルの計算結果のため書き戻し対象外",
     "ピボットテーブルの集計結果のため書き戻し対象外",
-    "結合セルの左上以外のため書き戻し対象外",
+    HIDDEN_BY_MERGE,
+    "エラー値のセルのため書き戻し対象外（Excelで直す）",
     "原本から転記",
     "数式原文。配列数式・スピル・データテーブル・結合で隠れたセルのため書き戻し対象外",
     "数式原文。変更すると書き戻しで数式を置き換え、Excelで再計算",
@@ -370,13 +374,15 @@ pub(super) enum MappingTarget<'a> {
         sheet: &'a str,
         insertion: &'a str,
         offset: u32,
+        /// The key of the column when the row was inserted.
         column: &'a str,
     },
     InsertionColumn {
         sheet: &'a str,
         insertion: &'a str,
         offset: u32,
-        row: u32,
+        /// The key of the row when the column was inserted.
+        row: Cow<'a, str>,
     },
     /// The text of an Excel shape, by its extraction ID (`<drawing part>#<id>`).
     Shape {
@@ -384,6 +390,34 @@ pub(super) enum MappingTarget<'a> {
         shape: &'a str,
     },
 }
+
+impl MappingTarget<'_> {
+    /// Where the cell is after `operations`; none for an original cell they
+    /// delete and for a shape, and an error for a deleted cell of a row or
+    /// column inserted.
+    pub(super) fn shown_at(
+        &self,
+        operations: &[excel::StructuralOperation],
+    ) -> Result<Option<String>> {
+        match self {
+            Self::Cell { sheet, cell } => excel::map_coordinate(sheet, cell, operations),
+            Self::InsertionRow {
+                sheet,
+                insertion,
+                offset,
+                column,
+            } => excel::resolve_insertion(sheet, insertion, *offset, column, operations).map(Some),
+            Self::InsertionColumn {
+                sheet,
+                insertion,
+                offset,
+                row,
+            } => excel::resolve_insertion(sheet, insertion, *offset, row, operations).map(Some),
+            Self::Shape { .. } => Ok(None),
+        }
+    }
+}
+
 pub(super) fn mapping_target(value: &Value) -> Result<Option<MappingTarget<'_>>> {
     if value.is_null() {
         return Ok(None);
@@ -419,11 +453,14 @@ pub(super) fn mapping_target(value: &Value) -> Result<Option<MappingTarget<'_>>>
         sheet,
         insertion,
         offset,
-        row: u32::try_from(
-            value["row"]
-                .as_u64()
-                .context("target row must be integer")?,
-        )?,
+        // A row of the original by its number, one inserted by its key.
+        row: match &value["row"] {
+            Value::String(key) => Cow::Borrowed(key.as_str()),
+            number => Cow::Owned(format!(
+                "r{}",
+                number.as_u64().context("target row must be a row")?
+            )),
+        },
     }))
 }
 /// The sheet whose content page is `page`: the `page` a sheet names, or else
@@ -460,7 +497,7 @@ pub(super) fn page_sheet(extraction: &Extraction, page: &str) -> Result<String> 
 /// ID>-<n>` is the n-th row or column that operation inserts. Original rows
 /// keep `r<number>` and original columns their letters, so a new position
 /// never takes the key of an original one.
-fn inserted_position(
+pub(super) fn inserted_position(
     operations: &[excel::StructuralOperation],
     sheet: &str,
     key: &str,
@@ -549,7 +586,10 @@ pub(super) fn default_entries(extraction: &Extraction, more: usize) -> Result<En
                 Some("array") => "配列数式・スピルの計算結果のため書き戻し対象外",
                 Some("data_table") => "データテーブルの計算結果のため書き戻し対象外",
                 Some(_) => "ピボットテーブルの集計結果のため書き戻し対象外",
-                None if hidden => "結合セルの左上以外のため書き戻し対象外",
+                None if hidden => HIDDEN_BY_MERGE,
+                None if c.kind() == CellKind::Error => {
+                    "エラー値のセルのため書き戻し対象外（Excelで直す）"
+                }
                 None => "原本から転記",
             };
             let excluded = hidden
@@ -920,11 +960,20 @@ pub(super) fn regenerate_mappings(
             } else {
                 (key, column_key, None)
             };
-            let origin = match (workbook && matches!(block, "table-1" | "formulas"))
-                .then(|| shifted_origin(&sheet, row, column, operations))
+            let inserted = (
+                inserted_position(operations, &sheet, row, true)?,
+                inserted_position(operations, &sheet, column, false)?,
+            );
+            // The keys of a place name its cell but where cells shift within
+            // a band, and where a row and a column inserted cross.
+            let origin = if workbook
+                && matches!(block, "table-1" | "formulas")
+                && (matches!(inserted, (Some(_), Some(_)))
+                    || identity::shifts_cells(&sheet, operations))
             {
-                Some(origin) => origin?,
-                None => None,
+                shown_origin(&sheet, row, column, operations)?
+            } else {
+                None
             };
             let target = match origin {
                 Some(excel::Origin::Original(cell)) => json!({"sheet":sheet,"cell":cell}),
@@ -939,15 +988,16 @@ pub(super) fn regenerate_mappings(
                         .context("inserting operation missing")?
                         .row_operation();
                     if rows {
-                        json!({"sheet":sheet,"insertion":operation,"offset":offset,"column":excel::column_name(across)?})
+                        json!({"sheet":sheet,"insertion":operation,"offset":offset,"column":across})
                     } else {
+                        let across = match excel::original_line(&across, true) {
+                            Some(number) => json!(number),
+                            None => json!(across),
+                        };
                         json!({"sheet":sheet,"insertion":operation,"offset":offset,"row":across})
                     }
                 }
-                None => match (
-                    inserted_position(operations, &sheet, row, true)?,
-                    inserted_position(operations, &sheet, column, false)?,
-                ) {
+                None => match inserted {
                     (Some((insertion, offset)), None) => {
                         excel::column_number(column).with_context(|| {
                         format!("{row}/{column}: an inserted row takes values in original columns (A, B, ...)")
@@ -955,18 +1005,14 @@ pub(super) fn regenerate_mappings(
                         json!({"sheet":sheet,"insertion":insertion,"offset":offset,"column":column})
                     }
                     (None, Some((insertion, offset))) => {
-                        let row_number = row
-                        .strip_prefix('r')
-                        .and_then(|number| number.parse::<u32>().ok())
-                        .filter(|number| *number > 0)
-                        .with_context(|| {
+                        let number = excel::original_line(row, true).with_context(|| {
                             format!("{row}/{column}: an inserted column takes values in original rows (r1, r2, ...)")
                         })?;
-                        json!({"sheet":sheet,"insertion":insertion,"offset":offset,"row":row_number})
+                        json!({"sheet":sheet,"insertion":insertion,"offset":offset,"row":number})
                     }
-                    (Some(_), Some(_)) => bail!(
-                        "{row}/{column}: a cell in both an inserted row and an inserted column cannot be written"
-                    ),
+                    (Some(_), Some(_)) => {
+                        bail!("{row}/{column}: an operation deletes the row or column of the cell")
+                    }
                     // A value given to a cell of the workbook that holds none.
                     (None, None)
                         if workbook
@@ -1061,27 +1107,22 @@ pub(super) fn regenerate_mappings(
     Ok((regenerated, entries))
 }
 
-/// Where the place (`row`, `column`) of `sheet` comes from when its cells
-/// shift within a band: the original cell there, or a cell an operation
-/// inserts in its band. None on a sheet with no such operation, for a place
-/// of a whole row or column an operation inserts, and for one the sheet has
-/// no row or column for.
-fn shifted_origin(
+/// Where the cell shown at the place (`row`, `column`) of `sheet` comes from:
+/// a cell of the original, or one an operation inserts. None for a place the
+/// sheet has no row or column for.
+pub(super) fn shown_origin(
     sheet: &str,
     row: &str,
     column: &str,
     operations: &[excel::StructuralOperation],
 ) -> Result<Option<excel::Origin>> {
-    if !identity::shifts_cells(sheet, operations) {
-        return Ok(None);
-    }
     let (Some(row), Some(column)) = (
-        excel::key_position(sheet, row, operations, true)?,
-        excel::key_position(sheet, column, operations, false)?,
+        excel::key_position(sheet, row, operations, true),
+        excel::key_position(sheet, column, operations, false),
     ) else {
         return Ok(None);
     };
-    excel::origin_of(sheet, (column, row), operations)
+    excel::origin_of(sheet, (column, row), operations).map(Some)
 }
 
 /// The lists of mappings.yml, left out when empty.
@@ -1120,6 +1161,28 @@ pub(super) fn stored_mappings(path: &Path, mappings: &Value) -> Result<Vec<u8>> 
         members.remove("interpretation");
     }
     serialized(path, &stored)
+}
+
+/// Takes the edits `gone` names out of `records` (the `value_edits` of
+/// mappings), and the records left without one. A record that loses an edit
+/// is no longer all of the request sent.
+pub(super) fn drop_value_edits(records: &mut Value, gone: impl Fn(&Value) -> bool) {
+    let Some(records) = records.as_array_mut() else {
+        return;
+    };
+    for record in records.iter_mut() {
+        let Some(edits) = record["edits"].as_array_mut() else {
+            continue;
+        };
+        let recorded = edits.len();
+        edits.retain(|edit| !gone(edit));
+        if edits.len() < recorded
+            && let Some(record) = record.as_object_mut()
+        {
+            record.remove("request");
+        }
+    }
+    records.retain(|record| record["edits"].as_array().is_some_and(|e| !e.is_empty()));
 }
 
 /// The extraction as the slide and sheet operations of `operations` leave

@@ -4,14 +4,16 @@ use mapping::*;
 mod adoption;
 mod approval;
 pub use adoption::Batch;
+mod compare;
 mod diagrams;
 mod diff;
 mod export;
+mod history;
 /// The file --export or export --out stands for when given without one: the
 /// original's name in .arp/cache/export, numbered past earlier exports.
 pub const AUTO_EXPORT: &str = "<auto>";
 mod import;
-use import::Carry;
+use import::{Carry, extension};
 pub use import::{Converter, Remover, Unprotection};
 mod inspection;
 mod result_cache;
@@ -19,9 +21,12 @@ pub mod search;
 mod sheet_edit;
 mod status_cache;
 mod table_add;
+mod table_again;
 #[cfg(test)]
 mod test_project;
-pub use sheet_edit::{Axis, EditKind, Position, SheetEdit};
+pub use setting_batch::{BatchRefusal, CellSetting, SettingBatch, Unwritten};
+pub(crate) use sheet_edit::date_serial;
+pub use sheet_edit::{Axis, EditKind, Position, SheetEdit, typed_date};
 mod elements;
 pub(crate) use elements::{CONTENT_VERSION, Description};
 mod cell_edit;
@@ -47,6 +52,7 @@ mod relocation;
 mod render;
 mod renumber;
 mod script_store;
+mod setting_batch;
 pub use script_store::ScriptRun;
 mod shape_edit;
 mod slide_edit;
@@ -58,16 +64,18 @@ pub use view::ViewFormat;
 mod visual_elements;
 mod visual_readings;
 pub use cell_edit::CellRequest;
-pub use copy_edit::CopyRequest;
+pub use compare::{changes_counted, comparison_report, sides_counted, three_way_report};
+pub use copy_edit::{CopyRequest, Left};
 pub use drawing_add::DrawingAddRequest;
 pub use drawing_edit::DrawingRequest;
 pub use format_edit::FormatRequest;
+pub use history::{By, history_report};
 pub use image_edit::ImageRequest;
 pub use move_edit::MoveRequest;
 pub use picture_edit::PictureRequest;
 pub use table_add::{RecordsRequest, TableRequest};
 mod worksheet_edit;
-pub use object_edit::{ObjectRequest, invalid_rule, list_formula, rule_formula};
+pub use object_edit::{Compared, ObjectRequest, invalid_rule, list_formula, rule_formula};
 pub use render::RenderPlace;
 pub use shape_edit::ShapeRequest;
 pub use slide_edit::{SlideEdit, SlideEditKind};
@@ -80,7 +88,7 @@ use crate::{
     extraction::{Cell, CellKind, CellValue, Extraction, Sheet},
 };
 use anyhow::{Context, Result, bail, ensure};
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -99,13 +107,30 @@ const RECORDS: [&str; 6] = [
     "layout.yml",
 ];
 
-/// The first positive suffix not already used by this operation prefix.
+/// `<prefix>-<n>` with the first number no operation of `recorded` is named
+/// by: neither as its ID nor as the start of one, `<prefix>-<n>-...`, as the
+/// operations a move or a table records together are.
 fn next_operation_id(recorded: &[Value], prefix: &str) -> String {
-    let used: BTreeSet<_> = recorded.iter().filter_map(|o| o["id"].as_str()).collect();
-    (1..)
-        .map(|n| format!("{prefix}-{n}"))
-        .find(|id| !used.contains(id.as_str()))
-        .unwrap()
+    let used: BTreeSet<u32> = recorded
+        .iter()
+        .filter_map(|operation| {
+            let rest = operation["id"].as_str()?.strip_prefix(prefix)?;
+            let number = rest.strip_prefix('-')?.split('-').next()?;
+            // 02 is not the number 2 written here.
+            number.parse().ok().filter(|_| !number.starts_with('0'))
+        })
+        .collect();
+    let number = (1..).find(|number| !used.contains(number)).unwrap();
+    format!("{prefix}-{number}")
+}
+
+/// [`next_operation_id`] for operations that insert rows or columns into the
+/// document in `dir`: those applied before name their rows for good. Reads
+/// the whole layout.
+fn next_unapplied_id(dir: &Path, recorded: &[Value], prefix: &str) -> Result<String> {
+    let mut reserved = recorded.to_vec();
+    reserved.extend(identity::applied_operations(dir)?);
+    Ok(next_operation_id(&reserved, prefix))
 }
 
 pub struct Store {
@@ -286,19 +311,32 @@ impl Store {
         pages: &[String],
     ) -> Result<(Value, Value)> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect_records(&dir, false, false)?.0;
-        let base = edit_base(&inspected);
-        let extraction = extraction_pages(id, inspected.original_extraction(), pages)?;
-        let mut reading = crate::extraction::reading(&extraction)?;
-        // The cells as shown now are read with the content values, which the
-        // inspection of the records leaves out.
-        if inspected.content_edited
-            || inspected.mappings["operations"]
+        let records = self.inspect_records(&dir, false, false)?.0;
+        let base = edit_base(&records);
+        let original = records.original_extraction();
+        if !records.content_edited
+            && records.mappings["operations"]
                 .as_array()
-                .is_some_and(|operations| !operations.is_empty())
+                .is_none_or(Vec::is_empty)
         {
-            shown_reading(&self.inspect(&dir, false)?, &mut reading)?;
+            let extraction = extraction_pages(id, original, original, pages)?;
+            return Ok((crate::extraction::reading(&extraction)?, base));
         }
+        drop(records);
+        // The cells as shown now are read with the content values, which the
+        // inspection of the records leaves out, of the pages the slide and
+        // sheet operations leave.
+        let inspected = self.inspect(&dir, false)?;
+        let extraction = extraction_pages(
+            id,
+            inspected.operated(),
+            inspected.original_extraction(),
+            pages,
+        )?;
+        let mut reading = crate::extraction::reading(&extraction)?;
+        shown_reading(&dir, &inspected, &mut reading, || {
+            self.written_workbook(&dir, &inspected)
+        })?;
         Ok((reading, base))
     }
 
@@ -380,7 +418,8 @@ impl Store {
     ) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect_records(&dir, false, false)?.0;
-        let extraction = extraction_pages(id, inspected.original_extraction(), pages)?;
+        let original = inspected.original_extraction();
+        let extraction = extraction_pages(id, original, original, pages)?;
         crate::extraction::write_reading(&extraction, out)?;
         Ok(edit_base(&inspected))
     }
@@ -465,11 +504,17 @@ impl Store {
         Ok(relative.to_string_lossy().replace('\\', "/"))
     }
 
+    /// The folder of the adopted document, or of its proposal, which is there.
     fn structure_dir(&self, id: &str, proposal: bool) -> Result<PathBuf> {
-        if proposal {
-            self.proposal(id)
+        let (dir, file) = if proposal {
+            (self.proposal(id)?, "proposal.json")
         } else {
-            self.document(id)
+            (self.document(id)?, "document.yml")
+        };
+        if dir.join(file).is_file() {
+            Ok(dir)
+        } else {
+            Err(self.not_found(&dir))
         }
     }
 
@@ -1086,63 +1131,53 @@ fn element_font(sheet: &LayoutSheet) -> Result<Option<Value>> {
 /// document is edited in its original. `edited` tells whether its content
 /// differs from what was extracted of the original, which a reading of the
 /// extraction does not show.
-/// Makes the cells of the `reading` of a workbook's extraction the cells
-/// the sheets show now: each at its address after the row, column and cell
+/// Makes the cells of the `reading` of an extraction the cells the sheets
+/// and pages show now: each at its address after the row, column and cell
 /// operations recorded, with the value the content holds for it, without the
 /// cells deleted or emptied, and with the cells given values since (those of
-/// inserted rows and columns among them). A value edit names a cell by the
-/// address read here. The merges of each sheet move with their cells; those
-/// operations add are not listed.
-fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
-    let original = inspected.original_extraction();
-    if !identity::is_excel(original) {
-        return Ok(());
-    }
+/// inserted rows and columns among them). A formula is the one the content
+/// holds, its references where the cells they name are now, as export
+/// writes it; one edited or given since has no value until Excel calculates
+/// it. A value edit names a cell by the address read here. The merges and
+/// tables of each sheet move with their cells; those operations add are not
+/// listed. A number given since has the number format of its cell in the
+/// workbook `written` with every change, which tells a date.
+fn shown_reading(
+    dir: &Path,
+    inspected: &Inspection,
+    reading: &mut Value,
+    written: impl Fn() -> Result<excel::Workbook>,
+) -> Result<()> {
+    let operated = inspected.operated();
     let operations = excel::parse_operations(
         inspected.mappings["operations"]
             .as_array()
             .map_or(&[], Vec::as_slice),
-        &original.sheets,
+        &operated.sheets,
     )?;
     if operations.is_empty() && !inspected.content_edited {
         return Ok(());
     }
     let mut pages = BTreeMap::new();
-    let mut held = BTreeSet::new();
-    for (index, sheet) in original.sheets.iter().enumerate() {
+    let mut held = HashSet::default();
+    for (index, sheet) in operated.sheets.iter().enumerate() {
         let name = string(&sheet["name"])?;
         pages.insert(identity::page_id(&sheet.fields, index), name);
-        for cell in &sheet.cells {
-            held.insert((name, cell.address()));
+        held.extend(sheet.cells.iter().map(|cell| (name, cell.address())));
+    }
+    let mut current: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
+    // What the cells given a value or a formula since show, by address.
+    let mut added: BTreeMap<&str, BTreeMap<String, Value>> = BTreeMap::new();
+    let formulas = shown_formulas(dir, inspected, &operations)?;
+    for ((sheet, address), formula) in &formulas {
+        if !formula.original {
+            let cell = json!({"address":address,"value":null,"formula":formula.now});
+            added
+                .entry(sheet.as_str())
+                .or_default()
+                .insert(address.clone(), cell);
         }
     }
-    // Where the cell of the row and column keys is shown now.
-    let shown_at = |sheet: &str, row: &str, column: &str| -> Option<String> {
-        let original_row = row
-            .strip_prefix('r')
-            .and_then(|number| number.parse::<u32>().ok());
-        let letters = !column.is_empty() && column.bytes().all(|b| b.is_ascii_uppercase());
-        match (original_row, letters) {
-            (Some(row), true) => {
-                excel::map_coordinate(sheet, &format!("{column}{row}"), &operations).ok()?
-            }
-            (None, true) => {
-                let (operation, number) = row.rsplit_once('-')?;
-                let offset = number.parse::<u32>().ok()?.checked_sub(1)?;
-                excel::resolve_insertion(sheet, operation, offset, Some(column), None, &operations)
-                    .ok()
-            }
-            (Some(row), false) => {
-                let (operation, number) = column.rsplit_once('-')?;
-                let offset = number.parse::<u32>().ok()?.checked_sub(1)?;
-                excel::resolve_insertion(sheet, operation, offset, None, Some(row), &operations)
-                    .ok()
-            }
-            (None, false) => None,
-        }
-    };
-    let mut current: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
-    let mut added: BTreeMap<&str, BTreeMap<String, &Value>> = BTreeMap::new();
     for (index, entry) in inspected.entries().enumerate() {
         if !matches!(entry.writeback(), Ok("cell")) {
             continue;
@@ -1156,17 +1191,14 @@ fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
             current.insert((sheet, cell), &field.value);
             continue;
         }
-        let (Ok(page), Ok(Some(position))) = (entry.page(), entry.position()) else {
-            continue;
-        };
-        if let Some(sheet) = pages.get(page)
+        if let Ok(page) = entry.page()
+            && let Some(sheet) = pages.get(page)
             && !field.value.is_null()
-            && let Some(address) = shown_at(sheet, position.row, position.column)
+            && let Some(target) = entry.target()?
+            && let Ok(Some(address)) = target.shown_at(&operations)
         {
-            added
-                .entry(*sheet)
-                .or_default()
-                .insert(address, &field.value);
+            let cell = json!({"address":address,"value":field.value});
+            added.entry(*sheet).or_default().insert(address, cell);
         }
     }
     let sheets: Vec<&mut Value> = match reading.get_mut("sheets") {
@@ -1174,37 +1206,71 @@ fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
         Some(Value::Object(sheets)) => sheets.values_mut().collect(),
         _ => vec![],
     };
+    let renamed = object_edit::renamed_sheets(inspected);
+    let mut book: Option<Option<excel::Workbook>> = None;
+    let coordinates = excel::CoordinateMap::new(&operations);
     for sheet in sheets {
         let Some(name) = sheet["name"].as_str().map(str::to_owned) else {
             continue;
         };
         let name = name.as_str();
+        let own: Vec<&excel::StructuralOperation> = operations
+            .iter()
+            .filter(|operation| operation.sheet == name)
+            .collect();
         if let Some(Value::Array(merges)) = sheet.get_mut("merges") {
             let mut moved = vec![];
-            for merge in merges.iter() {
-                let Some(range) = merge.as_str() else {
-                    continue;
-                };
-                let (first, last) = range.split_once(':').unwrap_or((range, range));
-                if let (Some(first), Some(last)) = (
-                    excel::map_coordinate(name, first, &operations)?,
-                    excel::map_coordinate(name, last, &operations)?,
-                ) {
-                    moved.push(json!(format!("{first}:{last}")));
-                }
+            for range in merges.iter().filter_map(Value::as_str) {
+                // A merge left with one cell is none.
+                moved.extend(
+                    excel::range_after(range, &own)?
+                        .into_iter()
+                        .filter(|range| range.contains(':'))
+                        .map(|range| json!(range)),
+                );
             }
             *merges = moved;
+        }
+        // A table reaches over the rows and columns inserted within it.
+        if let Some(Value::Array(tables)) = sheet.get_mut("tables") {
+            let mut shown = vec![];
+            for mut table in std::mem::take(tables) {
+                if let Some(range) = table["range"].as_str() {
+                    match excel::range_after(range, &own)?.as_slice() {
+                        [] => continue,
+                        [now] => table["range"] = json!(now),
+                        _ => {}
+                    }
+                }
+                shown.push(table);
+            }
+            *tables = shown;
         }
         let Some(Value::Array(cells)) = sheet.get_mut("cells") else {
             continue;
         };
+        if let Some(cells) = added.get_mut(name)
+            && cells.values().any(|cell| cell["value"].is_number())
+            // Changes the writer refuses are told by check, not here.
+            && let Some(book) = book.get_or_insert_with(|| written().ok())
+        {
+            for (address, format) in book.number_formats(renamed.get(name).copied().unwrap_or(name))
+            {
+                if let Some(cell) = cells.get_mut(address)
+                    && cell["value"].is_number()
+                    && format != "General"
+                {
+                    cell["number_format"] = json!(format);
+                }
+            }
+        }
         let mut shown = vec![];
         for mut cell in std::mem::take(cells) {
             let Some(address) = cell["address"].as_str().map(str::to_owned) else {
                 shown.push(cell);
                 continue;
             };
-            let Some(now) = excel::map_coordinate(name, &address, &operations)? else {
+            let Some(now) = coordinates.map(name, &address)? else {
                 continue;
             };
             if let Some(value) = current.get(&(name, address.as_str())) {
@@ -1215,14 +1281,31 @@ fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
                     cell["value"] = (*value).clone();
                 }
             }
+            if let Some(text) = cell["formula"].as_str() {
+                let (formula, edited) = match formulas.get(&(name.to_owned(), now.clone())) {
+                    Some(formula) => (formula.now.clone(), formula.edited),
+                    None => (excel::rewrite_formula(text, name, &operations)?, false),
+                };
+                cell["formula"] = json!(formula);
+                if edited {
+                    cell["value"] = Value::Null;
+                }
+            }
             cell["address"] = json!(now);
             shown.push(cell);
         }
-        for (address, value) in added.remove(name).unwrap_or_default() {
-            if !shown.iter().any(|cell| cell["address"] == address.as_str()) {
-                shown.push(json!({"address":address,"value":value}));
-            }
-        }
+        let taken: HashSet<String> = shown
+            .iter()
+            .filter_map(|cell| cell["address"].as_str().map(str::to_owned))
+            .collect();
+        shown.extend(
+            added
+                .remove(name)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(address, _)| !taken.contains(address))
+                .map(|(_, cell)| cell),
+        );
         shown.sort_by_cached_key(|cell| {
             cell["address"]
                 .as_str()
@@ -1232,6 +1315,102 @@ fn shown_reading(inspected: &Inspection, reading: &mut Value) -> Result<()> {
         *cells = shown;
     }
     Ok(())
+}
+
+/// A formula a sheet shows now.
+struct ShownFormula {
+    /// The formula as the content holds it, with its `=`.
+    held: String,
+    /// The formula with its references where the cells they name are now,
+    /// without its `=`, as export writes it.
+    now: String,
+    /// Whether the cell holds a formula in the original.
+    original: bool,
+    /// Whether the content holds another formula than the original.
+    edited: bool,
+}
+
+/// The formulas the content of a workbook holds that can be written back, by
+/// sheet and the address `operations` leave each at. Reads every entry: made
+/// once for a reading or a request.
+fn shown_formulas(
+    dir: &Path,
+    inspected: &Inspection,
+    operations: &[excel::StructuralOperation],
+) -> Result<HashMap<(String, String), ShownFormula>> {
+    let extraction = &inspected.extraction;
+    let originals: HashMap<(&str, &str), &str> = extraction
+        .sheets
+        .iter()
+        .flat_map(|sheet| {
+            let name = sheet["name"].as_str().unwrap_or_default();
+            sheet
+                .cells
+                .iter()
+                .filter_map(move |cell| Some(((name, cell.address()), cell.formula()?)))
+        })
+        .collect();
+    let positions: HashMap<&str, usize> = operations
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| (operation.id.as_str(), index))
+        .collect();
+    let mut places = None;
+    let mut shown = HashMap::default();
+    for (index, entry) in inspected.entries().enumerate() {
+        if !matches!(entry.writeback(), Ok("formula" | "new_formula")) {
+            continue;
+        }
+        let (Some(field), Some(target), Some(position)) = (
+            inspected.content.get(index),
+            entry.target()?,
+            entry.position()?,
+        ) else {
+            continue;
+        };
+        let Some(held) = field.value.as_str() else {
+            continue;
+        };
+        let (sheet, before) = match &target {
+            MappingTarget::Cell { sheet, cell } => (*sheet, originals.get(&(*sheet, *cell))),
+            MappingTarget::InsertionRow { sheet, .. }
+            | MappingTarget::InsertionColumn { sheet, .. } => (*sheet, None),
+            MappingTarget::Shape { .. } => continue,
+        };
+        let Ok(Some(address)) = target.shown_at(operations) else {
+            continue;
+        };
+        let text = held.strip_prefix('=').unwrap_or(held);
+        // Written as the cells stand after the operation it names, else as
+        // the original's places give them.
+        let from = if operations.is_empty() {
+            0
+        } else {
+            let places = match &places {
+                Some(places) => places,
+                None => places.insert(identity::formula_places(&identity::load(
+                    dir,
+                    extraction,
+                    &Planned::new(),
+                )?)?),
+            };
+            places
+                .get(entry.page()?)
+                .and_then(|places| places.get(position.row))
+                .and_then(|(_, _, frame)| positions.get(frame.as_deref()?))
+                .map_or(0, |at| at + 1)
+        };
+        shown.insert(
+            (sheet.to_owned(), address),
+            ShownFormula {
+                held: held.to_owned(),
+                now: excel::rewrite_formula(text, sheet, &operations[from..])?,
+                original: before.is_some(),
+                edited: before.is_none_or(|before| *before != text),
+            },
+        );
+    }
+    Ok(shown)
 }
 
 fn edit_base(inspected: &Inspection) -> Value {
@@ -1319,43 +1498,50 @@ fn no_page(id: &str, name: &str, listed: &[String]) -> anyhow::Error {
     )
 }
 
-/// The sheets of `extraction` that `pages` name, by their name or number
-/// (1 for the first), in their order; every sheet without `pages`.
+/// The sheets of `extraction` that `pages` name, by their name or their
+/// number in the extraction `original` of the original (1 for the first), in
+/// their order; every sheet without `pages`.
 fn extraction_pages<'a>(
     id: &str,
     extraction: &'a crate::extraction::Extraction,
+    original: &crate::extraction::Extraction,
     pages: &[String],
 ) -> Result<std::borrow::Cow<'a, crate::extraction::Extraction>> {
     if pages.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(extraction));
     }
-    let named = |name: &str, index: usize, sheet: &crate::extraction::Sheet| {
-        sheet["name"].as_str() == Some(name) || name.parse::<usize>() == Ok(index + 1)
+    let numbers: HashMap<&str, usize> = original
+        .sheets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sheet)| Some((sheet["name"].as_str()?, index + 1)))
+        .collect();
+    let named = |name: &str, sheet: &crate::extraction::Sheet| {
+        let own = sheet["name"].as_str().unwrap_or("");
+        own == name
+            || numbers
+                .get(own)
+                .is_some_and(|number| name.parse() == Ok(*number))
     };
     for name in pages {
-        if !extraction
-            .sheets
-            .iter()
-            .enumerate()
-            .any(|(index, sheet)| named(name, index, sheet))
-        {
+        if !extraction.sheets.iter().any(|sheet| named(name, sheet)) {
             let all: Vec<String> = extraction
                 .sheets
                 .iter()
-                .enumerate()
-                .map(|(index, sheet)| {
-                    format!("{}: {}", index + 1, sheet["name"].as_str().unwrap_or(""))
+                .map(|sheet| {
+                    let own = sheet["name"].as_str().unwrap_or("");
+                    match numbers.get(own) {
+                        Some(number) => format!("{number}: {own}"),
+                        None => own.to_owned(),
+                    }
                 })
                 .collect();
             return Err(no_page(id, name, &all));
         }
     }
     let mut kept = extraction.clone();
-    let mut index = 0;
-    kept.sheets.retain(|sheet| {
-        index += 1;
-        pages.iter().any(|name| named(name, index - 1, sheet))
-    });
+    kept.sheets
+        .retain(|sheet| pages.iter().any(|name| named(name, sheet)));
     Ok(std::borrow::Cow::Owned(kept))
 }
 
@@ -1619,6 +1805,127 @@ fn hashed_as_text(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod shown_reading_tests {
+    use super::sheet_edit::Position;
+    use super::test_project::*;
+    use super::*;
+
+    /// The formulas read are those the workbook is written with: the
+    /// original's with their references moved, the edited and the new ones.
+    #[test]
+    fn formulas_are_read_as_they_are_written() {
+        let project = Project::orders();
+        project
+            .values(json!([
+                {"sheet":"S","cell":"C2","before":"=B2*10","after":"=B2*11"},
+                {"sheet":"S","cell":"B5","before":null,"after":"=SUM(B2:B3)","formula":true},
+            ]))
+            .unwrap();
+        let as_written = |project: &Project, held: &[&str]| {
+            for sheet in ["S", "T"] {
+                assert_eq!(project.read(sheet), project.shown(sheet), "{sheet}");
+            }
+            let read = [project.read("S"), project.read("T")].concat();
+            for cell in held {
+                assert!(read.iter().any(|shown| shown == cell), "{cell}: {read:?}");
+            }
+        };
+        as_written(&project, &["C2==B2*11", "C3==B3*10", "B5==SUM(B2:B3)"]);
+        project
+            .insert_rows("new", Position::After("2".into()), 1)
+            .unwrap();
+        as_written(
+            &project,
+            &["C2==B2*11", "C4==B4*10", "B6==SUM(B2:B4)", "A1==S!C4"],
+        );
+        // Formulas given and edited as they are read now, on another sheet
+        // too; one the operations leave as it is needs no operation named.
+        project
+            .values(json!([
+                {"sheet":"S","cell":"C3","before":null,"after":"=B4+B6","formula":true},
+                {"sheet":"S","cell":"C4","before":"=B4*10","after":"=B4*12"},
+                {"sheet":"T","cell":"A1","before":"=S!C4","after":"=S!C4+S!C2"},
+            ]))
+            .unwrap();
+        as_written(&project, &["C3==B4+B6", "C4==B4*12", "A1==S!C4+S!C2"]);
+        project
+            .insert_rows("top", Position::After("1".into()), 2)
+            .unwrap();
+        as_written(
+            &project,
+            &["C5==B6+B8", "C6==B6*12", "B8==SUM(B4:B6)", "A1==S!C6+S!C4"],
+        );
+        project.delete_rows("gone", "6", 1).unwrap();
+        as_written(&project, &["A1==S!#REF!+S!C4"]);
+    }
+
+    /// An edit whose `before` is the formula as the original writes it, as
+    /// the content holds it, is of the original's places still.
+    #[test]
+    fn a_formula_is_edited_as_the_content_holds_it_too() {
+        let project = Project::orders();
+        project
+            .insert_rows("new", Position::After("2".into()), 1)
+            .unwrap();
+        project
+            .values(json!([{"sheet":"S","cell":"C4","before":"=B3*10","after":"=B3*12"}]))
+            .unwrap();
+        assert!(project.shown("S").contains(&"C4==B4*12".to_owned()));
+        assert_eq!(project.read("S"), project.shown("S"));
+    }
+
+    /// A sheet added, with rows of its own, leaves the reading as it is.
+    #[test]
+    fn a_sheet_added_does_not_stand_in_the_way() {
+        let project = Project::orders();
+        let edit = WorksheetEdit {
+            name: "写し".into(),
+            from: Some("S".into()),
+            next_to: None,
+            id: None,
+            reason: "test".into(),
+            base: None,
+            dry_run: false,
+        };
+        project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        let mut rows = sheet_edit(
+            "rows",
+            super::sheet_edit::Axis::Rows,
+            super::sheet_edit::EditKind::Delete {
+                from: "2".into(),
+                count: 1,
+            },
+        );
+        rows.sheet = "写し".into();
+        project.store.edit_sheet(BOOK, false, &rows).unwrap();
+        assert_eq!(project.read("S"), project.shown("S"));
+    }
+
+    /// The result the original keeps for a formula is not that of another.
+    #[test]
+    fn a_formula_edited_is_read_without_a_value() {
+        let project = Project::orders();
+        project
+            .values(json!([
+                {"sheet":"S","cell":"C2","before":"=B2*10","after":"=B2*11"},
+            ]))
+            .unwrap();
+        let (reading, _) = project.store.extraction_view(BOOK, false, &[]).unwrap();
+        let cell = |address: &str| {
+            array(&reading["sheets"][0]["cells"])
+                .unwrap()
+                .iter()
+                .find(|cell| cell["address"] == address)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(cell("C2")["formula"], "B2*11");
+        assert!(cell("C2")["value"].is_null());
+        assert!(!cell("C3")["value"].is_null());
+    }
+}
+
+#[cfg(test)]
 mod operation_id_tests {
     use super::*;
 
@@ -1629,8 +1936,13 @@ mod operation_id_tests {
             json!({"id":"add-rows-3"}),
             json!({"id":"add-rows-02"}),
             json!({"id":"add-columns-2"}),
+            // The operations of one move share its number.
+            json!({"id":"move-rows-1-insert"}),
+            json!({"id":"move-rows-1-set-link-1"}),
+            json!({"id":"move-rows-1-delete"}),
         ];
         assert_eq!(next_operation_id(&recorded, "add-rows"), "add-rows-2");
+        assert_eq!(next_operation_id(&recorded, "move-rows"), "move-rows-2");
         assert_eq!(next_operation_id(&[], "add-slides"), "add-slides-1");
     }
 

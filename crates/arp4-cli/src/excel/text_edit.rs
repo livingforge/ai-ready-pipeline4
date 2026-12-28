@@ -82,6 +82,65 @@ pub(super) fn run_properties(
         .collect())
 }
 
+/// Text whose characters have formats or readings of their own, and the
+/// content of a cell holding it so.
+pub(super) type OwnText = (String, String);
+
+/// The text a cell holds, and the content of a cell holding it when its
+/// characters have formats or readings of their own.
+#[derive(Clone)]
+pub(super) struct HeldText {
+    pub(super) text: String,
+    pub(super) own: Option<String>,
+}
+
+/// The [`OwnText`] of `cell`, none for text all in the cell's format.
+pub(super) fn own_text(
+    cell: Node<'_, '_>,
+    original: &str,
+    shared: &SharedStrings<'_>,
+) -> Result<Option<OwnText>> {
+    let held = held_text(cell, original, shared)?;
+    Ok(held.and_then(|held| Some((held.text, held.own?))))
+}
+
+/// The text `cell` holds, none when it holds a number, a formula or nothing.
+pub(super) fn held_text(
+    cell: Node<'_, '_>,
+    original: &str,
+    shared: &SharedStrings<'_>,
+) -> Result<Option<HeldText>> {
+    let (container, source) = match cell.attribute("t") {
+        Some("s") => {
+            let index = child(cell, "v")
+                .and_then(|node| node.text())
+                .context("missing shared string index")?;
+            shared.item(index.parse()?)?
+        }
+        Some("inlineStr") => (child(cell, "is"), original),
+        _ => return Ok(None),
+    };
+    let Some(container) = container.filter(|_| child(cell, "f").is_none()) else {
+        return Ok(None);
+    };
+    let own = container
+        .children()
+        .any(|node| node.has_tag_name((NS, "r")) || node.has_tag_name((NS, "rPh")))
+        .then(|| {
+            let content = preserved_container(container, source)?;
+            // Whether the cell shows its readings.
+            Ok::<_, anyhow::Error>(match cell.attribute("ph") {
+                Some("1" | "true") => format!(r#" ph="1"{content}"#),
+                _ => content,
+            })
+        })
+        .transpose()?;
+    Ok(Some(HeldText {
+        text: texts(container),
+        own,
+    }))
+}
+
 /// Edit only one unambiguously identified rich-text run. Shared strings are
 /// copied into this cell, never changed in the shared string table.
 pub(super) fn edited_body(
@@ -161,60 +220,34 @@ pub(super) fn edited_body(
         before.push_str(&decode_xstring(text.text().unwrap_or("")));
         ranges.push((start..before.len(), text));
     }
-    let locate = |prefix_first: bool| {
-        let common = |a: &str, b: &str| {
-            a.chars()
-                .zip(b.chars())
-                .take_while(|(x, y)| x == y)
-                .map(|(c, _)| c.len_utf8())
-                .sum::<usize>()
-        };
-        let suffix = |a: &str, b: &str| {
-            a.chars()
-                .rev()
-                .zip(b.chars().rev())
-                .take_while(|(x, y)| x == y)
-                .map(|(c, _)| c.len_utf8())
-                .sum::<usize>()
-        };
-        let (start, tail) = if prefix_first {
-            let start = common(&before, after);
-            (start, suffix(&before[start..], &after[start..]))
-        } else {
-            let tail = suffix(&before, after);
-            (
-                common(&before[..before.len() - tail], &after[..after.len() - tail]),
-                tail,
-            )
-        };
-        (start, before.len() - tail, after.len() - tail)
-    };
-    let (start, end, new_end) = locate(true);
-    ensure!(
-        locate(false) == (start, end, new_end),
-        "ambiguous repeated text: which part changes decides the runs and readings it keeps; edit it in Excel"
-    );
-    let touched: Vec<_> = ranges
-        .iter()
-        .filter(|(range, _)| {
+    let units: Vec<std::ops::Range<usize>> =
+        ranges.iter().map(|(range, _)| range.clone()).collect();
+    let changes = crate::text_changes::changes(&before, after, &units);
+    // The text of each run a change is in, with the parts it takes.
+    let mut texts: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+    for change in &changes {
+        let (start, end) = (change.old.start, change.old.end);
+        ensure!(
+            change.left.is_none(),
+            "ambiguous repeated text: which part changes decides the runs and readings it keeps; edit it in Excel"
+        );
+        let mut touched = ranges.iter().enumerate().filter(|(_, (range, _))| {
             if start == end {
                 range.start <= start && start <= range.end
             } else {
                 range.start < end && start < range.end
             }
-        })
-        .collect();
-    ensure!(
-        touched.len() == 1,
-        "rich text edit crosses a run boundary; edit one run at a time or edit it in Excel"
-    );
-    let (range, text) = touched[0];
-    let replacement = format!(
-        "{}{}{}",
-        &before[range.start..start],
-        &after[start..new_end],
-        &before[end..range.end]
-    );
+        });
+        let (Some((index, (range, _))), None) = (touched.next(), touched.next()) else {
+            bail!(
+                "rich text edit crosses a run boundary: the text that changes is written in more than one format. Change text of one format only, or edit it in Excel"
+            );
+        };
+        let (at, text) = texts.entry(index).or_insert((range.start, String::new()));
+        text.push_str(&before[*at..start]);
+        text.push_str(&after[change.new.clone()]);
+        *at = end;
+    }
     // Keep the original run and property XML; change only its t element.
     let raw = &source[container.range()];
     let opening_end = raw.find('>').context("invalid rich text container")? + 1;
@@ -222,27 +255,52 @@ pub(super) fn edited_body(
     let content_start = container.range().start + opening_end;
     let local =
         |node: Node<'_, '_>| node.range().start - content_start..node.range().end - content_start;
-    let encoded = encode_xstring(&replacement)
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\r', "&#13;");
-    let tag = element_tag(&source[text.range()])?;
-    let (opening, _) = xml_opening(&source[text.range()])?;
-    let opening = set_xml_attribute(opening, "xml:space", "preserve")?;
-    let mut edits = vec![(
-        local(*text),
-        format!(
-            "{}>{encoded}</{tag}>",
-            opening.trim_end_matches('>').trim_end_matches('/')
-        ),
-    )];
-    let units = |text: &str| u32::try_from(text.encode_utf16().count());
-    let changed = (units(&before[..start])?, units(&before[..end])?);
-    let shift = i64::from(units(&after[start..new_end])?) - i64::from(changed.1 - changed.0);
+    let mut edits = vec![];
+    for (index, (at, mut text)) in texts {
+        let (range, node) = &ranges[index];
+        text.push_str(&before[at..range.end]);
+        let encoded = encode_xstring(&text)
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\r', "&#13;");
+        let tag = element_tag(&source[node.range()])?;
+        let (opening, _) = xml_opening(&source[node.range()])?;
+        let opening = set_xml_attribute(opening, "xml:space", "preserve")?;
+        edits.push((
+            local(*node),
+            format!(
+                "{}>{encoded}</{tag}>",
+                opening.trim_end_matches('>').trim_end_matches('/')
+            ),
+        ));
+    }
+    // The UTF-16 units each change replaces, and by how many more; the last
+    // first, so that those before stay where the text before has them.
+    let mut shifts = vec![];
+    if !readings.is_empty() {
+        let (mut at, mut units) = (0, 0u32);
+        for change in &changes {
+            let mut count = |to: usize| -> Result<u32> {
+                units += u32::try_from(before[at..to].encode_utf16().count())?;
+                at = to;
+                Ok(units)
+            };
+            let changed = (count(change.old.start)?, count(change.old.end)?);
+            let new = u32::try_from(after[change.new.clone()].encode_utf16().count())?;
+            shifts.push((changed, i64::from(new) - i64::from(changed.1 - changed.0)));
+        }
+        shifts.reverse();
+    }
     for reading in readings {
         let span = reading_span(reading)?;
-        match moved_reading(span, changed, shift)? {
+        let mut moved = Some(span);
+        for (changed, shift) in &shifts {
+            if let Some(at) = moved {
+                moved = moved_reading(at, *changed, *shift)?;
+            }
+        }
+        match moved {
             Some(moved) if moved == span => {}
             Some((first, last)) => {
                 let (opening, _) = xml_opening(&source[reading.range()])?;

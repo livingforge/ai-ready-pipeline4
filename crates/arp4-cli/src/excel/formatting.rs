@@ -4,6 +4,7 @@
 //! recorded after it move the range as they move the cells. Only formats,
 //! row heights, column widths and merges change; every value stays.
 use super::fonts::{Line, SideLine, StyleFormats};
+use super::painting::{MergeList, Painting, Span, column_format, inside, row_format, span_of};
 use super::*;
 
 /// The most cells one operation formats.
@@ -26,79 +27,37 @@ pub(super) fn apply_formats(
         .get("xl/styles.xml")
         .map(|bytes| std::str::from_utf8(bytes))
         .transpose()?;
-    let mut styles = None;
-    let mut patched: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // The operations of each sheet together: they change nothing of another,
+    // and each worksheet is read and written once for all of them.
+    let mut by_part: BTreeMap<&str, Vec<&FormatOperation>> = BTreeMap::new();
+    let parts: BTreeMap<&str, &str> = book
+        .sheets
+        .iter()
+        .map(|sheet| Ok((string(&sheet["name"])?, string(&sheet["part"])?)))
+        .collect::<Result<_>>()?;
     for operation in formats {
-        let part = book
-            .sheets
-            .iter()
-            .find(|sheet| sheet["name"] == operation.sheet.as_str())
-            .map(|sheet| string(&sheet["part"]))
-            .transpose()?
-            .with_context(|| format!("format sheet {} is missing", operation.sheet))?
-            .to_owned();
-        let later: Vec<&StructuralOperation> = structural[operation.preceding..]
-            .iter()
-            .filter(|later| later.sheet == operation.sheet)
-            .collect();
-        if let Some(to) = &operation.copy_to {
-            let text = match patched.get(&part) {
-                Some(bytes) => String::from_utf8(bytes.clone())?,
-                None => std::str::from_utf8(&book.parts[&part])?.to_owned(),
-            };
-            patched.insert(
-                part,
-                copy_formats(&text, operation, to, &later)?.into_bytes(),
-            );
-            continue;
+        let part = parts
+            .get(operation.sheet.as_str())
+            .with_context(|| format!("format sheet {} is missing", operation.sheet))?;
+        by_part.entry(*part).or_default().push(operation);
+    }
+    let mut styles = None;
+    let shared = SharedStrings::new(&book.parts);
+    let mut patched: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (part, formats) in by_part {
+        let text = std::str::from_utf8(&book.parts[part])?;
+        let doc = xml(text.as_bytes())?;
+        let mut painting = Painting::new(text, &doc)?;
+        for operation in formats {
+            paint(
+                &mut painting,
+                operation,
+                structural,
+                (&mut styles, styles_text),
+                &shared,
+            )?;
         }
-        let Some(range) = map_area(Area::parse(&operation.range)?, &later)? else {
-            continue;
-        };
-        // The cells' formats and a merge go with the cells a later shift
-        // moves within its band; rows and columns keep their sizes. Cells
-        // later insertions format like the formatted ones take the format too.
-        let Reach { cells, sized } = reach(
-            Area::parse(&operation.range)?,
-            structural,
-            operation.preceding,
-            &operation.sheet,
-            operation.merge == Some(true),
-        )?;
-        let from = operation
-            .from
-            .as_deref()
-            .map(|cell| -> Result<(u32, u32)> {
-                let area = map_area(Area::parse(cell)?, &later)?.with_context(|| {
-                    format!(
-                        "{}!{cell}, whose format {} copies, is deleted by a later operation",
-                        operation.sheet, operation.id
-                    )
-                })?;
-                Ok((area.first_column(), area.first_row()))
-            })
-            .transpose()?;
-        let text = match patched.get(&part) {
-            Some(bytes) => String::from_utf8(bytes.clone())?,
-            None => std::str::from_utf8(&book.parts[&part])?.to_owned(),
-        };
-        let needs_styles = from.is_some()
-            || !operation.alignment.is_empty()
-            || !operation.look.is_empty()
-            || !operation.borders.is_empty();
-        if needs_styles && styles.is_none() {
-            let source = styles_text
-                .context("the workbook has no styles part, so ARP cannot format cells")?;
-            styles = Some(StyleFormats::new(source)?);
-        }
-        let text = format_sheet(
-            &text,
-            operation,
-            (range, &cells, &sized),
-            from,
-            styles.as_mut(),
-        )?;
-        patched.insert(part, text.into_bytes());
+        patched.insert(part.to_owned(), painting.write()?.into_bytes());
     }
     if let Some(styles) = styles {
         patched.insert("xl/styles.xml".into(), styles.finish()?.into_bytes());
@@ -137,14 +96,203 @@ pub(super) fn apply_formats(
     Ok(patched.into_keys().collect())
 }
 
+/// Applies `operation` to its sheet, `painting`, whose rows and columns the
+/// operations `structural` moved. `styles` is read from the styles part
+/// `styles_text` when the first operation needs it.
+fn paint<'a>(
+    painting: &mut Painting<'_>,
+    operation: &FormatOperation,
+    structural: &[StructuralOperation],
+    (styles, styles_text): (&mut Option<StyleFormats<'a>>, Option<&'a str>),
+    shared: &SharedStrings<'_>,
+) -> Result<()> {
+    let later: Vec<&StructuralOperation> = structural[operation.preceding..]
+        .iter()
+        .filter(|later| later.sheet == operation.sheet)
+        .collect();
+    if let Some(to) = &operation.copy_to {
+        return copy_formats(painting, operation, to, &later, shared);
+    }
+    let Some(range) = map_area(Area::parse(&operation.range)?, &later)? else {
+        return Ok(());
+    };
+    // The cells' formats and a merge go with the cells a later shift
+    // moves within its band; rows and columns keep their sizes. Cells
+    // later insertions format like the formatted ones take the format too.
+    let reached = reach(
+        Area::parse(&operation.range)?,
+        structural,
+        operation.preceding,
+        &operation.sheet,
+        operation.merge,
+    )?;
+    let from = operation
+        .from
+        .as_deref()
+        .map(|cell| -> Result<(u32, u32)> {
+            let area = map_area(Area::parse(cell)?, &later)?.with_context(|| {
+                format!(
+                    "{}!{cell}, whose format {} copies, is deleted by a later operation",
+                    operation.sheet, operation.id
+                )
+            })?;
+            Ok((area.first_column(), area.first_row()))
+        })
+        .transpose()?;
+    let needs_styles = from.is_some()
+        || !operation.alignment.is_empty()
+        || !operation.look.is_empty()
+        || !operation.borders.is_empty();
+    if needs_styles && styles.is_none() {
+        let source =
+            styles_text.context("the workbook has no styles part, so ARP cannot format cells")?;
+        *styles = Some(StyleFormats::new(source)?);
+    }
+    format_sheet(
+        painting,
+        operation,
+        (range, &reached),
+        from,
+        styles.as_mut(),
+    )
+}
+
+/// The format operations of `values` that change merges.
+pub fn parse_merge_operations(
+    values: &[Value],
+    sheets: &[impl crate::extraction::Fields],
+) -> Result<Vec<FormatOperation>> {
+    let changes = |value: &&Value| {
+        value["kind"] == "copy_cells"
+            || value["kind"] == "format_cells" && value["merge"].is_boolean()
+    };
+    if !values.iter().any(|value| changes(&value)) {
+        return Ok(vec![]);
+    }
+    let mut formats = parse_format_operations(values, sheets)?;
+    formats.retain(|format| format.merge.is_some() || format.copy_to.is_some());
+    Ok(formats)
+}
+
+/// The merges of a sheet where its operations leave them.
+pub struct WrittenMerges {
+    list: MergeList,
+    made: bool,
+}
+
+impl WrittenMerges {
+    /// The merges of `sheet` as the row and column operations `structural`
+    /// and then the `formats` recorded among them leave them: those the
+    /// formats take apart are gone, and those they make are there where
+    /// `made` asks for them. Without, they are the merges values are checked
+    /// against before the trial write, which refuses a value a merge made
+    /// hides.
+    pub fn new(
+        sheet: &Value,
+        structural: &[StructuralOperation],
+        formats: &[FormatOperation],
+        made: bool,
+    ) -> Result<Self> {
+        let name = string(&sheet["name"])?;
+        let mut merges = Self {
+            list: MergeList::of(&merges_after(sheet, structural)?)?,
+            made,
+        };
+        for format in formats.iter().filter(|format| format.sheet == name) {
+            merges.apply(format, structural)?;
+        }
+        Ok(merges)
+    }
+
+    /// Changes them as `format` does, with the operations of `structural`
+    /// recorded after it.
+    pub fn apply(
+        &mut self,
+        format: &FormatOperation,
+        structural: &[StructuralOperation],
+    ) -> Result<()> {
+        if let Some(to) = &format.copy_to {
+            let later: Vec<&StructuralOperation> = structural
+                .iter()
+                .skip(format.preceding)
+                .filter(|later| later.sheet == format.sheet)
+                .collect();
+            // A copy whose cells are gone is refused as it is written.
+            let range = Area::parse(&format.range)?;
+            let Some(source) = map_area(range, &later)? else {
+                return Ok(());
+            };
+            let source = span_of(source)?;
+            let to = Area::parse(to)?;
+            let pieces = pasted_pieces(range, to, &later)?;
+            let copied = if self.made {
+                self.list.spans_inside(source)
+            } else {
+                vec![]
+            };
+            if let Some(target) = around(&pieces) {
+                for piece in &pieces {
+                    self.list.take_meeting((piece.columns, piece.rows), target);
+                }
+            }
+            for merged in copied {
+                if let Some(pasted) = pasted_merge(merged, source, to, &later)? {
+                    self.list.put(pasted)?;
+                }
+            }
+            return Ok(());
+        }
+        let Some(merge) = format.merge.filter(|merge| !merge || self.made) else {
+            return Ok(());
+        };
+        let area = Area::parse(&format.range)?;
+        let reached = reach(
+            area,
+            structural,
+            format.preceding,
+            &format.sheet,
+            format.merge,
+        )?;
+        for part in reached.cells {
+            let span = span_of(part)?;
+            if merge {
+                self.list.put(span)?;
+            } else {
+                self.list.take_inside(span);
+            }
+        }
+        Ok(())
+    }
+
+    /// The first and last columns and rows of the range `columns`, `rows`
+    /// with the whole of every merge it takes part of, as Excel selects a
+    /// merged cell whole.
+    pub fn widened(&self, columns: (u32, u32), rows: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+        self.list.widened((columns, rows))
+    }
+
+    /// The merge hiding the cell at `column` and `row`: one holding it that
+    /// it is not the top left cell of.
+    pub fn hiding(&self, cell: (u32, u32)) -> Option<&str> {
+        self.list.hiding(cell)
+    }
+
+    /// The merges as A1 texts.
+    pub fn into_value(self) -> Value {
+        self.list.into_value()
+    }
+}
+
 /// What a format operation reaches after the operations recorded after it.
 struct Reach {
     /// The parts its cells take, with the cells inserted after it that
     /// Excel formats like them.
     cells: Vec<Area>,
-    /// The whole rows and columns inserted after it that Excel sizes like
-    /// its own.
+    /// The rows and columns that take its height and width: its own, and
+    /// the whole ones inserted after it that Excel sizes like them.
     sized: Vec<Area>,
+    /// Whether an operation after it moves cells of the sheet.
+    moved: bool,
 }
 
 /// The cells of the format range `area` after the operations of `sheet`
@@ -152,35 +300,70 @@ struct Reach {
 /// inserted row like its style row, and an inserted column or cell like the
 /// one before it, so a format the operation gives those reaches the inserted
 /// cells as well: a row formatted and then copied by inserting rows after it
-/// copies the format given, as in Excel.
+/// copies the format given, as in Excel. Rows inserted between its rows like
+/// another row, or like none, keep the format they came with. A merge made
+/// (`merge` true) stays whole and is given to no cell inserted; one taken
+/// apart is so in the rows inserted like its own too, which would get it.
 fn reach(
     area: Area,
     structural: &[StructuralOperation],
     preceding: usize,
     sheet: &str,
-    merge: bool,
+    merge: Option<bool>,
 ) -> Result<Reach> {
     let mut cells = vec![area];
-    let mut sized = vec![];
+    let mut sized = vec![area];
+    let mut later = false;
     for (index, operation) in structural.iter().enumerate().skip(preceding) {
         if operation.sheet != sheet {
             continue;
         }
-        let mut alike = vec![];
-        if operation.insertion() {
-            let done: Vec<StructuralOperation> = structural[..index]
-                .iter()
-                .filter(|done| done.sheet == sheet)
-                .cloned()
-                .collect();
-            for part in &cells {
-                alike.extend(formatted_alike(*part, operation, &done));
+        later = true;
+        let done: Vec<StructuralOperation> = structural[..index]
+            .iter()
+            .filter(|done| operation.insertion() && done.sheet == sheet)
+            .cloned()
+            .collect();
+        let whole_rows = operation.insertion() && operation.row_operation() && operation.whole();
+        // The rows inserted that none of `alike` is formatted like.
+        let unlike = |alike: &[Area]| -> Vec<u32> {
+            if !whole_rows {
+                return vec![];
             }
+            (operation.at..operation.at + operation.count)
+                .filter(|row| {
+                    !alike
+                        .iter()
+                        .filter_map(|area| area.rows)
+                        .any(|(first, last)| (first..=last).contains(row))
+                })
+                .collect()
+        };
+        let mut alike = vec![];
+        let mut mapped = vec![];
+        for part in cells {
+            let like = if operation.insertion() && merge != Some(true) {
+                formatted_alike(part, operation, &done)
+            } else {
+                vec![]
+            };
+            let left_out = if merge.is_none() {
+                unlike(&like)
+            } else {
+                vec![]
+            };
+            for area in map_format_area(part, &[operation], merge == Some(true))? {
+                mapped.extend(without_rows(area, &left_out));
+            }
+            alike.extend(like);
         }
-        cells = map_format_area_parts(cells, operation, merge)?;
+        cells = mapped;
+        let left_out = unlike(&alike);
         let mut moved = vec![];
         for area in sized {
-            moved.extend(map_area(area, &[operation])?);
+            if let Some(area) = map_area(area, &[operation])? {
+                moved.extend(without_rows(area, &left_out));
+            }
         }
         sized = moved;
         // Whole rows and columns take the height or width of the ones they
@@ -202,20 +385,44 @@ fn reach(
         }
         cells.extend(alike);
     }
-    Ok(Reach { cells, sized })
+    // A merge left with one cell is none.
+    if merge == Some(true) {
+        cells.retain(|area| {
+            [area.columns, area.rows]
+                .iter()
+                .any(|span| span.is_none_or(|(first, last)| first < last))
+        });
+    }
+    Ok(Reach {
+        cells,
+        sized,
+        moved: later,
+    })
 }
 
-/// `areas` after one more operation, as [`map_format_area`] maps them.
-fn map_format_area_parts(
-    areas: Vec<Area>,
-    operation: &StructuralOperation,
-    merge: bool,
-) -> Result<Vec<Area>> {
-    let mut mapped = vec![];
-    for area in areas {
-        mapped.extend(map_format_area(area, &[operation], merge)?);
+/// The parts of `area` without the rows `rows`, which are in order.
+fn without_rows(area: Area, rows: &[u32]) -> Vec<Area> {
+    let Some((start, last)) = area.rows else {
+        return vec![area];
+    };
+    let mut first = start;
+    let mut parts = vec![];
+    for &row in rows.iter().filter(|row| (start..=last).contains(*row)) {
+        if first < row {
+            parts.push(Area {
+                rows: Some((first, row - 1)),
+                ..area
+            });
+        }
+        first = row + 1;
     }
-    Ok(mapped)
+    if first <= last {
+        parts.push(Area {
+            rows: Some((first, last)),
+            ..area
+        });
+    }
+    parts
 }
 
 /// The cells `operation` inserts that take their format from the cells of
@@ -287,88 +494,97 @@ fn formatted_alike(
     }
 }
 
-/// The worksheet `text` with `operation` applied to `range` (in the cells
-/// of the written workbook), its format copied from the cell `from`, and
-/// its row heights and column widths given to the rows and columns `sized`.
+/// Applies `operation` to `range` (in the cells of the written workbook) and
+/// the cells it `reached`, its format copied from the cell `from`.
 fn format_sheet(
-    text: &str,
+    painting: &mut Painting<'_>,
     operation: &FormatOperation,
-    (range, parts, sized): (Area, &[Area], &[Area]),
+    (range, reached): (Area, &Reach),
     from: Option<(u32, u32)>,
     styles: Option<&mut StyleFormats<'_>>,
-) -> Result<String> {
-    let bounds = |area: Area| -> Result<((u32, u32), (u32, u32))> {
-        Ok((
-            area.columns.context("format range without columns")?,
-            area.rows.context("format range without rows")?,
-        ))
-    };
-    let (columns, rows) = bounds(range)?;
-    let mut result = text.to_owned();
+) -> Result<()> {
+    let range = span_of(range)?;
+    let parts = reached
+        .cells
+        .iter()
+        .map(|part| span_of(*part))
+        .collect::<Result<Vec<_>>>()?;
     if let Some(styles) = styles {
         let cells: u64 = parts
             .iter()
-            .map(|&part| {
-                let (columns, rows) = bounds(part)?;
-                Ok(u64::from(columns.1 - columns.0 + 1) * u64::from(rows.1 - rows.0 + 1))
+            .map(|(columns, rows)| {
+                u64::from(columns.1 - columns.0 + 1) * u64::from(rows.1 - rows.0 + 1)
             })
-            .sum::<Result<u64>>()?;
+            .sum();
         ensure!(
             cells <= MAX_CELLS,
             "format range {} holds {cells} cells; format at most {MAX_CELLS} at a time",
             operation.range
         );
         // The format copied is read before any cell changes.
-        let source = from.map(|from| format_at(&result, from)).transpose()?;
-        for &part in parts {
-            let (columns, rows) = bounds(part)?;
-            result = restyle(&result, columns, rows, |column, row, current| {
+        let source = from
+            .map(|(column, row)| painting.format_at(column, row))
+            .transpose()?;
+        for &part in &parts {
+            painting.restyle(part, |column, row, current| {
                 let mut style = source.unwrap_or(current);
                 if !operation.alignment.is_empty() {
                     style = styles.with_alignment(style, &operation.alignment)?;
                 }
-                let lines = sides_of(&operation.borders, bounds(range)?, (column, row));
+                let lines = sides_of(&operation.borders, range, (column, row));
                 Ok(Some(styles.with_look(style, &operation.look, &lines)?))
             })?;
         }
         if !operation.borders.is_empty() {
-            result = face_neighbors(&result, bounds(range)?, styles)?;
+            painting.face_neighbors(range, styles)?;
         }
     }
     if let Some(height) = operation.row_height {
-        result = set_row_heights(&result, rows, height)?;
-        for area in sized.iter().filter(|area| area.columns.is_none()) {
-            result = set_row_heights(&result, area.rows.context("sized rows")?, height)?;
+        for rows in reached.sized.iter().filter_map(|area| area.rows) {
+            painting.set_row_heights(rows, height);
         }
     }
     if let Some(width) = operation.column_width {
-        result = set_column_widths(&result, columns, width)?;
-        for area in sized.iter().filter(|area| area.rows.is_none()) {
-            result = set_column_widths(&result, area.columns.context("sized columns")?, width)?;
+        let sized: BTreeSet<(u32, u32)> = reached
+            .sized
+            .iter()
+            .filter_map(|area| area.columns)
+            .collect();
+        for columns in sized {
+            painting.set_column_widths(columns, width)?;
         }
     }
-    for &part in parts {
-        let (columns, rows) = bounds(part)?;
+    for &part in &parts {
         match operation.merge {
-            Some(true) => result = merge(&result, &operation.range, columns, rows)?,
-            Some(false) => result = unmerge(&result, &operation.range, columns, rows)?,
+            Some(true) => painting.merge(&operation.range, part)?,
+            // Cells deleted since may have taken the merge with them.
+            Some(false)
+                if reached.moved
+                    && !painting
+                        .merges_meeting(part)?
+                        .iter()
+                        .any(|merged| inside(merged.span, part)) => {}
+            Some(false) => painting.unmerge(&operation.range, part)?,
             None => {}
         }
     }
-    Ok(result)
+    Ok(())
 }
 
-/// The worksheet `text` with the formats and merges of the cells of the
-/// range of `operation` (a `copy_cells`) copied to the range of its size at
-/// `to`, both moved by the operations recorded after it (`later`), as Excel
-/// pastes them: the merges inside the place pasted to give way to those of
-/// the range copied, and one reaching out of it is refused.
+/// Copies the formats, those of single characters among them where the text
+/// is the same, and the merges of the cells of the range of `operation` (a
+/// `copy_cells`) to the range of its size at `to`, both moved by the
+/// operations recorded after it (`later`), as Excel pastes them: the merges
+/// inside the place pasted to give way to those of the range copied, and one
+/// reaching out of it is refused. Rows, columns and cells those operations
+/// insert among the cells pasted keep the format they came with.
 fn copy_formats(
-    text: &str,
+    painting: &mut Painting<'_>,
     operation: &FormatOperation,
     to: &str,
     later: &[&StructuralOperation],
-) -> Result<String> {
+    shared: &SharedStrings<'_>,
+) -> Result<()> {
     let recorded = Area::parse(&operation.range)?;
     let size = |area: Area| -> Result<(u32, u32)> {
         let (columns, rows) = (
@@ -378,105 +594,122 @@ fn copy_formats(
         Ok((columns.1 - columns.0, rows.1 - rows.0))
     };
     let (width, height) = size(recorded)?;
-    let Some(source) = map_area(recorded, later)? else {
-        bail!(
-            "the cells {} copies from {} are deleted by a later operation",
-            operation.id,
-            operation.range
-        );
-    };
-    let Some(target) = map_area(Area::parse(to)?, later)? else {
-        bail!(
-            "the cell {to} {} copies to is deleted by a later operation",
-            operation.id
-        );
-    };
-    ensure!(
-        size(source)? == (width, height),
-        "a later operation inserts or deletes rows or columns inside the cells {} copies from ({}); record the copy after it",
-        operation.id,
-        operation.range
-    );
+    let source = copied_cells(&operation.id, recorded, later)?;
     let (from_column, from_row) = (source.first_column(), source.first_row());
-    let (to_column, to_row) = (target.first_column(), target.first_row());
-    let columns = (to_column, to_column + width);
-    let rows = (to_row, to_row + height);
+    let to = Area::parse(to)?;
     ensure!(
-        columns.1 <= MAX_COLUMN && rows.1 <= MAX_ROW,
+        to.first_column() + width <= MAX_COLUMN && to.first_row() + height <= MAX_ROW,
         "the cells {} copies to run past the end of the sheet",
         operation.id
     );
+    let pieces = pasted_pieces(recorded, to, later)?;
     // The formats of the cells copied, read before any changes.
-    let formats = formats_at(
-        text,
-        (0..=height).flat_map(|r| (0..=width).map(move |c| (from_column + c, from_row + r))),
-    )?;
-    let mut result = restyle(text, columns, rows, |column, row, _| {
-        Ok(Some(
-            formats[&(from_column + column - to_column, from_row + row - to_row)],
-        ))
-    })?;
+    let mut copies = Vec::with_capacity((width as usize + 1) * (height as usize + 1));
+    for row in from_row..=from_row + height {
+        for column in from_column..=from_column + width {
+            copies.push((
+                painting.format_at(column, row)?,
+                painting.text_at(column, row, shared)?,
+            ));
+        }
+    }
+    // The cell of `piece` that is at the column and row, among those copied.
+    let copy_at = |piece: &Piece, column: u32, row: u32| {
+        let right = piece.right + column - piece.columns.0;
+        let down = piece.down + row - piece.rows.0;
+        down as usize * (width as usize + 1) + right as usize
+    };
+    for piece in &pieces {
+        painting.restyle((piece.columns, piece.rows), |column, row, _| {
+            Ok(Some(copies[copy_at(piece, column, row)].0))
+        })?;
+    }
+    for piece in &pieces {
+        for row in piece.rows.0..=piece.rows.1 {
+            for column in piece.columns.0..=piece.columns.1 {
+                let text = std::mem::take(&mut copies[copy_at(piece, column, row)].1);
+                painting.give_text(column, row, text, shared)?;
+            }
+        }
+    }
     // The merges of the cells copied, and those of the place pasted to.
-    let doc = xml(result.as_bytes())?;
-    let inside = |(c, r): Span, columns: (u32, u32), rows: (u32, u32)| {
-        columns.0 <= c.0 && c.1 <= columns.1 && rows.0 <= r.0 && r.1 <= rows.1
+    let source = (
+        (from_column, from_column + width),
+        (from_row, from_row + height),
+    );
+    let copied = painting.merges_meeting(source)?;
+    if let Some(merged) = copied.iter().find(|merged| !inside(merged.span, source)) {
+        bail!(
+            "the cells {} copies reach part of the merged range {}; copy the whole merge",
+            operation.id,
+            merged.reference
+        );
+    }
+    let Some(target) = around(&pieces) else {
+        return Ok(());
     };
-    let meets = |(c, r): Span, columns: (u32, u32), rows: (u32, u32)| {
-        c.0 <= columns.1 && columns.0 <= c.1 && r.0 <= rows.1 && rows.0 <= r.1
-    };
-    let source_columns = (from_column, from_column + width);
-    let source_rows = (from_row, from_row + height);
-    let mut copied = vec![];
-    let mut covered = false;
-    for (span, node) in merges(&doc)? {
-        covered |= inside(span, columns, rows);
-        if meets(span, columns, rows) && !inside(span, columns, rows) {
-            bail!(
+    let mut pasted_on: BTreeMap<Span, String> = BTreeMap::new();
+    for piece in &pieces {
+        for merged in painting.merges_meeting((piece.columns, piece.rows))? {
+            ensure!(
+                inside(merged.span, target),
                 "the cells {} copies to reach part of the merged range {}, which Excel would refuse; take it apart first (documents format --unmerge) or copy to another place",
                 operation.id,
-                node.attribute("ref").unwrap_or_default()
+                merged.reference
             );
-        }
-        if meets(span, source_columns, source_rows) && !inside(span, source_columns, source_rows) {
-            bail!(
-                "the cells {} copies reach part of the merged range {}; copy the whole merge",
-                operation.id,
-                node.attribute("ref").unwrap_or_default()
-            );
-        }
-        if inside(span, source_columns, source_rows) {
-            let (c, r) = span;
-            copied.push(
-                Area {
-                    columns: Some((c.0 - from_column + to_column, c.1 - from_column + to_column)),
-                    rows: Some((r.0 - from_row + to_row, r.1 - from_row + to_row)),
-                }
-                .render()?,
-            );
+            pasted_on.insert(merged.span, merged.reference.clone());
         }
     }
-    let range = Area {
-        columns: Some(columns),
-        rows: Some(rows),
+    for (span, reference) in pasted_on {
+        painting.unmerge(&reference, span)?;
     }
-    .render()?;
-    if covered {
-        result = unmerge(&result, &range, columns, rows)?;
+    for merged in copied {
+        if let Some(pasted) = pasted_merge(merged.span, source, to, later)? {
+            painting.add_merge(pasted, Some(merged.span))?;
+        }
     }
-    if !copied.is_empty() {
-        result = add_merges(&result, &copied)?;
-    }
-    Ok(result)
+    Ok(())
+}
+
+/// The cells around all of `pieces`.
+fn around(pieces: &[Piece]) -> Option<Span> {
+    pieces
+        .iter()
+        .map(|piece| (piece.columns, piece.rows))
+        .reduce(|(c, r), (columns, rows)| {
+            (
+                (c.0.min(columns.0), c.1.max(columns.1)),
+                (r.0.min(rows.0), r.1.max(rows.1)),
+            )
+        })
+}
+
+/// Where the merge `merged` of the cells `source` is when they are copied to
+/// the cell `to` and the operations `later` follow; none when one cell is
+/// left of it.
+fn pasted_merge(
+    merged: Span,
+    source: Span,
+    to: Area,
+    later: &[&StructuralOperation],
+) -> Result<Option<Span>> {
+    let moved =
+        |(first, last): (u32, u32), from: u32, to: u32| (first - from + to, last - from + to);
+    let pasted = Area {
+        columns: Some(moved(merged.0, source.0.0, to.first_column())),
+        rows: Some(moved(merged.1, source.1.0, to.first_row())),
+    };
+    map_merge(pasted, later)?.map(span_of).transpose()
 }
 
 /// The rows of a worksheet by number, with the formats of their cells.
-struct Grid<'a> {
-    prefix: String,
-    rows: BTreeMap<u32, Node<'a, 'a>>,
+pub(super) struct Grid<'a> {
+    pub(super) prefix: String,
+    pub(super) rows: BTreeMap<u32, Node<'a, 'a>>,
 }
 
 impl<'a> Grid<'a> {
-    fn read(doc: &'a Document<'a>, text: &str) -> Result<Self> {
+    pub(super) fn read(doc: &'a Document<'a>, text: &str) -> Result<Self> {
         let data = child(doc.root_element(), "sheetData").context("missing sheetData")?;
         let prefix = element_tag(&text[data.range()])?
             .strip_suffix("sheetData")
@@ -503,32 +736,74 @@ impl<'a> Grid<'a> {
     }
 }
 
-/// The format of the cell at (`column`, `row`) of the worksheet `text`, or
-/// of the cell left out there: its row's, else its column's.
-fn format_at(text: &str, cell: (u32, u32)) -> Result<usize> {
-    Ok(formats_at(text, std::iter::once(cell))?[&cell])
-}
-
 /// The format a cell left out of `row` shows in `column`: the row's, else
 /// the column's.
 fn shown_format(doc: &Document<'_>, row: Option<Node<'_, '_>>, column: u32) -> usize {
-    row.filter(|r| matches!(r.attribute("customFormat"), Some("1" | "true")))
-        .and_then(|r| r.attribute("s"))
-        .and_then(|s| s.parse().ok())
-        .or_else(|| {
-            child(doc.root_element(), "cols")
-                .into_iter()
-                .flat_map(|cols| cols.children().filter(|n| n.has_tag_name((NS, "col"))))
-                .find_map(|col| {
-                    let min: u32 = col.attribute("min")?.parse().ok()?;
-                    let max: u32 = col.attribute("max")?.parse().ok()?;
-                    (min..=max)
-                        .contains(&column)
-                        .then(|| col.attribute("style")?.parse().ok())
-                        .flatten()
-                })
+    row.as_ref()
+        .and_then(row_format)
+        .unwrap_or_else(|| column_format(doc, column))
+}
+
+/// The number formats the cells `places` (a sheet, a column and a row) of the
+/// workbook of `parts` show, one that holds nothing by its row or column;
+/// none for a cell of no worksheet. Each sheet named is read once.
+pub fn number_formats_at(
+    parts: &BTreeMap<String, Vec<u8>>,
+    places: &[(&str, (u32, u32))],
+) -> Result<Vec<Option<String>>> {
+    let styles = parts
+        .get("xl/styles.xml")
+        .map(|bytes| xml(bytes))
+        .transpose()?;
+    let codes = super::import::number_format_codes(styles.as_ref())?;
+    let of_format: Vec<&str> = styles
+        .as_ref()
+        .and_then(|styles| child(styles.root_element(), "cellXfs"))
+        .into_iter()
+        .flat_map(|list| list.children().filter(Node::is_element))
+        .map(|format| {
+            format
+                .attribute("numFmtId")
+                .and_then(|id| codes.get(&id.parse().ok()?))
+                .map_or("General", String::as_str)
         })
-        .unwrap_or(0)
+        .collect();
+    let mut by_sheet: foldhash::HashMap<&str, Vec<usize>> = Default::default();
+    for (index, (sheet, _)) in places.iter().enumerate() {
+        by_sheet.entry(*sheet).or_default().push(index);
+    }
+    let mut found = vec![None; places.len()];
+    for (name, part, _) in super::import::sheet_parts(parts)?.0 {
+        let Some(here) = by_sheet.remove(name.as_str()) else {
+            continue;
+        };
+        let text = std::str::from_utf8(&parts[&part])?;
+        let doc = xml(text.as_bytes())?;
+        let grid = Grid::read(&doc, text)?;
+        let wanted: foldhash::HashSet<(u32, u32)> =
+            here.iter().map(|index| places[*index].1).collect();
+        let rows: BTreeSet<u32> = wanted.iter().map(|(_, row)| *row).collect();
+        let mut held = foldhash::HashMap::default();
+        for cell in rows
+            .iter()
+            .filter_map(|row| grid.rows.get(row))
+            .flat_map(|row| row.children().filter(|n| n.has_tag_name((NS, "c"))))
+        {
+            let place = coordinate(cell.attribute("r").context("missing cell address")?)?;
+            if wanted.contains(&place) {
+                held.insert(place, cell.attribute("s").unwrap_or("0").parse()?);
+            }
+        }
+        for index in here {
+            let (column, row) = places[index].1;
+            let format = held
+                .get(&(column, row))
+                .copied()
+                .unwrap_or_else(|| shown_format(&doc, grid.rows.get(&row).copied(), column));
+            found[index] = Some(of_format.get(format).unwrap_or(&"General").to_string());
+        }
+    }
+    Ok(found)
 }
 
 /// The sides (left, right, top, bottom) the `borders` of a format operation
@@ -581,430 +856,8 @@ fn sides_of(
     sides
 }
 
-/// The worksheet `text` with the lines of the cells around the range
-/// `columns` × `rows` facing it taken away where the range's cells draw that
-/// edge, as Excel keeps a line of an edge with the cells it formats: the
-/// line goes with them when they move or are deleted.
-fn face_neighbors(
-    text: &str,
-    (columns, rows): ((u32, u32), (u32, u32)),
-    styles: &mut StyleFormats<'_>,
-) -> Result<String> {
-    let mut result = text.to_owned();
-    // The cells past each edge, the side of theirs facing it, and the side
-    // of the range's cells there.
-    let strips = [
-        (
-            rows.0
-                .checked_sub(1)
-                .filter(|&r| r > 0)
-                .map(|r| (columns, (r, r))),
-            3,
-            2,
-        ),
-        (
-            (rows.1 < MAX_ROW).then_some((columns, (rows.1 + 1, rows.1 + 1))),
-            2,
-            3,
-        ),
-        (
-            columns
-                .0
-                .checked_sub(1)
-                .filter(|&c| c > 0)
-                .map(|c| ((c, c), rows)),
-            1,
-            0,
-        ),
-        (
-            (columns.1 < MAX_COLUMN).then_some(((columns.1 + 1, columns.1 + 1), rows)),
-            0,
-            1,
-        ),
-    ];
-    const SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
-    for (strip, facing, side) in strips {
-        let Some((strip_columns, strip_rows)) = strip else {
-            continue;
-        };
-        // The formats of the range's cells along the edge, read once.
-        let inside = formats_at(
-            &result,
-            (strip_rows.0..=strip_rows.1).flat_map(|row| {
-                (strip_columns.0..=strip_columns.1).map(move |column| {
-                    (
-                        column.clamp(columns.0, columns.1),
-                        row.clamp(rows.0, rows.1),
-                    )
-                })
-            }),
-        )?;
-        result = restyle(
-            &result,
-            strip_columns,
-            strip_rows,
-            |column, row, current| {
-                let cell = (
-                    column.clamp(columns.0, columns.1),
-                    row.clamp(rows.0, rows.1),
-                );
-                if !styles.draws(current, SIDES[facing])?
-                    || !styles.draws(inside[&cell], SIDES[side])?
-                {
-                    return Ok(None);
-                }
-                let mut lines: [Option<Option<Line>>; 4] = Default::default();
-                lines[facing] = Some(None);
-                Ok(Some(styles.with_look(
-                    current,
-                    &CellLook::default(),
-                    &lines,
-                )?))
-            },
-        )?;
-    }
-    Ok(result)
-}
-
-/// The formats of the `cells` (column, row) of the worksheet `text`, as
-/// [`format_at`] gives each.
-fn formats_at(
-    text: &str,
-    cells: impl Iterator<Item = (u32, u32)>,
-) -> Result<BTreeMap<(u32, u32), usize>> {
-    let doc = xml(text.as_bytes())?;
-    let grid = Grid::read(&doc, text)?;
-    let mut formats = BTreeMap::new();
-    for (column, row) in cells {
-        let format = match grid.cell(column, row) {
-            Some(cell) => cell.attribute("s").unwrap_or("0").parse()?,
-            None => shown_format(&doc, grid.rows.get(&row).copied(), column),
-        };
-        formats.insert((column, row), format);
-    }
-    Ok(formats)
-}
-
-/// The worksheet with each cell of `columns` × `rows` given the format
-/// `style_for` makes of the format it has or shows (none: unchanged). Cells
-/// the worksheet leaves out are added, holding only the format.
-pub(super) fn restyle(
-    text: &str,
-    columns: (u32, u32),
-    rows: (u32, u32),
-    mut style_for: impl FnMut(u32, u32, usize) -> Result<Option<usize>>,
-) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let grid = Grid::read(&doc, text)?;
-    let style_of = |cell: Option<Node<'_, '_>>| -> Result<usize> {
-        Ok(cell.and_then(|c| c.attribute("s")).unwrap_or("0").parse()?)
-    };
-    let mut edits = vec![];
-    let mut new_rows = BTreeMap::new();
-    let prefix = &grid.prefix;
-    for number in rows.0..=rows.1 {
-        let row = grid.rows.get(&number).copied();
-        let mut added = vec![];
-        for column in columns.0..=columns.1 {
-            let cell = grid.cell(column, number);
-            let current = match cell {
-                Some(_) => style_of(cell)?,
-                None => shown_format(&doc, row, column),
-            };
-            let Some(style) = style_for(column, number, current)? else {
-                continue;
-            };
-            match cell {
-                Some(cell) => {
-                    if cell.attribute("s").unwrap_or("0") != style.to_string() {
-                        let opening = opening_range(text, cell)?;
-                        edits.push((
-                            opening.clone(),
-                            set_xml_attribute(&text[opening], "s", &style.to_string())?,
-                        ));
-                    }
-                }
-                None if style != 0 => added.push((column, style)),
-                None => {}
-            }
-        }
-        if added.is_empty() {
-            continue;
-        }
-        let cell = |(column, style): &(u32, usize)| -> Result<String> {
-            Ok(format!(
-                r#"<{prefix}c r="{}{number}" s="{style}"/>"#,
-                column_name(*column)?
-            ))
-        };
-        match row {
-            Some(row) => {
-                // Each new cell goes before the first cell right of it.
-                let raw = &text[row.range()];
-                if raw.trim_end().ends_with("/>") {
-                    let (opening, _) = xml_opening(raw)?;
-                    let opening = remove_xml_attribute(opening, "spans")?;
-                    let cells: String = added.iter().map(cell).collect::<Result<_>>()?;
-                    edits.push((
-                        row.range(),
-                        format!(
-                            "{}>{cells}</{prefix}row>",
-                            opening
-                                .trim_end_matches('>')
-                                .trim_end_matches('/')
-                                .trim_end()
-                        ),
-                    ));
-                    continue;
-                }
-                let opening = opening_range(text, row)?;
-                edits.push((
-                    opening.clone(),
-                    remove_xml_attribute(&text[opening], "spans")?,
-                ));
-                let end = row.range().start + raw.rfind("</").context("invalid row")?;
-                for entry in &added {
-                    let at = row
-                        .children()
-                        .filter(|c| c.has_tag_name((NS, "c")))
-                        .find(|c| {
-                            c.attribute("r")
-                                .and_then(|r| coordinate(r).ok())
-                                .is_some_and(|(column, _)| column > entry.0)
-                        })
-                        .map_or(end, |c| c.range().start);
-                    edits.push((at..at, cell(entry)?));
-                }
-            }
-            None => {
-                let cells: String = added.iter().map(cell).collect::<Result<_>>()?;
-                new_rows.insert(
-                    number,
-                    format!(r#"<{prefix}row r="{number}">{cells}</{prefix}row>"#),
-                );
-            }
-        }
-    }
-    insert_rows(text, &doc, &grid, edits, new_rows, (columns, rows))
-}
-
-/// `text` with `edits` made and the rows `new_rows` put in order among the
-/// worksheet's rows, its used range covering `used`.
-fn insert_rows(
-    text: &str,
-    doc: &Document<'_>,
-    grid: &Grid<'_>,
-    mut edits: Vec<(std::ops::Range<usize>, String)>,
-    new_rows: BTreeMap<u32, String>,
-    used: ((u32, u32), (u32, u32)),
-) -> Result<String> {
-    let data = child(doc.root_element(), "sheetData").context("missing sheetData")?;
-    let raw = &text[data.range()];
-    if raw.trim_end().ends_with("/>") && !new_rows.is_empty() {
-        let prefix = &grid.prefix;
-        edits.push((
-            data.range(),
-            format!(
-                "<{prefix}sheetData>{}</{prefix}sheetData>",
-                new_rows.values().cloned().collect::<String>()
-            ),
-        ));
-    } else {
-        let end = data.range().start + raw.rfind("</").unwrap_or(raw.len());
-        for (number, row) in new_rows {
-            let at = grid
-                .rows
-                .range(number..)
-                .next()
-                .map_or(end, |(_, next)| next.range().start);
-            edits.push((at..at, row));
-        }
-    }
-    // A cell put before another goes in ahead of that cell's own change.
-    edits.sort_by_key(|(range, _)| (range.start, range.end));
-    let result = splice(text, edits, "format")?;
-    cover_dimension(
-        &result,
-        Area {
-            columns: Some(used.0),
-            rows: Some(used.1),
-        },
-    )
-}
-
-/// The worksheet with the rows of `rows` `height` points high, or fitted by
-/// Excel to their text when `height` is none.
-fn set_row_heights(text: &str, rows: (u32, u32), height: Option<f64>) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let grid = Grid::read(&doc, text)?;
-    let mut edits = vec![];
-    let mut new_rows = BTreeMap::new();
-    for number in rows.0..=rows.1 {
-        match (grid.rows.get(&number), height) {
-            (Some(row), _) => {
-                let opening = opening_range(text, *row)?;
-                let raw = &text[opening.clone()];
-                let edited = match height {
-                    Some(height) => set_xml_attribute(
-                        &set_xml_attribute(raw, "ht", &height.to_string())?,
-                        "customHeight",
-                        "1",
-                    )?,
-                    None => {
-                        remove_xml_attribute(&remove_xml_attribute(raw, "ht")?, "customHeight")?
-                    }
-                };
-                if edited != raw {
-                    edits.push((opening, edited));
-                }
-            }
-            (None, Some(height)) => {
-                let prefix = &grid.prefix;
-                new_rows.insert(
-                    number,
-                    format!(r#"<{prefix}row r="{number}" ht="{height}" customHeight="1"/>"#),
-                );
-            }
-            (None, None) => {}
-        }
-    }
-    let data = child(doc.root_element(), "sheetData").context("missing sheetData")?;
-    if new_rows.is_empty() {
-        return splice(text, edits, "row height");
-    }
-    let raw = &text[data.range()];
-    if raw.trim_end().ends_with("/>") {
-        let prefix = &grid.prefix;
-        edits.push((
-            data.range(),
-            format!(
-                "<{prefix}sheetData>{}</{prefix}sheetData>",
-                new_rows.values().cloned().collect::<String>()
-            ),
-        ));
-    } else {
-        let end = data.range().start + raw.rfind("</").context("invalid sheetData")?;
-        for (number, row) in new_rows {
-            let at = grid
-                .rows
-                .range(number..)
-                .next()
-                .map_or(end, |(_, next)| next.range().start);
-            edits.push((at..at, row));
-        }
-    }
-    // A row added before a row whose height changes goes in where that
-    // row's opening tag starts: the insertion comes first.
-    edits.sort_by_key(|(range, _)| (range.start, range.end));
-    splice(text, edits, "row height")
-}
-
-/// The worksheet with the columns of `columns` `width` characters wide: the
-/// column ranges are split where the change begins and ends.
-fn set_column_widths(text: &str, columns: (u32, u32), width: f64) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let root = doc.root_element();
-    let prefix = element_tag(&text[root.range()])?
-        .strip_suffix("worksheet")
-        .context("invalid worksheet tag")?
-        .to_owned();
-    let cols = child(root, "cols");
-    // Each column range as (min, max, its opening tag without min and max).
-    let mut ranges: Vec<(u32, u32, String)> = vec![];
-    for col in cols
-        .into_iter()
-        .flat_map(|cols| cols.children().filter(|n| n.has_tag_name((NS, "col"))))
-    {
-        let min: u32 = col.attribute("min").context("col without min")?.parse()?;
-        let max: u32 = col.attribute("max").context("col without max")?.parse()?;
-        let raw = &text[col.range()];
-        let (opening, _) = xml_opening(raw)?;
-        let opening = remove_xml_attribute(&remove_xml_attribute(opening, "min")?, "max")?;
-        let opening = opening
-            .trim_end_matches('>')
-            .trim_end_matches('/')
-            .trim_end();
-        let attributes = opening
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, rest)| rest)
-            .trim()
-            .to_owned();
-        ranges.push((min, max, attributes));
-    }
-    let width_attributes = |attributes: &str| -> Result<String> {
-        let opening = format!("<col {attributes}/>");
-        let opening = set_xml_attribute(&opening, "width", &width.to_string())?;
-        let opening = set_xml_attribute(&opening, "customWidth", "1")?;
-        Ok(opening
-            .trim_start_matches("<col")
-            .trim_end_matches("/>")
-            .trim()
-            .to_owned())
-    };
-    let mut result = vec![];
-    let mut covered = vec![];
-    for (min, max, attributes) in &ranges {
-        let (min, max) = (*min, *max);
-        if max < columns.0 || min > columns.1 {
-            result.push((min, max, attributes.clone()));
-            continue;
-        }
-        if min < columns.0 {
-            result.push((min, columns.0 - 1, attributes.clone()));
-        }
-        let (first, last) = (min.max(columns.0), max.min(columns.1));
-        result.push((first, last, width_attributes(attributes)?));
-        covered.push((first, last));
-        if max > columns.1 {
-            result.push((columns.1 + 1, max, attributes.clone()));
-        }
-    }
-    // Columns no range held take the width alone.
-    let mut next = columns.0;
-    covered.sort_unstable();
-    let mut gaps = vec![];
-    for (first, last) in covered {
-        if first > next {
-            gaps.push((next, first - 1));
-        }
-        next = next.max(last + 1);
-    }
-    if next <= columns.1 {
-        gaps.push((next, columns.1));
-    }
-    for (first, last) in gaps {
-        result.push((first, last, width_attributes("")?));
-    }
-    result.sort_by_key(|(min, _, _)| *min);
-    let rendered: String = result
-        .iter()
-        .map(|(min, max, attributes)| {
-            let attributes = if attributes.is_empty() {
-                String::new()
-            } else {
-                format!(" {attributes}")
-            };
-            format!(r#"<{prefix}col min="{min}" max="{max}"{attributes}/>"#)
-        })
-        .collect();
-    let element = format!("<{prefix}cols>{rendered}</{prefix}cols>");
-    let mut output = text.to_owned();
-    match cols {
-        Some(cols) => output.replace_range(cols.range(), &element),
-        None => {
-            // cols goes before sheetData, after the sheet's format.
-            let data = child(root, "sheetData").context("missing sheetData")?;
-            output.insert_str(data.range().start, &element);
-        }
-    }
-    Ok(output)
-}
-
-/// The first and last columns, and the first and last rows, of a range.
-type Span = ((u32, u32), (u32, u32));
-
 /// The merges of a worksheet as (columns, rows) with their elements.
-fn merges<'a>(doc: &'a Document<'a>) -> Result<Vec<(Span, Node<'a, 'a>)>> {
+pub(super) fn merges<'a>(doc: &'a Document<'a>) -> Result<Vec<(Span, Node<'a, 'a>)>> {
     child(doc.root_element(), "mergeCells")
         .into_iter()
         .flat_map(|merges| {
@@ -1023,61 +876,6 @@ fn merges<'a>(doc: &'a Document<'a>) -> Result<Vec<(Span, Node<'a, 'a>)>> {
             ))
         })
         .collect()
-}
-
-/// The worksheet with `columns` × `rows` merged, as Excel merges a range
-/// whose cells other than the top left hold nothing.
-fn merge(text: &str, range: &str, columns: (u32, u32), rows: (u32, u32)) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let overlaps = |(c, r): ((u32, u32), (u32, u32))| {
-        c.0 <= columns.1 && columns.0 <= c.1 && r.0 <= rows.1 && rows.0 <= r.1
-    };
-    if let Some((_, existing)) = merges(&doc)?.into_iter().find(|(area, _)| overlaps(*area)) {
-        bail!(
-            "{range} overlaps the merged range {}; take that merge apart first",
-            existing.attribute("ref").unwrap_or_default()
-        );
-    }
-    let grid = Grid::read(&doc, text)?;
-    for row in rows.0..=rows.1 {
-        for column in columns.0..=columns.1 {
-            if (column, row) == (columns.0, rows.0) {
-                continue;
-            }
-            let held = grid.cell(column, row).is_some_and(|cell| {
-                child(cell, "f").is_some()
-                    || child(cell, "is").is_some()
-                    || child(cell, "v").is_some_and(|v| v.text().is_some_and(|t| !t.is_empty()))
-            });
-            ensure!(
-                !held,
-                "{}{row} holds a value the merge of {range} would hide; clear it, or merge a range only its top left cell fills",
-                column_name(column)?
-            );
-        }
-    }
-    let area = Area {
-        columns: Some(columns),
-        rows: Some(rows),
-    };
-    add_merges(text, &[area.render()?])
-}
-
-/// The worksheet with the merges inside `columns` × `rows` taken apart.
-fn unmerge(text: &str, range: &str, columns: (u32, u32), rows: (u32, u32)) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let inside: Vec<_> = merges(&doc)?
-        .into_iter()
-        .filter(|((c, r), _)| {
-            columns.0 <= c.0 && c.1 <= columns.1 && rows.0 <= r.0 && r.1 <= rows.1
-        })
-        .map(|(_, node)| node.range())
-        .collect();
-    ensure!(
-        !inside.is_empty(),
-        "{range} holds no merged range to take apart"
-    );
-    tidy_containers(apply_edits(text, vec![], inside)?)
 }
 
 /// How heavy a border line draws, to tell a table's outline from its inner
@@ -1239,12 +1037,9 @@ pub(super) fn inserted_row_differences(
             };
             for offset in 0..operation.count {
                 // A row deleted since is no longer there to compare.
-                let Ok(address) =
-                    resolve_insertion(name, &operation.id, offset, Some("A"), None, structural)
-                else {
+                let Some(row) = inserted_line(name, &operation.id, offset, structural, true) else {
                     continue;
                 };
-                let row = coordinate(&address)?.1;
                 let Some(like) =
                     transform_index(first + offset % operation.style_rows.max(1), &own, true)
                 else {
@@ -1335,14 +1130,9 @@ fn bottom_line_left_above(
     let Some(first) = operation.style_from else {
         return Ok(None);
     };
-    let mut rows = Vec::new();
-    for offset in 0..operation.count {
-        if let Ok(address) =
-            resolve_insertion(name, &operation.id, offset, Some("A"), None, structural)
-        {
-            rows.push(coordinate(&address)?.1);
-        }
-    }
+    let rows: Vec<u32> = (0..operation.count)
+        .filter_map(|offset| inserted_line(name, &operation.id, offset, structural, true))
+        .collect();
     let (Some(&top), Some(&bottom)) = (rows.iter().min(), rows.iter().max()) else {
         return Ok(None);
     };
@@ -1473,12 +1263,13 @@ pub(super) fn moved_edges(
                 continue;
             }
             for offset in 0..operation.count {
-                let address =
-                    resolve_insertion(name, &operation.id, offset, Some("A"), None, structural)?;
+                let Some(row) = inserted_line(name, &operation.id, offset, structural, true) else {
+                    continue;
+                };
                 let template = operation
                     .style_from
                     .map(|first| first + offset % operation.style_rows.max(1));
-                inserted.insert(coordinate(&address)?.1, (template, index));
+                inserted.insert(row, (template, index));
             }
         }
         let format = |column: u32, row: u32| -> Result<usize> {
@@ -1699,12 +1490,13 @@ pub(super) fn restriped(
                 continue;
             }
             for offset in 0..operation.count {
-                let address =
-                    resolve_insertion(name, &operation.id, offset, Some("A"), None, structural)?;
+                let Some(row) = inserted_line(name, &operation.id, offset, structural, true) else {
+                    continue;
+                };
                 let template = operation
                     .style_from
                     .map(|first| first + offset % operation.style_rows.max(1));
-                inserted.insert(coordinate(&address)?.1, template);
+                inserted.insert(row, template);
             }
         }
         // The original rows a change reaches: the style rows of insertions,
@@ -1988,6 +1780,22 @@ mod tests {
         Some(Some((style.into(), None)))
     }
 
+    /// `text` once `paint` changed the worksheet it holds.
+    fn painted(text: &str, paint: impl FnOnce(&mut Painting<'_>) -> Result<()>) -> Result<String> {
+        let doc = xml(text.as_bytes())?;
+        let mut painting = Painting::new(text, &doc)?;
+        paint(&mut painting)?;
+        painting.write()
+    }
+
+    fn merge(text: &str, range: &str, columns: (u32, u32), rows: (u32, u32)) -> Result<String> {
+        painted(text, |p| p.merge(range, (columns, rows)))
+    }
+
+    fn unmerge(text: &str, range: &str, columns: (u32, u32), rows: (u32, u32)) -> Result<String> {
+        painted(text, |p| p.unmerge(range, (columns, rows)))
+    }
+
     #[test]
     fn column_runs_join_neighbouring_and_repeated_columns() {
         assert_eq!(column_runs(&[1, 2, 3, 6, 6, 8]).unwrap(), "A:C, F, H");
@@ -2102,18 +1910,16 @@ mod tests {
             r#"<row r="2" s="5"/>"#,
             r#"</sheetData>"#
         ));
-        let formats = formats_at(
-            &text,
-            [(1, 1), (2, 1), (1, 2), (2, 2), (3, 3), (4, 3)].into_iter(),
-        )
-        .unwrap();
-        assert_eq!(formats[&(1, 1)], 1);
-        assert_eq!(formats[&(2, 1)], 5);
+        let doc = xml(text.as_bytes()).unwrap();
+        let mut painting = Painting::new(&text, &doc).unwrap();
+        let mut format = |column, row| painting.format_at(column, row).unwrap();
+        assert_eq!(format(1, 1), 1);
+        assert_eq!(format(2, 1), 5);
         // A row's style without customFormat is not shown.
-        assert_eq!(formats[&(1, 2)], 0);
-        assert_eq!(formats[&(2, 2)], 4);
-        assert_eq!(formats[&(3, 3)], 4);
-        assert_eq!(formats[&(4, 3)], 0);
+        assert_eq!(format(1, 2), 0);
+        assert_eq!(format(2, 2), 4);
+        assert_eq!(format(3, 3), 4);
+        assert_eq!(format(4, 3), 0);
     }
 
     /// Cells left out are added in column order, rows left out in row
@@ -2126,7 +1932,10 @@ mod tests {
             r#"<row r="3"/>"#,
             r#"</sheetData>"#
         ));
-        let result = restyle(&text, (2, 2), (1, 4), |_, _, _| Ok(Some(5))).unwrap();
+        let result = painted(&text, |p| {
+            p.restyle(((2, 2), (1, 4)), |_, _, _| Ok(Some(5)))
+        })
+        .unwrap();
         assert_eq!(
             result,
             worksheet(concat!(
@@ -2141,36 +1950,49 @@ mod tests {
     }
 
     /// Each cell is offered the format it has or shows; a cell left out is
-    /// not written for the default format, and none leaves a cell as it is.
+    /// written for the default format only where its row gives it another,
+    /// and none leaves a cell as it is.
     #[test]
     fn restyling_offers_each_cell_its_format_and_writes_only_changes() {
         let text = worksheet(
             r#"<sheetData><row r="1" s="3" customFormat="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>"#,
         );
         let mut offered = vec![];
-        let result = restyle(&text, (1, 3), (1, 1), |column, _, current| {
-            offered.push((column, current));
-            Ok(match column {
-                1 => None,
-                2 => Some(0),
-                _ => Some(current),
+        let result = painted(&text, |p| {
+            p.restyle(((1, 3), (1, 1)), |column, _, current| {
+                offered.push((column, current));
+                Ok(match column {
+                    1 => None,
+                    2 => Some(0),
+                    _ => Some(current),
+                })
             })
         })
         .unwrap();
         assert_eq!(offered, [(1, 2), (2, 3), (3, 3)]);
         let styles = cell_styles(&result);
         assert_eq!(styles["A1"], "2");
-        assert!(!styles.contains_key("B1"));
+        assert_eq!(styles["B1"], "0");
         assert_eq!(styles["C1"], "3");
+        assert_eq!(
+            painted(&text, |p| p
+                .restyle(((1, 1), (2, 2)), |_, _, _| Ok(Some(0))))
+            .unwrap(),
+            text
+        );
         // No change at all leaves the text as it was.
         assert_eq!(
-            restyle(&text, (1, 1), (1, 1), |_, _, s| Ok(Some(s))).unwrap(),
+            painted(&text, |p| p
+                .restyle(((1, 1), (1, 1)), |_, _, s| Ok(Some(s))))
+            .unwrap(),
             text
         );
         // An empty sheetData takes the new rows.
         let empty = worksheet("<sheetData/>");
         assert_eq!(
-            restyle(&empty, (1, 1), (2, 2), |_, _, _| Ok(Some(1))).unwrap(),
+            painted(&empty, |p| p
+                .restyle(((1, 1), (2, 2)), |_, _, _| Ok(Some(1))))
+            .unwrap(),
             worksheet(r#"<sheetData><row r="2"><c r="A2" s="1"/></row></sheetData>"#)
         );
     }
@@ -2184,7 +2006,11 @@ mod tests {
             r#"<sheetData><row r="1" ht="30" customHeight="1"><c r="A1"><v>1</v></c></row>"#,
             r#"<row r="3"><c r="A3"><v>3</v></c></row></sheetData>"#
         ));
-        let result = set_row_heights(&text, (1, 4), Some(15.5)).unwrap();
+        let result = painted(&text, |p| {
+            p.set_row_heights((1, 4), Some(15.5));
+            Ok(())
+        })
+        .unwrap();
         let doc = Document::parse(&result).unwrap();
         let rows: Vec<(&str, Option<&str>)> = doc
             .descendants()
@@ -2209,7 +2035,11 @@ mod tests {
             r#"<row r="2"><c r="A2"><v>2</v></c></row>"#,
             r#"<row r="6"><c r="A6"><v>6</v></c></row></sheetData>"#
         ));
-        let result = set_row_heights(&text, (1, 4), Some(15.5)).unwrap();
+        let result = painted(&text, |p| {
+            p.set_row_heights((1, 4), Some(15.5));
+            Ok(())
+        })
+        .unwrap();
         let doc = Document::parse(&result).unwrap();
         let rows: Vec<(&str, Option<&str>, Option<&str>)> = doc
             .descendants()
@@ -2244,14 +2074,25 @@ mod tests {
             r#"<row r="3" ht="12"/></sheetData>"#
         ));
         assert_eq!(
-            set_row_heights(&text, (1, 4), None).unwrap(),
+            painted(&text, |p| {
+                p.set_row_heights((1, 4), None);
+                Ok(())
+            })
+            .unwrap(),
             worksheet(concat!(
                 r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#,
                 r#"<row r="3"/></sheetData>"#
             ))
         );
         let fitted = worksheet(r#"<sheetData><row r="2"/></sheetData>"#);
-        assert_eq!(set_row_heights(&fitted, (1, 5), None).unwrap(), fitted);
+        assert_eq!(
+            painted(&fitted, |p| {
+                p.set_row_heights((1, 5), None);
+                Ok(())
+            })
+            .unwrap(),
+            fitted
+        );
     }
 
     /// A column range reaching past the change is split where the change
@@ -2264,7 +2105,7 @@ mod tests {
             r#"<col min="8" max="8" width="2"/><col min="12" max="12" width="4"/></cols>"#,
             r#"<sheetData/>"#
         ));
-        let result = set_column_widths(&text, (3, 9), 12.0).unwrap();
+        let result = painted(&text, |p| p.set_column_widths((3, 9), 12.0)).unwrap();
         let doc = Document::parse(&result).unwrap();
         let columns: Vec<[Option<&str>; 5]> = doc
             .descendants()
@@ -2291,7 +2132,7 @@ mod tests {
             r#"<x:worksheet xmlns:x="{NS}"><x:sheetFormatPr defaultRowHeight="15"/><x:sheetData/></x:worksheet>"#
         );
         assert_eq!(
-            set_column_widths(&text, (1, 1), 7.5).unwrap(),
+            painted(&text, |p| p.set_column_widths((1, 1), 7.5)).unwrap(),
             format!(
                 r#"<x:worksheet xmlns:x="{NS}"><x:sheetFormatPr defaultRowHeight="15"/><x:cols><x:col min="1" max="1" width="7.5" customWidth="1"/></x:cols><x:sheetData/></x:worksheet>"#
             )
@@ -2483,7 +2324,7 @@ mod tests {
         // The style row is named as the workbook read has it: row 1, which
         // the first insertion moves to row 2.
         let operations = [rows_like(1, 1, 2), other, rows_like(4, 2, 1)];
-        let Reach { cells, sized } = reach(area, &operations, 1, "S", false).unwrap();
+        let Reach { cells, sized, .. } = reach(area, &operations, 1, "S", None).unwrap();
         assert_eq!(
             cells,
             [
@@ -2496,11 +2337,68 @@ mod tests {
         );
         assert_eq!(
             sized,
-            [Area {
-                columns: None,
-                rows: Some((4, 5)),
-            }]
+            [
+                Area::parse("A2:B2").unwrap(),
+                Area {
+                    columns: None,
+                    rows: Some((4, 5)),
+                }
+            ]
         );
+    }
+
+    /// Rows inserted between formatted ones like a row elsewhere, or like
+    /// none, keep the format and the height they came with; a merge they go
+    /// into stays whole.
+    #[test]
+    fn a_format_leaves_out_the_rows_inserted_unlike_its_own() {
+        let area = Area::parse("A2:B5").unwrap();
+        let plain = structural(OperationKind::InsertRows, 4, 2);
+        for operation in [rows_like(4, 2, 9), plain.clone()] {
+            let Reach { cells, sized, .. } = reach(area, &[operation], 0, "S", None).unwrap();
+            let around = ["A2:B3", "A6:B7"].map(|range| Area::parse(range).unwrap());
+            assert_eq!(cells, around);
+            assert_eq!(sized, around);
+        }
+        // Two style rows in turn, one of them formatted.
+        let mixed = StructuralOperation {
+            style_rows: 2,
+            ..rows_like(4, 2, 5)
+        };
+        let reached = reach(area, &[mixed], 0, "S", None).unwrap();
+        let expected = ["A2:B4", "A6:B7", "A4:B4"].map(|range| Area::parse(range).unwrap());
+        assert_eq!(reached.cells, expected);
+        for merge in [true, false] {
+            let reached = reach(area, std::slice::from_ref(&plain), 0, "S", Some(merge)).unwrap();
+            assert_eq!(reached.cells, [Area::parse("A2:B7").unwrap()]);
+        }
+    }
+
+    /// A merge made is given to no cell inserted beside or like its own and
+    /// is gone when one cell is left of it; one taken apart is so in the rows
+    /// inserted like its own.
+    #[test]
+    fn merges_stay_on_their_cells() {
+        let cells = |merge, operation| {
+            let area = Area::parse("B5:D5").unwrap();
+            let reached = reach(area, &[operation], 0, "S", Some(merge)).unwrap();
+            assert!(reached.moved);
+            let shown: Vec<String> = reached.cells.iter().map(|a| a.render().unwrap()).collect();
+            shown.join(" ")
+        };
+        let columns = |at, count| structural(OperationKind::InsertColumns, at, count);
+        assert_eq!(cells(true, rows_like(6, 1, 5)), "B5:D5");
+        assert_eq!(cells(true, columns(5, 1)), "B5:D5");
+        assert_eq!(cells(true, columns(4, 1)), "B5:E5");
+        assert_eq!(
+            cells(true, structural(OperationKind::DeleteColumns, 3, 1)),
+            "B5:C5"
+        );
+        assert_eq!(
+            cells(true, structural(OperationKind::DeleteColumns, 3, 2)),
+            ""
+        );
+        assert_eq!(cells(false, rows_like(6, 1, 5)), "B5:D5 B6:D6");
     }
 
     /// The formats and merges of the cells copied land on the cells copied
@@ -2517,7 +2415,9 @@ mod tests {
             copy_to: Some("D5".into()),
             ..format_operation("A1:B2")
         };
-        let result = copy_formats(&text, &operation, "D5", &[]).unwrap();
+        let parts = BTreeMap::new();
+        let shared = SharedStrings::new(&parts);
+        let result = painted(&text, |p| copy_formats(p, &operation, "D5", &[], &shared)).unwrap();
         let styles = cell_styles(&result);
         for (cell, style) in [("D5", "1"), ("E5", "1"), ("D6", "2"), ("E6", "3")] {
             assert_eq!(styles[cell], style, "{cell}");
@@ -2536,12 +2436,14 @@ mod tests {
             r#"<sheetData/><mergeCells count="2"><mergeCell ref="A1:B1"/>"#,
             r#"<mergeCell ref="E6:F6"/></mergeCells>"#
         ));
+        let parts = BTreeMap::new();
+        let shared = SharedStrings::new(&parts);
         let refusal = |range: &str, to: &str, later: &[&StructuralOperation]| {
             let operation = FormatOperation {
                 copy_to: Some(to.into()),
                 ..format_operation(range)
             };
-            copy_formats(&text, &operation, to, later)
+            painted(&text, |p| copy_formats(p, &operation, to, later, &shared))
                 .unwrap_err()
                 .to_string()
         };
@@ -2577,7 +2479,7 @@ mod tests {
             r#"<row r="2"><c r="A2" s="6"/><c r="B2" s="7"/><c r="C2" s="6"/></row>"#,
             r#"<row r="3"><c r="B3" s="7"/></row></sheetData>"#
         ));
-        let result = face_neighbors(&text, ((2, 2), (2, 2)), &mut formats).unwrap();
+        let result = painted(&text, |p| p.face_neighbors(((2, 2), (2, 2)), &mut formats)).unwrap();
         let cells = cell_styles(&result);
         let above: usize = cells["B1"].parse().unwrap();
         assert_ne!(above, 4);

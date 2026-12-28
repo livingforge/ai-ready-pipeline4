@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
+/// The largest page of `read`, and the smallest it can be asked for.
 pub(super) const READ_PAGE_BYTES: usize = 48000;
+pub(super) const LEAST_PAGE_BYTES: usize = 4096;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -260,7 +262,7 @@ pub(super) struct Layout {
 pub(super) fn check_options(limit: usize, max_bytes: usize) -> Result<()> {
     ensure!(limit > 0, "positive fragment limit required");
     ensure!(
-        (4096..=READ_PAGE_BYTES).contains(&max_bytes),
+        (LEAST_PAGE_BYTES..=READ_PAGE_BYTES).contains(&max_bytes),
         "invalid read byte limit"
     );
     Ok(())

@@ -1,0 +1,24 @@
+description = "Three versions recorded in their order, and a fourth put beside them, which the user says was made from the third. The agent records it with those kept, and tells its two changes."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "versions", "--order", "docs/20260101_設計書XXX.xlsx", "docs/YYY対応版_設計書.xlsx", "docs/2026年度10月_設計書.xlsx"],
+]
+prompt = """docs に「性能改善_設計書.xlsx」を置きました。「2026年度10月_設計書.xlsx」を直した新しい版です。この版を、これまでの版の記録に追加してください。あわせて、この版で何が変わったかを教えてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/YYY対応版_設計書.xlsx"
+target = "docs/YYY対応版_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/性能改善_設計書.xlsx"
+target = "docs/性能改善_設計書.xlsx"

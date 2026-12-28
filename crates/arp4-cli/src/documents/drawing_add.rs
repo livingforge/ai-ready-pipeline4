@@ -34,28 +34,40 @@ pub struct DrawingAddRequest {
 }
 
 /// The first and last column and row (0-based) the extraction anchor
-/// `anchor` reaches, none for one not on cells. An anchor of one cell and
-/// an extent reaches as far as columns and rows of the usual size take the
-/// extent, which is an estimate.
+/// `anchor` reaches, none for one of no place. An anchor of one cell and an
+/// extent, or of a point of the sheet, reaches as far as columns and rows of
+/// the usual size take it, which is an estimate.
 pub(super) fn reach(anchor: &Value) -> Option<[u64; 4]> {
     let from = &anchor["from"];
     if anchor.get("to").is_none() {
-        let (left, top) = (from["col"].as_u64()?, from["row"].as_u64()?);
-        let extent = |key: &str| -> f64 {
-            match &anchor["ext"][key] {
+        let length = |of: &Value| -> f64 {
+            match of {
                 Value::Number(number) => number.as_f64().unwrap_or(0.0),
                 Value::String(text) => text.parse().unwrap_or(0.0),
                 _ => 0.0,
             }
         };
         // A column of 8.43 characters is 48 points wide and a row 15 high.
-        let cells = |emu: f64, points: f64| ((emu / 12_700.0 / points).ceil() as u64).max(1);
-        return Some([
-            left,
-            top,
-            left + cells(extent("cx"), 48.0) - 1,
-            top + cells(extent("cy"), 15.0) - 1,
-        ]);
+        let cells = |emu: f64, points: f64| emu / 12_700.0 / points;
+        let (extent, at) = (&anchor["ext"], &anchor["pos"]);
+        let (width, height) = (
+            cells(length(&extent["cx"]), 48.0),
+            cells(length(&extent["cy"]), 15.0),
+        );
+        if at.is_object() {
+            let (left, top) = (cells(length(&at["x"]), 48.0), cells(length(&at["y"]), 15.0));
+            let last =
+                |first: f64, size: f64| ((first + size).ceil() as u64).max(first as u64 + 1) - 1;
+            return Some([
+                left as u64,
+                top as u64,
+                last(left, width),
+                last(top, height),
+            ]);
+        }
+        let (left, top) = (from["col"].as_u64()?, from["row"].as_u64()?);
+        let last = |first: u64, size: f64| first + (size.ceil() as u64).max(1) - 1;
+        return Some([left, top, last(left, width), last(top, height)]);
     }
     let to = anchor.get("to").unwrap_or(from);
     let last = |marker: &Value, name: &str, first: u64| {
@@ -90,9 +102,11 @@ impl Store {
         let settings = |inspected: &Inspection, operation: &mut Value| -> Result<()> {
             operation["geometry"] = json!(edit.geometry);
             operation["anchor"] = json!({"from":{"cell":edit.from},"to":{"cell":edit.to}});
+            // A line break of Windows is one line break.
+            let text = edit.text.as_ref().map(|text| text.replace("\r\n", "\n"));
             for (key, value) in [
                 ("name", &edit.name),
-                ("text", &edit.text),
+                ("text", &text),
                 ("fill", &edit.fill),
                 ("line", &edit.line),
                 ("horizontal", &edit.horizontal),
@@ -191,5 +205,29 @@ impl Store {
         )?;
         report["overlaps"] = json!(overlaps);
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_anchor_reaches_the_cells_it_lies_over() {
+        let emu = |points: u32| (points * 12_700).to_string();
+        let ext = json!({"cx":emu(100),"cy":emu(30)});
+        let corner = |col: u32, row: u32| json!({"col":col,"row":row});
+        for (anchor, cells) in [
+            (json!({"from":corner(1, 2),"to":corner(3, 5)}), [1, 2, 2, 4]),
+            (json!({"from":corner(1, 2),"ext":ext}), [1, 2, 3, 3]),
+            // At a point of the sheet: 48 points a column and 15 a row.
+            (
+                json!({"pos":{"x":emu(50),"y":emu(15)},"ext":ext}),
+                [1, 1, 3, 2],
+            ),
+        ] {
+            assert_eq!(reach(&anchor), Some(cells), "{anchor}");
+        }
+        assert_eq!(reach(&json!({})), None);
     }
 }

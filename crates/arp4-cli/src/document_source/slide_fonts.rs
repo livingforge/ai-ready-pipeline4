@@ -583,7 +583,7 @@ pub(super) fn ranged_run_edits<'a, 'input>(
         .filter(|(_, _, chars)| !chars.is_empty())
         .map(|(run, _, chars)| (run, chars))
         .collect();
-    let length = placed.iter().map(|(_, chars)| chars.end).max().unwrap_or(0);
+    let length = block.text.chars().count();
     anyhow::ensure!(
         ranges.iter().all(|range| range.chars.end <= length),
         "a font range ends past the text"

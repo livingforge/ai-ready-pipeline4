@@ -126,8 +126,9 @@ pub fn composed<'a>(pieces: &[Piece], text: impl Fn(usize) -> &'a str) -> String
 
 /// The new text of each string that an edit of a cell to `after` changes.
 /// What the edit replaces is found as the characters between the longest
-/// unchanged start and end; the first string it touches takes the new
-/// characters, as typing over a selection does. The spaces and line breaks
+/// unchanged start and end, less the strings between two places that change
+/// (see [`crate::text_changes`]); the first string each place touches takes
+/// the new characters, as typing over a selection does. The spaces and line breaks
 /// between strings come from where the page places them, so an edit that
 /// would change them is refused.
 pub fn distribute<'a>(
@@ -136,37 +137,50 @@ pub fn distribute<'a>(
     after: &str,
 ) -> Result<BTreeMap<usize, String>> {
     let before = composed(pieces, &text);
-    let (start, end) = super::word::changed_range(&before, after, true);
-    let inserted = &after[start..after.len() - (before.len() - end)];
     let mut changes = BTreeMap::new();
     if before == after {
         return Ok(changes);
     }
+    let mut units = vec![];
     let mut offset = 0;
-    let mut taken = false;
-    let mut texts: Vec<String> = vec![];
     for piece in pieces {
-        offset += piece.before.len();
-        let own = text(piece.string);
-        let (from, to) = (offset, offset + own.len());
-        offset = to;
-        let touched = if start == end {
-            !taken && from <= start && start <= to
-        } else {
-            from < end && start < to
-        };
-        if !touched {
-            texts.push(own.to_owned());
-            continue;
+        for part in [piece.before, text(piece.string)] {
+            units.push(offset..offset + part.len());
+            offset += part.len();
         }
+    }
+    let edits = crate::text_changes::changes(&before, after, &units);
+    // The first edit not past the strings read, and whether a string took
+    // its new characters.
+    let (mut next, mut taken) = (0, false);
+    let mut texts: Vec<String> = vec![];
+    for (piece, own) in pieces.iter().zip(units.iter().skip(1).step_by(2)) {
+        let shown = text(piece.string);
         let mut new = String::new();
-        if !taken {
-            new.push_str(&own[..start.max(from) - from]);
-            new.push_str(inserted);
-            taken = true;
+        let mut at = own.start;
+        while let Some(edit) = edits.get(next) {
+            let (start, end) = (edit.old.start, edit.old.end);
+            let touched = if start == end {
+                !taken && own.start <= start && start <= own.end
+            } else {
+                own.start < end && start < own.end
+            };
+            if touched {
+                new.push_str(&shown[at - own.start..start.max(at) - own.start]);
+                if !taken {
+                    new.push_str(&after[edit.new.clone()]);
+                    taken = true;
+                }
+                at = end.clamp(at, own.end);
+            }
+            // An edit that ends in this string is done with it.
+            if end > own.end || (!taken && start >= own.end) {
+                break;
+            }
+            (next, taken) = (next + 1, false);
         }
-        new.push_str(&own[end.min(to).max(from) - from..]);
-        if new != own {
+        new.push_str(&shown[at - own.start..]);
+        if new != shown {
             changes.insert(piece.string, new.clone());
         }
         texts.push(new);

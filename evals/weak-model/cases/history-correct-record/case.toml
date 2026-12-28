@@ -1,0 +1,24 @@
+description = "A version recorded as made from the wrong one. The user says which is right. Recording that alone is refused, as the version recorded before would be left out: the agent takes the wrong record back (--forget) and records the right one, the others kept."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "versions", "--order", "docs/20260101_設計書XXX.xlsx", "docs/YYY対応版_設計書.xlsx", "docs/2026年度10月_設計書.xlsx", "docs/性能改善_設計書.xlsx"],
+]
+prompt = """版の記録に誤りがありました。「性能改善_設計書.xlsx」のもとの版は「2026年度10月_設計書.xlsx」ではなく「YYY対応版_設計書.xlsx」です。記録を直してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/YYY対応版_設計書.xlsx"
+target = "docs/YYY対応版_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/性能改善_設計書.xlsx"
+target = "docs/性能改善_設計書.xlsx"

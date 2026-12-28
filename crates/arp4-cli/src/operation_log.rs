@@ -16,6 +16,7 @@ use crate::cli::{
 };
 use anyhow::{Context, Result};
 use arp4_cli::data::{under, validate};
+use arp4_cli::project::{LOG_FOLDER, ensure_lines};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -108,7 +109,8 @@ pub(crate) fn changes_documents(command: &DocumentCommand) -> bool {
             | DocumentCommand::ConditionalFormats { .. }
             | DocumentCommand::OcrWords { add: true, .. }
             | DocumentCommand::Supersede { .. }
-    ) || matches!(command, DocumentCommand::Versions { separate, .. } if !separate.is_empty())
+    ) || matches!(command, DocumentCommand::Versions { separate, order, made, forget, .. }
+        if !separate.is_empty() || !order.is_empty() || made.is_some() || forget.is_some())
 }
 
 /// Whether a structure command changes the structure interpretation kept
@@ -135,6 +137,10 @@ fn changes_workflow(command: &arp4_cli::workflow::WorkflowCommand) -> bool {
             | WorkflowCommand::Submit { .. }
             | WorkflowCommand::Update { .. }
             | WorkflowCommand::Run(_)
+            | WorkflowCommand::Recover { .. }
+            | WorkflowCommand::Retry { .. }
+            | WorkflowCommand::RecordUsage { .. }
+            | WorkflowCommand::Compact
             | WorkflowCommand::Export
     )
 }
@@ -404,12 +410,8 @@ fn append(root: &Path, record: &Value, now: SystemTime) -> Result<()> {
     validate("operation-record", record)?;
     let folder = under(root, ".arp/log")?;
     fs::create_dir_all(&folder)?;
-    // Records are only ever added, so the logs of two branches merge as the
-    // lines of both.
-    let attributes = folder.join(".gitattributes");
-    if !attributes.exists() {
-        fs::write(&attributes, "*.jsonl merge=union\n")?;
-    }
+    // A project made before the log was kept out of Git ignores it from here on.
+    ensure_lines(&under(root, ".arp/.gitignore")?, &[LOG_FOLDER])?;
     let month = &utc(now)[..7];
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
@@ -706,6 +708,7 @@ mod tests {
             "--font",
             "--font-color",
             "--font-name",
+            "--forget",
             "--from",
             "--header",
             "--id",
@@ -715,9 +718,11 @@ mod tests {
             "--like",
             "--line",
             "--location",
+            "--made",
             "--model",
             "--name",
             "--number-format",
+            "--order",
             "--pages",
             "--pass-env",
             "--pointer",

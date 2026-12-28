@@ -543,15 +543,17 @@ pub(crate) enum RowCommand {
         /// YAML or JSON file, or - for stdin: a list with one object per new row,
         /// keyed by column letter, e.g. [{B: "8", C: 2025/11/21}], or by the
         /// headings of the table, e.g. [{商品: 追加, 数量: 4}] (the nearest row
-        /// above holding them all). Values take the type of the column (the
-        /// --style-from row, or the nearest value above).
+        /// above holding them all); two keys of one cell are refused. Values
+        /// take the type of the column (the --style-from row, or the nearest
+        /// value above).
         #[arg(long)]
         values: Option<PathBuf>,
         /// Excel only: the column (A) holding the running numbers of the
         /// table (No, 項番). The new rows take the numbers after the record
         /// above them, and the records below that continued the run are
         /// renumbered after them; the reply's `renumbered` names the cells.
-        /// Leave the number out of --values.
+        /// Leave the number out of --values. Removing the operation puts the
+        /// numbers back.
         #[arg(long)]
         renumber: Option<String>,
     },
@@ -571,7 +573,7 @@ pub(crate) enum RowCommand {
     /// Excel only: move rows of the original to the place --after or --before
     /// names, as Excel inserts cut rows: recorded as rows inserted there with
     /// the formats, heights and merges of the rows moved (<id>-insert), their
-    /// values and formulas copied there (<id>-copy), their links, notes,
+    /// values and formulas copied there, their links, notes,
     /// validations and drawings set there, and the rows deleted (<id>-delete);
     /// the formulas reading the rows, there or elsewhere, are given the text
     /// Excel gives them, and the formats recorded on the rows recorded where
@@ -616,7 +618,8 @@ pub(crate) enum ColumnCommand {
         /// YAML or JSON file, or - for stdin: a list with one object per new column,
         /// keyed by row, by its number as the sheet shows it now or its key,
         /// e.g. [{8: 備考, r9: "1"}].
-        /// Values are stored as given.
+        /// Values are stored as given, but for dates (2026/01/02) and times (09:30)
+        /// where the column on the left shows such, which are stored as those.
         #[arg(long)]
         values: Option<PathBuf>,
     },
@@ -724,6 +727,12 @@ pub(crate) struct ShapeLook {
     /// Fill color as RRGGBB, or none.
     #[arg(long)]
     pub(crate) fill: Option<String>,
+    #[command(flatten)]
+    pub(crate) line: ShapeLine,
+}
+/// How the line of a shape or connector is drawn.
+#[derive(clap::Args)]
+pub(crate) struct ShapeLine {
     /// Line color as RRGGBB, or none.
     #[arg(long)]
     pub(crate) line: Option<String>,
@@ -779,13 +788,16 @@ pub(crate) struct FormatArgs {
     /// Fill the cells with a solid color, RRGGBB, or none for no fill.
     #[arg(long)]
     pub(crate) fill: Option<String>,
-    /// Number format code, such as 0.00, #,##0, yyyy/mm/dd or @ (text).
+    /// Number format code, such as 0.00, #,##0, yyyy/mm/dd or @ (text), as a
+    /// file holds it; one Excel does not read is refused.
     #[arg(long)]
     pub(crate) number_format: Option<String>,
     /// Lines to draw, as edges:style[:RRGGBB], applied in the order given:
     /// edges all, outline, inside, horizontal, vertical, top, bottom, left or
     /// right of the range; style thin, medium, thick, dashed, dotted, double,
-    /// hair, ... or none to take the lines away. Repeat for more.
+    /// hair, ... or none to take the lines away. A range taking part of a
+    /// merge is drawn around the whole of it (range_widened). Repeat for
+    /// more.
     #[arg(long = "border")]
     pub(crate) borders: Vec<String>,
     /// Height of the range's rows in points, or auto for the height Excel
@@ -947,6 +959,8 @@ pub(crate) enum LinkCommand {
         cells: ObjectArgs,
         #[arg(long, required_unless_present = "url", conflicts_with = "url")]
         location: Option<String>,
+        /// Refused unless a link of the sheet goes there already or the user
+        /// set external_references: allow in .arp/config.yml.
         #[arg(long)]
         url: Option<String>,
         /// Text Excel shows over the link.
@@ -991,15 +1005,18 @@ pub(crate) struct ValidationArgs {
     #[arg(long, conflicts_with_all = ["kind", "formula"])]
     pub(crate) source: Option<String>,
     /// The values allowed.
-    #[arg(long = "type", value_parser = ["whole", "decimal", "date", "time", "text-length"], requires = "value1")]
+    #[arg(long = "type", value_parser = ["whole", "decimal", "date", "time", "text-length"], requires = "value1", conflicts_with = "formula")]
     pub(crate) kind: Option<String>,
-    #[arg(long, value_parser = ["between", "not-between", "equal", "not-equal", "greater", "less", "greater-or-equal", "less-or-equal"], default_value = "between")]
-    pub(crate) operator: String,
-    /// A value or formula the values are compared with.
-    #[arg(long)]
+    /// How the values of --type are compared; between when omitted.
+    #[arg(long, value_parser = ["between", "not-between", "equal", "not-equal", "greater", "less", "greater-or-equal", "less-or-equal"], requires = "kind", conflicts_with_all = ["list", "source", "formula"])]
+    pub(crate) operator: Option<String>,
+    /// What the values are compared with: a number, a date (2026/01/02) or a
+    /// time (09:30) as --type takes, or a formula with a leading =, such as
+    /// =$D$7.
+    #[arg(long, requires = "kind", conflicts_with_all = ["list", "source", "formula"])]
     pub(crate) value1: Option<String>,
-    /// The second value for between and not-between.
-    #[arg(long)]
+    /// The second value for between and not-between, written as --value1.
+    #[arg(long, requires = "kind", conflicts_with_all = ["list", "source", "formula"])]
     pub(crate) value2: Option<String>,
     /// A formula true for the values allowed.
     #[arg(long)]
@@ -1052,9 +1069,12 @@ pub(crate) enum ConditionalFormatCommand {
         formula: Option<String>,
         #[arg(long, value_parser = ["between", "not-between", "equal", "not-equal", "greater", "less", "greater-or-equal", "less-or-equal"], requires = "value1")]
         cell_is: Option<String>,
-        #[arg(long)]
+        /// What the cells are compared with: a number, a date (2026/01/02), a
+        /// time (09:30), a text, or a formula with a leading =, such as =$D$7.
+        #[arg(long, requires = "cell_is", conflicts_with = "formula")]
         value1: Option<String>,
-        #[arg(long)]
+        /// The second value for between and not-between, written as --value1.
+        #[arg(long, requires = "cell_is", conflicts_with = "formula")]
         value2: Option<String>,
         /// Fill color, RRGGBB.
         #[arg(long)]
@@ -1088,11 +1108,11 @@ pub(crate) enum TableCommand {
     /// and rows of values from a YAML or JSON file ({columns: [..], rows:
     /// [[..], ..]}), with thin lines around its cells and bold headings, or
     /// with the formats of another table (--like). Free cells take it where
-    /// they are; below the sheet's last value, rows are added for it. A place
-    /// holding values, merges or drawings is refused (range_occupied, with
-    /// what it holds and free_at) unless --make-room inserts rows for it
-    /// there. The rows, values and formats are recorded as the operations and
-    /// value edits of the other commands, together or not at all.
+    /// they are, past those the sheet uses too. A place holding values,
+    /// merges, Excel tables or drawings is refused (range_occupied, with what
+    /// it holds and free_at) unless --make-room inserts rows for it there. The
+    /// rows, values and formats are recorded as the operations and value edits
+    /// of the other commands, together or not at all.
     Add {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1115,13 +1135,18 @@ pub(crate) enum TableCommand {
         /// standard input.
         #[arg(long)]
         values: String,
-        /// The first two rows of a table of the sheet, as wide as the new
-        /// one, such as B3:E4: its heading row gives the format of the
-        /// headings and its next row that of every row of values.
+        /// The first two rows of a table of the sheet, such as B3:E4: its
+        /// heading row gives the format of the headings and its next row that
+        /// of every row of values. A narrower new table takes its columns from
+        /// the left; a wider one takes the last column's for the rest. Where
+        /// the headings are merged over several columns, so are the new ones.
         #[arg(long)]
         like: Option<String>,
         /// Insert rows for the table at its top row when its place holds
-        /// something; what is at and below that row moves down.
+        /// something; what is at and below that row moves down. A merge, an
+        /// Excel table or a drawing beginning above that row would stay in the
+        /// way, and is refused, as is a place right under an Excel table, which
+        /// takes the rows in.
         #[arg(long)]
         make_room: bool,
         /// Start of the IDs of the operations recorded
@@ -1138,18 +1163,25 @@ pub(crate) enum TableCommand {
         /// Validate and report the edit without writing.
         #[arg(long)]
         dry_run: bool,
+        /// Accept that the VBA code of the workbook keeps the cell addresses it
+        /// holds where --make-room inserts rows; check the macros after.
+        #[arg(long)]
+        vba_unchanged: bool,
     },
     /// Add records under the last record of a table, named by its headings.
     ///
     /// Add records under the last record of a table of an Excel sheet, their
     /// values named by the table's headings: --header is the row of the
     /// headings as the operations recorded before leave it, and the records
-    /// follow it down to the first row holding nothing in its columns. The
+    /// follow it down to the first row holding nothing in its columns, or to
+    /// the end of the Excel table they are in, its totals row aside. The
     /// rows are inserted there with the format (and merges) of the last
     /// record, values take the types of the column, and a formula the last
     /// record holds goes down into the columns no value is given for
-    /// (formulas_carried). A heading the table has not is refused with those
-    /// it has (unknown_heading).
+    /// (formulas_carried). An Excel table takes the rows in. Under headings
+    /// alone the first records take the lines of the headings, not their
+    /// look. A row totaling the records above it is refused (total_row), and
+    /// a heading the table has not with those it has (unknown_heading).
     Append {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1185,20 +1217,26 @@ pub(crate) enum TableCommand {
         /// Validate and report the edit without writing.
         #[arg(long)]
         dry_run: bool,
+        /// Accept that the VBA code of the workbook keeps the cell addresses it
+        /// holds, though the rows inserted move the cells; check the macros
+        /// after.
+        #[arg(long)]
+        vba_unchanged: bool,
     },
     /// Make a range of an Excel sheet an Excel table.
     ///
     /// Make a range of an Excel sheet an Excel table: its first row gives the
     /// headings (texts that differ) and the rows under it the values, with a
     /// filter and a table style. The cells keep their values and formats;
-    /// merged cells and cells of another table are refused. The range is named
-    /// as the operations recorded before leave it, and grows with rows
-    /// inserted inside it after.
+    /// merged cells and cells of another table are refused. A filter the sheet
+    /// has over those cells becomes the table's. The range is named as the
+    /// operations recorded before leave it, and grows with rows inserted
+    /// inside it after, and with those written right under it.
     Convert {
         #[command(flatten)]
         cells: ObjectArgs,
-        /// Name of the table, such as Items; the first free Table<n> when
-        /// omitted.
+        /// Name of the table, such as Items, which no table and no defined
+        /// name of the workbook has; the first free Table<n> when omitted.
         #[arg(long)]
         name: Option<String>,
         /// One of Excel's table styles, such as TableStyleMedium2 (the
@@ -1480,11 +1518,15 @@ pub(crate) enum ImageCommand {
 #[derive(Subcommand)]
 pub(crate) enum ShapeCommand {
     /// Change the place, size, rotation, fill, line or name of a shape, picture,
-    /// connector, group or table frame. Unset properties stay as they are.
+    /// connector, group or table. Unset properties stay as they are.
+    ///
+    /// Connectors joined to a shape follow it; the columns and rows of a table
+    /// take its new size.
     Update {
         #[command(flatten)]
         target: ShapeTarget,
-        /// Shape to change: its drawing ID.
+        /// Shape to change: its drawing ID, or the operation ID of a shape an
+        /// earlier operation added.
         #[arg(long)]
         shape: String,
         #[command(flatten)]
@@ -1566,7 +1608,7 @@ pub(crate) enum ShapeCommand {
         #[arg(long)]
         to_site: u32,
         #[command(flatten)]
-        look: ShapeLook,
+        line: ShapeLine,
     },
 }
 #[derive(Subcommand)]
@@ -1921,7 +1963,7 @@ pub(crate) enum ScriptCommand {
 }
 #[derive(Subcommand)]
 pub(crate) enum OperationCommand {
-    /// List the pending row, column, slide, shape and image operations of an
+    /// List the pending operations (every edit but values and fonts) of an
     /// adopted document or proposal, in the order apply writes them.
     List {
         /// Document ID.
@@ -1939,8 +1981,8 @@ pub(crate) enum OperationCommand {
     /// Take back a pending operation with what it did to the content: the
     /// values of rows, columns and slides it inserted leave the content, and
     /// those it deleted come back as the original holds them. Refused while
-    /// another operation depends on it (a later row, column or image operation
-    /// of the same sheet, or one naming what it added); take those back first.
+    /// another operation depends on it (a later one of the same sheet given by
+    /// a position, or one naming what it added); take those back first.
     Remove {
         /// Document ID.
         document: String,
@@ -2167,8 +2209,9 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         delete_originals: bool,
     },
-    /// List the originals that look like versions of one document, and the
-    /// originals superseded.
+    /// List the originals that look like versions of one document, the
+    /// originals superseded and what each version is recorded as made from, or
+    /// record that.
     ///
     /// Candidates are originals of one format whose paths differ only in what
     /// marks a version: v1.1, 第2版, 最新, 旧, a copy's (1), a date, or a
@@ -2179,14 +2222,38 @@ pub(crate) enum DocumentCommand {
     /// each other have in common (similarity). Import lists the same under
     /// version_candidates. Nothing tells which is current: decide with the
     /// user, then supersede. superseded lists each original superseded with
-    /// the document that supersedes it. Changes nothing without --separate.
+    /// the document that supersedes it, and made_from each version recorded
+    /// with --order or --made with the versions it was made from, which
+    /// documents history follows. Changes nothing without --separate, --order,
+    /// --made or --forget.
     Versions {
         /// A folder below the sources folder; all originals without it.
         source: Option<PathBuf>,
         /// Record these originals as documents of their own, which are no
         /// candidates from then on, in .arp/versions.yml.
-        #[arg(long, num_args = 1..)]
+        #[arg(long, num_args = 1.., conflicts_with = "source")]
         separate: Vec<String>,
+        /// Record that each of these originals was made from the one before
+        /// it, from the earliest to the latest, whatever their names,
+        /// superseded or not, in .arp/versions.yml. A later version is added
+        /// with the one it was made from alone; one recorded between two of
+        /// them is not left out. Import and search tell of the record then,
+        /// under version_history.
+        #[arg(long, num_args = 1.., conflicts_with_all = ["source", "separate"])]
+        order: Vec<String>,
+        /// Record what this original was made from, given with --from: for a
+        /// version that merged branches.
+        #[arg(long, requires = "from", conflicts_with_all = ["source", "separate", "order"])]
+        made: Option<String>,
+        /// The original --made was made from, or the latest version of each
+        /// branch it merged.
+        #[arg(long, num_args = 1.., requires = "made")]
+        from: Vec<String>,
+        /// Take back what is recorded of the versions this original was made
+        /// from. What was made from it stays recorded, and the originals stay
+        /// as they are.
+        #[arg(long, conflicts_with_all = ["source", "separate", "order", "made"])]
+        forget: Option<String>,
     },
     /// Record that an original is an earlier version of another, in
     /// .arp/versions.yml (the versions schema).
@@ -2454,10 +2521,11 @@ pub(crate) enum DocumentCommand {
     },
     /// Read the cells of a document, each with its address and value.
     ///
-    /// Without --out, a page of the cells is returned, each in the cells of
-    /// its sheet as [address, value], with a third member for what else the
-    /// cell holds (formula, number_format, and a font or style of its own:
-    /// the sheet gives those most of its cells have once, as cell_font and
+    /// Without --out, a page of the cells is returned as the edits recorded
+    /// leave them, with the slides and sheets they add, each in the cells of its sheet as [address, value] where
+    /// it is shown now, with a third member for what else the cell holds
+    /// (formula, number_format, and a font or style of its own: the sheet
+    /// gives those most of its cells have once, as cell_font and
     /// cell_style). A formula's cached result is its value. A page holds as
     /// many cells as fit in the reply, or --limit of them; page.next_offset
     /// is the --offset of the next page, which names a sheet the page before
@@ -2467,18 +2535,19 @@ pub(crate) enum DocumentCommand {
     /// its ID, each drawing's anchor, transform and font, the print settings
     /// and the part of each sheet.
     ///
-    /// With --out, the extraction is written to a file as the extraction-view
-    /// contract describes: as the stored extraction holds it, one cell per
-    /// line, with each font and style written out where the stored one has
-    /// its index.
+    /// With --out, the extraction of the original, without the edits recorded
+    /// since, is written to a file as the extraction-view contract describes:
+    /// as the stored extraction holds it, one cell per line, with each font
+    /// and style written out where the stored one has its index.
     ExtractionRead {
         document: String,
         /// The new file to write the extraction to.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Only this sheet or page, by its name (a sheet name, slide-1,
-        /// page-2, document), which edits give as sheet, or its number (1 for
-        /// the first page); repeat for several. Without it every page is read.
+        /// page-2, document, the operation ID of an added slide), which edits
+        /// give as sheet, or its number in the original (1 for the first
+        /// page); repeat for several. Without it every page is read.
         #[arg(long = "sheet")]
         pages: Vec<String>,
         /// Only the cell at this address (E2), on the pages read; repeat, or
@@ -2535,7 +2604,7 @@ pub(crate) enum DocumentCommand {
         #[command(subcommand)]
         command: CellCommand,
     },
-    /// Add an empty Excel worksheet or a copy of one.
+    /// Add, copy, delete or rename Excel worksheets.
     ///
     /// The operation in mappings.yml, the sheet's content page
     /// (content/<name>.yml) and its layout are written together, after a trial
@@ -2703,6 +2772,105 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Show what one original changed of another: two versions of a design
+    /// kept as files of their own, whatever their names.
+    ///
+    /// Reads both originals as they are and records nothing: neither needs to
+    /// be imported, and one superseded or excluded is compared too. Both are
+    /// below the sources folder and of one application. items lists the
+    /// changes in the order of the later original: rows added, removed and
+    /// changed (row_changed: each cell changed under changes, with the heading
+    /// of its column and its text before and after; cells holds the row, as
+    /// address and text; group, for a row that leaves the first columns blank,
+    /// the labels over it, such as the ID its rows are under), columns, sheets (added and removed ones by their
+    /// number of rows alone), comments, shape texts and pictures. A row or
+    /// column put elsewhere is row_moved or column_moved, and numbers given to
+    /// the rows anew are one column_renumbered. Tables side by side whose rows
+    /// shifted apart are compared each by itself, with its columns under
+    /// columns. A row only shifted by those inserted above it is no change,
+    /// nor is a formula whose references only followed. Rows pair by what they
+    /// hold: one mostly written anew is told as removed and added. summary counts the changes by kind. Formats,
+    /// charts, links, input rules, print settings and what is hidden are not
+    /// compared, nor the words in pictures. A cell whose formula is as it was
+    /// but gives another value is marked recalculated, and a number of the
+    /// rows given anew renumbered.
+    ///
+    /// Two originals edited apart from one a third is, neither of which came
+    /// from the other, are compared with --base: without it, what the first
+    /// added reads as removed by the second. Each is compared with the base,
+    /// and every item tells whose it is under side: a (the first alone), b
+    /// (the second alone), both (made alike by both, told as the first has
+    /// it) or conflict. Conflicts come first, with what each made under a and
+    /// b: a cell changed to two values, a row, column or sheet removed by one
+    /// and edited by the other, or a row or sheet of one name added with other
+    /// content; their row and cells are those of the base. Values recalculated
+    /// and rows renumbered or moved are no conflict. summary counts by side.
+    Compare {
+        /// The earlier original: its document ID or path. With --base, the
+        /// first of the two.
+        before: PathBuf,
+        /// The later original: its document ID or path. With --base, the
+        /// second of the two.
+        after: PathBuf,
+        /// The original both were made from: tells apart what each changed.
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// Format of the --out file; standard output is JSON.
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
+        /// Save every change to this new file; markdown gives a table for
+        /// each sheet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Show the changes of a document through its versions, kept as files of
+    /// their own: what each changed of the one it was made from.
+    ///
+    /// Takes one version, and follows what documents versions --order and
+    /// --made recorded: the versions it came from, along every branch it
+    /// holds, and it as the last. Later versions and branches it does not hold
+    /// are listed under other_versions; name one to read its history. Or takes
+    /// the originals themselves from the earliest to the latest, each made
+    /// from the one before; their names do not tell the order. Compares as
+    /// documents compare does and records nothing. versions lists them,
+    /// numbered from 1, with those each was made from (made_from), the count
+    /// of the changes it made (summary) and when and by whom Office saved it
+    /// last (saved, saved_by), which need not be when and by whom it was
+    /// changed. items lists the changes as compare gives them, each with the
+    /// version that made it.
+    ///
+    /// Of a version made from two or more, the changes are those made when
+    /// they were merged: what neither branch has, told against the nearest
+    /// version all came from (merged.common). merged.branches counts the
+    /// changes of each branch since then it holds as they are (taken), and the
+    /// others follow in items with the version of the branch: merge is lost
+    /// where the merge holds what was before, and replaced where it holds
+    /// something else, given under instead with the version that is from
+    /// (from; none when it was made in merging).
+    ///
+    /// With --by row an item is a row that changed in any version, where it is
+    /// in the last one, with all its changes from the earliest on, whichever
+    /// branch made them: added, changed, moved, removed (removed is the
+    /// version that did). A change made where the row was elsewhere has its
+    /// own row; cell addresses are those of the version of the change, or of
+    /// its branch for one a merge does not hold. What is told of a sheet or
+    /// the whole document is an item without a row.
+    History {
+        /// One version recorded with those it was made from, or two or more
+        /// from the earliest to the latest: document IDs or paths.
+        #[arg(required = true, num_args = 1..)]
+        originals: Vec<PathBuf>,
+        /// List the changes version by version, or row by row.
+        #[arg(long, value_enum, default_value = "version")]
+        by: arp4_cli::documents::By,
+        /// Format of the --out file; standard output is JSON.
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
+        /// Save every change to this new file; markdown gives a table for
+        /// each sheet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Write the latest export of a reviewed document to its original.
     ///
     /// Write the latest export of a reviewed document to its original once its
@@ -2856,7 +3024,7 @@ pub(crate) enum DocumentCommand {
         #[arg(long, default_value_t = 120)]
         timeout: u64,
     },
-    /// List or take back pending row, column, slide, shape and image operations.
+    /// List or take back the pending operations of a document.
     Operations {
         #[command(subcommand)]
         command: OperationCommand,

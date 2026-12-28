@@ -160,7 +160,7 @@ fn grid(
     let drawings: Vec<&Value> = sheet["drawings"].as_array().into_iter().flatten().collect();
     // What the sheet's conditional formats and table styles lay over its
     // cells, by the values the cells show.
-    let over = super::overlay::laid(look, &|c, r| match content.get(&(c, r)) {
+    let over = super::overlay::laid(look, date1904, &|c, r| match content.get(&(c, r)) {
         Some(shown) if !(shown.formula && shown.original.is_none()) => Val::of(&shown.value, false),
         _ => cells.get(&(c, r)).map_or(Val::Empty, |cell| {
             let value = cell.value().to_json();

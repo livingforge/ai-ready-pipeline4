@@ -78,11 +78,7 @@ impl Store {
         proposal: bool,
         edit: &SheetChangeEdit,
     ) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -171,7 +167,8 @@ impl Store {
                     .is_some_and(|id| dropped.iter().any(|d| d == id))
             });
             let mut layout = identity::load(&dir, extraction, &Planned::new())?;
-            for (other, sheet) in &layout.sheets {
+            // The formulas of the sheet itself go with it.
+            for (other, sheet) in layout.sheets.iter().filter(|(other, _)| **other != page) {
                 let frames = sheet["formulas"]
                     .as_object()
                     .into_iter()
@@ -206,14 +203,9 @@ impl Store {
                 .cloned()
                 .collect();
             mappings["omissions"] = json!(omissions);
-            if let Some(records) = mappings["value_edits"].as_array_mut() {
-                for record in records.iter_mut() {
-                    if let Some(edits) = record["edits"].as_array_mut() {
-                        edits.retain(|e| e["sheet"] != edit.sheet.as_str());
-                    }
-                }
-                records.retain(|record| record["edits"].as_array().is_some_and(|e| !e.is_empty()));
-            }
+            super::mapping::drop_value_edits(&mut mappings["value_edits"], |e| {
+                e["sheet"] == edit.sheet.as_str()
+            });
             planned.insert(
                 "layout.yml".into(),
                 Some(identity::stored(layout, extraction)?),
@@ -262,11 +254,7 @@ impl Store {
     /// Adds an empty worksheet or a copy of one to an adopted workbook, or to
     /// the proposal of `id`, with its content page.
     pub fn add_worksheet(&self, id: &str, proposal: bool, edit: &WorksheetEdit) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -631,6 +619,60 @@ mod tests {
         let mappings = read_mappings(&dir.join("mappings.yml")).unwrap();
         let edits = mappings["value_edits"].as_array();
         assert!(edits.is_none_or(Vec::is_empty));
+    }
+
+    /// The formulas of the sheet deleted go with it, whatever they are
+    /// written after; one of another sheet stands in the way.
+    #[test]
+    fn a_deleted_sheet_takes_its_formulas_along() {
+        let edited = || {
+            let project = Project::workbook(
+                &book(&cells(&[("A1", "1"), ("A2", "2")]))
+                    .and_sheet("T", worksheet(&cells(&[("A1", "残る")]))),
+            );
+            project
+                .insert_rows("rows", Position::After("1".into()), 1)
+                .unwrap();
+            project
+        };
+        let give = |project: &Project, sheet: &str, cell: &str, formula: &str| {
+            project
+                .values(json!([{"sheet":sheet,"cell":cell,"before":null,"after":formula,"formula":true,"written_after":"rows"}]))
+                .unwrap();
+        };
+        let project = edited();
+        give(&project, "S", "B1", "=A3*2");
+        let report = project
+            .store
+            .change_worksheet(BOOK, false, &change("S", None))
+            .unwrap();
+        assert_eq!(report["dropped_operations"], json!(["rows"]));
+        assert_eq!(project.shown("T"), ["A1=残る"]);
+        let project = edited();
+        give(&project, "T", "B1", "=S!A3*2");
+        assert_eq!(
+            code(
+                project
+                    .store
+                    .change_worksheet(BOOK, false, &change("S", None))
+            ),
+            "operation_has_dependents"
+        );
+    }
+
+    /// openpyxl declares the prefix of relationships on each sheet of
+    /// workbook.xml, not on its root.
+    #[test]
+    fn a_sheet_is_added_where_the_workbook_declares_no_relationship_prefix() {
+        let project = Project::workbook(&book(&cells(&[("A1", "元")])).part(
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="S" sheetId="1" r:id="r1"/></sheets></workbook>"#,
+        ));
+        for edit in [add("空", None), add("写し", Some("S"))] {
+            project.store.add_worksheet(BOOK, false, &edit).unwrap();
+        }
+        assert_eq!(project.shown("写し"), ["A1=元"]);
+        assert!(project.shown("空").is_empty());
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! whose names, rules or drawings Excel would keep with the moved cells
 //! otherwise than those operations do is refused. What the move meets is
 //! read from the workbook every pending change writes, in its rows.
-use super::sheet_edit::{base_changed, rejection};
+use super::copy_edit::{Bounds, bounds};
+use super::sheet_edit::{PartOf, base_changed, beside_made_tables, rejection};
 use super::*;
 
 pub struct MoveRequest {
@@ -25,6 +26,48 @@ pub struct MoveRequest {
     pub base: Option<String>,
     pub dry_run: bool,
     pub vba_unchanged: bool,
+}
+
+/// The insertion and the deletion of a move whose rows and place are named by
+/// their keys; written only when they are not a dry run, as the move is.
+impl MoveRequest {
+    fn part(&self, kind: EditKind, id: String) -> SheetEdit {
+        SheetEdit {
+            axis: Axis::Rows,
+            kind,
+            sheet: self.sheet.clone(),
+            id: Some(id),
+            reason: self.reason.clone(),
+            base: None,
+            // The caller brings the folder back after a dry run.
+            dry_run: false,
+            vba_unchanged: self.vba_unchanged,
+        }
+    }
+
+    fn insertion(&self, id_base: &str) -> SheetEdit {
+        let (first, last) = (self.from, self.from + self.count - 1);
+        let kind = EditKind::Insert {
+            position: self.position.clone(),
+            count: Some(self.count),
+            style_from: Some(if first == last {
+                format!("r{first}")
+            } else {
+                format!("r{first}:r{last}")
+            }),
+            no_merges: false,
+            values: None,
+        };
+        self.part(kind, format!("{id_base}-insert"))
+    }
+
+    fn deletion(&self, id_base: &str) -> SheetEdit {
+        let kind = EditKind::Delete {
+            from: format!("r{}", self.from),
+            count: self.count,
+        };
+        self.part(kind, format!("{id_base}-delete"))
+    }
 }
 
 /// A link, note or validation of the rows moved, set again where they go.
@@ -67,6 +110,11 @@ fn moved_range(range: &str, first: u32, to: u32) -> Result<String> {
         .map(|ends| ends.join(":"))
 }
 
+/// The first cell (column, row) of the range `range`.
+fn first_cell(range: &str) -> Result<(u32, u32)> {
+    excel::coordinate(range.split([':', ' ']).next().unwrap_or(range))
+}
+
 /// The files of the document folder `dir`, by name, to bring back.
 pub(super) fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     crate::data::files(dir)?
@@ -92,20 +140,225 @@ pub(super) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(
     Ok(())
 }
 
+/// Whether an edit gives a cell a formula that reaches outside the workbook.
+fn reaches_outside(edit: &Value) -> bool {
+    edit["formula"] == true
+        && edit["after"]
+            .as_str()
+            .and_then(|text| text.strip_prefix('='))
+            .is_some_and(|formula| excel::external_reference(formula).is_some())
+}
+
+/// A formula by its sheet, its column and row, and its text.
+type SheetFormula<'a> = (&'a str, (u32, u32), String);
+
+/// Formulas as [`SheetFormula`] gives them, to look one up.
+type PlacedFormulas = HashSet<(String, (u32, u32), String)>;
+
+/// The formulas `placed` as `operations` leave them.
+fn passed<'a>(
+    placed: Vec<SheetFormula<'a>>,
+    operations: &[excel::StructuralOperation],
+) -> Result<Vec<SheetFormula<'a>>> {
+    let map = excel::CoordinateMap::new(operations);
+    let mut kept = Vec::with_capacity(placed.len());
+    for (sheet, (column, row), text) in placed {
+        let address = format!("{}{row}", excel::column_name(column)?);
+        if let Some(place) = map.map_point(sheet, &address)? {
+            kept.push((
+                sheet,
+                place,
+                excel::rewrite_formula(&text, sheet, operations)?,
+            ));
+        }
+    }
+    Ok(kept)
+}
+
+/// Rows moved: the insertion and the deletion [`Store::move_rows`] records, by
+/// their places among the operations, the rows deleted where they were before
+/// the insertion, and where they went.
+struct Moved<'a> {
+    insertion: usize,
+    deletion: usize,
+    sheet: &'a str,
+    rows: (u32, u32),
+    at: u32,
+}
+
+/// The moves of rows among `operations`.
+fn moves(operations: &[excel::StructuralOperation]) -> Vec<Moved<'_>> {
+    let mut moves: Vec<Moved<'_>> = vec![];
+    // The operation before each on its sheet.
+    let mut last: HashMap<&str, usize> = HashMap::default();
+    for (index, deletion) in operations.iter().enumerate() {
+        let before = last.insert(&deletion.sheet, index);
+        let Some(insertion) = before.map(|at| (at, &operations[at])) else {
+            continue;
+        };
+        let (at, insertion) = insertion;
+        let paired = insertion.kind == excel::OperationKind::InsertRows
+            && deletion.kind == excel::OperationKind::DeleteRows
+            && insertion.count == deletion.count
+            && insertion.id.strip_suffix("-insert").is_some()
+            && insertion.id.strip_suffix("-insert") == deletion.id.strip_suffix("-delete");
+        // The rows deleted, where they were before the insertion.
+        let first = if deletion.at >= insertion.at + insertion.count {
+            deletion.at - insertion.count
+        } else {
+            deletion.at
+        };
+        if paired {
+            moves.push(Moved {
+                insertion: at,
+                deletion: index,
+                sheet: &deletion.sheet,
+                rows: (first, first + deletion.count - 1),
+                at: insertion.at,
+            });
+        }
+    }
+    moves
+}
+
+/// Whether `operations` move rows, which may take along formulas reaching
+/// outside the workbook ([`external_formulas`]).
+pub(super) fn moves_rows(operations: &[excel::StructuralOperation]) -> bool {
+    !moves(operations).is_empty()
+}
+
+/// The formulas of the original `extraction` that reach outside the
+/// workbook, where the moves of rows among `operations` leave them: each by
+/// its sheet, its column and row, and its text, all as every operation leaves
+/// them. An edit may write these: they read the cells they read before,
+/// which went with their rows. A move is the insertion and the deletion
+/// [`Store::move_rows`] records, one after the other on their sheet. While
+/// the last move is recorded, the formulas elsewhere still stand as they were
+/// before it, so those are given too.
+/// Reads every cell of the workbook.
+pub(super) fn external_formulas(
+    extraction: &Extraction,
+    operations: &[excel::StructuralOperation],
+) -> Result<PlacedFormulas> {
+    let moves = moves(operations);
+    let mut formulas: Vec<SheetFormula<'_>> = vec![];
+    for sheet in &extraction.sheets {
+        let name = string(&sheet["name"])?;
+        for cell in &sheet.cells {
+            if let Some(formula) = cell.formula()
+                && excel::external_reference(formula).is_some()
+            {
+                let place = excel::coordinate(cell.address())?;
+                formulas.push((name, place, formula.to_owned()));
+            }
+        }
+    }
+    let mut left = HashSet::default();
+    if formulas.is_empty() || moves.is_empty() {
+        return Ok(left);
+    }
+    for followed in [moves.len(), moves.len() - 1] {
+        let mut formulas = formulas.clone();
+        let mut from = 0;
+        for moved in &moves[..followed] {
+            formulas = passed(formulas, &operations[from..moved.insertion])?;
+            for (sheet, (_, row), text) in &mut formulas {
+                *text = excel::moved_rows_formula(text, sheet, moved.sheet, moved.rows, moved.at)?;
+                if *sheet == moved.sheet {
+                    *row = excel::moved_row(*row, moved.rows, moved.at);
+                }
+            }
+            from = moved.deletion + 1;
+        }
+        formulas = passed(formulas, &operations[from..])?;
+        left.extend(
+            formulas
+                .into_iter()
+                .map(|(sheet, place, text)| (sheet.to_owned(), place, text)),
+        );
+    }
+    Ok(left)
+}
+
 fn refuse<T>(message: String) -> Result<T> {
     Err(rejection("structural_edit_unsupported", message))
 }
 
+/// Refuses a move of the rows `first` to `last` of the worksheet `fields`,
+/// to the row `at` when it is known, that would part what Excel keeps in one
+/// piece: a merge, or a range one formula or a pivot table fills, whose cells
+/// the move would copy as plain values.
+fn ensure_whole(fields: &Value, (first, last): (u32, u32), at: Option<u32>) -> Result<()> {
+    let merges = excel::WrittenMerges::new(fields, &[], &[], true)?;
+    let (_, whole) = merges.widened((1, 16_384), (first, last));
+    if whole != (first, last) {
+        let holds_place = at.is_some_and(|at| (whole.0..=whole.1 + 1).contains(&at));
+        let way = if holds_place {
+            String::new()
+        } else {
+            format!(
+                "move the rows of the merge together (--from {} --count {}), or ",
+                whole.0,
+                whole.1 - whole.0 + 1
+            )
+        };
+        return refuse(format!(
+            "a merged range reaches out of the rows moved ({first} to {last}), to the rows {} to {}; {way}take the merge apart (documents format --unmerge) and write that to the original (documents export, then documents apply) before the move",
+            whole.0, whole.1
+        ));
+    }
+    if let Some(at) = at {
+        for merge in array(&fields["merges"])? {
+            let merge = string(merge)?;
+            let Some((a, b)) = rows_of(merge) else {
+                continue;
+            };
+            if a < at && at <= b && !(first <= a && b <= last) {
+                return refuse(format!(
+                    "the place the rows go to is inside the merged range {merge}, which Excel does not take apart; move them before row {a} (--before {a}) or after row {b} (--after {b})"
+                ));
+            }
+        }
+    }
+    for computed in fields["computed"].as_array().into_iter().flatten() {
+        let range = string(&computed["range"])?;
+        if rows_of(range).is_some_and(|(a, b)| a <= last && first <= b) {
+            let what = match string(&computed["kind"])? {
+                "array" => "an array formula or its spill",
+                "data_table" => "a What-If data table",
+                _ => "a pivot table",
+            };
+            return refuse(format!(
+                "{range} on the rows moved is filled by {what}, which the move would leave as plain values; move the rows in Excel"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What the workbook `now` gives of its worksheet `sheet`.
+fn sheet_fields<'a>(now: &'a excel::Workbook, sheet: &str) -> Result<&'a Value> {
+    now.sheets
+        .iter()
+        .find(|fields| fields["name"] == sheet)
+        .context("moved sheet missing")
+}
+
+/// Cells pending changes linked (true) or took a link off, in the order
+/// recorded: the last of a cell decides how it looks.
+type LinkLooks = Vec<(bool, Bounds)>;
+
 /// What the rows `first` to `last` of `sheet` of the workbook `now` meet when
 /// they go to the row `at`, all as the pending changes leave them: the links,
-/// notes and validations they carry, to set again where they go. A move that
-/// formulas, names, rules or drawings would follow differently in Excel is
-/// refused.
+/// notes and validations they carry, to set again where they go, with the
+/// looks pending links gave and took (`looks`). A move that formulas, names,
+/// rules or drawings would follow differently in Excel is refused.
 fn carried_with(
     now: &excel::Workbook,
     sheet: &str,
     (first, last): (u32, u32),
     at: u32,
+    looks: &[(bool, Bounds)],
 ) -> Result<(Vec<Carried>, Vec<Placed>)> {
     if (first..=last + 1).contains(&at) {
         return Err(rejection(
@@ -150,12 +403,8 @@ fn carried_with(
             }
         }
     }
-    let index = now
-        .sheets
-        .iter()
-        .position(|s| s["name"] == sheet)
-        .context("moved sheet missing")?;
-    let fields = &now.sheets[index];
+    let fields = sheet_fields(now, sheet)?;
+    ensure_whole(fields, (first, last), Some(at))?;
     // Links, notes and rules stay on their cells in Excel: one on the rows
     // moved goes with them, and one the rows go into does not take them.
     // Rows inserted and deleted inside a range leave it as that.
@@ -173,7 +422,68 @@ fn carried_with(
             .all(|part| rows_of(part).is_some_and(|(a, b)| first <= a && b <= last))
     };
     let mut carried = vec![];
-    for link in fields["links"].as_array().into_iter().flatten() {
+    // A rule ending right above the place grows over rows inserted there, as
+    // Excel formats new rows like those above; the rows moved keep their own
+    // rules, or none, so it is cleared from them before those are set.
+    for (rules, kind) in [
+        ("validations", "clear_validations"),
+        ("conditional_formats", "clear_conditional_formats"),
+    ] {
+        let mut cleared: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for rule in fields[rules].as_array().into_iter().flatten() {
+            for part in string(&rule["range"])?.split_whitespace() {
+                if let Ok((columns, (_, end))) = bounds(part)
+                    && end == above
+                {
+                    cleared.insert(columns);
+                }
+            }
+        }
+        for (from, to) in cleared {
+            carried.push(Carried {
+                kind,
+                range: format!(
+                    "{}{first}:{}{last}",
+                    excel::column_name(from)?,
+                    excel::column_name(to)?
+                ),
+                settings: json!({}),
+            });
+        }
+    }
+    // The rows inserted have the formats of the original: a look a pending
+    // change took off its cells is taken off them too.
+    for ((c0, c1), (r0, r1)) in looks.iter().filter(|look| !look.0).map(|look| look.1) {
+        let (r0, r1) = (r0.max(first), r1.min(last));
+        if r0 <= r1 {
+            carried.push(Carried {
+                kind: "clear_links",
+                range: format!(
+                    "{}{r0}:{}{r1}",
+                    excel::column_name(c0)?,
+                    excel::column_name(c1)?
+                ),
+                settings: json!({}),
+            });
+        }
+    }
+    let links = || fields["links"].as_array().into_iter().flatten();
+    // Whether the first cell of each link looks as a pending one gives it.
+    let mut linked: BTreeMap<(u32, u32), bool> = BTreeMap::new();
+    if !looks.is_empty() {
+        for link in links() {
+            let (column, row) = first_cell(string(&link["range"])?)?;
+            linked.insert((row, column), false);
+        }
+    }
+    for (look, (columns, rows)) in looks {
+        for ((_, column), held) in linked.range_mut((rows.0, 0)..=(rows.1, u32::MAX)) {
+            if (columns.0..=columns.1).contains(column) {
+                *held = *look;
+            }
+        }
+    }
+    for link in links() {
         let range = string(&link["range"])?;
         if !crosses(range) {
             continue;
@@ -183,8 +493,13 @@ fn carried_with(
                 "the link on {range} reaches out of the rows moved; move them in Excel"
             ));
         }
-        // The rows inserted have the cells' formats already.
-        let mut settings = json!({"keep_format":true});
+        // The rows inserted have the cells' formats already, but for the look
+        // of a link not yet in the original.
+        let mut settings = json!({});
+        let (column, row) = first_cell(range)?;
+        if linked.get(&(row, column)) != Some(&true) {
+            settings["keep_format"] = json!(true);
+        }
         for key in ["location", "url", "tooltip"] {
             if link.get(key).is_some() {
                 settings[key] = link[key].clone();
@@ -207,7 +522,7 @@ fn carried_with(
             ));
         }
         let mut settings = json!({"text":note["text"]});
-        if let Some(author) = note["author"].as_str() {
+        if let Some(author) = note["author"].as_str().filter(|author| !author.is_empty()) {
             settings["author"] = json!(author);
         }
         carried.push(Carried {
@@ -315,11 +630,7 @@ impl Store {
     /// The files of the adopted document `id`, or of its proposal, as they
     /// stand: what [`Store::restore_files`] brings back.
     pub fn snapshot_files(&self, id: &str, proposal: bool) -> Result<BTreeMap<String, Vec<u8>>> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         snapshot(&dir)
     }
 
@@ -331,22 +642,14 @@ impl Store {
         proposal: bool,
         files: &BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         restore(&dir, files)
     }
 
     /// The content fingerprint and the hash of the original a value edit of
     /// the document is based on now.
     pub fn edit_bases(&self, id: &str, proposal: bool) -> Result<(String, Value)> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false)?;
         Ok((
             inspected.fingerprint.clone(),
@@ -357,11 +660,7 @@ impl Store {
     /// Moves rows of a sheet of an adopted workbook, or of the proposal of
     /// `id`, recording the insertion, copy and deletion that make the move.
     pub fn move_rows(&self, id: &str, proposal: bool, edit: &MoveRequest) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -396,6 +695,9 @@ impl Store {
             return Err(Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {} in this workbook",edit.sheet),"sheets":names})).into());
         }
         let operations = array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice);
+        if let Some(again) = self.move_again(id, proposal, edit, &inspected, operations)? {
+            return Ok(again);
+        }
         let structural = excel::parse_operations(operations, &extraction.sheets)?;
         // The rows are named as the sheet shows them now: rows of the
         // original next to each other there, moved by their own numbers.
@@ -445,12 +747,8 @@ impl Store {
         let edit = &moved;
         // Where the rows are now.
         let (first, last) = (edit.from, edit.from + edit.count - 1);
-        let now_row = |row: u32| -> Result<Option<u32>> {
-            excel::map_coordinate(&edit.sheet, &format!("A{row}"), &structural)?
-                .map(|address| excel::coordinate(&address).map(|(_, row)| row))
-                .transpose()
-        };
-        let (Some(top), Some(bottom)) = (now_row(first)?, now_row(last)?) else {
+        let now_row = |row: u32| excel::line_position(&edit.sheet, row, &structural, true);
+        let (Some(top), Some(bottom)) = (now_row(first), now_row(last)) else {
             return refuse(
                 "a recorded operation deletes rows moved; undo it or move other rows".to_owned(),
             );
@@ -465,6 +763,7 @@ impl Store {
         // there; formats are recorded again where the rows go. Copies and
         // pictures are recorded again after the move.
         let mut formats = vec![];
+        let mut looks: LinkLooks = vec![];
         for (recorded, cells) in
             excel::recorded_on_rows(operations, &extraction.sheets, &edit.sheet, (top, bottom))?
         {
@@ -476,9 +775,13 @@ impl Store {
                 "format_cells" if value.get("from").is_none() && value.get("merge").is_none() => {
                     formats.push((value.clone(), cells));
                 }
-                "set_link"
-                | "clear_links"
-                | "set_note"
+                "set_link" if value["keep_format"] == true => {}
+                kind @ ("set_link" | "clear_links") => {
+                    for part in cells.split_whitespace() {
+                        looks.push((kind == "set_link", bounds(part)?));
+                    }
+                }
+                "set_note"
                 | "clear_notes"
                 | "set_validation"
                 | "clear_validations"
@@ -487,7 +790,7 @@ impl Store {
                 | "place_drawing" => {}
                 _ => {
                     return refuse(format!(
-                        "the operation {recorded} copies cells, takes a format from a cell, merges cells or adds a picture on rows moved, which would go with the rows; undo it, move the rows, and record it again"
+                        "the operation {recorded} copies cells, takes a format from a cell, merges cells, makes a table or adds a picture on rows moved, which would go with the rows; undo it, move the rows, and record it again"
                     ));
                 }
             }
@@ -496,13 +799,28 @@ impl Store {
         let now = self
             .written_workbook(&dir, &inspected)
             .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
+        let place = |spec: &str| excel::key_position(&edit.sheet, spec, &own, true);
+        let at = match &edit.position {
+            Position::After(spec) => place(spec).map(|row| row + 1),
+            Position::Before(spec) => place(spec),
+        };
+        ensure_whole(sheet_fields(&now, &edit.sheet)?, (top, bottom), at)?;
         let before = snapshot(&dir)?;
-        let id_base = edit
-            .id
-            .clone()
-            .unwrap_or_else(|| next_operation_id(operations, "move-rows"));
+        let id_base = match &edit.id {
+            Some(id) => id.clone(),
+            None => next_unapplied_id(&dir, operations, "move-rows")?,
+        };
         let result = self
-            .record_move(id, proposal, edit, &dir, &id_base, &now, (top, bottom))
+            .record_move(
+                id,
+                proposal,
+                edit,
+                &dir,
+                &id_base,
+                &now,
+                (top, bottom),
+                &looks,
+            )
             .and_then(|mut report| {
                 let again = self.format_moved(
                     id,
@@ -528,6 +846,7 @@ impl Store {
                 )? {
                     report["drawings"] = changes;
                 }
+                self.ensure_moved(&dir, &now, &edit.sheet, (top, bottom), &report)?;
                 Ok(report)
             });
         match result {
@@ -542,6 +861,125 @@ impl Store {
                 Err(error)
             }
         }
+    }
+
+    /// Writes every pending change with the move reported by `report` to a
+    /// scratch copy, as export will, and refuses the move when the text of a
+    /// cell of the rows `rows` of `sheet` looks otherwise there than in the
+    /// workbook `now` before it: formats of single characters are kept where
+    /// the original has them, and a pending change of such a text is not.
+    fn ensure_moved(
+        &self,
+        dir: &Path,
+        now: &excel::Workbook,
+        sheet: &str,
+        rows: (u32, u32),
+        report: &Value,
+    ) -> Result<()> {
+        let at = report["at"]
+            .as_u64()
+            .and_then(|at| u32::try_from(at).ok())
+            .context("the place of the rows moved")?;
+        let inspected = self.inspect(dir, false)?;
+        let made: Vec<&Value> = array(&inspected.mappings["operations"])?
+            .iter()
+            .filter(|o| o["kind"] == "make_table" && o["sheet"] == sheet)
+            .collect();
+        let after = self
+            .written_workbook(dir, &inspected)
+            .map_err(|error| rejection("writeback_refused", format!("{error:#}")))
+            .map_err(|error| beside_made_tables(error, &made))?;
+        let to = (
+            excel::moved_row(rows.0, rows, at),
+            excel::moved_row(rows.1, rows, at),
+        );
+        let looks = after.text_looks(sheet, to)?;
+        for ((column, row), look) in now.text_looks(sheet, rows)? {
+            if looks.get(&(column, to.0 + row - rows.0)) != Some(&look) {
+                return refuse(format!(
+                    "{}{row} has formats of single characters or of its font which a pending change gave it, and the move would not keep; write the pending changes to the original first (documents export, then documents apply), then move the rows",
+                    excel::column_name(column)?
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The reply to a move recorded before under the same ID: unchanged when
+    /// `edit` is that move, its row numbers read as the sheet showed them
+    /// before it, and refused when it is another. None when `edit` names no
+    /// ID or no move is recorded under it.
+    fn move_again(
+        &self,
+        id: &str,
+        proposal: bool,
+        edit: &MoveRequest,
+        inspected: &Inspection,
+        operations: &[Value],
+    ) -> Result<Option<Value>> {
+        let Some(id_base) = &edit.id else {
+            return Ok(None);
+        };
+        let recorded = |part: &str| {
+            let name = format!("{id_base}-{part}");
+            operations.iter().position(|o| o["id"] == name.as_str())
+        };
+        let (Some(first), Some(_)) = (recorded("insert"), recorded("delete")) else {
+            return Ok(None);
+        };
+        let before: Vec<_> =
+            excel::parse_operations(&operations[..first], &inspected.extraction.sheets)?
+                .into_iter()
+                .filter(|operation| operation.sheet == edit.sheet)
+                .collect();
+        let key_of = |row: u32| excel::axis_key(row, &before, true);
+        let from = key_of(edit.from)?;
+        let keyed = |spec: &str| match spec.parse::<u32>() {
+            Ok(row) if row >= 1 => key_of(row),
+            _ => Ok(spec.to_owned()),
+        };
+        let mut same = false;
+        if let Some(from) = from.strip_prefix('r').and_then(|row| row.parse().ok()) {
+            let request = MoveRequest {
+                sheet: edit.sheet.clone(),
+                from,
+                count: edit.count,
+                position: match &edit.position {
+                    Position::After(spec) => Position::After(keyed(spec)?),
+                    Position::Before(spec) => Position::Before(keyed(spec)?),
+                },
+                id: edit.id.clone(),
+                reason: edit.reason.clone(),
+                base: None,
+                dry_run: true,
+                vba_unchanged: edit.vba_unchanged,
+            };
+            same = true;
+            for part in [request.insertion(id_base), request.deletion(id_base)] {
+                match self.edit_sheet(id, proposal, &part) {
+                    Ok(report) => same &= report["state"] == "unchanged",
+                    Err(error) if crate::data::rejection(&error).is_some() => same = false,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if !same {
+            return Err(rejection(
+                "operation_id_conflict",
+                format!(
+                    "a move is already recorded under {id_base} with other settings; choose another --id, or omit --id to have one generated"
+                ),
+            ));
+        }
+        let prefix = format!("{id_base}-");
+        let ids: Vec<&Value> = operations[first..]
+            .iter()
+            .map(|operation| &operation["id"])
+            .filter(|id| id.as_str().is_some_and(|id| id.starts_with(&prefix)))
+            .collect();
+        Ok(Some(
+            json!({"state":"unchanged","operations":ids,"content":inspected.fingerprint}),
+        ))
     }
 
     /// The workbook export writes from the document folder `dir` now.
@@ -723,6 +1161,18 @@ impl Store {
                 let key = identity::formula_name(&page, &row_key, &column_key);
                 let Some((present, of_original)) = formulas.get(&(page.clone(), key.clone()))
                 else {
+                    // One of the rows moved that reaches outside the workbook
+                    // is written here alone, with the move it goes with.
+                    if inside && excel::external_reference(formula).is_some() {
+                        let (row, column) =
+                            identity::identities_at(&layout, &page, &row_key, &column_key)?
+                                .context("moved formula without its cell")?;
+                        edits.push(
+                            json!({"sheet":name,"element":elements::cell_id(&row, &column),
+                            "before":null,"after":format!("={wanted}"),"formula":true,
+                            "written_after":delete}),
+                        );
+                    }
                     continue;
                 };
                 let text = present.as_str().unwrap_or_default().trim_start_matches('=');
@@ -765,7 +1215,13 @@ impl Store {
         let request = json!({"base":inspected.fingerprint,
             "source_sha256":inspected.meta["source"]["sha256"],"actor":"documents rows move",
             "reason":edit.reason,"edits":edits});
-        self.edit_values_with(id, proposal, &request, false, &[])?;
+        self.edit_values_with(
+            id,
+            proposal,
+            &request,
+            false,
+            &super::value_edit::Beside::default(),
+        )?;
         Ok(count)
     }
 
@@ -782,39 +1238,19 @@ impl Store {
         id_base: &str,
         now: &excel::Workbook,
         (top, bottom): (u32, u32),
+        looks: &[(bool, Bounds)],
     ) -> Result<Value> {
-        let (first, last) = (edit.from, edit.from + edit.count - 1);
-        let insert = format!("{id_base}-insert");
-        let copy = format!("{id_base}-copy");
-        let delete = format!("{id_base}-delete");
-        let sheet_edit = |kind: EditKind, op: &str| SheetEdit {
-            axis: Axis::Rows,
-            kind,
-            sheet: edit.sheet.clone(),
-            id: Some(op.to_owned()),
-            reason: edit.reason.clone(),
-            base: None,
-            dry_run: false,
-            vba_unchanged: edit.vba_unchanged,
+        let first = edit.from;
+        let insertion = edit.insertion(id_base);
+        let insert = insertion.id.clone().context("insertion without an ID")?;
+        let deletion = edit.deletion(id_base);
+        let delete = deletion.id.clone().context("deletion without an ID")?;
+        // Each part is written to a scratch copy with the whole move.
+        let part = PartOf {
+            tried_after: true,
+            ..PartOf::default()
         };
-        let inserted = self.edit_sheet(
-            id,
-            proposal,
-            &sheet_edit(
-                EditKind::Insert {
-                    position: edit.position.clone(),
-                    count: Some(edit.count),
-                    style_from: Some(if first == last {
-                        format!("r{first}")
-                    } else {
-                        format!("r{first}:r{last}")
-                    }),
-                    no_merges: false,
-                    values: None,
-                },
-                &insert,
-            ),
-        )?;
+        let inserted = self.edit_sheet_as(id, proposal, &insertion, part)?;
         // Where the rows moved and the rows inserted are now.
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
         let inspected = self.inspect(dir, false)?;
@@ -822,23 +1258,12 @@ impl Store {
             array(&mappings["operations"])?,
             &inspected.extraction.sheets,
         )?;
-        let place = |address: String| -> Result<(u32, u32)> { excel::coordinate(&address) };
-        let source_row = place(
-            excel::map_coordinate(&edit.sheet, &format!("A{first}"), &operations)?
-                .context("rows moved are deleted by a recorded operation")?,
-        )?
-        .1;
-        let target_row = place(excel::resolve_insertion(
-            &edit.sheet,
-            &insert,
-            0,
-            Some("A"),
-            None,
-            &operations,
-        )?)?
-        .1;
+        let source_row = excel::line_position(&edit.sheet, first, &operations, true)
+            .context("rows moved are deleted by a recorded operation")?;
+        let target_row = excel::inserted_line(&edit.sheet, &insert, 0, &operations, true)
+            .context("the rows inserted for the move")?;
         // Before the insertion, the rows go before the row it took.
-        let (carried, placed) = carried_with(now, &edit.sheet, (top, bottom), target_row)?;
+        let (carried, placed) = carried_with(now, &edit.sheet, (top, bottom), target_row, looks)?;
         // The cells of the rows across the columns the sheet uses.
         let index = now
             .sheets
@@ -861,7 +1286,9 @@ impl Store {
             }
         }
         let last_column = excel::column_name(last_column.min(16_384))?;
-        let copied = self.copy_cells(
+        // A formula reaching outside the workbook stands once: it is written
+        // where it goes when its row is deleted, with the other formulas.
+        let copied = self.copy_cells_but(
             id,
             proposal,
             &CopyRequest {
@@ -872,13 +1299,20 @@ impl Store {
                 // the cells copied from are deleted after.
                 formats: false,
                 values: true,
-                id: Some(copy.clone()),
+                id: Some(format!("{id_base}-copy")),
                 reason: edit.reason.clone(),
                 base: None,
                 dry_run: false,
             },
+            reaches_outside,
         )?;
-        let mut recorded = vec![insert.clone(), copy];
+        ensure!(
+            copied["range_widened"].is_null(),
+            "the rows moved take part of a merge"
+        );
+        // The values alone are copied, which records edits and no operation.
+        let mut recorded = vec![insert.clone()];
+        let mut objects = vec![];
         for (index, object) in carried.iter().enumerate() {
             let object_id = format!("{id_base}-{}-{}", object.kind.replace('_', "-"), index + 1);
             let range = object
@@ -887,21 +1321,25 @@ impl Store {
                 .map(|part| moved_range(part, top, target_row))
                 .collect::<Result<Vec<_>>>()?
                 .join(" ");
-            self.edit_cell_objects(
-                id,
-                proposal,
-                &ObjectRequest {
-                    sheet: edit.sheet.clone(),
-                    range,
-                    kind: object.kind.to_owned(),
-                    settings: object.settings.clone(),
-                    id: Some(object_id.clone()),
-                    reason: edit.reason.clone(),
-                    base: None,
-                    dry_run: false,
-                },
-            )?;
+            objects.push(CellSetting::Object(Box::new(ObjectRequest {
+                sheet: edit.sheet.clone(),
+                range,
+                kind: object.kind.to_owned(),
+                settings: object.settings.clone(),
+                id: Some(object_id.clone()),
+                reason: edit.reason.clone(),
+                base: None,
+                dry_run: false,
+            })));
             recorded.push(object_id);
+        }
+        // What the rows carry is recorded together, after one trial write.
+        if let Some(first) = objects.first() {
+            let mut batch = self.setting_batch(id, proposal, first)?;
+            for object in &objects {
+                batch.add(self, object, &Unwritten::new())?;
+            }
+            self.record_batch(&batch).map_err(|refusal| refusal.error)?;
         }
         // The drawings on the rows go where they go, before the rows are
         // deleted: a deletion then takes them where they are.
@@ -934,17 +1372,7 @@ impl Store {
             )?;
             recorded.push(place_id);
         }
-        let deleted = self.edit_sheet(
-            id,
-            proposal,
-            &sheet_edit(
-                EditKind::Delete {
-                    from: format!("r{first}"),
-                    count: edit.count,
-                },
-                &delete,
-            ),
-        )?;
+        let deleted = self.edit_sheet_as(id, proposal, &deletion, part)?;
         // The formulas reading the rows moved read them where Excel would.
         let followed = self.follow_moved_rows(
             id,
@@ -997,7 +1425,7 @@ mod tests {
 
     /// What the rows 3 and 4 of `package` carry to row `at`.
     fn carried(package: &Package, at: u32) -> Result<(Vec<Carried>, Vec<Placed>)> {
-        carried_with(&package.workbook(), "S", (3, 4), at)
+        carried_with(&package.workbook(), "S", (3, 4), at, &[])
     }
 
     fn refusal(package: &Package, at: u32) -> String {
@@ -1007,6 +1435,31 @@ mod tests {
         let value = crate::data::rejection(&error).unwrap();
         assert_eq!(value["code"], "structural_edit_unsupported");
         value["message"].as_str().unwrap().to_owned()
+    }
+
+    /// An operation gives a note no empty author: it goes without one.
+    #[test]
+    fn a_note_without_an_author_is_carried() {
+        for (author, settings) in [
+            ("", json!({"text":"確認"})),
+            ("佐藤", json!({"text":"確認","author":"佐藤"})),
+        ] {
+            let package = Package::content(r#"<sheetData><row r="3"><c r="A3"><v>1</v></c></row></sheetData><legacyDrawing r:id="v"/>"#)
+                .part(
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/></Relationships>"#,
+                )
+                .part(
+                    "xl/comments1.xml",
+                    format!(r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>{author}</author></authors><commentList><comment ref="A3" authorId="0"><text><t>確認</t></text></comment></commentList></comments>"#),
+                );
+            let (carried, _) = carried(&package, 9).unwrap();
+            assert_eq!(carried.len(), 1);
+            assert_eq!(
+                (carried[0].kind, &carried[0].settings),
+                ("set_note", &settings)
+            );
+        }
     }
 
     #[test]
@@ -1172,6 +1625,34 @@ mod tests {
             ]
         );
         assert_eq!(project.shown("T"), ["A1==S!C2"]);
+    }
+
+    /// The numbers of a move sent again are those before it, though other
+    /// rows stand there now, and after later operations too.
+    #[test]
+    fn a_move_sent_again_is_unchanged_and_another_under_its_id_refused() {
+        let project = Project::orders();
+        project.insert_rows("new", after("1"), 1).unwrap();
+        let send = |edit: &MoveRequest| project.store.move_rows(BOOK, false, edit);
+        let edit = request(4, 1, after("6"));
+        let written = send(&edit).unwrap();
+        assert_eq!(written["state"], "written");
+        project.insert_rows("later", after("1"), 2).unwrap();
+        let files = project.files();
+        let again = send(&edit).unwrap();
+        assert_eq!(again["state"], "unchanged");
+        assert_eq!(again["operations"], written["operations"]);
+        assert_eq!(again["content"], project.content());
+        let others = [
+            request(3, 1, after("6")),
+            request(4, 1, after("7")),
+            request(4, 2, after("6")),
+            request(2, 1, after("6")),
+        ];
+        for other in &others {
+            assert_eq!(code(send(other)), "operation_id_conflict");
+        }
+        assert!(project.files() == files);
     }
 
     #[test]

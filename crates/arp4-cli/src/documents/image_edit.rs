@@ -23,11 +23,7 @@ impl Store {
     /// Records a picture added to a worksheet of an adopted workbook, or of the
     /// proposal of `id`, once a trial write of every operation succeeds.
     pub fn add_image(&self, id: &str, proposal: bool, edit: &ImageRequest) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",

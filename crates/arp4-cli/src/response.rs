@@ -4,7 +4,13 @@ use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+/// The items of a page unless --limit gives another number.
+pub const DEFAULT_ITEMS: u32 = 20;
+/// The most items a page takes.
+pub const MOST_ITEMS: u32 = 100;
 const ITEM_BYTES: usize = 2048;
+/// The most bytes of the message of an error that is a text alone.
+const MESSAGE_BYTES: usize = 1024;
 const PAGE_BYTES: usize = 12 * 1024;
 
 #[derive(clap::Args, Default)]
@@ -29,7 +35,7 @@ pub struct Output {
 fn page_limit(text: &str) -> Result<u32, String> {
     match text.parse::<u64>() {
         Ok(0) | Err(_) => Err(format!("{text} is not a whole number of items from 1")),
-        Ok(limit) => Ok(limit.min(100) as u32),
+        Ok(limit) => Ok(limit.min(u64::from(MOST_ITEMS)) as u32),
     }
 }
 
@@ -518,7 +524,7 @@ impl Output {
     }
 
     fn page_with(&self, items: Vec<Value>, tables: Option<&mut SearchTables>) -> Value {
-        let limit = self.limit.unwrap_or(20) as usize;
+        let limit = self.limit.unwrap_or(DEFAULT_ITEMS) as usize;
         self.page_within(items, tables, (limit, PAGE_BYTES), &mut |_| 0)
     }
 
@@ -750,10 +756,10 @@ pub fn error(code: &str, message: &str, details: Value, ignored: &[Value]) {
     let end = message
         .char_indices()
         .map(|(i, _)| i)
-        .take_while(|i| *i <= 1024)
+        .take_while(|i| *i <= MESSAGE_BYTES)
         .last()
         .unwrap_or(0);
-    let (message, truncated) = if message.len() > 1024 {
+    let (message, truncated) = if message.len() > MESSAGE_BYTES {
         (&message[..end], true)
     } else {
         (message, false)

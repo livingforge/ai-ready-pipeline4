@@ -176,7 +176,7 @@ Commands:
   convert              Convert originals in a format import does not read to one it reads
   move                 Move or rename an original, or a folder of originals, with its records
   remove               Remove the documents and proposals at or below an ID
-  versions             List the originals that look like versions of one document, and the originals superseded
+  versions             List the originals that look like versions of one document, the originals superseded and what each version is recorded as made from, or record that
   supersede            Record that an original is an earlier version of another, in .arp/versions.yml (the versions schema)
   discard              Discard one proposal, leaving the original and adopted document untouched
   search               Search adopted extraction passages with Japanese segmentation, BM25 and source locations from the local index
@@ -192,7 +192,7 @@ Commands:
   rows                 Insert or delete Excel worksheet rows, or Word and PowerPoint paragraphs and table rows
   columns              Insert or delete Excel worksheet columns, like rows
   cells                Insert, delete or copy a range of Excel cells
-  sheets               Add an empty Excel worksheet or a copy of one
+  sheets               Add, copy, delete or rename Excel worksheets
   slides               Copy, add, delete, move, hide or show PowerPoint slides
   shapes               Change, add or delete shapes, pictures and connectors of a PowerPoint slide
   images               Add PNG pictures to an Excel sheet, or replace a picture of the original
@@ -208,13 +208,15 @@ Commands:
   approve              Approve, as a person, writing the reviewed edits of a document to its original
   review               Review the edits of an adopted document. A folder ID or --all reviews every document below it that needs a review
   diff                 Show what changed: an adopted document against the version Git's HEAD holds, or with --proposal its proposal against it
+  compare              Show what one original changed of another: two versions of a design kept as files of their own, whatever their names
+  history              Show the changes of a document through its versions, kept as files of their own: what each changed of the one it was made from
   apply                Write the latest export of a reviewed document to its original
   edit                 Run several edit commands on one document as the steps of a file
   script               Edit an Excel workbook with a script, and undo or redo a run of one
   values               Edit values, formulas, texts and fonts, as a value-edits request gives them
   export               Plan the export of a reviewed document, or write and render it with --out
   render               Render a page of an exported candidate to a PNG image
-  operations           List or take back pending row, column, slide, shape and image operations
+  operations           List or take back the pending operations of a document
   log                  List the commands that changed the project, newest first
   check                Check the state of documents and proposals, and what keeps each from its next step
   status               The state of documents and proposals, like check
@@ -588,9 +590,9 @@ Options:
 ## `arp4 documents versions`
 
 ```text
-List the originals that look like versions of one document, and the originals superseded.
+List the originals that look like versions of one document, the originals superseded and what each version is recorded as made from, or record that.
 
-Candidates are originals of one format whose paths differ only in what marks a version: v1.1, 第2版, 最新, 旧, a copy's (1), a date, or a folder named so (旧版, old, archive, v1.0). Each lists its documents with their markers and whether they are imported, its basis (version, or date when only dates differ: issues of a series are named so too) and, with two or more imported, the least share of lines two next to each other have in common (similarity). Import lists the same under version_candidates. Nothing tells which is current: decide with the user, then supersede. superseded lists each original superseded with the document that supersedes it. Changes nothing without --separate.
+Candidates are originals of one format whose paths differ only in what marks a version: v1.1, 第2版, 最新, 旧, a copy's (1), a date, or a folder named so (旧版, old, archive, v1.0). Each lists its documents with their markers and whether they are imported, its basis (version, or date when only dates differ: issues of a series are named so too) and, with two or more imported, the least share of lines two next to each other have in common (similarity). Import lists the same under version_candidates. Nothing tells which is current: decide with the user, then supersede. superseded lists each original superseded with the document that supersedes it, and made_from each version recorded with --order or --made with the versions it was made from, which documents history follows. Changes nothing without --separate, --order, --made or --forget.
 
 Usage: arp4 documents versions [OPTIONS] [SOURCE]
 
@@ -614,8 +616,20 @@ Options:
       --limit <LIMIT>
           Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
+      --order <ORDER>...
+          Record that each of these originals was made from the one before it, from the earliest to the latest, whatever their names, superseded or not, in .arp/versions.yml. A later version is added with the one it was made from alone; one recorded between two of them is not left out. Import and search tell of the record then, under version_history
+
+      --made <MADE>
+          Record what this original was made from, given with --from: for a version that merged branches
+
       --offset <OFFSET>
           Zero-based offset of the page: page.next_offset of the page before
+
+      --from <FROM>...
+          The original --made was made from, or the latest version of each branch it merged
+
+      --forget <FORGET>
+          Take back what is recorded of the versions this original was made from. What was made from it stays recorded, and the originals stay as they are
 
   -h, --help
           Print help (see a summary with '-h')
@@ -1055,9 +1069,9 @@ Options:
 ```text
 Read the cells of a document, each with its address and value.
 
-Without --out, a page of the cells is returned, each in the cells of its sheet as [address, value], with a third member for what else the cell holds (formula, number_format, and a font or style of its own: the sheet gives those most of its cells have once, as cell_font and cell_style). A formula's cached result is its value. A page holds as many cells as fit in the reply, or --limit of them; page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A drawing gives its cells (at) and the shapes a connector joins (connects). --full gives each cell as an object with its ID, each drawing's anchor, transform and font, the print settings and the part of each sheet.
+Without --out, a page of the cells is returned as the edits recorded leave them, with the slides and sheets they add, each in the cells of its sheet as [address, value] where it is shown now, with a third member for what else the cell holds (formula, number_format, and a font or style of its own: the sheet gives those most of its cells have once, as cell_font and cell_style). A formula's cached result is its value. A page holds as many cells as fit in the reply, or --limit of them; page.next_offset is the --offset of the next page, which names a sheet the page before began and lists its cells alone (the page before listed its merges and drawings). A drawing gives its cells (at) and the shapes a connector joins (connects). --full gives each cell as an object with its ID, each drawing's anchor, transform and font, the print settings and the part of each sheet.
 
-With --out, the extraction is written to a file as the extraction-view contract describes: as the stored extraction holds it, one cell per line, with each font and style written out where the stored one has its index.
+With --out, the extraction of the original, without the edits recorded since, is written to a file as the extraction-view contract describes: as the stored extraction holds it, one cell per line, with each font and style written out where the stored one has its index.
 
 Usage: arp4 documents extraction-read [OPTIONS] <DOCUMENT>
 
@@ -1082,7 +1096,7 @@ Options:
           Items per page: 20 by default (a reading's page holds as many as fit), at most 100
 
       --sheet <PAGES>
-          Only this sheet or page, by its name (a sheet name, slide-1, page-2, document), which edits give as sheet, or its number (1 for the first page); repeat for several. Without it every page is read
+          Only this sheet or page, by its name (a sheet name, slide-1, page-2, document, the operation ID of an added slide), which edits give as sheet, or its number in the original (1 for the first page); repeat for several. Without it every page is read
 
       --cell <CELLS>
           Only the cell at this address (E2), on the pages read; repeat, or separate with commas, for several. Read into the reply, not written with --out; the sheets holding none are left out
@@ -1242,10 +1256,10 @@ Options:
           Excel only: leave out the merges within the style rows, as Excel's Insert does. By default each group of new rows gets them again, as Excel's Insert Copied Cells does, so a row of a form merged across its columns keeps its layout
 
       --values <VALUES>
-          YAML or JSON file, or - for stdin: a list with one object per new row, keyed by column letter, e.g. [{B: "8", C: 2025/11/21}], or by the headings of the table, e.g. [{商品: 追加, 数量: 4}] (the nearest row above holding them all). Values take the type of the column (the --style-from row, or the nearest value above)
+          YAML or JSON file, or - for stdin: a list with one object per new row, keyed by column letter, e.g. [{B: "8", C: 2025/11/21}], or by the headings of the table, e.g. [{商品: 追加, 数量: 4}] (the nearest row above holding them all); two keys of one cell are refused. Values take the type of the column (the --style-from row, or the nearest value above)
 
       --renumber <RENUMBER>
-          Excel only: the column (A) holding the running numbers of the table (No, 項番). The new rows take the numbers after the record above them, and the records below that continued the run are renumbered after them; the reply's `renumbered` names the cells. Leave the number out of --values
+          Excel only: the column (A) holding the running numbers of the table (No, 項番). The new rows take the numbers after the record above them, and the records below that continued the run are renumbered after them; the reply's `renumbered` names the cells. Leave the number out of --values. Removing the operation puts the numbers back
 
       --export [<OUT>]
           After the edit, record the review by --reviewer and export the document to this new file inside .arp/cache/export, with the original's extension (given without a file, the original's name there), rendered as documents export --out renders it: what is left is to open the images and apply
@@ -1343,7 +1357,7 @@ Options:
 ```text
 Move Excel rows to another place, as Excel inserts cut rows.
 
-Excel only: move rows of the original to the place --after or --before names, as Excel inserts cut rows: recorded as rows inserted there with the formats, heights and merges of the rows moved (<id>-insert), their values and formulas copied there (<id>-copy), their links, notes, validations and drawings set there, and the rows deleted (<id>-delete); the formulas reading the rows, there or elsewhere, are given the text Excel gives them, and the formats recorded on the rows recorded where they go. A move Excel would make otherwise is refused: one with names whose ends move, rules over only the rows or only the place they go to, or drawings over the rows and others.
+Excel only: move rows of the original to the place --after or --before names, as Excel inserts cut rows: recorded as rows inserted there with the formats, heights and merges of the rows moved (<id>-insert), their values and formulas copied there, their links, notes, validations and drawings set there, and the rows deleted (<id>-delete); the formulas reading the rows, there or elsewhere, are given the text Excel gives them, and the formats recorded on the rows recorded where they go. A move Excel would make otherwise is refused: one with names whose ends move, rules over only the rows or only the place they go to, or drawings over the rows and others.
 
 Usage: arp4 documents rows move [OPTIONS] --sheet <SHEET> --reason <REASON> --from <FROM> <--after <AFTER>|--before <BEFORE>> <DOCUMENT>
 
@@ -1594,7 +1608,7 @@ Options:
           Number of columns; defaults to the number of --values items, or 1
 
       --values <VALUES>
-          YAML or JSON file, or - for stdin: a list with one object per new column, keyed by row, by its number as the sheet shows it now or its key, e.g. [{8: 備考, r9: "1"}]. Values are stored as given
+          YAML or JSON file, or - for stdin: a list with one object per new column, keyed by row, by its number as the sheet shows it now or its key, e.g. [{8: 備考, r9: "1"}]. Values are stored as given, but for dates (2026/01/02) and times (09:30) where the column on the left shows such, which are stored as those
 
       --export [<OUT>]
           After the edit, record the review by --reviewer and export the document to this new file inside .arp/cache/export, with the original's extension (given without a file, the original's name there), rendered as documents export --out renders it: what is left is to open the images and apply
@@ -1954,7 +1968,7 @@ Options:
 ## `arp4 documents sheets`
 
 ```text
-Add an empty Excel worksheet or a copy of one.
+Add, copy, delete or rename Excel worksheets.
 
 The operation in mappings.yml, the sheet's content page (content/<name>.yml) and its layout are written together, after a trial write and the same validation as check.
 
@@ -2723,7 +2737,7 @@ Places and sizes are points on the slide, as the extraction's drawings give them
 Usage: arp4 documents shapes [OPTIONS] <COMMAND>
 
 Commands:
-  update           Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table frame. Unset properties stay as they are
+  update           Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table. Unset properties stay as they are
   add              Add a rectangle, rounded rectangle, ellipse, text box or line, with PowerPoint's default shape style unless --fill and --line are given
   delete           Delete a shape, picture, connector or group without text. A shape showing the slide's text or joined by a connector is refused
   add-picture      Add a PNG picture from the document's assets folder
@@ -2754,7 +2768,9 @@ Options:
 ## `arp4 documents shapes update`
 
 ```text
-Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table frame. Unset properties stay as they are
+Change the place, size, rotation, fill, line or name of a shape, picture, connector, group or table. Unset properties stay as they are.
+
+Connectors joined to a shape follow it; the columns and rows of a table take its new size.
 
 Usage: arp4 documents shapes update [OPTIONS] --slide <SLIDE> --reason <REASON> --shape <SHAPE> <DOCUMENT>
 
@@ -2800,7 +2816,7 @@ Options:
           Validate and report the edit without writing
 
       --shape <SHAPE>
-          Shape to change: its drawing ID
+          Shape to change: its drawing ID, or the operation ID of a shape an earlier operation added
 
       --left <LEFT>
 
@@ -2842,7 +2858,7 @@ Options:
           With --export, calculate the formulas with desktop Excel (Windows) and write their results, as documents export --calculate does
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## `arp4 documents shapes add`
@@ -3233,9 +3249,6 @@ Options:
       --to-site <TO_SITE>
 
 
-      --fill <FILL>
-          Fill color as RRGGBB, or none
-
       --line <LINE>
           Line color as RRGGBB, or none
 
@@ -3530,10 +3543,10 @@ Options:
           Fill the cells with a solid color, RRGGBB, or none for no fill
 
       --number-format <NUMBER_FORMAT>
-          Number format code, such as 0.00, #,##0, yyyy/mm/dd or @ (text)
+          Number format code, such as 0.00, #,##0, yyyy/mm/dd or @ (text), as a file holds it; one Excel does not read is refused
 
       --border <BORDERS>
-          Lines to draw, as edges:style[:RRGGBB], applied in the order given: edges all, outline, inside, horizontal, vertical, top, bottom, left or right of the range; style thin, medium, thick, dashed, dotted, double, hair, ... or none to take the lines away. Repeat for more
+          Lines to draw, as edges:style[:RRGGBB], applied in the order given: edges all, outline, inside, horizontal, vertical, top, bottom, left or right of the range; style thin, medium, thick, dashed, dotted, double, hair, ... or none to take the lines away. A range taking part of a merge is drawn around the whole of it (range_widened). Repeat for more
 
       --row-height <ROW_HEIGHT>
           Height of the range's rows in points, or auto for the height Excel fits to their text on opening
@@ -3924,7 +3937,7 @@ Options:
 ```text
 Lay a new table on an Excel sheet from a YAML or JSON file.
 
-Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are; below the sheet's last value, rows are added for it. A place holding values, merges or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all.
+Lay a table on an Excel sheet from a top left cell: a row of headings and rows of values from a YAML or JSON file ({columns: [..], rows: [[..], ..]}), with thin lines around its cells and bold headings, or with the formats of another table (--like). Free cells take it where they are, past those the sheet uses too. A place holding values, merges, Excel tables or drawings is refused (range_occupied, with what it holds and free_at) unless --make-room inserts rows for it there. The rows, values and formats are recorded as the operations and value edits of the other commands, together or not at all.
 
 Usage: arp4 documents tables add [OPTIONS] --sheet <SHEET> --at <AT> --values <VALUES> --reason <REASON> <DOCUMENT>
 
@@ -3964,10 +3977,10 @@ Options:
           YAML or JSON file with columns (the headings) and rows (a list of lists, a value for each heading; null for an empty cell); - reads standard input
 
       --like <LIKE>
-          The first two rows of a table of the sheet, as wide as the new one, such as B3:E4: its heading row gives the format of the headings and its next row that of every row of values
+          The first two rows of a table of the sheet, such as B3:E4: its heading row gives the format of the headings and its next row that of every row of values. A narrower new table takes its columns from the left; a wider one takes the last column's for the rest. Where the headings are merged over several columns, so are the new ones
 
       --make-room
-          Insert rows for the table at its top row when its place holds something; what is at and below that row moves down
+          Insert rows for the table at its top row when its place holds something; what is at and below that row moves down. A merge, an Excel table or a drawing beginning above that row would stay in the way, and is refused, as is a place right under an Excel table, which takes the rows in
 
       --id <ID>
           Start of the IDs of the operations recorded (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted
@@ -3980,6 +3993,9 @@ Options:
 
       --dry-run
           Validate and report the edit without writing
+
+      --vba-unchanged
+          Accept that the VBA code of the workbook keeps the cell addresses it holds where --make-room inserts rows; check the macros after
 
       --export [<OUT>]
           After the edit, record the review by --reviewer and export the document to this new file inside .arp/cache/export, with the original's extension (given without a file, the original's name there), rendered as documents export --out renders it: what is left is to open the images and apply
@@ -4002,7 +4018,7 @@ Options:
 ```text
 Add records under the last record of a table, named by its headings.
 
-Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). A heading the table has not is refused with those it has (unknown_heading).
+Add records under the last record of a table of an Excel sheet, their values named by the table's headings: --header is the row of the headings as the operations recorded before leave it, and the records follow it down to the first row holding nothing in its columns, or to the end of the Excel table they are in, its totals row aside. The rows are inserted there with the format (and merges) of the last record, values take the types of the column, and a formula the last record holds goes down into the columns no value is given for (formulas_carried). An Excel table takes the rows in. Under headings alone the first records take the lines of the headings, not their look. A row totaling the records above it is refused (total_row), and a heading the table has not with those it has (unknown_heading).
 
 Usage: arp4 documents tables append [OPTIONS] --sheet <SHEET> --header <HEADER> --values <VALUES> --reason <REASON> <DOCUMENT>
 
@@ -4053,6 +4069,9 @@ Options:
       --dry-run
           Validate and report the edit without writing
 
+      --vba-unchanged
+          Accept that the VBA code of the workbook keeps the cell addresses it holds, though the rows inserted move the cells; check the macros after
+
       --export [<OUT>]
           After the edit, record the review by --reviewer and export the document to this new file inside .arp/cache/export, with the original's extension (given without a file, the original's name there), rendered as documents export --out renders it: what is left is to open the images and apply
 
@@ -4074,7 +4093,7 @@ Options:
 ```text
 Make a range of an Excel sheet an Excel table.
 
-Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after.
+Make a range of an Excel sheet an Excel table: its first row gives the headings (texts that differ) and the rows under it the values, with a filter and a table style. The cells keep their values and formats; merged cells and cells of another table are refused. A filter the sheet has over those cells becomes the table's. The range is named as the operations recorded before leave it, and grows with rows inserted inside it after, and with those written right under it.
 
 Usage: arp4 documents tables convert [OPTIONS] --sheet <SHEET> --range <RANGE> --reason <REASON> <DOCUMENT>
 
@@ -4125,7 +4144,7 @@ Options:
           Validate and report the edit without writing
 
       --name <NAME>
-          Name of the table, such as Items; the first free Table<n> when omitted
+          Name of the table, such as Items, which no table and no defined name of the workbook has; the first free Table<n> when omitted
 
       --style <STYLE>
           One of Excel's table styles, such as TableStyleMedium2 (the default) or TableStyleLight9, or none
@@ -4239,7 +4258,7 @@ Options:
 
 
       --url <URL>
-
+          Refused unless a link of the sheet goes there already or the user set external_references: allow in .arp/config.yml
 
       --tooltip <TOOLTIP>
           Text Excel shows over the link
@@ -4606,14 +4625,15 @@ Options:
           [possible values: whole, decimal, date, time, text-length]
 
       --operator <OPERATOR>
-          [default: between]
+          How the values of --type are compared; between when omitted
+
           [possible values: between, not-between, equal, not-equal, greater, less, greater-or-equal, less-or-equal]
 
       --value1 <VALUE1>
-          A value or formula the values are compared with
+          What the values are compared with: a number, a date (2026/01/02) or a time (09:30) as --type takes, or a formula with a leading =, such as =$D$7
 
       --value2 <VALUE2>
-          The second value for between and not-between
+          The second value for between and not-between, written as --value1
 
       --formula <FORMULA>
           A formula true for the values allowed
@@ -4819,10 +4839,10 @@ Options:
           [possible values: between, not-between, equal, not-equal, greater, less, greater-or-equal, less-or-equal]
 
       --value1 <VALUE1>
-
+          What the cells are compared with: a number, a date (2026/01/02), a time (09:30), a text, or a formula with a leading =, such as =$D$7
 
       --value2 <VALUE2>
-
+          The second value for between and not-between, written as --value1
 
       --fill <FILL>
           Fill color, RRGGBB
@@ -5150,6 +5170,111 @@ Options:
 
       --out <OUT>
           Save the complete differences to this new file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `arp4 documents compare`
+
+```text
+Show what one original changed of another: two versions of a design kept as files of their own, whatever their names.
+
+Reads both originals as they are and records nothing: neither needs to be imported, and one superseded or excluded is compared too. Both are below the sources folder and of one application. items lists the changes in the order of the later original: rows added, removed and changed (row_changed: each cell changed under changes, with the heading of its column and its text before and after; cells holds the row, as address and text; group, for a row that leaves the first columns blank, the labels over it, such as the ID its rows are under), columns, sheets (added and removed ones by their number of rows alone), comments, shape texts and pictures. A row or column put elsewhere is row_moved or column_moved, and numbers given to the rows anew are one column_renumbered. Tables side by side whose rows shifted apart are compared each by itself, with its columns under columns. A row only shifted by those inserted above it is no change, nor is a formula whose references only followed. Rows pair by what they hold: one mostly written anew is told as removed and added. summary counts the changes by kind. Formats, charts, links, input rules, print settings and what is hidden are not compared, nor the words in pictures. A cell whose formula is as it was but gives another value is marked recalculated, and a number of the rows given anew renumbered.
+
+Two originals edited apart from one a third is, neither of which came from the other, are compared with --base: without it, what the first added reads as removed by the second. Each is compared with the base, and every item tells whose it is under side: a (the first alone), b (the second alone), both (made alike by both, told as the first has it) or conflict. Conflicts come first, with what each made under a and b: a cell changed to two values, a row, column or sheet removed by one and edited by the other, or a row or sheet of one name added with other content; their row and cells are those of the base. Values recalculated and rows renumbered or moved are no conflict. summary counts by side.
+
+Usage: arp4 documents compare [OPTIONS] <BEFORE> <AFTER>
+
+Arguments:
+  <BEFORE>
+          The earlier original: its document ID or path. With --base, the first of the two
+
+  <AFTER>
+          The later original: its document ID or path. With --base, the second of the two
+
+Options:
+      --base <BASE>
+          The original both were made from: tells apart what each changed
+
+      --full
+          Return every detail, unpaged (spec workflow pages instead)
+
+      --root <ROOT>
+
+
+      --format <FORMAT>
+          Format of the --out file; standard output is JSON
+
+          [default: json]
+          [possible values: json, markdown]
+
+      --include-hashes
+          Include the verification hashes replies leave out (content, original)
+
+      --limit <LIMIT>
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
+
+      --offset <OFFSET>
+          Zero-based offset of the page: page.next_offset of the page before
+
+      --out <OUT>
+          Save every change to this new file; markdown gives a table for each sheet
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `arp4 documents history`
+
+```text
+Show the changes of a document through its versions, kept as files of their own: what each changed of the one it was made from.
+
+Takes one version, and follows what documents versions --order and --made recorded: the versions it came from, along every branch it holds, and it as the last. Later versions and branches it does not hold are listed under other_versions; name one to read its history. Or takes the originals themselves from the earliest to the latest, each made from the one before; their names do not tell the order. Compares as documents compare does and records nothing. versions lists them, numbered from 1, with those each was made from (made_from), the count of the changes it made (summary) and when and by whom Office saved it last (saved, saved_by), which need not be when and by whom it was changed. items lists the changes as compare gives them, each with the version that made it.
+
+Of a version made from two or more, the changes are those made when they were merged: what neither branch has, told against the nearest version all came from (merged.common). merged.branches counts the changes of each branch since then it holds as they are (taken), and the others follow in items with the version of the branch: merge is lost where the merge holds what was before, and replaced where it holds something else, given under instead with the version that is from (from; none when it was made in merging).
+
+With --by row an item is a row that changed in any version, where it is in the last one, with all its changes from the earliest on, whichever branch made them: added, changed, moved, removed (removed is the version that did). A change made where the row was elsewhere has its own row; cell addresses are those of the version of the change, or of its branch for one a merge does not hold. What is told of a sheet or the whole document is an item without a row.
+
+Usage: arp4 documents history [OPTIONS] <ORIGINALS>...
+
+Arguments:
+  <ORIGINALS>...
+          One version recorded with those it was made from, or two or more from the earliest to the latest: document IDs or paths
+
+Options:
+      --by <BY>
+          List the changes version by version, or row by row
+
+          Possible values:
+          - version: What each version changed, one version after another
+          - row:     What became of each row that changed, in the order of the last version
+
+          [default: version]
+
+      --full
+          Return every detail, unpaged (spec workflow pages instead)
+
+      --root <ROOT>
+
+
+      --format <FORMAT>
+          Format of the --out file; standard output is JSON
+
+          [default: json]
+          [possible values: json, markdown]
+
+      --include-hashes
+          Include the verification hashes replies leave out (content, original)
+
+      --limit <LIMIT>
+          Items per page: 20 by default (a reading's page holds as many as fit), at most 100
+
+      --offset <OFFSET>
+          Zero-based offset of the page: page.next_offset of the page before
+
+      --out <OUT>
+          Save every change to this new file; markdown gives a table for each sheet
 
   -h, --help
           Print help (see a summary with '-h')
@@ -5636,12 +5761,12 @@ Options:
 ## `arp4 documents operations`
 
 ```text
-List or take back pending row, column, slide, shape and image operations
+List or take back the pending operations of a document
 
 Usage: arp4 documents operations [OPTIONS] <COMMAND>
 
 Commands:
-  list    List the pending row, column, slide, shape and image operations of an adopted document or proposal, in the order apply writes them
+  list    List the pending operations (every edit but values and fonts) of an adopted document or proposal, in the order apply writes them
   remove  Take back a pending operation with what it did to the content
   help    Print this message or the help of the given subcommand(s)
 
@@ -5668,7 +5793,7 @@ Options:
 ## `arp4 documents operations list`
 
 ```text
-List the pending row, column, slide, shape and image operations of an adopted document or proposal, in the order apply writes them
+List the pending operations (every edit but values and fonts) of an adopted document or proposal, in the order apply writes them
 
 Usage: arp4 documents operations list [OPTIONS] <DOCUMENT>
 
@@ -5707,7 +5832,7 @@ Options:
 ```text
 Take back a pending operation with what it did to the content.
 
-Take back a pending operation with what it did to the content: the values of rows, columns and slides it inserted leave the content, and those it deleted come back as the original holds them. Refused while another operation depends on it (a later row, column or image operation of the same sheet, or one naming what it added); take those back first.
+Take back a pending operation with what it did to the content: the values of rows, columns and slides it inserted leave the content, and those it deleted come back as the original holds them. Refused while another operation depends on it (a later one of the same sheet given by a position, or one naming what it added); take those back first.
 
 Usage: arp4 documents operations remove [OPTIONS] <DOCUMENT> [OPERATION]
 
@@ -7358,7 +7483,7 @@ Usage: arp4 spec structure [OPTIONS] <COMMAND>
 
 Commands:
   render  Render an element or visual's Excel range to PNG and register it as evidence
-  init    Create a read-only interpretation YAML from Excel, DOCX, PPTX or PDF extraction
+  init    Create a read-only interpretation YAML from Excel, DOCX, PPTX, PDF or HTML extraction
   check   Validate source/image versions, cell references and review freshness
   read    Read a document's structure interpretation beside its original
   edit    Batch upsert/remove elements and visuals against the revision returned by read
@@ -7427,7 +7552,7 @@ Options:
           The ID the new region takes; omitted, the element's ID with the first number no region has, as sheet-1-table-1-region-1
 
       --image <IMAGE>
-          New PNG path in the project outside .arp/; omitted, evidence/<document>/<region ID>.png (the reply's image_path)
+          New PNG path in the project outside .arp/; omitted, evidence/<document ID>/<region ID>.png (the reply's image_path)
 
       --range <RANGE>
           A1 range; omitted uses the visual's cell anchors, or the element sheet's UsedRange
@@ -7448,7 +7573,7 @@ Options:
 ## `arp4 spec structure init`
 
 ```text
-Create a read-only interpretation YAML from Excel, DOCX, PPTX or PDF extraction
+Create a read-only interpretation YAML from Excel, DOCX, PPTX, PDF or HTML extraction
 
 Usage: arp4 spec structure init [OPTIONS] --extraction <EXTRACTION> --out <OUT>
 

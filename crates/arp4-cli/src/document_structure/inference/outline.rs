@@ -5,7 +5,8 @@
 use super::*;
 
 /// How an item number is written: digits in parts, such as `2.1.3` or
-/// `2-1-3`, by the count of parts, or another form of one number, such as
+/// `2-1-3`, by the count of parts, full-width digits as half-width ones, since
+/// a list of codes mixes the two by accident, or another form of one number, such as
 /// `(1)`, `①` or `第1章`, by its shape with the digits left out.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Numbering {
@@ -23,7 +24,9 @@ fn numbering(c: &Cell<'_>) -> Option<Numbering> {
             .then_some(Numbering::Parts(1));
     }
     let text = c.text().trim();
-    let digits = |part: &str| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit());
+    let digits = |part: &str| {
+        !part.is_empty() && part.chars().all(|ch| matches!(ch, '0'..='9' | '０'..='９'))
+    };
     let bare = text.strip_suffix('.').unwrap_or(text);
     let parts: Vec<&str> = bare.split(['.', '-', '－', '‐']).collect();
     if parts.iter().all(|part| digits(part)) {
@@ -84,15 +87,23 @@ fn width(c: &Cell<'_>) -> usize {
 /// rows; the last of three cells or more is a field of a record. It is a mark
 /// when it has no letter or digit, or when the same text stands so more than
 /// once; that text is a mark wherever it is written, even alone on a row.
-/// Numbers are never marks, nor ancestors merged down over their descendants
-/// unless they have no letter or digit, as a `+` merged down over the two
-/// rows of its folder, nor a name that stands so once, as an ancestor beside
-/// its only child.
-fn marks(cells: &[&Cell<'_>]) -> HashSet<(u32, u32)> {
+/// Numbers are never marks, whether kept as numbers or as text, nor ancestors
+/// merged down over their descendants unless they have no letter or digit, as
+/// a `+` merged down over the two rows of its folder, nor a name that stands
+/// so once, as an ancestor beside its only child, nor a letter or digit in one
+/// of the columns `valued`, as a code before its meaning, one of which happens
+/// to start with a space (see [`valued_columns`]).
+fn marks(cells: &[&Cell<'_>], valued: &HashSet<u32>) -> HashSet<(u32, u32)> {
     let numbered = numbered_column(cells);
     let symbol = |c: &Cell<'_>| !c.text().chars().any(char::is_alphanumeric);
-    let candidate =
-        |c: &Cell<'_>| c.string() && (c.bottom == c.top || symbol(c)) && Some(c.left) != numbered;
+    let candidate = |c: &Cell<'_>| {
+        c.string()
+            && Some(c.left) != numbered
+            && (symbol(c)
+                || (c.bottom == c.top
+                    && !valued.contains(&c.left)
+                    && !matches!(numbering(c), Some(Numbering::Parts(_)))))
+    };
     let level = |c: &Cell<'_>| (c.left, width(c));
     let mut rows: BTreeMap<u32, Vec<&Cell<'_>>> = BTreeMap::new();
     for &c in cells {
@@ -148,9 +159,23 @@ fn marks(cells: &[&Cell<'_>]) -> HashSet<(u32, u32)> {
         .collect()
 }
 
+/// The columns under a heading of their own, the next heading starting right
+/// after it: what they hold are the values the heading names, as the codes
+/// under `コード値` beside `内容`, where marks stand before the names under one
+/// heading over both.
+fn valued_columns(heads: &[&Cell<'_>]) -> HashSet<u32> {
+    let last = heads.iter().map(|h| h.bottom).max();
+    let lowest = || heads.iter().filter(|h| Some(h.bottom) == last);
+    let starts: HashSet<u32> = lowest().map(|h| h.left).collect();
+    lowest()
+        .filter(|h| h.left == h.right && starts.contains(&(h.right + 1)))
+        .map(|h| h.left)
+        .collect()
+}
+
 /// The cells that are not marks.
-fn unmarked<'c, 'a>(cells: &[&'c Cell<'a>]) -> Vec<&'c Cell<'a>> {
-    let marked = marks(cells);
+fn unmarked<'c, 'a>(cells: &[&'c Cell<'a>], valued: &HashSet<u32>) -> Vec<&'c Cell<'a>> {
+    let marked = marks(cells, valued);
     cells
         .iter()
         .copied()
@@ -565,6 +590,17 @@ fn tree(names: &[&Cell<'_>], spread: usize) -> Option<Tree> {
         .iter()
         .filter(|&(&y, line)| line.len() > 1 && stepping(line) && !merged_over(line, y))
         .count();
+    // Names left of the column that names every row name the first of their
+    // descendants' rows only. Two or more beside each other on most rows are
+    // fields, as an ID and a name before a mark drawn down the edge of a
+    // printed sheet.
+    let beside_each_other = lines
+        .values()
+        .filter(|line| line.iter().filter(|c| !full.contains(&c.left)).count() >= 2)
+        .count();
+    if !full.is_empty() && beside_each_other * 2 > rows.len() {
+        return None;
+    }
     let records = lines.iter().any(|(&y, line)| {
         let named = line.iter().filter(|c| full.contains(&c.left)).count();
         let after = line
@@ -690,7 +726,8 @@ pub(super) fn outline(
         .copied()
         .filter(|c| !heading(c) && c.nonempty())
         .collect();
-    let named = unmarked(&body);
+    let valued = valued_columns(&heads);
+    let named = unmarked(&body, &valued);
     if !(!heads.is_empty() || named.iter().all(|c| c.bordered())) {
         return None;
     }
@@ -724,7 +761,7 @@ pub(super) fn outline(
     // with notes.
     let read = |from: u32| {
         let body: Vec<&Cell<'_>> = body.iter().copied().filter(|c| c.left >= from).collect();
-        let named = unmarked(&body);
+        let named = unmarked(&body, &valued);
         let columns = Columns::of(body.iter().copied());
         // The one column of the cells under each heading, if they share one.
         let sole: Vec<Option<u32>> = heads
@@ -778,11 +815,11 @@ pub(super) fn outline(
                 // numbers alone give the levels.
                 if numbered_column(&within(h.left, right)).is_some()
                     && let Some(next) = heading_after(&heads, right)
-                    && !steps(&unmarked(&within(next.left, reach(next))))
+                    && !steps(&unmarked(&within(next.left, reach(next)), &valued))
                 {
                     right = reach(next);
                 }
-                let under = unmarked(&within(h.left, right));
+                let under = unmarked(&within(h.left, right), &valued);
                 steps(&under).then_some((h.left, right, under))
             })?;
             let fields_headed = body
@@ -856,6 +893,21 @@ pub(super) fn outline(
                 .iter()
                 .any(|column| numbered_column(column).is_some());
             if !fields.is_empty() || numbered || (key.is_some() && left_key.is_some()) {
+                return None;
+            }
+            // Lines indented beside a value of their own on every row, such as
+            // meanings beside their codes, one of which happens to start with
+            // a space, are the values of records that the columns on the left
+            // group, not names under names.
+            let stepped = names.iter().any(|c| c.left != names[0].left);
+            let coded = span.is_some_and(|(left, _)| {
+                let beside: HashSet<u32> = (body.iter())
+                    .filter(|c| c.left >= from && c.right < left && Some(c.left) != key)
+                    .map(|c| c.top)
+                    .collect();
+                names.iter().all(|c| beside.contains(&c.top))
+            });
+            if !stepped && coded && !left_groups.is_empty() {
                 return None;
             }
             left_groups.extend(groups);
@@ -1140,5 +1192,111 @@ mod tests {
         let worse = [("tree", score(0, 0, 1, 0)), ("fields", score(0, 0, 0, 1))];
         assert_eq!(choose(&worse), Some((1, None)));
         assert_eq!(choose::<&str>(&[]), None);
+    }
+
+    /// A list of codes under headings of `heading_rows` rows: the ID and the
+    /// name of a code on its first row only, then a row for each value with its
+    /// meaning, and a remark on a few.
+    fn codes(rows: &[[&str; 5]], heading_rows: u32) -> Vec<Element> {
+        let mut cells = vec![];
+        let mut merges = vec![];
+        for (x, name) in ["コードID", "コード名", "コード値", "内容", "備考"]
+            .iter()
+            .enumerate()
+        {
+            let column = char::from(b'A' + x as u8);
+            cells.push(json!({"address":format!("{column}1"),"value":name,
+                "style":{"fill":3,"border":4,"bold":false}}));
+            if heading_rows > 1 {
+                merges.push(format!("{column}1:{column}{heading_rows}"));
+            }
+        }
+        for (y, row) in rows.iter().enumerate() {
+            for (x, text) in row.iter().enumerate() {
+                cells.push(json!({
+                    "address":format!("{}{}", char::from(b'A' + x as u8), y as u32 + heading_rows + 1),
+                    "value":if text.is_empty() { Value::Null } else { json!(text) },
+                    "style":{"fill":0,"border":4,"bold":false}}));
+            }
+        }
+        let sheet = json!({"name":"S","cells":cells,"merges":merges,"tables":[]});
+        elements(&crate::extraction::sample(json!({"sheets":[sheet]}))).unwrap()
+    }
+
+    /// Every value of the list is headed by its column's heading, and no code
+    /// or meaning by one of another row.
+    fn assert_records(found: &[Element], rows: usize, heading_rows: usize) {
+        let cells: HashMap<&str, &ElementCell> = (found.iter())
+            .flat_map(|e| &e.cells)
+            .map(|c| (c.address(), c))
+            .collect();
+        let row = |address: &str| address[1..].parse::<usize>().unwrap();
+        for y in heading_rows + 1..=heading_rows + rows {
+            for column in ["C", "D"] {
+                let address = format!("{column}{y}");
+                let headers: Vec<&str> = (cells[address.as_str()].headers.iter())
+                    .map(|id| id.rsplit('-').next().unwrap())
+                    .collect();
+                let heading = format!("{column}1");
+                assert!(
+                    headers.contains(&heading.as_str()),
+                    "{address}: {headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .all(|h| row(h) == 1 || row(h) == y || !h.starts_with(['C', 'D'])),
+                    "{address}: {headers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_width_digit_among_codes_makes_no_level() {
+        let rows = [
+            ["001", "性別", "0", "不明", ""],
+            ["", "", "１", "男", ""],
+            ["", "", "2", "女", ""],
+            ["002", "状態", "1", "照会中", ""],
+            ["", "", "2", "登録", "照会の回答後"],
+            ["", "", "3", "廃止", ""],
+            ["", "", "9", "その他", ""],
+        ];
+        for heading_rows in [1, 2] {
+            assert_records(
+                &codes(&rows, heading_rows),
+                rows.len(),
+                heading_rows as usize,
+            );
+        }
+    }
+
+    #[test]
+    fn codes_before_meanings_that_start_with_a_space_are_no_marks() {
+        // Two meanings of the third code start with a space, by accident.
+        for codes_of in [["1", "2", "3"], ["A", "B", "C"], ["A1", "B1", "C1"]] {
+            let [first, second, third] = codes_of;
+            let mut rows = [
+                ["001", "結果", first, "異常なし", ""],
+                ["", "", second, "要精検", ""],
+                ["", "", third, " 「要精検」のうち再検査", ""],
+                ["002", "偶発症", first, "なし", ""],
+                ["", "", second, "あり", ""],
+                ["", "", third, " 「あり」のうち重篤", ""],
+                ["003", "状態", first, "活動中", ""],
+                ["", "", second, "休止中", ""],
+                ["", "", third, "退職", ""],
+            ];
+            // A remark on the first row of a code, or on a later one.
+            for remarked in [3, 4] {
+                rows[remarked][4] = "報告が要る";
+                for heading_rows in [1, 2] {
+                    let found = codes(&rows, heading_rows);
+                    assert_records(&found, rows.len(), heading_rows as usize);
+                }
+                rows[remarked][4] = "";
+            }
+        }
     }
 }

@@ -7,10 +7,75 @@
 //! `w:t` elements so that an edit changes only the runs it touches.
 use super::*;
 use crate::excel::{OperationKind, StructuralOperation, column_name};
+use std::cell::RefCell;
 use std::ops::Range;
 
 /// The text of rows operations insert: (operation ID, offset, column) to text.
-pub(super) type InsertedText = BTreeMap<(String, u32, String), String>;
+pub type InsertedText = BTreeMap<(String, u32, String), String>;
+
+/// A value given for a new row in a column the row has no cell for.
+#[derive(Debug)]
+pub struct NoCell(String);
+
+impl std::fmt::Display for NoCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoCell {}
+
+/// The text of the rows operations insert as the rows are written, to tell a
+/// text no cell of its row takes.
+pub(super) struct RowTexts<'a> {
+    values: &'a InsertedText,
+    /// The cells each new row has, by its operation and offset.
+    cells: RefCell<BTreeMap<(String, u32), BTreeSet<String>>>,
+}
+
+impl<'a> RowTexts<'a> {
+    pub(super) fn new(values: &'a InsertedText) -> Self {
+        Self {
+            values,
+            cells: RefCell::default(),
+        }
+    }
+
+    /// The text of the cell in `column` of the row `offset` of `operation`.
+    pub(super) fn of(&self, operation: &str, offset: u32, column: &str) -> String {
+        self.cells
+            .borrow_mut()
+            .entry((operation.to_owned(), offset))
+            .or_default()
+            .insert(column.to_owned());
+        self.values
+            .get(&(operation.to_owned(), offset, column.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Refuses a text for a cell none of the rows written has.
+    pub(super) fn ensure_written(&self) -> Result<()> {
+        let cells = self.cells.borrow();
+        for ((operation, offset, column), text) in self.values {
+            // A row deleted since has none.
+            let Some(own) = cells.get(&(operation.clone(), *offset)) else {
+                continue;
+            };
+            if !text.is_empty() && !own.contains(column) {
+                let own: Vec<&str> = own.iter().map(String::as_str).collect();
+                return Err(NoCell(format!(
+                    "{operation}-{}/{column}: the new row has no cell in column {column}, as the row it copies has cells in {} only; give its values under {}, or choose --style-from a row that has the cells",
+                    offset + 1,
+                    own.join(", "),
+                    if own.len() == 1 { "that key" } else { "those keys" }
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A row after row operations: an original row, or one an operation inserted
 /// that copies the paragraph or table row of the original row `template`.
@@ -44,27 +109,66 @@ fn element_names(raw: &str) -> Result<(&str, String)> {
     Ok((name, super::element_prefix(name)))
 }
 
-/// A paragraph like `template` (its properties, less a section break, and the
-/// format of its first run) holding `text`.
+/// Elements of the properties of a paragraph, run, row or cell that a copy
+/// leaves out: a section break, and the marks of tracked changes, which say
+/// who inserted, deleted, moved or formatted the original.
+const NOT_COPIED: [&str; 15] = [
+    "sectPr",
+    "ins",
+    "del",
+    "moveFrom",
+    "moveTo",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+    "numberingChange",
+    "pPrChange",
+    "rPrChange",
+    "tblPrChange",
+    "tblPrExChange",
+    "trPrChange",
+    "tcPrChange",
+];
+
+/// The markup of `properties` for a copy, less what is [`NOT_COPIED`].
+fn copied_properties(original: &str, properties: Node<'_, '_>) -> String {
+    let mut xml = String::new();
+    let mut at = properties.range().start;
+    for left in properties.descendants().filter(|n| {
+        n.tag_name().namespace() == Some(WORD) && NOT_COPIED.contains(&n.tag_name().name())
+    }) {
+        let range = left.range();
+        // One inside another went with it.
+        if range.start >= at {
+            xml.push_str(&original[at..range.start]);
+            at = range.end;
+        }
+    }
+    xml.push_str(&original[at..properties.range().end]);
+    xml
+}
+
+/// A paragraph like `template` (its properties and the format of its first
+/// run, less what is [`NOT_COPIED`]) holding `text`.
 fn new_paragraph(original: &str, template: Node<'_, '_>, text: &str) -> Result<String> {
     let raw = &original[template.range()];
     let (name, prefix) = element_names(raw)?;
     let mut xml = format!("{}>", fresh_opening(raw)?);
     if let Some(properties) = template.children().find(|n| word_element(*n, "pPr")) {
-        let mut properties_xml = original[properties.range()].to_owned();
-        if let Some(section) = properties.children().find(|n| word_element(*n, "sectPr")) {
-            let base = properties.range().start;
-            properties_xml
-                .replace_range(section.range().start - base..section.range().end - base, "");
-        }
-        xml.push_str(&properties_xml);
+        xml.push_str(&copied_properties(original, properties));
     }
     if !text.is_empty() {
+        let deleted = |run: Node<'_, '_>| {
+            run.ancestors()
+                .take_while(|n| *n != template)
+                .any(|n| word_element(n, "del") || word_element(n, "moveFrom"))
+        };
         let format = template
             .descendants()
-            .find(|n| word_element(*n, "r") && nearest(*n, "p") == Some(template))
+            .find(|n| word_element(*n, "r") && nearest(*n, "p") == Some(template) && !deleted(*n))
             .and_then(|run| run.children().find(|n| word_element(*n, "rPr")))
-            .map_or("", |properties| &original[properties.range()]);
+            .map(|properties| copied_properties(original, properties))
+            .unwrap_or_default();
         let content = super::word_run_content(
             text,
             &format!("<{prefix}t xml:space=\"preserve\""),
@@ -83,7 +187,7 @@ fn new_table_row(
     original: &str,
     template: Node<'_, '_>,
     row: usize,
-    text: impl Fn(&str) -> Option<String>,
+    text: impl Fn(&str) -> String,
 ) -> Result<String> {
     let raw = &original[template.range()];
     let (name, _) = element_names(raw)?;
@@ -92,7 +196,7 @@ fn new_table_row(
         .children()
         .filter(|n| word_element(*n, "tblPrEx") || word_element(*n, "trPr"))
     {
-        xml.push_str(&original[properties.range()]);
+        xml.push_str(&copied_properties(original, properties));
     }
     let mut column = number(property(template, "trPr", "gridBefore"), 0)?;
     for cell in template
@@ -107,18 +211,14 @@ fn new_table_row(
         let (cell_name, _) = element_names(cell_raw)?;
         xml.push_str(&format!("{}>", fresh_opening(cell_raw)?));
         if let Some(properties) = cell.children().find(|n| word_element(*n, "tcPr")) {
-            xml.push_str(&original[properties.range()]);
+            xml.push_str(&copied_properties(original, properties));
         }
         let paragraph = cell
             .children()
             .find(|n| word_element(*n, "p"))
             .with_context(|| format!("a cell of row {row} has no paragraph to copy"))?;
         let letter = column_name(column as u32 + 1)?;
-        xml.push_str(&new_paragraph(
-            original,
-            paragraph,
-            &text(&letter).unwrap_or_default(),
-        )?);
+        xml.push_str(&new_paragraph(original, paragraph, &text(&letter))?);
         xml.push_str(&format!("</{cell_name}>"));
         column += number(property(cell, "tcPr", "gridSpan"), 1)?.max(1);
     }
@@ -266,6 +366,15 @@ impl Layout<'_, '_> {
         let (before_rows, after_rows) = original_neighbors(&placed);
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
         let mut nested = BTreeMap::new();
+        let texts = RowTexts::new(values);
+        // Where the element of each row starts: a text box has rows of its
+        // own inside the paragraph that holds it.
+        let mut starts: Vec<(usize, usize)> = self
+            .rows
+            .iter()
+            .map(|(row, node)| (node.range().start, *row))
+            .collect();
+        starts.sort_unstable();
         for (index, entry) in placed.iter().enumerate() {
             let Placed::Inserted {
                 operation,
@@ -278,50 +387,66 @@ impl Layout<'_, '_> {
             let node = self.rows[template];
             ensure_row_editable(node, *template, &mut nested)?;
             let table_row = word_element(node, "tr");
-            let text = |column: &str| {
-                values
-                    .get(&(operation.clone(), *offset, column.to_owned()))
-                    .cloned()
-            };
+            let text = |column: &str| texts.of(operation, *offset, column);
             let xml = if table_row {
                 new_table_row(original, node, *template, text)?
             } else {
-                new_paragraph(original, node, &text("A").unwrap_or_default())?
+                new_paragraph(original, node, &text("A"))?
             };
             // Next to the nearest original row that can hold it: a paragraph goes
-            // after a paragraph or a table, a table row next to a row of its table.
-            let before = before_rows[index].map(|row| self.rows[&row]);
-            let after = after_rows[index].map(|row| self.rows[&row]);
+            // after a paragraph or a table, a table row next to a row of its
+            // table. A row of a text box stands for the paragraph or table row
+            // that holds the box.
             let table = nearest(node, "tbl");
-            let position = if table_row {
-                before
-                    .filter(|n| word_element(*n, "tr") && nearest(*n, "tbl") == table)
-                    .map(|n| n.range().end)
-                    .or_else(|| {
-                        after
-                            .filter(|n| word_element(*n, "tr") && nearest(*n, "tbl") == table)
-                            .map(|n| n.range().start)
-                    })
-            } else {
-                before
-                    .map(|n| match nearest(n, "tbl").filter(|_| word_element(n, "tr")) {
-                        Some(table) => table.range().end,
-                        None => n.range().end,
-                    })
-                    .or_else(|| {
-                        after
-                            .filter(|n| word_element(*n, "p"))
-                            .map(|n| n.range().start)
-                    })
-            }
+            let beside = |row: Option<usize>| {
+                let mut around = self.rows[&row?].ancestors();
+                if table_row {
+                    around.find(|n| word_element(*n, "tr") && nearest(*n, "tbl") == table)
+                } else {
+                    around
+                        .filter(|n| word_element(*n, "p") || word_element(*n, "tbl"))
+                        .last()
+                }
+            };
+            let position = beside(before_rows[index])
+                .map(|n| n.range().end)
+                .or_else(|| {
+                    beside(after_rows[index])
+                        .filter(|n| !word_element(*n, "tbl"))
+                        .map(|n| n.range().start)
+                })
             .with_context(|| {
                 format!(
                     "a {} copied from row {template} has no place next to the rows around it; choose --style-from a row of the same kind",
                     if table_row { "table row" } else { "paragraph" }
                 )
             })?;
+            // A row that starts before that place would be shown above the new
+            // one, not below it as asked.
+            let above = starts[..starts.partition_point(|(start, _)| *start < position)]
+                .last()
+                .map(|(_, row)| *row);
+            if let (Some(next), Some(last)) = (after_rows[index], above) {
+                ensure!(
+                    self.rows[&next].range().start >= position,
+                    "a {} copied from row {template} cannot go between rows {} and {next} of the original, which are in one {}; insert it with --after r{last} --style-from r{template}{}",
+                    if table_row { "table row" } else { "paragraph" },
+                    next - 1,
+                    if nearest(self.rows[&next], "txbxContent").is_some() {
+                        "paragraph and the text box it holds"
+                    } else {
+                        "table"
+                    },
+                    if word_element(self.rows[&next], "tr") && !table_row {
+                        ", or choose --style-from a row of the table to insert a table row"
+                    } else {
+                        ""
+                    }
+                );
+            }
             insertions.entry(position).or_default().push_str(&xml);
         }
+        texts.ensure_written()?;
         let kept: BTreeSet<usize> = placed
             .iter()
             .filter_map(|p| match p {
@@ -348,6 +473,14 @@ impl Layout<'_, '_> {
                 continue;
             }
             ensure_row_editable(*node, *row, &mut nested)?;
+            // The rows inside, which go with it unasked.
+            let range = node.range();
+            let held = starts.partition_point(|(start, _)| *start <= range.start);
+            if let Some((_, inner)) = starts.get(held).filter(|(start, _)| *start < range.end) {
+                bail!(
+                    "row {row} holds a text box with the text of row {inner}, which would go with it; delete it in Word"
+                );
+            }
             if word_element(*node, "tr") {
                 ensure!(
                     node.descendants()
@@ -461,6 +594,17 @@ impl<'a, 'input> Block<'a, 'input> {
             }
         }
         placed
+    }
+
+    /// Where the paragraphs of the text begin, those a run shows text, a tab
+    /// or a line break of.
+    pub(super) fn paragraphs(&self) -> impl Iterator<Item = usize> + use<'_, 'a, 'input> {
+        let shown = self.segments.iter().filter_map(|segment| segment.node);
+        shown.chain(self.empty).filter_map(|node| {
+            node.ancestors()
+                .find(|n| word_element(*n, "p") || n.has_tag_name((DRAWING, "p")))
+                .map(|paragraph| paragraph.range().start)
+        })
     }
 
     /// PowerPoint text: a paragraph, or the paragraphs of a table cell, whose
@@ -1467,195 +1611,303 @@ fn header_rows(rows: &[Node<'_, '_>], emphasis: &[(usize, bool)]) -> Option<usiz
     (emphasized > 0 && emphasized < rows.len()).then_some(emphasized)
 }
 
-/// Maps an edit of a block's text to new content for the elements it touches:
-/// text, in which a line break or tab stands for a break or tab of the run. The
-/// change between the old and new text must stay within one paragraph; when it
-/// spans runs, the first run takes the new text as Word does when typing over
-/// a selection.
+/// What an edit of a block writes.
+pub(super) struct Edited<'a, 'input> {
+    /// The new content of each element the edit changes: text, in which a
+    /// line break or tab stands for a break or tab of the run.
+    pub nodes: Vec<(Node<'a, 'input>, String)>,
+    /// The text replaced that was written in another format than the new
+    /// text takes, that of the first run replaced.
+    pub merged: Vec<String>,
+}
+
+/// Maps an edit of a block's text to new content for the elements it touches.
+/// Each place that changes must stay within one paragraph; when it spans
+/// runs, the first run takes the new text as Word does when typing over a
+/// selection. Text in a format of its own between two places that change keeps
+/// it (see [`crate::text_changes`]), as does text `fixed` tells an application
+/// fills in, such as a field.
 pub(super) fn edit<'a, 'input>(
     block: &Block<'a, 'input>,
     after: &str,
-) -> Result<Vec<(Node<'a, 'input>, String)>> {
+    fixed: &dyn Fn(Node<'a, 'input>) -> bool,
+) -> Result<Edited<'a, 'input>> {
     let before = block.text.as_str();
-    let (start, end) = changed_range(before, after, true);
-    let inserted = &after[start..after.len() - (before.len() - end)];
-    if start == end && inserted.is_empty() {
-        return Ok(vec![]);
+    let mut out = Edited {
+        nodes: vec![],
+        merged: vec![],
+    };
+    if before == after {
+        return Ok(out);
     }
     let application = block.application;
-    ensure!(
-        !inserted.contains('\r'),
-        "{application} text replacement cannot contain a carriage return in {}; write a line break as \\n",
-        block.address
-    );
-    ensure!(
-        block.breaks || !inserted.contains('\n'),
-        "{application} text in {} cannot take new line breaks; edit the lines in {application}",
-        block.address
-    );
-    let touched = touched_segments(block, start, end);
-    // Repeated text lets the same change sit further left, as when deleting the
-    // first of "注意" + "注意事項"; when that would leave other text in the runs,
-    // which runs the user meant, and so the formatting the result keeps, is unknown.
-    let (left_start, left_end) = changed_range(before, after, false);
-    let left_inserted = &after[left_start..after.len() - (before.len() - left_end)];
-    ensure!(
-        run_texts(block, start, end, inserted)
-            == run_texts(block, left_start, left_end, left_inserted),
-        "the edit in {} could apply to more than one run because the text around it repeats; include unrepeated text in the change, or edit it in {application}",
-        block.address
-    );
-    ensure!(
-        !touched.is_empty() && touched.iter().all(|s| s.node.is_some()),
-        "{}",
-        if application == "Word" {
-            format!(
-                "the edit crosses a paragraph boundary or a character Word draws itself (non-breaking hyphen, symbol, equation, the text of a SmartArt graphic or chart) in {}; line breaks and tabs can be edited within a paragraph, but paragraphs cannot be split or joined",
-                block.address
-            )
-        } else if block.breaks {
-            format!(
-                "the edit crosses a paragraph boundary in {}; line breaks and tabs can be edited within a paragraph, but paragraphs cannot be split or joined (add or delete paragraphs with documents rows)",
-                block.address
-            )
-        } else {
-            format!(
-                "the edit crosses a line or paragraph break in {}; edit each line separately",
-                block.address
-            )
+    // The format of each segment, that of its run, which is read once; none
+    // for a break or a character the application draws itself.
+    let mut looks: Vec<Option<Look>> = Vec::with_capacity(block.segments.len());
+    let mut run = None;
+    for segment in &block.segments {
+        let parent = segment
+            .node
+            .and_then(|node| node.parent())
+            .map(|run| run.id());
+        looks.push(match segment.node {
+            None => None,
+            Some(_) if parent.is_some() && run == parent => looks.last().cloned().flatten(),
+            Some(node) => Some(Look::of(node, fixed(node))),
+        });
+        run = parent;
+    }
+    let mut units: Vec<Range<usize>> = vec![];
+    for (index, segment) in block.segments.iter().enumerate() {
+        match units.last_mut() {
+            Some(unit)
+                if index > 0 && looks[index].is_some() && looks[index - 1] == looks[index] =>
+            {
+                unit.end = segment.range.end;
+            }
+            _ => units.push(segment.range.clone()),
         }
-    );
-    Ok(touched
-        .iter()
-        .zip(replaced(before, &touched, start, end, inserted))
-        .map(|(s, new)| (s.node.unwrap(), new))
-        .collect())
+    }
+    // What each segment touched takes in place of parts of its text.
+    let mut parts: BTreeMap<usize, Vec<(Range<usize>, &str)>> = BTreeMap::new();
+    for change in crate::text_changes::changes(before, after, &units) {
+        let inserted = &after[change.new.clone()];
+        ensure!(
+            !inserted.contains('\r'),
+            "{application} text replacement cannot contain a carriage return in {}; write a line break as \\n",
+            block.address
+        );
+        ensure!(
+            block.breaks || !inserted.contains('\n'),
+            "{application} text in {} cannot take new line breaks; edit the lines in {application}",
+            block.address
+        );
+        let editable =
+            |segment: &Segment<'a, 'input>| segment.node.is_some_and(|node| !fixed(node));
+        let touched = touched_segments(block, &change.old, &editable);
+        // Repeated text lets the same change sit further left, as when deleting the
+        // first of "注意" + "注意事項"; when that would leave other text in the runs,
+        // which runs the user meant, and so the formatting the result keeps, is unknown.
+        if let Some((left, left_new)) = &change.left {
+            let left_touched = touched_segments(block, left, &editable);
+            let region = touched
+                .first()
+                .min(left_touched.first())
+                .copied()
+                .unwrap_or(0)
+                ..touched
+                    .last()
+                    .max(left_touched.last())
+                    .map_or(0, |last| last + 1);
+            ensure!(
+                run_texts(
+                    block,
+                    region.clone(),
+                    &replaced(block, &touched, &change.old, inserted)
+                ) == run_texts(
+                    block,
+                    region,
+                    &replaced(block, &left_touched, left, &after[left_new.clone()])
+                ),
+                "the edit in {} could apply to more than one run because the text around it repeats; include unrepeated text in the change, or edit it in {application}",
+                block.address
+            );
+        }
+        ensure!(
+            !touched.is_empty() && touched.iter().all(|&k| block.segments[k].node.is_some()),
+            "{}",
+            if application == "Word" {
+                format!(
+                    "the edit crosses a paragraph boundary or a character Word draws itself (non-breaking hyphen, symbol, equation, the text of a SmartArt graphic or chart) in {}; line breaks and tabs can be edited within a paragraph, but paragraphs cannot be split or joined",
+                    block.address
+                )
+            } else if block.breaks {
+                format!(
+                    "the edit crosses a paragraph boundary in {}; line breaks and tabs can be edited within a paragraph, but paragraphs cannot be split or joined (add or delete paragraphs with documents rows)",
+                    block.address
+                )
+            } else {
+                format!(
+                    "the edit crosses a line or paragraph break in {}; edit each line separately",
+                    block.address
+                )
+            }
+        );
+        if !inserted.is_empty() {
+            let mut merged = String::new();
+            for &k in &touched[1..] {
+                if looks[k] != looks[touched[0]] {
+                    merged.push_str(&before[taken(&block.segments[k].range, &change.old)]);
+                }
+            }
+            if !merged.trim().is_empty() {
+                out.merged.push(merged);
+            }
+        }
+        for (k, range, new) in replaced(block, &touched, &change.old, inserted) {
+            parts.entry(k).or_default().push((range, new));
+        }
+    }
+    for (k, parts) in parts {
+        let segment = &block.segments[k];
+        out.nodes.push((
+            segment.node.context("a segment without its element")?,
+            with_parts(block, k, &parts),
+        ));
+    }
+    Ok(out)
 }
 
-/// The new text of each touched segment when `start..end` of `before` becomes
-/// `inserted`.
-fn replaced(
-    before: &str,
-    touched: &[&Segment<'_, '_>],
-    start: usize,
-    end: usize,
-    inserted: &str,
-) -> Vec<String> {
-    let last = touched.len().saturating_sub(1);
+/// How the run of a text element looks, and what holds it: text of two runs
+/// that agree stays as it looks when the one takes the text of the other.
+#[derive(Clone, PartialEq)]
+struct Look {
+    properties: String,
+    holder: Option<roxmltree::NodeId>,
+    fixed: bool,
+}
+
+impl Look {
+    fn of(node: Node<'_, '_>, fixed: bool) -> Self {
+        let source = node.document().input_text();
+        let run = node.parent();
+        let mut properties = String::new();
+        if let Some(element) = run.and_then(|run| {
+            run.children()
+                .find(|n| word_element(*n, "rPr") || n.has_tag_name((DRAWING, "rPr")))
+        }) {
+            // The language and the marks of the spelling check do not show.
+            for attribute in element.attributes() {
+                if !["lang", "altLang", "dirty", "err", "smtClean", "noProof"]
+                    .contains(&attribute.name())
+                {
+                    properties.push_str(&format!("{}={} ", attribute.name(), attribute.value()));
+                }
+            }
+            for child in element.children().filter(Node::is_element) {
+                match child.tag_name().name() {
+                    "lang" | "noProof" | "rPrChange" => {}
+                    // Which face a character takes, not a face.
+                    "rFonts" if child.attributes().all(|a| a.name() == "hint") => {}
+                    _ => properties.push_str(&source[child.range()]),
+                }
+            }
+        }
+        Self {
+            properties,
+            holder: run.and_then(|run| run.parent()).map(|holder| holder.id()),
+            fixed,
+        }
+    }
+}
+
+/// The part of `segment` that `change` takes.
+fn taken(segment: &Range<usize>, change: &Range<usize>) -> Range<usize> {
+    let start = change.start.clamp(segment.start, segment.end);
+    start..change.end.clamp(start, segment.end)
+}
+
+/// What each of the segments `touched` takes for the part of it in `old` when
+/// that becomes `inserted`: the first the new text, the others nothing.
+fn replaced<'t>(
+    block: &Block<'_, '_>,
+    touched: &[usize],
+    old: &Range<usize>,
+    inserted: &'t str,
+) -> Vec<(usize, Range<usize>, &'t str)> {
     touched
         .iter()
         .enumerate()
-        .map(|(k, s)| {
-            let text = &before[s.range.clone()];
-            let mut new = String::new();
-            if k == 0 {
-                new.push_str(&text[..start.saturating_sub(s.range.start).min(text.len())]);
-                new.push_str(inserted);
-            }
-            if k == last {
-                new.push_str(&text[end.saturating_sub(s.range.start).min(text.len())..]);
-            }
-            new
+        .map(|(position, &k)| {
+            (
+                k,
+                taken(&block.segments[k].range, old),
+                if position == 0 { inserted } else { "" },
+            )
         })
         .collect()
 }
 
-/// The text each run of the block holds after `start..end` becomes `inserted`,
-/// keyed by the run's position in the part.
+/// The text of the segment `k` with `parts` of it, in order, replaced.
+fn with_parts(block: &Block<'_, '_>, k: usize, parts: &[(Range<usize>, &str)]) -> String {
+    let range = &block.segments[k].range;
+    let mut text = String::new();
+    let mut at = range.start;
+    for (part, new) in parts {
+        text.push_str(&block.text[at..part.start]);
+        text.push_str(new);
+        at = part.end;
+    }
+    text.push_str(&block.text[at..range.end]);
+    text
+}
+
+/// The text each run of the segments `region` of the block holds after
+/// `replaced`, keyed by the run's position in the part.
 fn run_texts(
     block: &Block<'_, '_>,
-    start: usize,
-    end: usize,
-    inserted: &str,
+    region: Range<usize>,
+    replaced: &[(usize, Range<usize>, &str)],
 ) -> Vec<(usize, String)> {
-    let touched = touched_segments(block, start, end);
-    let new = replaced(&block.text, &touched, start, end, inserted);
     let mut runs: Vec<(usize, String)> = vec![];
-    let mut touched_index = 0;
-    for segment in &block.segments {
-        let changed = touched
-            .get(touched_index)
-            .is_some_and(|next| std::ptr::eq(*next, segment));
-        if changed {
-            touched_index += 1;
-        }
+    let mut next = replaced.iter().peekable();
+    for k in region {
+        let part = next.next_if(|(touched, ..)| *touched == k);
+        let segment = &block.segments[k];
         let Some(node) = segment.node else {
             continue;
         };
-        let text = if changed {
-            new[touched_index - 1].as_str()
-        } else {
-            &block.text[segment.range.clone()]
-        };
+        let parts: Vec<(Range<usize>, &str)> = part
+            .iter()
+            .map(|(_, range, new)| (range.clone(), *new))
+            .collect();
+        let text = with_parts(block, k, &parts);
         let run = node
             .parent()
             .map_or(node.range().start, |r| r.range().start);
         match runs.last_mut() {
-            Some((last, joined)) if *last == run => joined.push_str(text),
-            _ => runs.push((run, text.to_owned())),
+            Some((last, joined)) if *last == run => joined.push_str(&text),
+            _ => runs.push((run, text)),
         }
     }
     runs
 }
 
-/// The byte range of `before` that `after` replaces, found by matching the
-/// longest common prefix first (`prefix_first`) or the longest common suffix first.
-pub(super) fn changed_range(before: &str, after: &str, prefix_first: bool) -> (usize, usize) {
-    let common_prefix = |a: &str, b: &str| -> usize {
-        a.chars()
-            .zip(b.chars())
-            .take_while(|(x, y)| x == y)
-            .map(|(x, _)| x.len_utf8())
-            .sum()
-    };
-    let common_suffix = |a: &str, b: &str| -> usize {
-        a.chars()
-            .rev()
-            .zip(b.chars().rev())
-            .take_while(|(x, y)| x == y)
-            .map(|(x, _)| x.len_utf8())
-            .sum()
-    };
-    if prefix_first {
-        let prefix = common_prefix(before, after);
-        let suffix = common_suffix(&before[prefix..], &after[prefix..]);
-        (prefix, before.len() - suffix)
-    } else {
-        let suffix = common_suffix(before, after);
-        let prefix = common_prefix(
-            &before[..before.len() - suffix],
-            &after[..after.len() - suffix],
-        );
-        (prefix, before.len() - suffix)
+/// The segments an edit of `old` changes, by their places in the block. An
+/// insertion joins the run ending there, else the run starting there, and one
+/// that is `editable` before one that is not.
+fn touched_segments<'a, 'input>(
+    block: &Block<'a, 'input>,
+    old: &Range<usize>,
+    editable: &dyn Fn(&Segment<'a, 'input>) -> bool,
+) -> Vec<usize> {
+    let (start, end) = (old.start, old.end);
+    let segments = &block.segments;
+    if start < end {
+        let first = segments.partition_point(|s| s.range.end <= start);
+        return (first..segments.len())
+            .take_while(|&k| segments[k].range.start < end)
+            .filter(|&k| start < segments[k].range.end)
+            .collect();
     }
-}
-
-/// The segments an edit of `start..end` changes. An insertion joins the run
-/// ending there, else the run starting there.
-fn touched_segments<'b, 'a, 'input>(
-    block: &'b Block<'a, 'input>,
-    start: usize,
-    end: usize,
-) -> Vec<&'b Segment<'a, 'input>> {
-    if start == end {
-        let runs = || {
-            block
-                .segments
-                .iter()
-                .filter(|s| s.node.is_some() && s.range.start <= start && start <= s.range.end)
-        };
-        runs()
-            .find(|s| s.range.end == start && !s.range.is_empty())
-            .or_else(|| runs().next())
-            .into_iter()
-            .collect()
-    } else {
-        block
-            .segments
-            .iter()
-            .filter(|s| s.range.start < end && start < s.range.end)
-            .collect()
-    }
+    let first = segments.partition_point(|s| s.range.end < start);
+    let beside = || {
+        (first..segments.len())
+            .take_while(|&k| segments[k].range.start <= start)
+            .filter(|&k| segments[k].node.is_some())
+    };
+    let ending = |k: &usize| {
+        let range = &segments[*k].range;
+        range.end == start && !range.is_empty()
+    };
+    beside()
+        .filter(|&k| editable(&segments[k]))
+        .find(ending)
+        .or_else(|| beside().find(|&k| editable(&segments[k])))
+        .or_else(|| beside().find(ending))
+        .or_else(|| beside().next())
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1700,7 +1952,9 @@ mod tests {
         let parsed = Document::parse(&xml).unwrap();
         let result = layout(&parsed, &BTreeMap::new()).unwrap();
         let start = Instant::now();
-        let edited = edit(&result.blocks[0], "replacement").unwrap();
+        let edited = edit(&result.blocks[0], "replacement", &|_| false)
+            .unwrap()
+            .nodes;
         eprintln!(
             "edit_ms={} runs={}",
             start.elapsed().as_millis(),
@@ -1914,7 +2168,8 @@ mod tests {
         let body = document(&format!("<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"));
         let xml = Document::parse(&body).unwrap();
         let layout = layout(&xml, &BTreeMap::new()).unwrap();
-        Ok(edit(&layout.blocks[0], after)?
+        Ok(edit(&layout.blocks[0], after, &|_| false)?
+            .nodes
             .into_iter()
             .map(|(node, new)| (element(node), new))
             .collect())
@@ -2112,7 +2367,9 @@ mod tests {
         );
         assert_eq!(layout.merges, ["A1:B1", "C1:D1"]);
         // A nested cell is a block of its own, edited apart from its frame.
-        let edits = edit(&layout.blocks[3], "受注予定日").unwrap();
+        let edits = edit(&layout.blocks[3], "受注予定日", &|_| false)
+            .unwrap()
+            .nodes;
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].1, "受注予定日");
         let delete = StructuralOperation {
@@ -2255,8 +2512,9 @@ mod tests {
             .map(|(a, t)| (a.to_owned(), t.to_owned()))
         );
         // Characters Word draws itself cannot be replaced as text.
-        let error = edit(&layout.blocks[2], "0312345\u{f0fc}\t右")
-            .unwrap_err()
+        let error = edit(&layout.blocks[2], "0312345\u{f0fc}\t右", &|_| false)
+            .err()
+            .unwrap()
             .to_string();
         assert!(error.contains("draws itself"), "{error}");
         assert_eq!(
@@ -2265,12 +2523,140 @@ mod tests {
                 .map(|instruction| json!({"part":"word/document.xml","instruction":instruction}))
         );
         assert_eq!(
-            edit(&layout.blocks[2], "03\u{2011}9999\u{f0fc}\t右")
+            edit(&layout.blocks[2], "03\u{2011}9999\u{f0fc}\t右", &|_| false)
                 .unwrap()
+                .nodes
                 .into_iter()
                 .map(|(node, new)| (node.text().unwrap().to_owned(), new))
                 .collect::<Vec<_>>(),
             [("1234".to_owned(), "9999".to_owned())]
+        );
+    }
+
+    /// Two changes around text in another format, or around the result of a
+    /// field, each change their own run.
+    #[test]
+    fn text_between_two_changes_keeps_its_runs() {
+        let body = document(concat!(
+            "<w:p><w:r><w:t>通常の申請は</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>三営業日以内</w:t></w:r><w:r><w:t>に確認し、担当へ回す。</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>第</w:t></w:r><w:r><w:t>12</w:t></w:r><w:r><w:t>版を参照</w:t></w:r></w:p>",
+        ));
+        let xml = Document::parse(&body).unwrap();
+        let layout = layout(&xml, &BTreeMap::new()).unwrap();
+        let field = |node: Node<'_, '_>| node.text() == Some("12");
+        let edited = |block: usize, after: &str| {
+            let edited = edit(&layout.blocks[block], after, &field).unwrap();
+            let nodes: Vec<_> = edited
+                .nodes
+                .into_iter()
+                .map(|(node, new)| (element(node), new))
+                .collect();
+            (nodes, edited.merged)
+        };
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            edited(0, "至急の申請は三営業日以内に承認し、担当へ回す。"),
+            (
+                pairs(&[
+                    ("通常の申請は", "至急の申請は"),
+                    ("に確認し、担当へ回す。", "に承認し、担当へ回す。")
+                ]),
+                vec![]
+            )
+        );
+        assert_eq!(
+            edited(1, "頁12版を見る"),
+            (pairs(&[("第", "頁"), ("版を参照", "版を見る")]), vec![])
+        );
+        // The bold text itself replaced takes the format before it, told.
+        let (_, merged) = edited(0, "至急の申請は即日に承認し、担当へ回す。");
+        assert_eq!(merged, ["三営業日以内"]);
+    }
+
+    /// The document `body` after row `kind` at row `at`.
+    fn row_edited(body: &str, kind: OperationKind, at: u32) -> Result<String> {
+        let xml = Document::parse(body)?;
+        let layout = layout(&xml, &BTreeMap::new())?;
+        let operation = StructuralOperation {
+            id: "op".into(),
+            sheet: "document".into(),
+            kind,
+            at,
+            count: 1,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        };
+        let values = InsertedText::from([(("op".into(), 0, "A".into()), "新".into())]);
+        splice(
+            body,
+            layout.restructure(body, &[&operation], &values)?,
+            "test",
+        )
+    }
+
+    /// A new paragraph or row is not one another author inserted, deleted or
+    /// moved, and takes the format of text that is shown.
+    #[test]
+    fn copied_rows_leave_the_marks_of_tracked_changes() {
+        const MARK: &str = "w:id=\"1\" w:author=\"鈴木\"";
+        let body = document(&format!(
+            "<w:p><w:pPr><w:jc w:val=\"center\"/><w:rPr><w:ins {MARK}/><w:b/><w:rPrChange {MARK}><w:rPr/></w:rPrChange></w:rPr><w:pPrChange {MARK}><w:pPr/></w:pPrChange></w:pPr><w:del {MARK}><w:r><w:rPr><w:strike/></w:rPr><w:delText>旧</w:delText></w:r></w:del><w:ins {MARK}><w:r><w:rPr><w:i/><w:rPrChange {MARK}><w:rPr/></w:rPrChange></w:rPr><w:t>文</w:t></w:r></w:ins></w:p><w:tbl><w:tr><w:trPr><w:cantSplit/><w:del {MARK}/><w:trPrChange {MARK}><w:trPr/></w:trPrChange></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9\"/><w:cellDel {MARK}/></w:tcPr>{}</w:tc></w:tr></w:tbl>",
+            p("行")
+        ));
+        let inserted = row_edited(&body, OperationKind::InsertRows, 2).unwrap();
+        assert!(
+            inserted.contains("<w:p><w:pPr><w:jc w:val=\"center\"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">新</w:t></w:r></w:p>"),
+            "{inserted}"
+        );
+        let inserted = row_edited(&body, OperationKind::InsertRows, 3).unwrap();
+        assert!(
+            inserted.contains("<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9\"/></w:tcPr><w:p><w:r><w:t xml:space=\"preserve\">新</w:t></w:r></w:p></w:tc></w:tr>"),
+            "{inserted}"
+        );
+        assert_eq!(
+            inserted.matches("w:author").count(),
+            body.matches("w:author").count()
+        );
+    }
+
+    /// The text of a text box has rows of its own below the paragraph that
+    /// holds the box: no row goes between them, and the paragraph is not
+    /// deleted from under them.
+    #[test]
+    fn a_paragraph_holding_a_text_box_keeps_its_rows() {
+        let body = document(&format!(
+            "{}<w:p><w:r><w:t>二</w:t></w:r><w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r></w:p>{}",
+            p("一"),
+            p("箱"),
+            p("四")
+        ));
+        let refused = |kind, at| row_edited(&body, kind, at).unwrap_err().to_string();
+        let error = refused(OperationKind::DeleteRows, 2);
+        assert!(
+            error.contains("row 2 holds a text box with the text of row 3"),
+            "{error}"
+        );
+        let error = refused(OperationKind::InsertRows, 3);
+        assert!(
+            error.contains("insert it with --after r3 --style-from r2"),
+            "{error}"
+        );
+        let inserted = row_edited(&body, OperationKind::InsertRows, 2).unwrap();
+        assert!(
+            inserted.contains("一</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">新"),
+            "{inserted}"
+        );
+        assert!(
+            !row_edited(&body, OperationKind::DeleteRows, 1)
+                .unwrap()
+                .contains('一')
         );
     }
 }

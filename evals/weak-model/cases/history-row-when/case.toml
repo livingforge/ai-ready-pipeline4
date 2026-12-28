@@ -1,0 +1,28 @@
+description = "Five versions recorded in their order. The user asks in which version one item was added and how it changed after that. The agent reads the history (by row fits) and names the three versions."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+    ["documents", "versions", "--order", "docs/20260101_設計書XXX.xlsx", "docs/YYY対応版_設計書.xlsx", "docs/2026年度10月_設計書.xlsx", "docs/性能改善_設計書.xlsx", "docs/設計書_確認用.xlsx"],
+]
+prompt = """設計書の画面項目「与信限度額」は、どの版で追加されて、その後どの版でどう変わりましたか？"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/YYY対応版_設計書.xlsx"
+target = "docs/YYY対応版_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/性能改善_設計書.xlsx"
+target = "docs/性能改善_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/設計書_確認用.xlsx"
+target = "docs/設計書_確認用.xlsx"

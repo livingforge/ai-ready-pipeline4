@@ -1,7 +1,8 @@
 //! The steps of `documents edit --steps`: each is one of the documents edit
 //! commands with its options as the members of a mapping, turned into the
 //! command line that command takes. A value may name a member of the result
-//! of an earlier step (`$1.table.range`).
+//! of an earlier step (`$1.table.range`); other texts that start with a dollar
+//! sign, such as `$100` and `$1.50`, are texts.
 use crate::cli::Cli;
 use anyhow::Result;
 use arp4_cli::data::Rejection;
@@ -18,14 +19,23 @@ fn refusal(code: &str, message: String) -> anyhow::Error {
 }
 
 /// The value a step names by `$<step>.<member>...` in the results of the
-/// steps before it, or `value` itself.
+/// steps before it, or `value` itself. The members of a result start with a
+/// letter: `$100` and `$1.50` name none and are texts.
 fn resolved(value: &Value, results: &[Value]) -> Result<Value> {
-    let Some(reference) = value.as_str().and_then(|text| text.strip_prefix('$')) else {
-        return Ok(value.clone());
-    };
-    let (step, path) = reference.split_once('.').unwrap_or((reference, ""));
-    let Ok(step) = step.parse::<usize>() else {
-        // A text that starts with a dollar sign and names no step.
+    let named = value
+        .as_str()
+        .and_then(|text| text.strip_prefix('$'))
+        .and_then(|reference| Some((reference, reference.split_once('.')?)))
+        .filter(|(_, (_, path))| path.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .and_then(|(reference, (step, path))| {
+            let digits = step.bytes().all(|b| b.is_ascii_digit());
+            Some((
+                reference,
+                step.parse::<usize>().ok().filter(|_| digits)?,
+                path,
+            ))
+        });
+    let Some((reference, step, path)) = named else {
         return Ok(value.clone());
     };
     let found = step
@@ -37,8 +47,12 @@ fn resolved(value: &Value, results: &[Value]) -> Result<Value> {
         refusal(
             "invalid_reference",
             format!(
-                "${reference} names no text or number in the result of an earlier step; a reference is $<step number>.<member>, such as $1.table.range, and the steps before this one are 1 to {}",
-                results.len()
+                "${reference} names no text or number in the result of an earlier step; a reference is $<step number>.<member>, such as $1.table.range, and {}. To write this text itself, give it in a command of its own, outside the steps",
+                match results.len() {
+                    0 => "this step has none before it".to_owned(),
+                    1 => "the step before this one is 1".to_owned(),
+                    steps => format!("the steps before this one are 1 to {steps}"),
+                }
             ),
         )
     })
@@ -64,12 +78,13 @@ pub fn takes(words: &str, long: &str) -> bool {
 
 /// The command line of the step `step` on the document named by
 /// `document` (its ID, and `--proposal` for its proposal): the words of its
-/// command, the document and its members as options. Returns the words of
-/// the command with it.
+/// command, the document and its members as options. A text may name what a
+/// step before gave in `results`; a command that is no step has none, and
+/// every text of it is one. Returns the words of the command with it.
 pub fn command_line(
     step: &Value,
     document: &[String],
-    results: &[Value],
+    results: Option<&[Value]>,
 ) -> Result<(String, Vec<String>)> {
     let members = step.as_object().ok_or_else(|| {
         refusal(
@@ -140,7 +155,10 @@ pub fn command_line(
         };
         let flag = matches!(argument.get_action(), clap::ArgAction::SetTrue);
         let mut push = |value: &Value| -> Result<()> {
-            let value = resolved(value, results)?;
+            let value = match results {
+                Some(results) => resolved(value, results)?,
+                None => value.clone(),
+            };
             match (&value, flag) {
                 (Value::Bool(true), true) => arguments.push(format!("--{long}")),
                 (Value::Bool(false), true) | (Value::Null, _) => {}
@@ -199,7 +217,7 @@ mod tests {
     fn a_step_becomes_its_command_with_the_document_first_and_its_members_as_options() {
         let step = json!({"command":"arp4 documents  rows insert ","sheet":"受注","after":"5",
             "count":2,"style_from":"9:10","no_merges":true,"reason":"行を追加"});
-        let (name, arguments) = command_line(&step, &document(), &[]).unwrap();
+        let (name, arguments) = command_line(&step, &document(), Some(&[])).unwrap();
         assert_eq!(name, "rows insert");
         assert_eq!(
             arguments[..6],
@@ -235,7 +253,7 @@ mod tests {
     fn a_text_value_is_passed_as_one_argument_as_it_is() {
         let reason = "say \"no\" -- or --dry-run";
         let step = json!({"command":"rows insert","sheet":"S","reason":reason});
-        let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+        let (_, arguments) = command_line(&step, &document(), Some(&[])).unwrap();
         let at = arguments.iter().position(|a| a == "--reason").unwrap();
         assert_eq!(arguments[at + 1], reason);
         assert!(!arguments.iter().any(|a| a == "--dry-run"));
@@ -245,7 +263,7 @@ mod tests {
     fn flags_are_given_when_true_and_left_out_when_false_or_null() {
         let line = |no_merges: Value| {
             let step = json!({"command":"rows insert","sheet":"S","reason":"r","no_merges":no_merges,"count":null});
-            command_line(&step, &document(), &[]).unwrap().1
+            command_line(&step, &document(), Some(&[])).unwrap().1
         };
         assert!(line(json!(true)).contains(&"--no-merges".to_owned()));
         for absent in [json!(false), Value::Null] {
@@ -259,7 +277,7 @@ mod tests {
     fn a_flag_given_anything_but_true_or_false_is_refused() {
         for value in [json!("yes"), json!(1), json!({"a":1})] {
             let step = json!({"command":"rows insert","no_merges":value});
-            let error = refused(command_line(&step, &document(), &[]));
+            let error = refused(command_line(&step, &document(), Some(&[])));
             assert_eq!(error["code"], "invalid_steps");
             assert!(
                 error["message"]
@@ -275,10 +293,10 @@ mod tests {
     #[test]
     fn a_list_repeats_its_option_and_a_mapping_is_refused() {
         let step = json!({"command":"rows insert","after":["3", 4]});
-        let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+        let (_, arguments) = command_line(&step, &document(), Some(&[])).unwrap();
         assert_eq!(arguments[6..], ["--after", "3", "--after", "4"]);
         let step = json!({"command":"rows insert","after":{"row":3}});
-        let error = refused(command_line(&step, &document(), &[]));
+        let error = refused(command_line(&step, &document(), Some(&[])));
         assert_eq!(error["code"], "invalid_steps");
         assert!(
             error["message"]
@@ -290,7 +308,7 @@ mod tests {
         // A list inside a list is not flattened.
         let step = json!({"command":"rows insert","after":[["3"]]});
         assert_eq!(
-            refused(command_line(&step, &document(), &[]))["code"],
+            refused(command_line(&step, &document(), Some(&[])))["code"],
             "invalid_steps"
         );
     }
@@ -305,7 +323,7 @@ mod tests {
             json!({"command":"arp4 documents"}),
             json!({"command":7}),
         ] {
-            let error = refused(command_line(&step, &document(), &[]));
+            let error = refused(command_line(&step, &document(), Some(&[])));
             assert_eq!(error["code"], "invalid_steps", "{step}: {error}");
         }
     }
@@ -317,7 +335,7 @@ mod tests {
         let error = refused(command_line(
             &json!({"command":"rows append"}),
             &document(),
-            &[],
+            Some(&[]),
         ));
         assert_eq!(error["code"], "invalid_steps");
         let known: Vec<&str> = error["subcommands"]
@@ -345,7 +363,7 @@ mod tests {
     fn the_options_of_the_plan_are_refused_in_a_step() {
         for key in ["document", "proposal", "dry_run", "dry-run", "base"] {
             let step = json!({"command":"rows insert","sheet":"S",(key):true});
-            let error = refused(command_line(&step, &document(), &[]));
+            let error = refused(command_line(&step, &document(), Some(&[])));
             assert_eq!(error["code"], "invalid_steps");
             assert!(
                 error["message"]
@@ -362,7 +380,7 @@ mod tests {
         let error = refused(command_line(
             &json!({"command":"rows insert","colour":"red"}),
             &document(),
-            &[],
+            Some(&[]),
         ));
         assert_eq!(error["message"], "documents rows insert takes no colour");
         let accepted: Vec<&str> = error["accepted"]
@@ -387,7 +405,7 @@ mod tests {
         ];
         let step = json!({"command":"rows insert","after":"$1.table.range","before":"$2.table.range",
             "count":"$1.count","style_from":"$1.table.rows.0.id","no_merges":"$1.written"});
-        let (_, arguments) = command_line(&step, &document(), &results).unwrap();
+        let (_, arguments) = command_line(&step, &document(), Some(&results)).unwrap();
         let options = arguments[6..].join(" ");
         for expected in [
             "--after A1:C4",
@@ -413,21 +431,21 @@ mod tests {
             "$1.table",
             "$1.none",
             "$1.list",
-            "$1",
         ] {
             let step = json!({"command":"rows insert","after":reference});
-            let error = refused(command_line(&step, &document(), &results));
+            let error = refused(command_line(&step, &document(), Some(&results)));
             assert_eq!(error["code"], "invalid_reference", "{reference}");
             let message = error["message"].as_str().unwrap();
             assert!(
-                message.starts_with(reference) && message.ends_with("are 1 to 1"),
+                message.starts_with(reference)
+                    && message.contains("the step before this one is 1."),
                 "{reference}: {message}"
             );
         }
     }
 
-    /// Only a dollar sign followed by a step number is a reference: other
-    /// texts beginning with one are values.
+    /// Only a dollar sign followed by a step number and a member is a
+    /// reference: other texts beginning with one, such as prices, are values.
     #[test]
     fn a_text_starting_with_a_dollar_that_names_no_step_is_taken_as_it_is() {
         for text in [
@@ -436,12 +454,21 @@ mod tests {
             "$ 1.table",
             "$1a.table",
             "$-1.table",
+            "$+1.table",
             "US$5",
+            "$100",
+            "$1",
+            "$1.50",
+            "$1.",
         ] {
             let step = json!({"command":"rows insert","after":text});
-            let (_, arguments) = command_line(&step, &document(), &[]).unwrap();
+            let (_, arguments) = command_line(&step, &document(), Some(&[json!({})])).unwrap();
             assert_eq!(arguments[6..], ["--after", text]);
         }
+        // A command that is no step has no steps before it to name.
+        let step = json!({"command":"rows insert","after":"$1.table.range"});
+        let (_, arguments) = command_line(&step, &document(), None).unwrap();
+        assert_eq!(arguments[6..], ["--after", "$1.table.range"]);
     }
 
     #[test]

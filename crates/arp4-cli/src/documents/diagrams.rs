@@ -9,7 +9,7 @@ use super::*;
 use crate::document_body::{
     Arrow, CHECKBOX, CheckBox, Diagram, DiagramLine, DiagramShape, LineEnd,
 };
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 const EMU_PER_POINT: f64 = 12_700.0;
 /// The maximum digit width of Excel's default font in pixels, which turns
@@ -411,6 +411,26 @@ fn flag(transform: &Value, name: &str) -> bool {
     matches!(transform[name].as_str(), Some("1" | "true"))
 }
 
+/// The transform of a drawing with its turn and flips as the page shows
+/// them: on a slide, with those of the groups holding it.
+fn shown_transform(drawing: &Value) -> Cow<'_, Value> {
+    let (anchor, transform) = (&drawing["anchor"], &drawing["transform"]);
+    if anchor["kind"] != "slide" || !transform.is_object() {
+        return Cow::Borrowed(transform);
+    }
+    let mut shown = transform.clone();
+    shown["rot"] = json!((anchor["rotation"].as_f64().unwrap_or(0.0) * 60_000.0).to_string());
+    for (name, letter) in [("flipH", 'h'), ("flipV", 'v')] {
+        if anchor["group_flip"]
+            .as_str()
+            .is_some_and(|f| f.contains(letter))
+        {
+            shown[name] = json!(if flag(transform, name) { "0" } else { "1" });
+        }
+    }
+    Cow::Owned(shown)
+}
+
 /// The turn of a drawing in degrees.
 fn rotation(transform: &Value) -> f64 {
     transform["rot"]
@@ -648,7 +668,7 @@ pub(super) fn derive(
             let rect = d
                 .rect
                 .filter(|_| matches!(d.role, Role::Shape | Role::Apart))?;
-            Some(rect.turned(rotation(&d.value["transform"])))
+            Some(rect.turned(rotation(&shown_transform(d.value))))
         })
         .collect();
     let squares = Squares::new(
@@ -706,7 +726,7 @@ pub(super) fn derive(
         }
         let points = drawing
             .rect
-            .map(|rect| line_ends(rect, &drawing.value["transform"]));
+            .map(|rect| line_ends(rect, &shown_transform(drawing.value)));
         let mut meets = [
             (points.map(|p| p.0), Meets::Nothing, false),
             (points.map(|p| p.1), Meets::Nothing, false),
@@ -1261,6 +1281,15 @@ mod tests {
             line_ends(rect, &json!({"flipH":"1"})),
             ((10.0, 0.0), (0.0, 4.0))
         );
+        // On a slide, with the turn and flip of the groups holding the line.
+        let grouped = json!({"transform":{"flipH":"1","flipV":"1"},
+            "anchor":{"kind":"slide","rotation":0,"group_flip":"h"}});
+        assert_eq!(
+            line_ends(rect, &shown_transform(&grouped)),
+            ((0.0, 4.0), (10.0, 0.0))
+        );
+        let turned = json!({"transform":{},"anchor":{"kind":"slide","rotation":90}});
+        assert_eq!(rotation(&shown_transform(&turned)), 90.0);
         let (start, end) = line_ends(Rect::new(0.0, 0.0, 10.0, 0.0), &json!({"rot":"5400000"}));
         assert!((start.0 - 5.0).abs() < 1e-9 && (start.1 + 5.0).abs() < 1e-9);
         assert!((end.0 - 5.0).abs() < 1e-9 && (end.1 - 5.0).abs() < 1e-9);

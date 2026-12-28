@@ -79,10 +79,9 @@ impl Material {
             positions: sources["columns"]
                 .as_array()
                 .is_some_and(|columns| columns.iter().any(|c| c == "position")),
-            office: matches!(
-                extension.as_str(),
-                "docx" | "docm" | "pptx" | "pptm" | "pdf"
-            ),
+            office: extension == "pdf"
+                || crate::document_source::WORD_FORMATS.contains(&extension.as_str())
+                || crate::document_source::POWERPOINT_FORMATS.contains(&extension.as_str()),
             revision,
         }
     }
@@ -214,5 +213,11 @@ mod material_tests {
         assert!(cells.contains("Structure visual.graph"));
         assert!(!cells.contains("Native text rows"));
         assert!(!cells.contains("For DOCX/PPTX"));
+        // A template is read like the document made from it.
+        for name in ["spec.dotx", "spec.potm", "spec.PPTX", "spec.pdf"] {
+            let packet = json!({"document":name,"sources":{"columns":[],"tables":[]}});
+            let laid_out = guidance_for(Material::of(&packet, false));
+            assert!(laid_out.contains("For DOCX/PPTX"), "{name}");
+        }
     }
 }

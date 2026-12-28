@@ -80,8 +80,23 @@ impl Workflow {
             .submissions
             .iter()
             .rev()
-            .find(|entry| entry["task"] == id)
-            .unwrap();
+            .find(|entry| entry["task"] == id);
+        let Some(entry) = entry else {
+            // Provider calls that gave no reply submitted nothing.
+            let run = self.state.runs.iter().rev().find(|r| r["task"] == id);
+            let run = run.context("a recorded task without a submission or a run")?;
+            let mut last = json!({});
+            for key in ["accepted", "failure_class", "provider", "model"] {
+                if let Some(value) = run.get(key).filter(|value| !value.is_null()) {
+                    last[key] = value.clone();
+                }
+            }
+            return Ok(
+                json!({"task_id":id,"state":"retired","submission_accepted":null,
+                "last_run":last,"details_command":"history",
+                "meaning":"This task is no longer active and nothing was submitted for it. last_run is its latest provider call."}),
+            );
+        };
         Ok(
             json!({"task_id":id,"stage":entry["stage"],"document":entry["document"],
             "state":"retired","submission_accepted":entry["accepted"],
@@ -359,7 +374,8 @@ impl Workflow {
     /// Fill the CLI-known fields (packet fingerprint, document, review sheet/scope,
     /// repair base, restructure bases) a reply left out, so agents need not copy
     /// references. Supplied references are resolved before validation; work fields such as
-    /// items or links are never defaulted.
+    /// items or links are never defaulted. What a review's packet leaves null, as a global
+    /// review its document, is null in the reply too, whose contract requires it.
     pub(super) fn complete_reply(&self, task: &Task, reply: Value) -> Result<Value> {
         let reply = self.expand_draft(task, reply)?;
         let reply = self.expand_transport_reply(task, reply)?;
@@ -369,7 +385,8 @@ impl Workflow {
         for (key, value) in obj(&self.template(task)?)? {
             let empty = value.as_array().is_some_and(Vec::is_empty)
                 || value.as_object().is_some_and(Map::is_empty);
-            if !empty && !value.is_null() && !fields.contains_key(key) {
+            let known = !empty && (!value.is_null() || task.stage.is_review());
+            if known && !fields.contains_key(key) {
                 fields.insert(key.clone(), value.clone());
             }
         }

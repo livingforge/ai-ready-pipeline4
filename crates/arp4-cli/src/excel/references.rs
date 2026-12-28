@@ -3,6 +3,7 @@
 //! Ranges follow Excel: an insertion inside a range grows it, a deletion
 //! shrinks it, and a fully deleted reference becomes `#REF!`.
 use super::*;
+use foldhash::HashMap;
 use std::sync::LazyLock;
 
 pub(super) const MAX_ROW: u32 = 1_048_576;
@@ -115,7 +116,7 @@ fn span_through(
         }
         ensure!(
             start <= max,
-            "row/column insertion moves a reference beyond the sheet"
+            "row/column insertion moves it beyond the last row or column of the sheet"
         );
     } else {
         let last = at + count - 1;
@@ -225,6 +226,158 @@ pub(super) fn map_format_area(
         areas = areas_through(areas, operation, false, straddle())?;
     }
     Ok(areas)
+}
+
+/// A part of the cells a copy pasted: how far its first cell lies right of
+/// and below the first cell pasted, and where it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Piece {
+    pub(super) right: u32,
+    pub(super) down: u32,
+    pub(super) columns: (u32, u32),
+    pub(super) rows: (u32, u32),
+}
+
+impl Piece {
+    pub(super) fn area(&self) -> Area {
+        Area {
+            columns: Some(self.columns),
+            rows: Some(self.rows),
+        }
+    }
+
+    /// The cells pasted here, of those copied from `source` on.
+    pub(super) fn copied_from(&self, source: Area) -> Area {
+        let (column, row) = (
+            source.first_column() + self.right,
+            source.first_row() + self.down,
+        );
+        Area {
+            columns: Some((column, column + self.columns.1 - self.columns.0)),
+            rows: Some((row, row + self.rows.1 - self.rows.0)),
+        }
+    }
+
+    /// The part of it at `span` of its rows or columns, moved to begin at
+    /// `to`.
+    fn part(self, rows: bool, span: (u32, u32), to: u32) -> Self {
+        let mut part = self;
+        let size = span.1 - span.0;
+        let (offset, over) = if rows {
+            (&mut part.down, &mut part.rows)
+        } else {
+            (&mut part.right, &mut part.columns)
+        };
+        *offset += span.0 - over.0;
+        *over = (to, to + size);
+        part
+    }
+
+    /// The pieces `operation` leaves of it.
+    fn through(self, operation: &StructuralOperation) -> Result<Vec<Self>> {
+        let rows = operation.row_operation();
+        let along = |piece: &Self| if rows { piece.rows } else { piece.columns };
+        let across = if rows { self.columns } else { self.rows };
+        let band = operation.band.unwrap_or((1, u32::MAX));
+        let reached = (across.0.max(band.0), across.1.min(band.1));
+        let target = match operation.kind {
+            OperationKind::MoveColumns { to } => Some(to),
+            _ => None,
+        };
+        if reached.0 > reached.1 || along(&self).1 < operation.at && target.is_none() {
+            return Ok(vec![self]);
+        }
+        let mut pieces = vec![];
+        if across.0 < reached.0 {
+            pieces.push(self.part(!rows, (across.0, reached.0 - 1), across.0));
+        }
+        let piece = self.part(!rows, reached, reached.0);
+        let (first, last) = along(&piece);
+        let (at, count) = (operation.at, operation.count);
+        if let Some(to) = target {
+            let mut start = first;
+            for column in first..=last {
+                let place = moved_column(column, at, count, to);
+                if column == last || moved_column(column + 1, at, count, to) != place + 1 {
+                    let from = moved_column(start, at, count, to);
+                    pieces.push(piece.part(rows, (start, column), from));
+                    start = column + 1;
+                }
+            }
+        } else if operation.insertion() {
+            if first < at {
+                pieces.push(piece.part(rows, (first, at - 1), first));
+            }
+            let start = first.max(at);
+            let max = if rows { MAX_ROW } else { MAX_COLUMN };
+            ensure!(
+                last + count <= max,
+                "row/column insertion moves it beyond the last row or column of the sheet"
+            );
+            pieces.push(piece.part(rows, (start, last), start + count));
+        } else {
+            if first < at {
+                pieces.push(piece.part(rows, (first, at - 1), first));
+            }
+            let start = first.max(at + count);
+            if start <= last {
+                pieces.push(piece.part(rows, (start, last), start - count));
+            }
+        }
+        if reached.1 < across.1 {
+            pieces.push(self.part(!rows, (reached.1 + 1, across.1), reached.1 + 1));
+        }
+        Ok(pieces)
+    }
+}
+
+/// Where the cells pasted at the cell `to`, as many as the range `copied`
+/// has, are after `operations`: in one piece, or in those rows, columns and
+/// cells inserted, deleted or moved among them leave.
+pub(super) fn pasted_pieces(
+    copied: Area,
+    to: Area,
+    operations: &[&StructuralOperation],
+) -> Result<Vec<Piece>> {
+    let size = |span: Option<(u32, u32)>| span.map_or(0, |(first, last)| last - first);
+    let (column, row) = (to.first_column(), to.first_row());
+    let mut pieces = vec![Piece {
+        right: 0,
+        down: 0,
+        columns: (column, column + size(copied.columns)),
+        rows: (row, row + size(copied.rows)),
+    }];
+    for operation in operations {
+        let mut left = vec![];
+        for piece in pieces {
+            left.extend(piece.through(operation)?);
+        }
+        pieces = left;
+    }
+    Ok(pieces)
+}
+
+/// Where the range `copied` the copy `id` reads is after `later`, which have
+/// to leave its cells together and as many.
+pub(super) fn copied_cells(id: &str, copied: Area, later: &[&StructuralOperation]) -> Result<Area> {
+    let pieces = pasted_pieces(copied, copied, later)?;
+    let size = |span: Option<(u32, u32)>| span.map(|(first, last)| last - first);
+    match pieces.as_slice() {
+        [] => bail!(
+            "the cells {id} copies from {} are deleted by a later operation",
+            copied.render()?
+        ),
+        [piece]
+            if size(Some(piece.columns)) == size(copied.columns)
+                && size(Some(piece.rows)) == size(copied.rows) =>
+        {
+            Ok(piece.area())
+        }
+        _ => bail!(
+            "a later operation inserts, deletes or moves rows, columns or cells inside those {id} copies from ({}); record the copy after it",
+            copied.render()?
+        ),
+    }
 }
 
 fn map_area_with(
@@ -964,7 +1117,130 @@ pub(super) fn rewrite_references(
         if operations.is_empty() {
             return Ok(Replacement::Keep);
         }
-        Ok(match map_area(reference.area(), &operations)? {
+        let mapped = map_area(reference.area(), &operations)
+            .with_context(|| format!("the reference {}", reference.render().unwrap_or_default()))?;
+        Ok(match mapped {
+            Some(area) => Replacement::Text(reference.with_area(area).render()?),
+            None => Replacement::Deleted,
+        })
+    })
+}
+
+/// Where lines, rows or columns, were deleted or inserted: at the line `at` of
+/// the earlier version `removed` are gone and `added` came before it.
+pub(crate) struct Shift {
+    pub(crate) at: u32,
+    pub(crate) removed: u32,
+    pub(crate) added: u32,
+}
+
+/// The shifts of the lines of a sheet, looked up by line.
+#[derive(Default)]
+pub(crate) struct Shifts {
+    /// In the order of their lines: the first and the one after the last gone.
+    gone: Vec<(u32, u32)>,
+    /// How far the lines after each shift are moved, by it and those before.
+    sums: Vec<i64>,
+}
+
+impl Shifts {
+    pub(crate) fn new(mut shifts: Vec<Shift>) -> Self {
+        shifts.sort_by_key(|shift| shift.at);
+        let mut sums = vec![];
+        let mut sum = 0;
+        for shift in &shifts {
+            sum += i64::from(shift.added) - i64::from(shift.removed);
+            sums.push(sum);
+        }
+        let gone = shifts.iter().map(|s| (s.at, s.at + s.removed)).collect();
+        Self { gone, sums }
+    }
+
+    /// Where a span goes, as Excel moves it: lines put before its first one
+    /// shift it, those within grow it. None when all of it is deleted.
+    fn span(&self, (mut first, mut last): (u32, u32)) -> Option<(u32, u32)> {
+        let before = |line: u32| self.gone.partition_point(|(at, _)| *at <= line);
+        let mut start = before(first);
+        while start > 0 && first < self.gone[start - 1].1 {
+            first = self.gone[start - 1].1;
+            start = before(first);
+        }
+        let mut end = before(last);
+        while end > 0 && last < self.gone[end - 1].1 {
+            last = self.gone[end - 1].0.checked_sub(1)?;
+            end = before(last);
+        }
+        if first > last {
+            return None;
+        }
+        let moved = |line: u32, shifts: usize| {
+            let by = shifts.checked_sub(1).map_or(0, |last| self.sums[last]);
+            u32::try_from(i64::from(line) + by).ok()
+        };
+        Some((moved(first, start)?, moved(last, end)?))
+    }
+}
+
+/// How the rows and columns of a sheet went from one version to another.
+#[derive(Default)]
+pub(crate) struct Followed {
+    /// The shifts of the rows, of all columns or of those from the first to
+    /// the last alone.
+    pub(crate) rows: Vec<(Option<(u32, u32)>, Shifts)>,
+    pub(crate) columns: Shifts,
+    /// The rows and columns put elsewhere among the others, from and to.
+    pub(crate) moved_rows: HashMap<u32, u32>,
+    pub(crate) moved_columns: HashMap<u32, u32>,
+}
+
+impl Followed {
+    fn area(&self, area: Area) -> Option<Area> {
+        let own = |span: (u32, u32), moved: &HashMap<u32, u32>, shifts: Option<&Shifts>| {
+            let line = moved.get(&span.0).filter(|_| span.0 == span.1);
+            match (line, shifts) {
+                (Some(line), _) => Some((*line, *line)),
+                (None, Some(shifts)) => shifts.span(span),
+                (None, None) => Some(span),
+            }
+        };
+        let rows = self
+            .rows
+            .iter()
+            .find(|(band, _)| match (band, area.columns) {
+                (None, _) => true,
+                (Some((first, last)), Some((a, b))) => *first <= a && b <= *last,
+                _ => false,
+            });
+        Some(Area {
+            rows: match area.rows {
+                Some(span) => Some(own(span, &self.moved_rows, rows.map(|(_, shifts)| shifts))?),
+                None => None,
+            },
+            columns: match area.columns {
+                Some(span) => Some(own(span, &self.moved_columns, Some(&self.columns))?),
+                None => None,
+            },
+        })
+    }
+}
+
+/// A formula of the sheet `sheet` with its references gone where `sheets`, by
+/// their names in lower case, tell their cells went.
+pub(crate) fn follow_formula(
+    formula: &str,
+    sheet: &str,
+    sheets: &HashMap<String, Followed>,
+) -> Result<String> {
+    transform(formula, |target, reference| {
+        let sheet = match target {
+            Target::Local => sheet,
+            Target::Sheet(sheet) => sheet,
+            Target::Opaque => return Ok(Replacement::Keep),
+        };
+        let Some(followed) = sheets.get(&sheet.to_lowercase()) else {
+            return Ok(Replacement::Keep);
+        };
+        Ok(match followed.area(reference.area()) {
             Some(area) => Replacement::Text(reference.with_area(area).render()?),
             None => Replacement::Deleted,
         })
@@ -1274,11 +1550,12 @@ fn map_structured_references(
 }
 
 /// A cell, range, row or column a formula refers to: its sheet (none for
-/// the formula's own, `*` for a 3D or external one) and its rows (none for
-/// whole columns).
+/// the formula's own, `*` for a 3D or external one), its rows (none for
+/// whole columns) and its columns (none for whole rows).
 pub(crate) struct Referenced {
     pub(crate) sheet: Option<String>,
     pub(crate) rows: Option<(u32, u32)>,
+    pub(crate) columns: Option<(u32, u32)>,
 }
 
 /// The references of `formula`, outside string literals, structured
@@ -1294,6 +1571,7 @@ pub(crate) fn referenced(formula: &str) -> Result<Vec<Referenced>> {
                 Target::Opaque => Some("*".to_owned()),
             },
             rows: area.rows,
+            columns: area.columns,
         });
         Ok(Replacement::Keep)
     })?;
@@ -1344,6 +1622,37 @@ mod tests {
 
     /// The cases measured against Excel's cut and insert of rows, with
     /// `=SUM(A5:A10)`, `=A5` and `=A10` on another row.
+    #[test]
+    fn a_reference_follows_the_lines_as_excel_moves_it() {
+        let shift = |at, removed, added| Shift { at, removed, added };
+        let whole = Followed {
+            // Row 3 gone, two rows before row 6, row 20 now row 2.
+            rows: vec![(None, Shifts::new(vec![shift(6, 0, 2), shift(3, 1, 0)]))],
+            moved_rows: [(20, 2)].into_iter().collect(),
+            ..Default::default()
+        };
+        let band = Followed {
+            rows: vec![
+                (Some((1, 3)), Shifts::new(vec![shift(4, 0, 1)])),
+                (Some((4, u32::MAX)), Shifts::default()),
+            ],
+            ..Default::default()
+        };
+        let sheets = [("s".to_owned(), whole), ("t".to_owned(), band)];
+        let sheets = sheets.into_iter().collect();
+        for (sheet, formula, expected) in [
+            ("S", "A2+A3+A4", "A2+#REF!+A3"),
+            ("S", "SUM(A1:A5)", "SUM(A1:A4)"),
+            ("S", "SUM(A4:A6)", "SUM(A3:A7)"),
+            ("S", "$A$20*2", "$A$2*2"),
+            // A table alone shifted takes with it only what lies within.
+            ("S", "T!A5+T!E5+SUM(T!A2:E5)", "T!A6+T!E5+SUM(T!A2:E5)"),
+            ("U", "A9", "A9"),
+        ] {
+            assert_eq!(follow_formula(formula, sheet, &sheets).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn moved_rows_follow_excel() {
         let cases = [
@@ -1556,6 +1865,88 @@ mod tests {
         );
         assert_eq!(map_format_span(3, 4, &insert, false).unwrap(), Some((4, 5)));
         assert_eq!(Area::parse("$B$2:$C$3").unwrap().render().unwrap(), "B2:C3");
+    }
+
+    /// The cells pasted are followed through later operations one by one: the
+    /// parts of them left, each with the cells it was copied from.
+    #[test]
+    fn pasted_cells_are_followed_in_pieces() {
+        let area = |text: &str| Area::parse(text).unwrap();
+        let shift = |mut shifted: StructuralOperation, band| {
+            shifted.band = Some(band);
+            shifted
+        };
+        let insert = |at, count| operation("S", OperationKind::InsertRows, at, count);
+        let delete = |at, count| operation("S", OperationKind::DeleteRows, at, count);
+        let insert_columns = |at, count| operation("S", OperationKind::InsertColumns, at, count);
+        for (operations, expected) in [
+            (vec![], vec!["A1:C3->E5:G7"]),
+            // Above, below and beside the cells.
+            (vec![insert(5, 2)], vec!["A1:C3->E7:G9"]),
+            (vec![insert(8, 2)], vec!["A1:C3->E5:G7"]),
+            (vec![shift(insert(1, 1), (1, 4))], vec!["A1:C3->E5:G7"]),
+            // Among them.
+            (vec![insert(6, 1)], vec!["A1:C1->E5:G5", "A2:C3->E7:G8"]),
+            (vec![delete(6, 1)], vec!["A1:C1->E5:G5", "A3:C3->E6:G6"]),
+            (vec![delete(4, 2)], vec!["A2:C3->E4:G5"]),
+            (vec![delete(5, 3)], vec![]),
+            (
+                vec![operation("S", OperationKind::MoveColumns { to: 9 }, 5, 1)],
+                vec!["A1:A3->I5:I7", "B1:C3->E5:F7"],
+            ),
+            // Cells shifted down in the first column of the three.
+            (
+                vec![shift(insert(6, 2), (1, 5))],
+                vec!["A1->E5", "A2:A3->E8:E9", "B1:C3->F5:G7"],
+            ),
+            (
+                vec![shift(insert_columns(6, 1), (6, 6))],
+                vec!["A1:C1->E5:G5", "A2->E6", "B2:C2->G6:H6", "A3:C3->E7:G7"],
+            ),
+            // One operation after another.
+            (vec![insert(6, 1), delete(5, 2)], vec!["A2:C3->E5:G6"]),
+        ] {
+            let operations: Vec<_> = operations.iter().collect();
+            let pieces = pasted_pieces(area("A1:C3"), area("E5"), &operations).unwrap();
+            let pieces: Vec<_> = pieces
+                .iter()
+                .map(|piece| {
+                    format!(
+                        "{}->{}",
+                        piece.copied_from(area("A1:C3")).render().unwrap(),
+                        piece.area().render().unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(pieces, expected, "{operations:?}");
+        }
+    }
+
+    /// The cells copied are read where they are after the later operations,
+    /// which have to leave them together.
+    #[test]
+    fn copied_cells_are_read_whole_or_not_at_all() {
+        let copied = Area::parse("B3:D5").unwrap();
+        let read = |later: &StructuralOperation| {
+            copied_cells("c", copied, &[later])
+                .map(|area| area.render().unwrap())
+                .map_err(|error| error.to_string())
+        };
+        let insert = |at| operation("S", OperationKind::InsertRows, at, 1);
+        assert_eq!(read(&insert(3)).unwrap(), "B4:D6");
+        assert_eq!(read(&insert(6)).unwrap(), "B3:D5");
+        let mut shifted = operation("S", OperationKind::DeleteColumns, 2, 1);
+        shifted.band = Some((4, 4));
+        for cutting in [
+            insert(4),
+            operation("S", OperationKind::DeleteRows, 5, 3),
+            shifted,
+        ] {
+            let refused = read(&cutting).unwrap_err();
+            assert!(refused.contains("record the copy after it"), "{refused}");
+        }
+        let gone = read(&operation("S", OperationKind::DeleteRows, 1, 9)).unwrap_err();
+        assert!(gone.contains("are deleted by a later operation"), "{gone}");
     }
 
     #[test]

@@ -281,10 +281,15 @@ fn dash(drawing: &Value, width: f64) -> String {
     format!(r#" stroke-dasharray="{}""#, scaled.join(" "))
 }
 
-/// Whether a drawing is flipped horizontally and vertically.
+/// Whether a drawing is flipped horizontally and vertically, by itself and
+/// by the groups of a slide holding it.
 fn transform_flips(drawing: &Value) -> (bool, bool) {
     let transform = &drawing["transform"];
-    (flag(&transform["flipH"]), flag(&transform["flipV"]))
+    let groups = drawing["anchor"]["group_flip"].as_str().unwrap_or_default();
+    (
+        flag(&transform["flipH"]) != groups.contains('h'),
+        flag(&transform["flipV"]) != groups.contains('v'),
+    )
 }
 
 /// A connector: the line from its start to its end, bent or curved as its
@@ -472,6 +477,9 @@ mod tests {
             horizontal: "left",
             vertical: "flex-start",
         };
+        let mut grouped = drawing.clone();
+        grouped["anchor"] = json!({"group_flip":"hv"});
+        assert_eq!(transform_flips(&grouped), (true, false));
         let svg = connector(&drawing, rect, 90.0, &defaults);
         assert!(
             svg.contains(

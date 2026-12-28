@@ -11,7 +11,7 @@ const EMU_PER_POINT: f64 = 12_700.0;
 const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 /// Whether `node` is a drawing object of a shape tree.
-fn object(node: Node<'_, '_>) -> bool {
+pub(super) fn object(node: Node<'_, '_>) -> bool {
     node.tag_name().namespace() == Some(PRESENTATION)
         && matches!(
             node.tag_name().name(),
@@ -32,8 +32,16 @@ fn in_later_branch(node: Node<'_, '_>) -> bool {
     })
 }
 
+/// The drawing objects of the shape tree `tree` a reader shows, in order.
+pub(super) fn objects_of<'a, 'input>(
+    tree: Node<'a, 'input>,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    tree.descendants()
+        .filter(|n| object(*n) && !hidden_copy(*n, "pptx") && !in_later_branch(*n))
+}
+
 /// The non-visual properties (`p:cNvPr`) of an object.
-fn properties<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+pub(super) fn properties<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
     node.children()
         .find(|n| n.tag_name().name().starts_with("nv"))?
         .children()
@@ -61,41 +69,237 @@ fn pair(node: Option<Node<'_, '_>>, x: &str, y: &str) -> Option<(f64, f64)> {
     ))
 }
 
-/// An object's box in EMU as (left, top, width, height), mapped out of the
-/// groups that hold it into slide coordinates.
-pub(super) fn slide_box(node: Node<'_, '_>) -> Option<[f64; 4]> {
-    let xfrm = transform(node)?;
-    let child = |name: &str| xfrm.children().find(|n| n.has_tag_name((DRAWING, name)));
-    let (x, y) = pair(child("off"), "x", "y")?;
-    let (w, h) = pair(child("ext"), "cx", "cy")?;
-    let mut area = [x, y, w, h];
-    for group in node
-        .ancestors()
+/// Where an object is: its box in EMU as it is before its turn, its turn in
+/// degrees clockwise about the middle of the box, and whether it is flipped
+/// across and down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Place {
+    pub area: [f64; 4],
+    pub rotation: f64,
+    pub flips: [bool; 2],
+}
+
+impl Place {
+    /// The place the transform of `node` gives it, in the coordinates of the
+    /// group holding it. None for a placeholder placed by its layout.
+    pub fn read(node: Node<'_, '_>) -> Option<Self> {
+        let xfrm = transform(node)?;
+        let child = |name: &str| xfrm.children().find(|n| n.has_tag_name((DRAWING, name)));
+        let (x, y) = pair(child("off"), "x", "y")?;
+        let (w, h) = pair(child("ext"), "cx", "cy")?;
+        Some(Self {
+            area: [x, y, w, h],
+            ..Self::turn(node)
+        })
+    }
+
+    /// The turn and flips the transform of `node` gives it, with an empty box.
+    pub fn turn(node: Node<'_, '_>) -> Self {
+        let xfrm = transform(node);
+        let attribute = |name: &str| xfrm.and_then(|x| x.attribute(name));
+        Self {
+            area: [0.0; 4],
+            rotation: attribute("rot")
+                .and_then(|r| r.parse::<f64>().ok())
+                .map_or(0.0, |r| r / 60_000.0),
+            flips: ["flipH", "flipV"]
+                .map(|name| attribute(name).is_some_and(|v| matches!(v, "1" | "true"))),
+        }
+    }
+
+    fn center(&self) -> (f64, f64) {
+        let [x, y, w, h] = self.area;
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    /// The point `at` of the object, counted from its middle in halves of its
+    /// box (-1 to 1), as its flips and its turn place it.
+    pub fn point(&self, at: (f64, f64)) -> (f64, f64) {
+        let sign = |flip: bool| if flip { -1.0 } else { 1.0 };
+        let (cx, cy) = self.center();
+        let (dx, dy) = turned(
+            (
+                at.0 * sign(self.flips[0]) * self.area[2] / 2.0,
+                at.1 * sign(self.flips[1]) * self.area[3] / 2.0,
+            ),
+            self.rotation,
+        );
+        (cx + dx, cy + dy)
+    }
+
+    /// The point of the object at `point`: the reverse of [`Place::point`].
+    pub fn at(&self, point: (f64, f64)) -> (f64, f64) {
+        let (cx, cy) = self.center();
+        let (dx, dy) = turned((point.0 - cx, point.1 - cy), -self.rotation);
+        let part = |d: f64, size: f64, flip: bool| {
+            let part = if size == 0.0 { 0.0 } else { d * 2.0 / size };
+            if flip { -part } else { part }
+        };
+        (
+            part(dx, self.area[2], self.flips[0]),
+            part(dy, self.area[3], self.flips[1]),
+        )
+    }
+
+    /// The line of this place's turn from `start` to `end`: its box and flips.
+    pub fn between(&self, start: (f64, f64), end: (f64, f64)) -> Self {
+        let (dx, dy) = turned((end.0 - start.0, end.1 - start.1), -self.rotation);
+        let (w, h) = (dx.abs(), dy.abs());
+        // A line along an axis keeps the flip it has across it.
+        let flip = |d: f64, old: bool| if d.abs() < 0.5 { old } else { d < 0.0 };
+        Self {
+            area: [
+                (start.0 + end.0 - w) / 2.0,
+                (start.1 + end.1 - h) / 2.0,
+                w,
+                h,
+            ],
+            rotation: self.rotation,
+            flips: [flip(dx, self.flips[0]), flip(dy, self.flips[1])],
+        }
+    }
+}
+
+/// The vector `(x, y)` turned by `degrees` clockwise on the slide.
+fn turned((x, y): (f64, f64), degrees: f64) -> (f64, f64) {
+    if degrees == 0.0 {
+        return (x, y);
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+/// A group: its place, and the box its members are laid out in
+/// (`a:chOff`, `a:chExt`), which its own box shows scaled, flipped and turned.
+pub(super) struct Frame {
+    place: Place,
+    members: [f64; 4],
+}
+
+impl Frame {
+    /// The frame of the group `node` at `place`. None for a group that does
+    /// not map its members.
+    pub fn of(node: Node<'_, '_>, place: Option<Place>) -> Option<Self> {
+        let xfrm = transform(node)?;
+        let child = |name: &str| xfrm.children().find(|n| n.has_tag_name((DRAWING, name)));
+        let (x, y) = pair(child("chOff"), "x", "y")?;
+        let (w, h) = pair(child("chExt"), "cx", "cy")?;
+        Some(Self {
+            place: place?,
+            members: [x, y, w, h],
+        })
+    }
+
+    fn scales(&self) -> [f64; 2] {
+        [2, 3].map(|i| {
+            if self.members[i] == 0.0 {
+                1.0
+            } else {
+                self.place.area[i] / self.members[i]
+            }
+        })
+    }
+
+    fn plain(&self) -> bool {
+        self.place.rotation == 0.0 && self.place.flips == [false; 2]
+    }
+
+    /// The turn of a member turned by `rotation`, or back again: a group
+    /// flipped one way turns its members the other way round.
+    fn mirrored(&self, rotation: f64) -> f64 {
+        if self.place.flips[0] == self.place.flips[1] {
+            rotation
+        } else {
+            -rotation
+        }
+    }
+
+    /// Where a member at `place` is in the coordinates the group is in.
+    pub fn outside(&self, place: Place) -> Place {
+        let [sx, sy] = self.scales();
+        let [x, y, w, h] = place.area;
+        let scaled = Place {
+            area: [
+                self.place.area[0] + (x - self.members[0]) * sx,
+                self.place.area[1] + (y - self.members[1]) * sy,
+                w * sx,
+                h * sy,
+            ],
+            ..place
+        };
+        if self.plain() {
+            return scaled;
+        }
+        let ((cx, cy), (gx, gy)) = (scaled.center(), self.place.center());
+        let sign = |flip: bool| if flip { -1.0 } else { 1.0 };
+        let (dx, dy) = turned(
+            (
+                (cx - gx) * sign(self.place.flips[0]),
+                (cy - gy) * sign(self.place.flips[1]),
+            ),
+            self.place.rotation,
+        );
+        let [_, _, w, h] = scaled.area;
+        Place {
+            area: [gx + dx - w / 2.0, gy + dy - h / 2.0, w, h],
+            rotation: (self.place.rotation + self.mirrored(place.rotation)).rem_euclid(360.0),
+            flips: [0, 1].map(|i| place.flips[i] != self.place.flips[i]),
+        }
+    }
+
+    /// Where an object at `place`, in the coordinates the group is in, is as
+    /// a member of it: the reverse of [`Frame::outside`].
+    pub fn inside(&self, place: Place) -> Place {
+        let mut own = place;
+        if !self.plain() {
+            let ((cx, cy), (gx, gy)) = (place.center(), self.place.center());
+            let (dx, dy) = turned((cx - gx, cy - gy), -self.place.rotation);
+            let sign = |flip: bool| if flip { -1.0 } else { 1.0 };
+            let [_, _, w, h] = place.area;
+            own = Place {
+                area: [
+                    gx + dx * sign(self.place.flips[0]) - w / 2.0,
+                    gy + dy * sign(self.place.flips[1]) - h / 2.0,
+                    w,
+                    h,
+                ],
+                rotation: self
+                    .mirrored(place.rotation - self.place.rotation)
+                    .rem_euclid(360.0),
+                flips: [0, 1].map(|i| place.flips[i] != self.place.flips[i]),
+            };
+        }
+        let [sx, sy] = self.scales();
+        let [x, y, w, h] = own.area;
+        Place {
+            area: [
+                self.members[0] + (x - self.place.area[0]) / sx,
+                self.members[1] + (y - self.place.area[1]) / sy,
+                w / sx,
+                h / sy,
+            ],
+            ..own
+        }
+    }
+}
+
+/// The groups holding `node`, the nearest first.
+pub(super) fn groups_of<'a, 'input>(
+    node: Node<'a, 'input>,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    node.ancestors()
         .skip(1)
         .filter(|n| n.has_tag_name((PRESENTATION, "grpSp")))
-    {
-        let Some(xfrm) = transform(group) else {
-            continue;
-        };
-        let child = |name: &str| xfrm.children().find(|n| n.has_tag_name((DRAWING, name)));
-        let (Some(off), Some(ext), Some(child_off), Some(child_ext)) = (
-            pair(child("off"), "x", "y"),
-            pair(child("ext"), "cx", "cy"),
-            pair(child("chOff"), "x", "y"),
-            pair(child("chExt"), "cx", "cy"),
-        ) else {
-            continue;
-        };
-        let scale = |ext: f64, child: f64| if child == 0.0 { 1.0 } else { ext / child };
-        let (sx, sy) = (scale(ext.0, child_ext.0), scale(ext.1, child_ext.1));
-        area = [
-            off.0 + (area[0] - child_off.0) * sx,
-            off.1 + (area[1] - child_off.1) * sy,
-            area[2] * sx,
-            area[3] * sy,
-        ];
-    }
-    Some(area)
+}
+
+/// Where an object is on the slide, mapped out of the groups that hold it.
+pub(super) fn slide_place(node: Node<'_, '_>) -> Option<Place> {
+    let place = Place::read(node)?;
+    Some(
+        groups_of(node)
+            .filter_map(|group| Frame::of(group, Place::read(group)))
+            .fold(place, |place, frame| frame.outside(place)),
+    )
 }
 
 fn points(emu: f64) -> Value {
@@ -201,10 +405,7 @@ pub(super) fn drawings(
     else {
         return Ok(objects);
     };
-    for node in tree
-        .descendants()
-        .filter(|n| object(*n) && !hidden_copy(*n, "pptx") && !in_later_branch(*n))
-    {
+    for node in objects_of(tree) {
         let property = properties(node);
         let raw_id = property.and_then(|p| p.attribute("id")).unwrap_or("0");
         let kind = match node.tag_name().name() {
@@ -222,17 +423,28 @@ pub(super) fn drawings(
             .and_then(|p| p.attribute("id"))
             .map(|id| format!("{part}#{id}"));
         let xfrm = transform(node);
-        let rotation = xfrm
-            .and_then(|x| x.attribute("rot"))
-            .and_then(|r| r.parse::<f64>().ok())
-            .map_or(json!(0), |r| crate::fonts::size_value(r / 60_000.0));
-        let anchor = match slide_box(node) {
-            Some([left, top, width, height]) => {
-                json!({"kind":"slide","left":points(left),"top":points(top),"width":points(width),"height":points(height),"rotation":rotation})
+        let anchor = match slide_place(node) {
+            Some(place) => {
+                let [left, top, width, height] = place.area.map(points);
+                let mut anchor = json!({"kind":"slide","left":left,"top":top,"width":width,"height":height,
+                    "rotation":crate::fonts::size_value(place.rotation)});
+                // The transform holds the object's own flips; the groups
+                // holding it may flip it once more.
+                let own = Place::turn(node).flips;
+                let flip: String = [("h", 0), ("v", 1)]
+                    .iter()
+                    .filter(|(_, i)| place.flips[*i] != own[*i])
+                    .map(|(letter, _)| *letter)
+                    .collect();
+                if !flip.is_empty() {
+                    anchor["group_flip"] = json!(flip);
+                }
+                anchor
             }
             // A placeholder without a transform sits where its layout puts it.
             None => {
-                json!({"kind":"slide","left":null,"top":null,"width":null,"height":null,"rotation":rotation})
+                json!({"kind":"slide","left":null,"top":null,"width":null,"height":null,
+                    "rotation":crate::fonts::size_value(Place::turn(node).rotation)})
             }
         };
         let transform = xfrm.map(|n| {
@@ -506,11 +718,55 @@ pub(super) fn media(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             continue;
         }
         ensure!(
-            entry.size() <= 256 * 1024 * 1024,
+            entry.size() <= super::MAX_PART_BYTES,
             "PowerPoint image exceeds size budget"
         );
         let bytes = super::read_entry(&mut entry)?;
         media.insert(name, bytes);
     }
     Ok(media)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_scales_flips_and_turns_its_members_and_back() {
+        let frame = Frame {
+            place: Place {
+                area: [100.0, 100.0, 200.0, 100.0],
+                rotation: 90.0,
+                flips: [true, false],
+            },
+            members: [0.0, 0.0, 100.0, 50.0],
+        };
+        // The member at the group's top left is at its top right when
+        // flipped, and at the bottom right when then turned.
+        let member = Place {
+            area: [0.0, 0.0, 20.0, 10.0],
+            rotation: 30.0,
+            flips: [false, true],
+        };
+        let shown = frame.outside(member);
+        assert_eq!(shown.rotation, 60.0);
+        assert_eq!(shown.flips, [true, true]);
+        for (value, expected) in shown.area.iter().zip([220.0, 220.0, 40.0, 20.0]) {
+            assert!((value - expected).abs() < 1e-9, "{shown:?}");
+        }
+        let back = frame.inside(shown);
+        assert_eq!((back.rotation, back.flips), (30.0, [false, true]));
+        for (value, expected) in back.area.iter().zip(member.area) {
+            assert!((value - expected).abs() < 1e-9, "{back:?}");
+        }
+        let point = shown.point((0.4, -1.0));
+        let at = shown.at(point);
+        assert!((at.0 - 0.4).abs() < 1e-9 && (at.1 + 1.0).abs() < 1e-9);
+        // A line of the same turn between its corners is the shape's box.
+        let line = shown.between(shown.point((-1.0, -1.0)), shown.point((1.0, 1.0)));
+        assert_eq!(line.flips, shown.flips);
+        for (value, expected) in line.area.iter().zip(shown.area) {
+            assert!((value - expected).abs() < 1e-9, "{line:?}");
+        }
+    }
 }

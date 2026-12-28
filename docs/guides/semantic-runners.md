@@ -10,7 +10,7 @@
 arp4 spec workflow --root C:/my-project run --provider claude-code --executable C:/tools/claude.exe --model <モデル名> --max-calls 1 --max-budget-usd 2 --timeout 900
 ```
 
-新しい一時ディレクトリでツール・hooks・MCP・セッション保存を無効にして起動します。渡す環境変数は、起動に必要なもの、Claude Code 自身の設定（`ANTHROPIC_`・`CLAUDE_` で始まるもの）、プロキシと証明書の設定、`--pass-env` で名指ししたものだけです。Bedrock や Vertex の認証情報など、ほかの環境変数が必要な場合は `--pass-env <名前>` を追加します。段階別effortと出力トークン設定を渡し、stream-jsonの成功結果だけを受け取ります。ツール呼び出しや不完全なJSONは拒否し、既定では有料の整形し直しを行いません。通常の予算は1呼び出しごとの設定です。出力上限・予算の停止動作はサービス側の実装に依存します。実行記録の `usage` はClaude Codeの `modelUsage` を合計した `inputTokens`・`outputTokens` などで保存するため、`token_usage_complete` ではトークン未計測に数えます。
+新しい一時ディレクトリでツール・hooks・MCP・セッション保存を無効にして起動します。渡す環境変数は、起動に必要なもの、Claude Code 自身の設定（`ANTHROPIC_`・`CLAUDE_` で始まるもの）、プロキシと証明書の設定、操作ログで結び付けるための `ARP4_ACTOR`・`ARP4_SESSION`、`--pass-env` で名指ししたものだけです。Bedrock や Vertex の認証情報など、ほかの環境変数が必要な場合は `--pass-env <名前>` を追加します。段階別effortと出力トークン設定を渡し、stream-jsonの成功結果だけを受け取ります。ツール呼び出しや不完全なJSONは拒否し、既定では有料の整形し直しを行いません。通常の予算は1呼び出しごとの設定です。出力上限・予算の停止動作はサービス側の実装に依存します。実行記録の `usage` はClaude Codeの `modelUsage` を合計した `inputTokens`・`outputTokens` などで保存するため、`token_usage_complete` ではトークン未計測に数えます。
 
 ## 共通JSON方式の外部プログラム
 
@@ -19,6 +19,8 @@ arp4 spec workflow --root C:/my-project run --provider command --executable C:/t
 ```
 
 この接続方式に合わせたアダプターを用意すれば、別のAI CLIやAPIを利用できます。任意のAI CLIにそのまま共通プロトコルが通じるわけではありません。実行ファイルと各引数を個別に指定し、ARP4はシェル展開を行いません。相対引数は一時作業ディレクトリ基準になるため、必要なファイルは絶対パスで指定します。
+
+アダプターに渡す環境変数は、起動に必要なもの、`LC_` で始まるもの、操作ログで結び付けるための `ARP4_ACTOR`・`ARP4_SESSION`、`--pass-env` で名指ししたものだけです。APIキーやプロキシの設定を環境変数から読むアダプターでは、それぞれ `--pass-env <名前>` を指定します。
 
 アダプターは標準入力からUTF-8のJSONを1つ読み取ります。
 
@@ -88,4 +90,4 @@ task・context・previous_reply・draftにある識別子は、対話CLIと共�
 
 `--total-budget-usd` は同じワークフローで `run` が呼び出したrunnerの過去の報告費用を含めて残額を計算し（対話型Agent・外部からの提出の `reported_cost_usd` は含めません）、呼び出し予算を残額以下に制限します。不明な過去費用は推測せず停止します。失敗した呼び出しなどで費用が記録されなかったrunは、請求記録などで実際の金額を確認し、`record-usage --task <ID> --run <番号> --usage-file cost.json --actor <担当> --reason <確認元>`（`cost.json` は `{"reported_cost_usd": 0.42}`）で申告すると総予算の計算に含まれます。番号はhistoryの `runs[].run` です。申告できるのは費用が未記録のrunだけで、同じ値の再送は変更せず、別の値への上書きは拒否します。申告した担当と理由はhistoryの `cost_declaration` に残ります。ARP4は申告額の正しさを確認しません。使い切った状態ではモデルを呼ばず、明示的に上限を変更したrunで続行できます。実際の課金停止は外部サービスの機構に依存します。commandでは1回予算・総予算とも指定を拒否します。
 
-明示的な `--max-retries N` は一時障害、JSON不正、返信検証違反を同じrun内で最大N回再試行します。すべてmax-callsに含みます。出力上限、予算、タイムアウト、原因不明の失敗は同じ条件で再試行しません。停止原因はfailure_classに保存し、次の呼び出しには拒否返信と診断を渡します。
+明示的な `--max-retries N` は、Claude Codeが報告した一時障害、JSON不正、診断付きの返信検証違反（`reply_validation_failed`）などを同じrun内で最大N回再試行します。`command` の非ゼロ終了は、理由が一時障害でも再試行しません。packetの不一致や監査範囲の違反も再試行しません。すべてmax-callsに含みます。出力上限、予算、タイムアウト、原因不明の失敗は同じ条件で再試行しません。停止原因はfailure_classに保存し、次の呼び出しには拒否返信と診断を渡します。

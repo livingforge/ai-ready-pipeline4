@@ -32,9 +32,9 @@
 | `surface/skills/arp4/references/` のその他 | 原本・設計書・台帳の操作手順とCLI応答の読み方。用途別に分け、親は依頼に該当する資料だけを読む |
 | `surface/skills/arp4/references/structure-interpretation.md` | 構造解釈の進行。照合の基準は構造解釈の作成担当の定義に置き、担当を起動できない環境では親がその定義を読む |
 | `surface/agents/*/body.md` | 各担当の判断基準と担当範囲 |
-| `surface/agents/common.md` | handoffからの読取・検証・提出・結果報告 |
+| `surface/agents/common.md` | handoffからの読取・検証・提出・結果報告（`arp4-worker`・`arp4-reviewer` に組み込む） |
 
-担当は親のスキル全文を引き継がず、handoffを受けてreadから原文と返信契約を取得します。共通手順は生成時に各ホストのAgent定義へ組み込むため、担当が別のスキルを発見・読み込みできることには依存しません。契約の一覧はCLIから供給し、Agent原稿では判断基準を維持します。
+workflowの担当は親のスキル全文を引き継がず、handoffを受けてreadから原文と返信契約を取得します。共通手順は生成時に各ホストのAgent定義へ組み込むため、担当が別のスキルを発見・読み込みできることには依存しません。契約の一覧はCLIから供給し、Agent原稿では判断基準を維持します。
 
 この分け方は、[OpenAIのスキル設計](https://learn.chatgpt.com/docs/build-skills)にある必要時の詳細読み込みと、[カスタムAgentの設計](https://learn.chatgpt.com/docs/agent-configuration/subagents)にある限定した役割・責務に沿ったものです。小さな手順ごとにスキルや担当を増やす必要はありません。
 

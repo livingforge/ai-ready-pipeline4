@@ -2,8 +2,8 @@
 
 採用済み文書の変更を export し、描画した画像で表示を確認して原本へ apply する。まだ取り込んでいない原本を変更するときは、先に `documents import <原本> --adopt` で採用してから編集する（`documents status <文書ID>` は取り込み前の原本を `not_imported` と返し、`next_actions` に取り込むコマンドを示す）。反映は次の手順で行う。
 
-1. `documents export <文書ID> --reviewer <担当> --out`（`--out` にファイルを付けなければ `.arp/cache/export/<原本の名前>` に書く。付けるなら `.arp/cache/export/` の中の新しい名前で原本と同じ拡張子）: レビューを記録し、変更を書いた新しいファイルとその `.report.json` を作り、変更箇所をPNGに描画する。応答の `render.images[].image` が描画した画像のパスで、Excelは、変更が40行以内に収まるシートはその周囲の範囲（`range`）を、離れた行にわたるシートは表の見出し行（`heading_rows`）と変更のある行（`rows`）だけを40行ずつ並べて描き、全体で10枚まで（行・列・図形を変えたシートは使用範囲）。Word・PowerPoint・PDFは先頭から10ページまで。Excelで11枚目からの箇所は `render.unrendered.places` に範囲か行だけが入る。
-2. `render.images` の画像をすべて、画像の閲覧機能で実際に開き、変更箇所と周囲の折り返し・はみ出し・結合・印刷配置を確認する。画像ごとに別の変更が描かれているので、1枚を見ても残りを確認したことにはならない。`render.unrendered` があるときは、その箇所も `documents render` で描画して開くか、画像で確かめていない変更を `--reason` に書く。
+1. `documents export <文書ID> --reviewer <担当> --out`（`--out` にファイルを付けなければ `.arp/cache/export/<原本の名前>` に書く。付けるなら `.arp/cache/export/` の中の新しい名前で原本と同じ拡張子）: レビューを記録し、変更を書いた新しいファイルとその `.report.json` を作り、変更箇所をPNGに描画する。応答の `render.images[].image` が描画した画像のパスで、Excelは、変更が40行以内に収まるシートはその周囲の範囲（`range`）を、離れた行にわたるシートは表の見出し行（`heading_rows`）と変更のある行（`rows`）だけを40行ずつ並べて描き、全体で10枚まで（行・列・書式・図形などの操作を記録したシートは使用範囲）。Word・PowerPoint・PDFは先頭から10ページまでで（変更の場所によらない）、残りのページは `render.unrendered_pages` に示される。Excelで11枚目からの箇所は `render.unrendered.places` に範囲か行だけが入る。
+2. `render.images` の画像をすべて、画像の閲覧機能で実際に開き、変更箇所と周囲の折り返し・はみ出し・結合・印刷配置を確認する。画像ごとに別の変更が描かれているので、1枚を見ても残りを確認したことにはならない。`render.unrendered` か `render.unrendered_pages` があるときは、その箇所も `documents render` で描画して開くか、画像で確かめていない変更を `--reason` に書く。
 3. `documents apply <文書ID> --reason "<画像で確認した範囲と結果>" --layout-reviewed`（確認者はexportで記録した担当。別の担当が確認したときだけ `--reviewer <担当>` を付ける）: 1のファイルを確認済みとして記録し、原本へ書き、原本を再抽出して採用する（応答 `state: adopted`）。出力ファイルのパスやハッシュを渡す必要はない。applyは、文書の今の内容から作られた最新のexportを使う。
 
 Excelのexportは、書き出したファイルが原本の様式を保っているかも確かめ、崩れている箇所を応答とreportの `form_differences` に並べる（なければこのキーは出ない）。あるうちは apply が `form_differs` で拒否するので、直してから export し直す。

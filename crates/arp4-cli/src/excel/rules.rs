@@ -116,6 +116,9 @@ fn through(rule: Rule, operation: &StructuralOperation, sheet: &str) -> Result<V
     let single = std::slice::from_ref(operation);
     let rewrite = |formula: &str| rewrite_references(formula, Some(sheet), single);
     let anchor = top_left(*rule.areas.first().context("rule without ranges")?);
+    if let OperationKind::MoveColumns { to } = operation.kind {
+        return moved_columns(rule, operation, to, sheet);
+    }
     if operation.whole() {
         let sqref = rule
             .areas
@@ -250,6 +253,85 @@ fn through(rule: Rule, operation: &StructuralOperation, sheet: &str) -> Result<V
     Ok(rules)
 }
 
+/// [`through`] for columns moved before the column `to`: the columns whose
+/// formulas still read alike stay one rule.
+fn moved_columns(
+    rule: Rule,
+    operation: &StructuralOperation,
+    to: u32,
+    sheet: &str,
+) -> Result<Vec<Rule>> {
+    let single = std::slice::from_ref(operation);
+    let base = top_left(*rule.areas.first().context("rule without ranges")?);
+    let mut rules: Vec<Rule> = vec![];
+    for area in rule.areas {
+        let columns = area.columns.filter(|_| !rule.formulas.is_empty());
+        let Some((first, last)) = columns else {
+            let moved = map_area(area, &[operation])?.context("moved range lost")?;
+            let formulas = rule
+                .formulas
+                .iter()
+                .map(|formula| rewrite_references(formula, Some(sheet), single))
+                .collect::<Result<_>>()?;
+            rules.push(Rule {
+                areas: vec![moved],
+                formulas,
+            });
+            continue;
+        };
+        // The range moves as one, or the move is refused.
+        map_area(area, &[operation])?;
+        for column in first..=last {
+            let place = moved_column(column, operation.at, operation.count, to);
+            let formulas = rule
+                .formulas
+                .iter()
+                .map(|formula| {
+                    let seen = shift_relative(
+                        formula,
+                        i64::from(area.first_row()) - i64::from(base.1),
+                        i64::from(column) - i64::from(base.0),
+                    )?;
+                    rewrite_references(&seen, Some(sheet), single)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let moved = Area {
+                columns: Some((place, place)),
+                rows: area.rows,
+            };
+            // Beside the column before it, one range with it.
+            if let Some(last) = rules.last_mut()
+                && let Some(before) = last.areas.last_mut()
+                && before.rows == moved.rows
+                && before.columns.is_some_and(|(_, end)| end + 1 == place)
+            {
+                let origin = top_left(last.areas[0]);
+                let mut alike = true;
+                for (held, formula) in last.formulas.iter().zip(&formulas) {
+                    alike &= shift_relative(
+                        held,
+                        i64::from(area.first_row()) - i64::from(origin.1),
+                        i64::from(place) - i64::from(origin.0),
+                    )? == *formula;
+                }
+                if alike {
+                    if let Some(columns) =
+                        last.areas.last_mut().and_then(|area| area.columns.as_mut())
+                    {
+                        columns.1 = place;
+                    }
+                    continue;
+                }
+            }
+            rules.push(Rule {
+                areas: vec![moved],
+                formulas,
+            });
+        }
+    }
+    Ok(rules)
+}
+
 /// Whether the band of `operation` holds `area` across.
 fn area_held(area: Area, operation: &StructuralOperation) -> bool {
     let Some((first, last)) = operation.band else {
@@ -272,7 +354,9 @@ fn map_area_with_formatting(area: Area, operation: &StructuralOperation) -> Resu
 
 /// The texts of a rule element its formulas are written in: formula
 /// elements, and thresholds that are not plain numbers.
-fn formula_places<'a>(element: Node<'a, 'a>) -> Vec<(std::ops::Range<usize>, String, bool)> {
+pub(super) fn formula_places<'a>(
+    element: Node<'a, 'a>,
+) -> Vec<(std::ops::Range<usize>, String, bool)> {
     let mut places = vec![];
     for node in element.descendants().filter(Node::is_element) {
         let name = node.tag_name().name();
@@ -295,6 +379,95 @@ fn formula_places<'a>(element: Node<'a, 'a>) -> Vec<(std::ops::Range<usize>, Str
         }
     }
     places
+}
+
+/// The rules writing the one over `areas` whose `formulas` are seen from the
+/// cell `base` (column, row): each a list of ranges and the formulas as seen
+/// from the top left of the first. A program may read relative formulas from
+/// the first range or from the top left of all of them, so the two are made
+/// the same cell; where no range starts there, each range is written as its
+/// own rule.
+pub(super) fn from_corner(
+    mut areas: Vec<Area>,
+    formulas: Vec<String>,
+    base: (u32, u32),
+) -> Result<Vec<(Vec<Area>, Vec<String>)>> {
+    let seen_from = |cell: (u32, u32)| -> Result<Vec<String>> {
+        formulas
+            .iter()
+            .map(|formula| {
+                shift_relative(
+                    formula,
+                    i64::from(cell.1) - i64::from(base.1),
+                    i64::from(cell.0) - i64::from(base.0),
+                )
+            })
+            .collect()
+    };
+    let Some(first) = areas.first().map(|area| top_left(*area)) else {
+        return Ok(vec![]);
+    };
+    let corner = areas.iter().fold(first, |corner, area| {
+        let (column, row) = top_left(*area);
+        (corner.0.min(column), corner.1.min(row))
+    });
+    if let Some(at) = areas.iter().position(|area| top_left(*area) == corner) {
+        areas[..=at].rotate_right(1);
+        return Ok(vec![(areas, seen_from(corner)?)]);
+    }
+    // Formulas alike from every cell are alike from any of them.
+    let mut alike = true;
+    for formula in &formulas {
+        alike &= shift_relative(formula, 1, 1)? == *formula;
+    }
+    if alike {
+        return Ok(vec![(areas, formulas)]);
+    }
+    areas
+        .into_iter()
+        .map(|area| Ok((vec![area], seen_from(top_left(area))?)))
+        .collect()
+}
+
+/// What the rule an operation gives `range` of `sheet`, its `formulas` seen
+/// from the top left cell, becomes through `later`, the row and column
+/// operations recorded after it: the ranges and formulas of each rule, none
+/// when its cells are deleted.
+pub(super) fn recorded_rule(
+    range: &str,
+    formulas: Vec<String>,
+    sheet: &str,
+    later: &[StructuralOperation],
+) -> Result<Vec<(Vec<Area>, Vec<String>)>> {
+    let (own, others): (Vec<_>, Vec<_>) = later
+        .iter()
+        .cloned()
+        .partition(|operation| operation.sheet == sheet);
+    let mut rules = vec![Rule {
+        areas: range
+            .split_whitespace()
+            .map(Area::parse)
+            .collect::<Result<_>>()?,
+        formulas,
+    }];
+    for operation in &own {
+        let mut next = vec![];
+        for rule in rules {
+            next.extend(through(rule, operation, sheet)?);
+        }
+        rules = next;
+    }
+    let mut written = vec![];
+    for rule in rules {
+        let formulas = rule
+            .formulas
+            .iter()
+            .map(|formula| rewrite_references(formula, Some(sheet), &others))
+            .collect::<Result<_>>()?;
+        let base = top_left(*rule.areas.first().context("rule without ranges")?);
+        written.extend(from_corner(rule.areas, formulas, base)?);
+    }
+    Ok(written)
 }
 
 /// The rule element `element` of `sheet` (a conditional format or data
@@ -335,9 +508,15 @@ pub(super) fn relocate_rule(
     let raw = &original[element.range()];
     let local = |range: &std::ops::Range<usize>| range.start - start..range.end - start;
     let mut output = String::new();
+    let mut written = vec![];
     for rule in rules {
-        let sqref = rule
-            .areas
+        match rule.areas.first().map(|area| top_left(*area)) {
+            Some(base) => written.extend(from_corner(rule.areas, rule.formulas, base)?),
+            None => written.push((rule.areas, rule.formulas)),
+        }
+    }
+    for (areas, formulas) in written {
+        let sqref = areas
             .iter()
             .map(|area| area.render())
             .collect::<Result<Vec<_>>>()?
@@ -356,7 +535,7 @@ pub(super) fn relocate_rule(
                 ));
             }
         }
-        for ((range, _, _), formula) in places.iter().zip(&rule.formulas) {
+        for ((range, _, _), formula) in places.iter().zip(&formulas) {
             // References to other sheets follow their operations too.
             let formula = rewrite_references(formula, Some(sheet), others)?;
             edits.push((local(range), xml_attr(&formula)));
@@ -615,6 +794,104 @@ mod tests {
                 format("B3:B4 B5:B6", "B3>D3"),
                 format("B7:B10", "B7>D5")
             )
+        );
+    }
+
+    /// A rule an operation gave follows the rows and columns recorded after
+    /// it, as one the workbook held.
+    #[test]
+    fn a_recorded_rule_follows_the_operations_after_it() {
+        use OperationKind::*;
+        let other = |operation: StructuralOperation| StructuralOperation {
+            sheet: "T".into(),
+            ..operation
+        };
+        let move_to = |to: u32, at: u32| shift(MoveColumns { to }, at, 1, None);
+        for (range, formula, later, expected) in [
+            // The rows above move the cells named, on both sheets.
+            (
+                "B2:B3",
+                "$B2>T!$A$1",
+                vec![
+                    shift(InsertRows, 1, 2, None),
+                    other(shift(InsertRows, 1, 3, None)),
+                ],
+                vec![("B4:B5", "$B4>T!$A$4")],
+            ),
+            // The first row is deleted, and a cell named.
+            (
+                "B2:B4",
+                "B2>$D$1",
+                vec![shift(DeleteRows, 1, 2, None)],
+                vec![("B1:B2", "B1>#REF!")],
+            ),
+            // Rows inserted after it take the rule on.
+            (
+                "B2:B3",
+                "B2>0",
+                vec![shift(InsertRows, 4, 1, None)],
+                vec![("B2:B4", "B2>0")],
+            ),
+            ("B2", "B2>0", vec![shift(DeleteRows, 2, 1, None)], vec![]),
+            // Cells shifted in a band move away from the cells beside them.
+            (
+                "B3:B8",
+                "B3>D3",
+                vec![shift(InsertRows, 5, 2, Some((2, 2)))],
+                vec![("B3:B4 B5:B6", "B3>D3"), ("B7:B10", "B7>D5")],
+            ),
+            // The column named moves, and the column of the rule.
+            (
+                "B2:B4",
+                "A2>0",
+                vec![move_to(5, 1)],
+                vec![("A2:A4", "E2>0")],
+            ),
+            (
+                "B2:C4",
+                "A2>0",
+                vec![move_to(5, 1)],
+                vec![("A2:A4", "E2>0"), ("B2:B4", "A2>0")],
+            ),
+            (
+                "B2:C4",
+                "B2>$A2",
+                vec![move_to(5, 1)],
+                vec![("A2:B4", "A2>$E2")],
+            ),
+        ] {
+            let rules: Vec<(String, Vec<String>)> =
+                recorded_rule(range, vec![formula.to_owned()], "S", &later)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(areas, formulas)| (rendered(&areas).join(" "), formulas))
+                    .collect();
+            let expected: Vec<(String, Vec<String>)> = expected
+                .into_iter()
+                .map(|(range, formula)| (range.to_owned(), vec![formula.to_owned()]))
+                .collect();
+            assert_eq!(rules, expected, "{range} {formula}");
+        }
+    }
+
+    /// Both readings of a rule over several ranges, from its first range and
+    /// from the top left of all, come to the same cell.
+    #[test]
+    fn a_rule_over_several_ranges_is_written_from_the_corner_of_them() {
+        let written = |ranges: &str, formula: &str| -> Vec<(String, String)> {
+            let areas = ranges.split_whitespace().map(area).collect();
+            from_corner(areas, vec![formula.to_owned()], (3, 5))
+                .unwrap()
+                .into_iter()
+                .map(|(areas, formulas)| (rendered(&areas).join(" "), formulas[0].clone()))
+                .collect()
+        };
+        let one = |ranges: &str, formula: &str| vec![(ranges.to_owned(), formula.to_owned())];
+        assert_eq!(written("C5 B4 E9", "C5>1"), one("B4 C5 E9", "B4>1"));
+        assert_eq!(written("C5 B6", "$A$1>1"), one("C5 B6", "$A$1>1"));
+        assert_eq!(
+            written("C5 B6", "C$5>1"),
+            [one("C5", "C$5>1"), one("B6", "B$5>1")].concat()
         );
     }
 

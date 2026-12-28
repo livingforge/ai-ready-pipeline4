@@ -93,7 +93,7 @@ pub enum WorkflowCommand {
         #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..=10000))]
         limit: u32,
         /// Maximum reading response bytes (configured TOON or JSON). Lower for host truncation.
-        #[arg(long, default_value_t = 48000, value_parser = clap::value_parser!(u32).range(4096..=48000))]
+        #[arg(long, default_value_t = paging::READ_PAGE_BYTES as u32, value_parser = clap::value_parser!(u32).range(paging::LEAST_PAGE_BYTES as i64..=paging::READ_PAGE_BYTES as i64))]
         max_bytes: u32,
         /// Copy page.revision when continuing; changed content requires restarting at offset 0.
         #[arg(long)]

@@ -205,6 +205,52 @@ impl<'a> ComputedRanges<'a> {
         Ok(())
     }
 }
+
+/// The ranges of a sheet one formula fills (array formulas with their
+/// spills, What-If data tables), where operations leave them, parsed once for
+/// the cells looked up in them.
+pub struct FilledRanges {
+    /// The kind of each and the range as it is now.
+    ranges: Vec<(&'static str, String)>,
+    index: AreaIndex<usize>,
+}
+
+impl FilledRanges {
+    pub fn new(sheet: &Value, operations: &[StructuralOperation]) -> Result<Self> {
+        let own = sheet_operations(string(&sheet["name"])?, operations);
+        let (mut ranges, mut areas) = (vec![], vec![]);
+        for computed in sheet["computed"].as_array().into_iter().flatten() {
+            let kind = match string(&computed["kind"])? {
+                "array" => "an array formula or its spill",
+                "data_table" => "a What-If data table",
+                _ => continue,
+            };
+            let area = Area::parse(string(&computed["range"])?)?;
+            let met = operations_meeting(area, &own, kind)?;
+            let Some(area) = map_area(area, &met.iter().collect::<Vec<_>>())? else {
+                continue;
+            };
+            areas.push((
+                area.rows.unwrap_or((1, u32::MAX)),
+                area.columns.unwrap_or((1, u32::MAX)),
+                ranges.len(),
+            ));
+            ranges.push((kind, area.render()?));
+        }
+        Ok(Self {
+            ranges,
+            index: AreaIndex::new(areas),
+        })
+    }
+
+    /// What fills the cell at (`column`, `row`), and the range it fills.
+    pub fn at(&self, (column, row): (u32, u32)) -> Option<(&'static str, &str)> {
+        let found = self.index.containing(column, row).next()?;
+        let (kind, range) = &self.ranges[found.value];
+        Some((kind, range))
+    }
+}
+
 /// The sheet's merged ranges as the written workbook keeps them after
 /// `operations`: an insertion inside a merge grows it, like Excel, and an
 /// insertion copying the merges of its style rows makes them again.
@@ -224,6 +270,74 @@ pub fn merges_after(sheet: &Value, operations: &[StructuralOperation]) -> Result
         }
     }
     Ok(Value::Array(merges))
+}
+
+/// The ranges the cells of `range` take after `operations`, those of its
+/// sheet: rows and columns inserted inside belong to it, those deleted leave
+/// it. None when all its cells are deleted; several when cells shifted within
+/// a band split it.
+pub fn range_after(range: &str, operations: &[&StructuralOperation]) -> Result<Vec<String>> {
+    map_format_area(Area::parse(range)?, operations, false)?
+        .iter()
+        .map(Area::render)
+        .collect()
+}
+
+/// The insertions that take the format of original rows and columns, by the
+/// row or column, made once for the cells looked up.
+pub struct FormatSources<'a> {
+    rows: foldhash::HashMap<(&'a str, u32), &'a str>,
+    columns: foldhash::HashMap<(&'a str, u32), &'a str>,
+}
+
+impl<'a> FormatSources<'a> {
+    /// Of `operations`, the insertions of whole rows and columns.
+    pub fn new(operations: &'a [StructuralOperation]) -> Self {
+        let mut sources = Self {
+            rows: Default::default(),
+            columns: Default::default(),
+        };
+        // The column operations before each, by sheet.
+        let mut before: foldhash::HashMap<&str, Vec<&StructuralOperation>> = Default::default();
+        for operation in operations.iter().filter(|operation| operation.whole()) {
+            let sheet = operation.sheet.as_str();
+            if operation.row_operation() {
+                if let (true, Some(from)) = (operation.insertion(), operation.style_from) {
+                    for row in from..from + operation.style_rows.max(1).min(operation.count) {
+                        sources
+                            .rows
+                            .entry((sheet, row))
+                            .or_insert(operation.id.as_str());
+                    }
+                }
+                continue;
+            }
+            let before = before.entry(sheet).or_default();
+            // New columns take the format of the column to their left.
+            if operation.insertion()
+                && operation.at > 1
+                && let Some(column) = super::original_position(operation.at - 1, before, false)
+            {
+                sources
+                    .columns
+                    .entry((sheet, column))
+                    .or_insert(operation.id.as_str());
+            }
+            before.push(operation);
+        }
+        sources
+    }
+
+    /// The first insertion whose rows or columns take the format of the
+    /// original cell `address` of `sheet`.
+    pub fn insertion_like(&self, sheet: &str, address: &str) -> Result<Option<&'a str>> {
+        let (column, row) = coordinate(address)?;
+        Ok(self
+            .rows
+            .get(&(sheet, row))
+            .or_else(|| self.columns.get(&(sheet, column)))
+            .copied())
+    }
 }
 
 /// The merges insertions copy from their style rows, where `operations`
@@ -413,6 +527,49 @@ pub(super) fn transform_index(
         position = shift_index(position, operation)?;
     }
     Some(position)
+}
+
+/// Where the row (`rows`) or column `position` of the original of `sheet` is
+/// after `operations`; none for one they delete. Only whole rows and columns
+/// of its own axis move it: neither a column deleted nor cells shifted within
+/// a band do, which a cell of the row or column would show.
+pub fn line_position(
+    sheet: &str,
+    position: u32,
+    operations: &[StructuralOperation],
+    rows: bool,
+) -> Option<u32> {
+    line_operations(sheet, operations, rows).try_fold(position, shift_index)
+}
+
+/// Where the `offset`-th row or column the operation `insertion` inserts is
+/// after `operations`, moved as [`line_position`] moves one; none for one
+/// they delete, and when none of them inserts it.
+pub fn inserted_line(
+    sheet: &str,
+    insertion: &str,
+    offset: u32,
+    operations: &[StructuralOperation],
+    rows: bool,
+) -> Option<u32> {
+    let mut later = line_operations(sheet, operations, rows);
+    let operation = later.find(|operation| operation.id == insertion)?;
+    if !operation.insertion() || offset >= operation.count {
+        return None;
+    }
+    later.try_fold(operation.at.checked_add(offset)?, shift_index)
+}
+
+/// The operations that insert, delete or move whole rows (`rows`) or columns
+/// of `sheet`.
+fn line_operations<'a>(
+    sheet: &str,
+    operations: &'a [StructuralOperation],
+    rows: bool,
+) -> impl DoubleEndedIterator<Item = &'a StructuralOperation> {
+    operations.iter().filter(move |operation| {
+        operation.sheet == sheet && operation.row_operation() == rows && operation.whole()
+    })
 }
 
 /// Where one operation puts `position` on its axis; none when it deletes it
@@ -671,46 +828,26 @@ pub fn key_position(
     key: &str,
     operations: &[StructuralOperation],
     row: bool,
-) -> Result<Option<u32>> {
-    let whole: Vec<StructuralOperation> = operations
-        .iter()
-        .filter(|o| o.sheet == sheet && o.row_operation() == row && o.whole())
-        .cloned()
-        .collect();
-    let original = if row {
-        key.strip_prefix('r')
-            .and_then(|number| number.parse::<u32>().ok())
-            .filter(|number| *number > 0 && format!("r{number}") == key)
-            .map(|number| format!("A{number}"))
+) -> Option<u32> {
+    if let Some(position) = original_line(key, row) {
+        return line_position(sheet, position, operations, row);
+    }
+    let (id, number) = key.rsplit_once('-')?;
+    let offset = number.parse::<u32>().ok()?.checked_sub(1)?;
+    inserted_line(sheet, id, offset, operations, row)
+}
+
+/// The number of the row (`row`) or column of the original `key` names, as
+/// [`axis_key`] names it; none for one an operation inserts.
+pub fn original_line(key: &str, row: bool) -> Option<u32> {
+    if row {
+        let number: u32 = key.strip_prefix('r')?.parse().ok()?;
+        ((1..=1_048_576).contains(&number) && key == format!("r{number}")).then_some(number)
+    } else if key.bytes().all(|b| b.is_ascii_uppercase()) {
+        column_number(key).ok()
     } else {
-        column_number(key).ok().map(|_| format!("{key}1"))
-    };
-    let mapped = match original {
-        Some(address) => map_coordinate(sheet, &address, &whole)?,
-        None => {
-            let Some((id, number)) = key.rsplit_once('-') else {
-                return Ok(None);
-            };
-            let Ok(number) = number.parse::<u32>() else {
-                return Ok(None);
-            };
-            if number == 0 || !whole.iter().any(|o| o.id == id && o.insertion()) {
-                return Ok(None);
-            }
-            resolve_insertion(
-                sheet,
-                id,
-                number - 1,
-                row.then_some("A"),
-                (!row).then_some(1),
-                &whole,
-            )
-            .ok()
-        }
-    };
-    mapped
-        .map(|address| coordinate(&address).map(|(column, r)| if row { r } else { column }))
-        .transpose()
+        None
+    }
 }
 
 /// The key of the row or column at final `position` on its axis: `r<n>` or
@@ -718,12 +855,31 @@ pub fn key_position(
 /// ID>-<n>` for the n-th one an operation inserted. Whole rows and columns
 /// set it; cells shifted within a band move no row or column.
 pub fn axis_key(position: u32, operations: &[StructuralOperation], row: bool) -> Result<String> {
-    let mut position = position;
-    for operation in operations
-        .iter()
-        .rev()
-        .filter(|o| o.row_operation() == row && o.whole())
-    {
+    key_before(position, operations.iter().rev(), row)
+}
+
+/// [`axis_key`] of a row (`rows`) or column of `sheet` after its operations
+/// among `operations`.
+pub fn line_key(
+    sheet: &str,
+    position: u32,
+    operations: &[StructuralOperation],
+    rows: bool,
+) -> Result<String> {
+    key_before(
+        position,
+        line_operations(sheet, operations, rows).rev(),
+        rows,
+    )
+}
+
+/// [`axis_key`] going back through `operations`, the last first.
+fn key_before<'a>(
+    mut position: u32,
+    operations: impl Iterator<Item = &'a StructuralOperation>,
+    row: bool,
+) -> Result<String> {
+    for operation in operations.filter(|o| o.row_operation() == row && o.whole()) {
         let end = operation.at + operation.count;
         if let OperationKind::MoveColumns { to } = operation.kind {
             position = (1..=MAX_COLUMN.max(position))
@@ -750,28 +906,32 @@ pub fn axis_key(position: u32, operations: &[StructuralOperation], row: bool) ->
 }
 
 /// Where a cell the operations leave came from: a cell of the original, or
-/// one an operation shifting cells within a band inserted.
+/// one an operation inserted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Origin {
     /// The original cell, by address.
     Original(String),
-    /// The `offset`-th row or column of cells `operation` inserts, at the
-    /// column (for rows) or row (for columns) `across` of the original sheet.
+    /// A cell of the `offset`-th row or column, or line of cells, `operation`
+    /// inserts, in the column (for rows) or row (for columns) that had the
+    /// key `across` ([`axis_key`]) when it did: one of the original, or one
+    /// an operation before inserted.
     Inserted {
         operation: String,
         offset: u32,
-        across: u32,
+        across: String,
     },
 }
 
 /// Where the cell at final (`column`, `row`) of `sheet` comes from, going
-/// back through `operations`; none for a cell of a whole row or column an
-/// operation inserted, which its key names already.
+/// back through `operations`. A cell of a whole row or column inserted is
+/// named by where it was inserted, as cells shifted since may have moved it
+/// off that row or column, whose key then names another cell; one of both a
+/// row and a column inserted, by the later of the two.
 pub fn origin_of(
     sheet: &str,
     (column, row): (u32, u32),
     operations: &[StructuralOperation],
-) -> Result<Option<Origin>> {
+) -> Result<Origin> {
     let own: Vec<&StructuralOperation> = operations
         .iter()
         .filter(|operation| operation.sheet == sheet)
@@ -792,35 +952,13 @@ pub fn origin_of(
         let end = operation.at + operation.count;
         if operation.insertion() {
             if (operation.at..end).contains(position) {
-                if operation.whole() {
-                    return Ok(None);
-                }
                 let offset = *position - operation.at;
-                // The other coordinate, back to the original sheet through
-                // the whole rows or columns before.
-                let mut across = if rows { column } else { row };
-                for earlier in own[..index]
-                    .iter()
-                    .rev()
-                    .filter(|o| o.row_operation() != rows && o.whole())
-                {
-                    let earlier_end = earlier.at + earlier.count;
-                    if earlier.insertion() {
-                        if (earlier.at..earlier_end).contains(&across) {
-                            return Ok(None);
-                        }
-                        if across >= earlier_end {
-                            across -= earlier.count;
-                        }
-                    } else if across >= earlier.at {
-                        across += earlier.count;
-                    }
-                }
-                return Ok(Some(Origin::Inserted {
+                let across = if rows { column } else { row };
+                return Ok(Origin::Inserted {
                     operation: operation.id.clone(),
                     offset,
-                    across,
-                }));
+                    across: key_before(across, own[..index].iter().rev().copied(), !rows)?,
+                });
             }
             if *position >= end {
                 *position -= operation.count;
@@ -829,24 +967,63 @@ pub fn origin_of(
             *position += operation.count;
         }
     }
-    Ok(Some(Origin::Original(format!(
-        "{}{row}",
-        column_name(column)?
-    ))))
+    Ok(Origin::Original(format!("{}{row}", column_name(column)?)))
 }
 
+/// Where the cell of `sheet` in the row and the column with the keys `row`
+/// and `column` ([`axis_key`]) is after `operations`: the one both held when
+/// the later of them came to be, which cells shifted since may have moved off
+/// them. None for one they delete.
+pub fn cell_position(
+    sheet: &str,
+    row: &str,
+    column: &str,
+    operations: &[StructuralOperation],
+) -> Result<Option<String>> {
+    let inserted = |key: &str, rows: bool| {
+        let (id, number) = key.rsplit_once('-')?;
+        let at = operations.iter().position(|operation| {
+            operation.id == id
+                && operation.sheet == sheet
+                && operation.row_operation() == rows
+                && operation.insertion()
+        })?;
+        Some((at, number.parse::<u32>().ok()?.checked_sub(1)?))
+    };
+    let (of_row, of_column) = (inserted(row, true), inserted(column, false));
+    let ((at, offset), across) = match (of_row, of_column) {
+        (None, None) => {
+            let (Some(row), Some(column)) =
+                (original_line(row, true), original_line(column, false))
+            else {
+                bail!("{row}/{column} names no row and column of {sheet}");
+            };
+            return map_coordinate(sheet, &format!("{}{row}", column_name(column)?), operations);
+        }
+        (Some(of_row), None) => (of_row, column),
+        (None, Some(of_column)) => (of_column, row),
+        (Some(of_row), Some(of_column)) if of_row.0 > of_column.0 => (of_row, column),
+        (Some(_), Some(of_column)) => (of_column, row),
+    };
+    Ok(resolve_insertion(sheet, &operations[at].id, offset, across, operations).ok())
+}
+
+/// Where the cell of the `offset`-th row or column, or line of cells, the
+/// operation `insertion` of `sheet` inserts is after `operations`, in the
+/// column (for rows) or row (for columns) with the key `across`
+/// ([`axis_key`]) before that operation, as [`Origin::Inserted`] names it.
 pub fn resolve_insertion(
     sheet: &str,
     insertion: &str,
     offset: u32,
-    column: Option<&str>,
-    row: Option<u32>,
+    across: &str,
     operations: &[StructuralOperation],
 ) -> Result<String> {
-    let operation = operations
+    let index = operations
         .iter()
-        .find(|operation| operation.id == insertion)
+        .position(|operation| operation.id == insertion)
         .context("unknown insertion operation")?;
+    let operation = &operations[index];
     ensure!(operation.sheet == sheet, "insertion sheet mismatch");
     ensure!(
         operation.insertion(),
@@ -856,74 +1033,42 @@ pub fn resolve_insertion(
         offset < operation.count,
         "insertion offset outside operation"
     );
-    let target_row = operation.row_operation();
+    let rows = operation.row_operation();
+    // `at` counts the operations before it on the same axis; those on the
+    // other put the column or row it crosses where it was then.
+    let across = key_position(sheet, across, &operations[..index], !rows)
+        .context("insertion target was deleted or overflowed")?;
+    let along = operation
+        .at
+        .checked_add(offset)
+        .context("inserted coordinate overflow")?;
+    let (mut column, mut row) = if rows {
+        (across, along)
+    } else {
+        (along, across)
+    };
+    // Cells inserted in a band exist in its columns or rows only.
     ensure!(
-        (target_row && column.is_some() && row.is_none())
-            || (!target_row && row.is_some() && column.is_none()),
-        "insertion target must specify column for row insertion or row for column insertion"
+        operation.moves_cell(column, row),
+        "{} inserts no cell there: it shifts cells within its band only",
+        operation.id
     );
-    let mut mapped_column = if target_row {
-        column.map(column_number).transpose()?.unwrap()
-    } else {
-        operation.at
-    };
-    let mut mapped_row = if target_row {
-        operation.at
-    } else {
-        row.unwrap()
-    };
-    let mut activated = false;
-    for candidate in operations
+    for later in operations[index + 1..]
         .iter()
-        .filter(|candidate| candidate.sheet == sheet)
+        .filter(|later| later.sheet == sheet)
     {
-        if candidate.id == insertion {
-            // Cells inserted in a band exist in its columns or rows only.
-            ensure!(
-                candidate.moves_cell(mapped_column, mapped_row),
-                "{} inserts no cell there: it shifts cells within its band only",
-                candidate.id
-            );
-            if target_row {
-                mapped_row = mapped_row
-                    .checked_add(offset)
-                    .context("inserted row coordinate overflow")?;
-            } else {
-                mapped_column = mapped_column
-                    .checked_add(offset)
-                    .context("inserted column coordinate overflow")?;
-            }
-            activated = true;
+        if !later.moves_cell(column, row) {
             continue;
         }
-        // `at` already counts the operations listed before it on the same
-        // axis; the other axis is given before any operation, which cells
-        // shifted in a band do not move as whole rows or columns.
-        if !activated {
-            if candidate.row_operation() != target_row && candidate.whole() {
-                let position = if target_row {
-                    &mut mapped_column
-                } else {
-                    &mut mapped_row
-                };
-                *position = shift_index(*position, candidate)
-                    .context("insertion target was deleted or overflowed")?;
-            }
-            continue;
-        }
-        if !candidate.moves_cell(mapped_column, mapped_row) {
-            continue;
-        }
-        let position = if candidate.row_operation() {
-            &mut mapped_row
+        let position = if later.row_operation() {
+            &mut row
         } else {
-            &mut mapped_column
+            &mut column
         };
-        *position = shift_index(*position, candidate)
-            .context("insertion target was deleted or overflowed")?;
+        *position =
+            shift_index(*position, later).context("insertion target was deleted or overflowed")?;
     }
-    ensure!(activated, "insertion operation not found");
-    Ok(format!("{}{}", column_name(mapped_column)?, mapped_row))
+    Ok(format!("{}{row}", column_name(column)?))
 }
 
 #[cfg(test)]

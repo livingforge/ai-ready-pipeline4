@@ -74,10 +74,19 @@ fn fold(text: &str) -> String {
     out
 }
 
+/// The particles that stand between two words, in the order documents list
+/// them.
+const PARTICLES: &str = "のをがにはとでもやへ";
+/// What joins the parts of an identifier.
+const JOINERS: &str = "-_./:";
+/// The most characters of a query, and the most terms.
+const MOST_QUERY: usize = 256;
+const MOST_TERMS: usize = 16;
+
 /// A hiragana that two kanji of one word can stand around (取り消し), and
 /// not a particle between two words.
 fn bridge(c: char) -> bool {
-    hiragana(c) && !"のをがにはとでもやへ".contains(c)
+    hiragana(c) && !PARTICLES.contains(c)
 }
 
 /// The kanji of `chars` as runs of pairs: each kanji with the next one, when
@@ -128,7 +137,7 @@ fn skeleton(chars: &[char]) -> Option<Vec<[char; 2]>> {
 
 /// Whether a character joins two parts of one identifier (SO-01417).
 fn joiner(c: char) -> bool {
-    "-_./:".contains(c)
+    JOINERS.contains(c)
 }
 
 /// Normalized text with the differences a search looks past taken out: the
@@ -532,8 +541,8 @@ impl Query {
     pub fn new(text: &str, dictionary: &[Vec<String>]) -> Result<Self> {
         let normalized = normalize(text);
         ensure!(
-            !normalized.is_empty() && normalized.chars().count() <= 256,
-            "search query must contain 1..256 characters"
+            !normalized.is_empty() && normalized.chars().count() <= MOST_QUERY,
+            "search query must contain 1..{MOST_QUERY} characters"
         );
         ensure!(
             normalized.chars().any(char::is_alphanumeric),
@@ -553,7 +562,10 @@ impl Query {
             );
             groups.push(group.into_iter().collect::<Vec<_>>());
         }
-        ensure!(groups.len() <= 16, "search query exceeds 16 terms");
+        ensure!(
+            groups.len() <= MOST_TERMS,
+            "search query exceeds {MOST_TERMS} terms"
+        );
         let mut ways: Vec<Vec<Vec<String>>> = vec![];
         let mut atoms = BTreeMap::new();
         let terms: Vec<String> = groups

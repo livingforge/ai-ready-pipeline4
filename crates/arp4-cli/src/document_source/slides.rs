@@ -97,8 +97,8 @@ struct Deck {
     origins: BTreeMap<String, String>,
     /// Whether a slide an operation hid or showed is hidden.
     hidden: BTreeMap<String, bool>,
-    /// Slides made from a layout.
-    added: BTreeSet<String>,
+    /// Slides made from a layout, each with the part of it.
+    added: BTreeMap<String, String>,
 }
 
 impl Deck {
@@ -121,7 +121,7 @@ impl Deck {
             names,
             origins: BTreeMap::new(),
             hidden: BTreeMap::new(),
-            added: BTreeSet::new(),
+            added: BTreeMap::new(),
         })
     }
 
@@ -162,6 +162,10 @@ impl Deck {
                 let source_notes = self.slides[source].1.clone();
                 self.origins.insert(id.clone(), self.origin(from));
                 self.names.insert(id.clone());
+                // The copy is made of the slide as it is by now.
+                if let Some(hidden) = self.hidden.get(from) {
+                    self.hidden.insert(id.clone(), *hidden);
+                }
                 let notes = source_notes.map(|source_notes| {
                     self.origins
                         .insert(notes.clone(), self.origin(&source_notes));
@@ -170,7 +174,11 @@ impl Deck {
                 });
                 self.slides.insert(at, (id.clone(), notes));
             }
-            SlideOperation::Add { id, position, .. } => {
+            SlideOperation::Add {
+                id,
+                layout,
+                position,
+            } => {
                 ensure!(
                     !id.bytes().all(|b| b.is_ascii_digit()) && !self.names.contains(id),
                     "operation ID {id} would name the new slide {id}, but a page already has that name or it is a number; choose another ID"
@@ -181,7 +189,7 @@ impl Deck {
                 };
                 let at = self.index(anchor)? + usize::from(after);
                 self.names.insert(id.clone());
-                self.added.insert(id.clone());
+                self.added.insert(id.clone(), layout.clone());
                 self.slides.insert(at, (id.clone(), None));
             }
             SlideOperation::Delete { id, slide } => {
@@ -191,7 +199,7 @@ impl Deck {
                     );
                 }
                 ensure!(
-                    !self.added.contains(slide),
+                    !self.added.contains_key(slide),
                     "{slide} is a new slide added by operation {slide}; remove that operation instead of deleting the slide"
                 );
                 let index = self.index(slide)?;
@@ -307,7 +315,6 @@ pub fn slide_view<S: Fields>(
         .flat_map(|(slide, notes)| std::iter::once(slide).chain(notes))
         .map(String::as_str)
         .collect();
-    let mut view = vec![];
     let state = |sheet: &mut Value| {
         if let Some(hidden) = sheet["name"]
             .as_str()
@@ -316,6 +323,20 @@ pub fn slide_view<S: Fields>(
             sheet["state"] = json!(if *hidden { "hidden" } else { "visible" });
         }
     };
+    // A slide made from a layout: its text is that of its empty placeholders.
+    let from_layout = |name: &str, layout: &str| -> Result<S> {
+        let source = layouts
+            .iter()
+            .find(|l| l["part"] == layout)
+            .with_context(|| format!("{layout} is not a slide layout of the presentation"))?;
+        let mut fields =
+            json!({"name":name,"part":layout,"state":"visible","merges":[],"tables":[]});
+        fields["page"] = json!(format!("sheet-{name}"));
+        fields["from_layout"] = json!(layout);
+        state(&mut fields);
+        S::with_cells(fields, &source["cells"])
+    };
+    let mut view = vec![];
     for (index, sheet) in sheets.iter().enumerate() {
         if kept.contains(string(&sheet.fields()["name"])?) {
             let mut sheet = sheet.clone();
@@ -326,18 +347,9 @@ pub fn slide_view<S: Fields>(
     }
     for operation in operations {
         if let SlideOperation::Add { id, layout, .. } = operation
-            && deck.added.contains(id)
+            && deck.added.contains_key(id)
         {
-            let source = layouts
-                .iter()
-                .find(|l| l["part"] == layout.as_str())
-                .with_context(|| format!("{layout} is not a slide layout of the presentation"))?;
-            let mut fields =
-                json!({"name":id,"part":layout,"state":"visible","merges":[],"tables":[]});
-            fields["page"] = json!(format!("sheet-{id}"));
-            fields["from_layout"] = json!(layout);
-            state(&mut fields);
-            view.push(S::with_cells(fields, &source["cells"])?);
+            view.push(from_layout(id, layout)?);
             continue;
         }
         let SlideOperation::Insert { id, .. } = operation else {
@@ -347,6 +359,10 @@ pub fn slide_view<S: Fields>(
             let Some(origin) = deck.origins.get(&name) else {
                 continue;
             };
+            if let Some(layout) = deck.added.get(origin) {
+                view.push(from_layout(&name, layout)?);
+                continue;
+            }
             let mut sheet = sheets
                 .iter()
                 .find(|sheet| sheet.fields()["name"] == origin.as_str())
@@ -513,7 +529,7 @@ pub fn restructure(
     for (slide, _) in &deck.slides {
         hidden.push(match deck.hidden.get(slide) {
             Some(hidden) => *hidden,
-            None if deck.added.contains(slide) => false,
+            None if deck.added.contains_key(slide) => false,
             None => {
                 let origin = deck.origin(slide);
                 sheets

@@ -92,12 +92,13 @@ impl Store {
     ) -> Result<Value> {
         let extraction = &inspected.extraction;
         let sheets = &extraction.sheets;
+        super::sheet_edit::ensure_made_tables_kept(values, sheets, &|_, _| false)?;
         let operations = excel::parse_operations(values, sheets)?;
         let prior = excel::parse_operations(&values[..values.len() - 1], sheets)?;
         let operation = operations.last().context("the operation recorded")?;
         let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         Source::open(&source)?
-            .ensure_row_edits_supported(&operations, values)
+            .ensure_row_edits_supported(&operations, values, &Default::default())
             .map_err(|error| {
                 if error.downcast_ref::<excel::VbaNotUpdated>().is_some() {
                     let vba = Source::open(&source)
@@ -229,8 +230,8 @@ pub(super) fn shift_values(
         match &*value.block {
             "table-1" => {
                 let (Some(row), Some(column)) = (
-                    excel::key_position(sheet, &value.row, prior, true)?,
-                    excel::key_position(sheet, &value.column, prior, false)?,
+                    excel::key_position(sheet, &value.row, prior, true),
+                    excel::key_position(sheet, &value.column, prior, false),
                 ) else {
                     kept.push(value);
                     continue;
@@ -369,7 +370,7 @@ pub(super) fn restore_cells(
             } else {
                 (along, across)
             };
-            let Some(excel::Origin::Original(address)) =
+            let excel::Origin::Original(address) =
                 excel::origin_of(sheet, (column, row), following)?
             else {
                 continue;
@@ -501,6 +502,101 @@ mod tests {
                 "A1=a1", "B1=b1", "C1=c1", "A2=c2", "A3=a3", "B3=b3", "C3=c3"
             ]
         );
+    }
+
+    /// The cells of a row inserted are moved off that row, whose key then
+    /// names the cells that took their place.
+    #[test]
+    fn values_of_an_inserted_row_or_column_move_with_the_cells_shifted() {
+        let project = grid();
+        let after = |at: &str| super::super::sheet_edit::Position::After(at.into());
+        project.insert_rows("new", after("1"), 1).unwrap();
+        project
+            .values(json!([
+                {"sheet":"S","cell":"A2","before":null,"after":"na"},
+                {"sheet":"S","cell":"B2","before":null,"after":"nb"},
+            ]))
+            .unwrap();
+        shift(&project, "B1", "down");
+        let below = [
+            "A1=a1", "C1=c1", "A2=na", "B2=b1", "A3=a2", "B3=nb", "C3=c2", "A4=a3", "B4=b2",
+            "C4=c3", "B5=b3",
+        ];
+        assert_eq!(project.shown("S"), below);
+        assert_eq!(project.read("S"), below);
+        // The cell moved is edited where it is now.
+        project
+            .values(json!([{"sheet":"S","cell":"B3","before":"nb","after":"改"}]))
+            .unwrap();
+        assert!(project.shown("S").contains(&"B3=改".to_owned()));
+        shift(&project, "A2", "right");
+        assert!(project.shown("S").contains(&"C2=b1".to_owned()));
+        assert!(project.shown("S").contains(&"B2=na".to_owned()));
+    }
+
+    /// Empty cells are given values and formulas where they are shown after
+    /// the shift: the cells it inserts, and those it moves.
+    #[test]
+    fn empty_cells_are_given_values_where_the_shift_leaves_them() {
+        let project = Project::orders();
+        shift(&project, "B2:C2", "down");
+        project
+            .values(json!([
+                {"sheet":"S","cell":"B2","before":null,"after":"新"},
+                {"sheet":"S","cell":"B5","before":null,"after":"空"},
+                {"sheet":"S","cell":"C5","before":null,"after":"=B3+B4","formula":true},
+            ]))
+            .unwrap();
+        let shown = project.shown("S");
+        for cell in ["B2=新", "C3==B3*10", "C4==B4*10", "B5=空", "C5==B3+B4"] {
+            assert!(shown.iter().any(|held| held == cell), "{cell}: {shown:?}");
+        }
+        assert_eq!(project.read("S"), shown);
+        let formula = json!([{"sheet":"S","cell":"C2","before":null,"after":"=B3","formula":true}]);
+        assert_eq!(code(project.values(formula)), "not_editable");
+        assert_eq!(project.shown("S"), shown);
+    }
+
+    /// A formula of a row inserted moves with its cell, and back.
+    #[test]
+    fn formulas_of_an_inserted_row_move_with_the_cells_shifted() {
+        let project = Project::orders();
+        let after = super::super::sheet_edit::Position::After("2".into());
+        project.insert_rows("new", after, 1).unwrap();
+        project
+            .values(json!([
+                {"sheet":"S","cell":"B3","before":null,"after":9},
+                {"sheet":"S","cell":"C3","before":null,"after":"=B3*10","formula":true},
+            ]))
+            .unwrap();
+        let before = project.shown("S");
+        shift(&project, "B2:C2", "down");
+        let shown = project.shown("S");
+        for cell in [
+            "B3=2",
+            "C3==B3*10",
+            "B4=9",
+            "C4==B4*10",
+            "B5=3",
+            "C5==B5*10",
+        ] {
+            assert!(shown.iter().any(|held| held == cell), "{cell}: {shown:?}");
+        }
+        assert_eq!(project.read("S"), shown);
+        project
+            .values(json!([{"sheet":"S","cell":"C4","before":"=B4*10","after":"=B4*11"}]))
+            .unwrap();
+        assert!(project.shown("S").contains(&"C4==B4*11".to_owned()));
+        project
+            .values(json!([{"sheet":"S","cell":"C4","before":"=B4*11","after":"=B4*10"}]))
+            .unwrap();
+        let out = CellRequest {
+            insertion: false,
+            ..request("B2:C2", "up")
+        };
+        project.store.shift_cells(BOOK, false, &out).unwrap();
+        assert_eq!(project.shown("S"), before);
+        assert_eq!(project.read("S"), before);
     }
 
     #[test]

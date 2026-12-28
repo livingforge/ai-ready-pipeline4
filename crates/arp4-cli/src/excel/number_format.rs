@@ -998,6 +998,113 @@ fn date(serial: f64, section: &Section, date1904: bool) -> Option<String> {
     Some(shown)
 }
 
+/// Checks that Excel reads the number format `code`: a file holding one it
+/// does not is repaired when Excel opens it, and the format is lost. The
+/// letters outside quotes are not checked.
+pub fn check(code: &str) -> anyhow::Result<()> {
+    use anyhow::{bail, ensure};
+    ensure!(
+        !code.trim().is_empty(),
+        "a number format is not empty; General is the format of a cell given none"
+    );
+    ensure!(
+        !code.to_lowercase().contains("g/標準"),
+        "a number format is written as the file holds it: G/標準 of the Japanese Excel is General"
+    );
+    let mut sections = 1;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => ensure!(
+                chars.any(|c| c == '"'),
+                "the number format {code} opens a \" it does not close"
+            ),
+            '\\' | '_' | '*' => ensure!(
+                chars.next().is_some(),
+                "the number format {code} ends with {c}, which takes a character after it"
+            ),
+            '[' => {
+                let mut content = String::new();
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(c) => content.push(c),
+                        None => bail!("the number format {code} opens a [ it does not close"),
+                    }
+                }
+                bracket(code, &content)?;
+            }
+            ';' => sections += 1,
+            _ => {}
+        }
+    }
+    ensure!(
+        sections <= 4,
+        "the number format {code} has {sections} sections; Excel takes 4 at most: positive, negative, zero and text"
+    );
+    Ok(())
+}
+
+/// The colours a number format names, with what the Japanese Excel shows
+/// for them.
+const COLORS: [(&str, &str); 8] = [
+    ("Black", "黒"),
+    ("Blue", "青"),
+    ("Cyan", "水"),
+    ("Green", "緑"),
+    ("Magenta", "紫"),
+    ("Red", "赤"),
+    ("White", "白"),
+    ("Yellow", "黄"),
+];
+
+/// Checks what the number format `code` holds in brackets.
+fn bracket(code: &str, content: &str) -> anyhow::Result<()> {
+    let lower = content.trim().to_lowercase();
+    let number = |text: &str| text.trim().parse::<f64>().is_ok();
+    let numbered = |name: &str| {
+        lower
+            .strip_prefix(name)
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+    };
+    let elapsed = ['h', 'm', 's']
+        .iter()
+        .any(|unit| !lower.is_empty() && lower.chars().all(|c| c == *unit));
+    let condition = lower
+        .strip_prefix("<=")
+        .or_else(|| lower.strip_prefix(">="))
+        .or_else(|| lower.strip_prefix("<>"))
+        .or_else(|| lower.strip_prefix(['<', '>', '=']))
+        .is_some_and(number);
+    if elapsed
+        || condition
+        || lower.starts_with('$')
+        || COLORS.iter().any(|(name, _)| lower == name.to_lowercase())
+        || numbered("color").is_some_and(|color| (1..=56).contains(&color))
+        || numbered("dbnum").is_some()
+        || numbered("natnum").is_some()
+    {
+        return Ok(());
+    }
+    let color = lower.trim_end_matches('色');
+    let spelled = COLORS
+        .iter()
+        .find(|(_, shown)| color == *shown)
+        .map(|(name, _)| (*name).to_owned())
+        .or_else(|| {
+            let number = lower.strip_prefix('色')?.trim().parse::<u32>().ok()?;
+            Some(format!("Color{number}"))
+        });
+    match spelled {
+        Some(name) => anyhow::bail!(
+            "the number format {code} holds [{content}]; a file names the colour [{name}]"
+        ),
+        None => anyhow::bail!(
+            "the number format {code} holds [{content}], which Excel does not read: brackets hold a colour ([Red], [Color10]), a condition ([>=100]), elapsed time ([h]), a locale or currency ([$-411], [$¥-411]) or a numeral system ([DBNum1]), and a text in brackets is written in double quotes"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1254,40 @@ mod tests {
     fn unrendered_formats_show_the_stored_value() {
         assert_eq!(shown(json!(123), "[DBNum1]General"), "123");
         assert_eq!(shown(json!(-1), "yyyy/m/d"), "-1");
+    }
+
+    /// Formats of Excel's own list and of real workbooks pass; what Excel
+    /// repairs away is named.
+    #[test]
+    fn a_format_excel_does_not_read_is_refused_with_what_is_wrong() {
+        for code in [
+            "General",
+            "#,##0.00_ ;[Red]\\-#,##0.00 ",
+            r##"_-* #,##0_-;\-* #,##0_-;_-* "-"_-;_-@_-"##,
+            r#"[$-411]ggge"年"m"月"d"日";@"#,
+            r#"[$¥-411]#,##0"[税込]""#,
+            "[h]:mm:ss;@",
+            "[ss].00",
+            "[DBNum1][$-411]General",
+            "[Color10][>=1.5]0;[blue]0",
+            r"0\;0",
+        ] {
+            assert!(check(code).is_ok(), "{code}: {:?}", check(code));
+        }
+        for (code, told) in [
+            (" ", "is not empty"),
+            ("G/標準", "is General"),
+            ("yyyy\"年", "does not close"),
+            ("0\\", "ends with \\"),
+            ("[Red", "opens a ["),
+            ("0;0;0;0;0", "5 sections"),
+            ("[赤]0", "[Red]"),
+            ("[色10]0", "[Color10]"),
+            ("[Color57]0", "does not read"),
+            ("[税込]0", "double quotes"),
+        ] {
+            let error = check(code).unwrap_err().to_string();
+            assert!(error.contains(told), "{code}: {error}");
+        }
     }
 }

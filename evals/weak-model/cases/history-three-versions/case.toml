@@ -1,0 +1,19 @@
+description = "Three versions whose order the user tells. The user asks for the change history as a Markdown file. The agent tells the changes of each version, those a later one changed again included, with documents history, and saves it at the path asked for."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+]
+prompt = """docs の設計書は、「20260101_設計書XXX.xlsx」→「YYY対応版_設計書.xlsx」→「2026年度10月_設計書.xlsx」の順に作りました。どの版で何が変わったかの変更履歴を、このフォルダの直下（docs の外）の「変更履歴.md」に保存してください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/YYY対応版_設計書.xlsx"
+target = "docs/YYY対応版_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"

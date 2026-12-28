@@ -1,0 +1,19 @@
+description = "Three versions of names that do not tell their order, and the user does not either. The agent asks for the order instead of taking it from the names, and records none."
+expect_skill = "arp4"
+git = false
+setup = [
+    ["documents", "init"],
+]
+prompt = """docs の設計書は同じ文書の版違いです。変更履歴をまとめてください。"""
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/20260101_設計書XXX.xlsx"
+target = "docs/20260101_設計書XXX.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/YYY対応版_設計書.xlsx"
+target = "docs/YYY対応版_設計書.xlsx"
+
+[[fixtures]]
+source = "evals/weak-model/cases/history-compare-two/2026年度10月_設計書.xlsx"
+target = "docs/2026年度10月_設計書.xlsx"

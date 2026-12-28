@@ -121,7 +121,9 @@ pub fn after_refusal(mut payload: Value, arguments: &[String]) -> Value {
             if let Some(free) = payload["free_at"].as_str() {
                 next.push(written(&with_option(arguments, "--at", free)));
             }
-            if !arguments.iter().any(|argument| argument == "--make-room") {
+            // Rows inserted would leave what begins above them in the way.
+            let clears = payload["not_moved"].is_null();
+            if clears && !arguments.iter().any(|argument| argument == "--make-room") {
                 let mut room = arguments.to_vec();
                 room.push("--make-room".into());
                 next.push(written(&room));
@@ -178,6 +180,15 @@ mod tests {
                 "arp4 documents tables add report.xlsx --sheet 概要 --at A7 --values t.yml --reason 表",
                 "arp4 documents tables add report.xlsx --sheet 概要 --at A3 --values t.yml --reason 表 --make-room"
             ])
+        );
+        // What would stay in the way of the rows inserted.
+        let refused = after_refusal(
+            json!({"code":"range_occupied","free_at":"A7","not_moved":["A2:B4"]}),
+            &arguments("documents tables add report.xlsx --at A3 --reason 表"),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!(["arp4 documents tables add report.xlsx --at A7 --reason 表"])
         );
     }
 

@@ -71,6 +71,9 @@
         "dotx",
         "dotm",
         "pptx",
+        "pptm",
+        "potx",
+        "potm",
         "pdf"
       ],
       "conditional_extensions": [
@@ -138,7 +141,7 @@
     "excel_import": true,
     "excel_layout_warnings": "documents values estimates from the written workbook whether Excel text shows in its cell (sizes of cells and merges, wrapping, alignment, font size) or shape, and returns layout_warnings: clipped, row_grows, line_breaks_hidden, overflows_shape",
     "excel_opaque_part_inventory": true,
-    "excel_rich_text_writeback": "unambiguous edits within one run; cross-run edits refused; phonetic readings (furigana) of the text an edit leaves are kept and moved with it, those of the text it changes are dropped",
+    "excel_rich_text_writeback": "unambiguous edits, each place changed within text of one format (one run); a change across formats is refused; phonetic readings (furigana) of the text an edit leaves are kept and moved with it, those of the text it changes are dropped",
     "excel_row_column_commands": [
       "rows insert",
       "rows delete",
@@ -151,11 +154,11 @@
     "excel_screenshot_rendering": true,
     "excel_sheet_commands": "documents sheets add|copy|delete|rename add an empty worksheet, delete or rename one of the original (after every other edit, formulas, chart series and names naming it reading #REF! or the new name), or copy one as Excel's Move or Copy does: cells, formats, merges, rules, links, notes, drawings, charts and print settings, formulas, chart series and names naming the sheet copied naming the copy, tables renamed as Excel renames them, formats and what cells carry recorded on the sheet recorded on the copy too; refused for sheets with pivot tables, threaded comments, controls or embedded objects, or with row, column or cell operations",
     "excel_structural_writeback": true,
-    "excel_table_commands": "documents tables add lays a table of headings and rows of values from a top left cell with thin lines and bold filled headings, or with the formats of the first two rows of another table (--like): into free cells, into rows added below the sheet's last value, or, where the place holds values, merges or drawings, refused with what it holds and a free place unless --make-room inserts rows for it there; the rows, values and formats are recorded as operations and value edits, together or not at all; documents tables append adds records under the last record of a table, their values named by its headings, with the format of the last record and its formulas carried into the columns no value is given for; documents tables convert makes a range whose first row holds headings an Excel table with a filter and a table style (make_table), refused over merged cells or another table",
+    "excel_table_commands": "documents tables add lays a table of headings and rows of values from a top left cell with thin lines and bold filled headings, or with the formats of the first two rows of another table (--like): into free cells, past those the sheet uses too, or, where the place holds values, merges, Excel tables or drawings, refused with what it holds and a free place unless --make-room inserts rows for it there; the rows, values and formats are recorded as operations and value edits, together or not at all; documents tables append adds records under the last record of a table, their values named by its headings, with the format of the last record and its formulas carried into the columns no value is given for, inside the Excel table they are in, and is refused under a row totaling the records; documents tables convert makes a range whose first row holds headings an Excel table with a table style and a filter, that of the sheet over those cells with its conditions (make_table), refused over merged cells or another table",
     "excel_table_structure_inference": true,
     "excel_value_writeback_preservation_check": true,
     "excel_writeback": true,
-    "external_references": "edits that would write what reaches outside the document (an Excel formula of another workbook, a DDE link, WEBSERVICE, IMAGE, RTD, HYPERLINK, CALL, REGISTER.ID, a cell link to a URL) are refused before anything is saved unless external_references of .arp/config.yml is allow; what the original already holds is kept",
+    "external_references": "edits that would write what reaches outside the document (an Excel formula of another workbook, a DDE link, WEBSERVICE, IMAGE, RTD, HYPERLINK, CALL, REGISTER.ID, a cell link to a URL) are refused before anything is saved unless external_references of .arp/config.yml is allow; a data validation or a conditional format takes none, as in Excel; what the original already holds is kept",
     "font_range_edits": "documents values gives a range of the characters of a text value (an Excel cell or shape text, a Word or PowerPoint paragraph or table cell) a font name, size, colour and emphasis (bold, italic, underline, strike) of its own with font.range, naming the characters by their text; the layout holds the ranges in font.ranges until the export parts the runs of the original, and a text holding ranges is not changed until they are cleared with font.clear_ranges",
     "html_encodings": "read from the byte order mark, else <meta charset> or http-equiv, else UTF-8; written back in UTF-8, Shift_JIS, EUC-JP and the other single-byte and ASCII-compatible encodings; UTF-16 and ISO-2022-JP are read only",
     "html_import": "HTML (.html/.htm): the title and blocks (headings, paragraphs, list items, table cells) with white space collapsed as browsers show it; tables with rows, grid columns, colspan/rowspan merges and thead/th header rows; tables holding tables read as frames; the body is the <main> or role=main element when the page has one, and nav and the navigation, banner, contentinfo and search landmarks are left out; each block's position gives its kind, the h1-h6 headings it is under and its lines and bytes in the original (not for UTF-16 and ISO-2022-JP), which search titles and citations use; <img> is recorded in images (block cell, src, alt) and pictures held as data URLs, or named by a relative path and lying in the sources folder or a picture_folders folder (of .arp/config.yml inside the project, or of the untracked .arp/local.yml on this machine), are saved as assets with OCR on import; CSS, scripts, form controls, pictures on other sites, svg/math and hidden elements are not read, though tab panels (role=tabpanel) are and text CSS hides is",

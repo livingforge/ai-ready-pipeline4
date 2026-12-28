@@ -65,12 +65,12 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 | 対象 | 上限・扱い |
 |---|---|
-| Office 文書（ZIP） | 部品は 10,000 個まで、展開後の合計は 512 MiB まで、Excel の1部品は 256 MiB まで。宣言した大きさを超えて展開する部品は失敗にする。部品名の `\` と `..`、重複を拒否する |
+| Office 文書（ZIP） | 部品は 10,000 個まで、展開後の合計は 512 MiB まで、Excel の1部品は 256 MiB まで。宣言した大きさを超えて展開する部品は失敗にする。部品名の `..` と重複、区切りと見分けられない `\` を拒否する（区切りの `\` は `/` に直して読む） |
 | ZIP の展開先 | 部品はメモリ上で読み、名前どおりにファイルへ展開しない |
 | XML | 文書の XML は DTD を受け付けない。外部実体は取得しない（解析器が入出力をしない）。DTD を許すのは画像の SVG だけ |
-| PDF | 展開後のストリームは 32 MiB まで、10,000 ページまで、画像は1億画素まで |
-| 画像 | 既定で 256 MiB を超える画像は取り込まずに残りを取り込む（設定で変更可） |
-| 原本全体 | 512 MiB まで |
+| PDF | ページの内容のストリームは展開後 32 MiB まで、画像のデータは展開後 512 MiB まで、10,000 ページまで、画像は1億画素まで |
+| 画像 | HTML と Word の画像は、既定で 256 MiB を超えるものを取り込まずに残りを取り込む（設定で変更可）。PowerPoint の画像が 256 MiB を超えれば、文書ごと拒否する |
+| 原本全体 | Word・PowerPoint・PDF は 512 MiB まで。テキストと HTML は既定で 128 MiB まで（設定 `max_text_original_mib` で変更可）。Excel はファイルの大きさでは調べず、展開後の合計で調べる |
 
 テスト: `a_word_part_declaring_an_entity_is_refused_and_no_outside_file_is_read`（外部実体を宣言した Word 文書を拒否し、外のファイルの内容がどこにも書かれないこと）、`a_package_of_more_parts_than_a_document_has_is_refused`（部品が 10,000 個を超える Word・Excel・PowerPoint）、`a_package_inflating_past_the_size_budget_is_refused`（展開すると 513 MiB になる部品を持つ Word 文書）、`a_pdf_of_more_pages_than_the_budget_is_refused`（10,001 ページの PDF）、`a_pdf_page_inflating_past_the_stream_budget_is_refused`（展開すると 33 MiB になるページを持つ PDF）、`entries_cannot_inflate_past_their_declared_size`、`a_picture_over_the_configured_limit_is_left_out_and_the_page_imported`、`a_page_over_the_configured_limit_is_listed_as_failed_until_it_is_raised`。
 
@@ -80,7 +80,7 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 文書を描画や変換のために Office で開いたとき、マクロやリンクの更新が動く。
 
-- Office は、マクロを無効（`AutomationSecurity = 3`）、イベント無効、警告なし、リンクの更新なしで開きます。
+- Office は、マクロを無効（`AutomationSecurity = 3`）、イベント無効、警告なし、リンクの更新なしで開きます。保護の解除では、イベントの無効化は Excel だけ、リンクの更新の停止は Excel と Word だけです。
 - Office は使い捨ての子プロセスで動かし、ジョブオブジェクトでまとめて終了させます。利用者が開いている Office には接続しません。
 - 子プロセスは時間切れで終了させます（保護の解除と変換は原本1件につき 180 秒と、Office の起動に 210 秒、計算は 300 秒、描画は指定値）。
 - 保護の解除と変換では、1回のコマンドの間、同じ Office を続けて使います。前の原本を閉じられなかったときや、応答しなくなったときは、次の原本に使い回さず、新しく起動します。テスト: `an_original_that_ends_or_blocks_its_application_fails_alone`、`an_original_meant_for_an_application_that_went_away_is_given_to_a_new_one`。
@@ -101,19 +101,19 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 - 保存は、同じフォルダーの一時ファイルへ書いて同期し、rename で置き換えます。
 - テスト: `typed_values_check_base_type_old_value_and_leave_original_untouched`、`row_edits_refuse_mistakes_without_writing`、`external_source_change_is_preserved_then_reimported_and_applied`、`structure_edit_cli_exposes_revision_and_honors_document_lock`、`a_lock_file_left_behind_stops_no_update_and_git_ignores_lock_files`、`a_save_while_another_holds_the_lock_is_refused_and_leaves_the_lock`、`a_running_installation_holds_off_another`。
 
-**残る危険:** 実行中にロックファイルを削除すると、次のコマンドが新しいファイルでロックを取り、2つの更新が同時に走ります。ロックは待たずに拒否するので、同時に始めたコマンドの片方は失敗します。
+**残る危険:** 実行中にロックファイルを削除すると、次のコマンドが新しいファイルでロックを取り、2つの更新が同時に走ります。文書・台帳・スキルのロックは待たずに拒否するので、同時に始めたコマンドの片方は失敗します（workflow のロックは最大 30 秒待ちます）。
 
 ### 6. 承認の偽装
 
 エージェントが、実際には確認していない人の名前でレビューや承認を記録する。
 
-- 原本への反映（`documents apply`）は、レビューの記録、確認者、理由、レイアウト確認済みの申告、内容と一致する最新の出力を要求します。出力が書き換えられていれば拒否します。
+- 原本への反映（`documents apply`）は、レビューの記録、理由、レイアウト確認済みの申告、内容と一致する最新の出力を要求します。確認者を省くと、`export` が記録した確認者の確認として扱います。出力が書き換えられていれば拒否します。
 - 設定で `apply_approval: person` を選んだプロジェクトでは、反映の前に人の承認（`documents approve`）も要求します。承認コマンドは端末で文書 ID の入力を求め、端末のないプロセス（エージェントのシェル）からは拒否します。承認はそのときの内容に結び付くので、承認後に編集すると無効になり、反映に使うと消えます。テスト: `apply_waits_for_a_persons_approval_where_the_project_asks_for_one`。
 - 保護の解除（`documents unprotect`）と形式の変換（`documents convert`）は、承認者の名前を要求します。変換で保存されたファイルが IRM・秘密度ラベルで暗号化されていれば、`--unprotect` か設定 `protected_originals: unprotect` がない限り、保護を解除せずに拒否します。テスト: `a_converted_file_stays_refused_until_removing_its_protection_is_approved`。
 - 正本台帳の承認は、実行者と理由を要求し、未解決の指摘があれば拒否します。承認後に根拠が変われば承認を取り消します。
 - テスト: `apply_writes_the_latest_export_as_it_was_written`、`cli_unprotects_with_passwords_from_standard_input_once_approved`、`issues_and_conflicts_require_explicit_resolution_before_approval`。
 
-**残る危険:** 名前はどれも自己申告で、CLI は本人確認をしません。作成者とレビュー担当が別であることも検証しません。設定（`protected_originals: unprotect`、`binary_originals: convert`）を有効にすると、取り込みは承認者の指定なしに保護の解除や変換を行います。誰の名前で何が実行されたかは、操作ログで事後に確かめられます。
+**残る危険:** 名前はどれも自己申告で、CLI は本人確認をしません。作成者とレビュー担当が別であることも検証しません。設定（`protected_originals: unprotect`、`binary_originals: convert`）を有効にすると、取り込みは承認者の指定なしに保護の解除や変換を行います。誰の名前で何が実行されたかは、操作ログで事後に確かめられます。ただし、操作ログは既定で Git の対象外です。コマンドを実行した作業フォルダにだけ残り、そのフォルダを消すと失われます。
 
 人の承認（`apply_approval: person`）にも限界があります。承認の記録は `.arp/approvals/` の通常のファイルで、署名はありません。シェルを持つエージェントがこのファイルを直接書く、疑似端末を用意して承認コマンドを実行する、設定を `reviewer` に書き換える、といった回避を CLI は検知できません。承認コマンドの実行は操作ログに残り、設定の変更は Git の差分に残ります。エージェントに書き込みをさせたくない場合は、ホスト側の権限設定で `.arp/config.yml` と `.arp/approvals/` への書き込みを禁止してください。
 
@@ -127,7 +127,7 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 **残る危険:**
 
 - 保護を外した文書は、平文で原本を置き換えます。暗号化された版は残りません。Git で管理すると、平文が履歴に入ります。
-- workflow のモデル実行プログラムのうち、利用者が指定する外部プログラム（`--provider command`）には、起動に必要な環境変数（PATH、システムと一時フォルダー、利用者のフォルダー、ロケール）と、`--pass-env` で名指しした環境変数だけを渡します。それ以外の環境変数（API キーやトークンなど）は渡しません。テスト: `command_provider_gets_only_the_environment_named_and_the_run_is_logged`。
+- workflow のモデル実行プログラムのうち、利用者が指定する外部プログラム（`--provider command`）には、起動に必要な環境変数（PATH、システムと一時フォルダー、利用者のフォルダー、ロケール）、操作ログの実行者とセッション（`ARP4_ACTOR`・`ARP4_SESSION`）、`--pass-env` で名指しした環境変数だけを渡します。それ以外の環境変数（API キーやトークンなど）は渡しません。テスト: `command_provider_gets_only_the_environment_named_and_the_run_is_logged`。
 - Claude Code を実行先にする場合（`--provider claude-code`）は、上記に加えて Claude Code 自身の設定（名前が `ANTHROPIC_`・`CLAUDE_` で始まるもの）と、接続に使うプロキシと証明書の設定（`HTTP_PROXY`・`HTTPS_PROXY`・`NO_PROXY`・`ALL_PROXY`・`NODE_EXTRA_CA_CERTS`・`SSL_CERT_FILE`）を渡します。それ以外の環境変数は渡しません。テスト: `claude_code_is_given_its_settings_and_not_the_rest_of_the_environment`。Claude Code の API キー（`ANTHROPIC_API_KEY`）は、認証に必要なため渡ります。
 - 外部プログラムを実行先にするとき、`--arg` で渡した値は実行の記録に保存されます。秘密の値を `--arg` で渡さないでください。
 - 操作ログは、文書の本文・数式・返信・外部プログラムへの引数を運ぶオプションの値を、文字数と SHA-256 の先頭に置き換えて記録します。`--url` はスキームとホストだけを残します。テスト: `text_and_addresses_on_the_command_line_are_not_kept`。自由な文字列を受け取るオプションを追加したときは、値を残すか置き換えるかを決めるまでテストが失敗します（`every_free_text_option_is_kept_or_replaced_by_decision`）。
@@ -137,23 +137,23 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 エージェントが、外部を参照する数式（別ブック、`WEBSERVICE`、DDE）や、任意の宛先へのリンクを原本に書き込む。その文書を開いた人のマシンから情報が送られる。
 
-- 数式は構文を検査します。`=` で始まる文字列は、数式として書くと明示しない限り文字列のまま書きます。
-- 文書の外へ届く編集は、保存する前に拒否します。対象は、別のブックを読む数式、DDE のリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルから URL へのリンクです。値の編集、行の挿入、マッピングの直接編集のどれで書いても、編集の検査で同じように拒否します。
-- 利用者が `.arp/config.yml` に `external_references: allow` を書いたプロジェクトだけ、これらを書けます。既定は `refuse` です。
-- 原本に元からある外部参照の数式とリンクはそのまま残し、行や列の移動に追従させます。
-- テスト: `edits_reaching_outside_the_document_are_refused_until_the_project_allows_them`（URL へのリンクと6種類の数式、挿入する行の数式を拒否し、何も保存しないこと。ブック内のリンクと数式は書けること。設定を `allow` にすると書けること）、`formulas_reaching_outside_the_workbook_are_told_from_those_inside`（外へ届く数式と、表の列参照などブック内にとどまる数式の判別）。
+- セルの数式と、入力規則・条件付き書式の数式は構文を検査し、Excel が読めない式を拒否します。`=` で始まる文字列は、数式として書くと明示しない限り文字列のまま書きます。
+- 文書の外へ届く編集は、保存する前に拒否します。対象は、別のブックを読む数式、DDE のリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルから URL へのリンクです。関数名と括弧の間に空白を入れた式や、複数のシートにわたる参照（`[1]Sheet1:Sheet3!A1`）も同じに扱います。値の編集、行の挿入、マッピングの直接編集のどれで書いても、編集の検査で同じように拒否します。
+- 利用者が `.arp/config.yml` に `external_references: allow` を書いたプロジェクトだけ、これらを書けます。既定は `refuse` です。入力規則と条件付き書式の数式は、Excel もブックの外への参照を受け付けないため、`allow` でも拒否します。
+- 原本に元からある外部参照の数式とリンクはそのまま残し、行や列の移動に追従させます。`documents rows move` で移す行のものも同じです。編集の検査は、原本の同じシートのリンクと同じURLへのリンクと、記録した行の移動で原本の数式が動いた先のセルに、その数式を書く編集だけを通します。別のセルへの数式のコピーは拒否します。
+- テスト: `edits_reaching_outside_the_document_are_refused_until_the_project_allows_them`（URL へのリンクと9種類の数式、挿入する行の数式を拒否し、何も保存しないこと。ブック内のリンクと数式は書けること。設定を `allow` にすると書け、入力規則の数式は拒否すること）、`rules_and_links_hold_what_excel_reads_and_nothing_else`（読めない規則の数式と、ブックにないシート・名前を拒否し、何も保存しないこと）、`formulas_are_read_as_excel_reads_the_file`（セルの数式の構文）、`formulas_reaching_outside_the_workbook_are_told_from_those_inside`（外へ届く数式と、表の列参照などブック内にとどまる数式の判別）、`rows_with_links_and_formulas_reaching_outside_are_moved`（既定の設定で、外へ届くリンクと数式を持つ行を移動できること。移動した後も、別のURLへのリンクと、数式のコピーは拒否すること）。
 
 **残る危険:**
 
 - `.arp/config.yml` はプロジェクト内の通常のファイルです。エージェントがこのファイルを書き換えることを CLI は止めません。設定を変えないことはスキルの指示と拒否の文面で伝えており、変更は Git の差分で確認できます。
-- 検査するのは Excel のセルの数式とセルのリンクです。入力規則・条件付き書式の数式と、本文やセルに文字として書かれた URL は検査しません。
+- 検査するのは Excel のセル・入力規則・条件付き書式の数式とセルのリンクです。本文やセルに文字として書かれた URL は検査しません。
 - 一覧にない関数で外部と通信するもの（アドインの関数、株価などのデータ型）は拒否しません。
 
 ### 9. 過大な応答
 
 巨大なセルや大量の診断で、エージェントのコンテキストがあふれる。
 
-- 応答は全体で 16 KiB、1項目 2 KiB、1ページ 12 KiB までです。超える部分は項目ごと省き、省いたことを応答に示します。値を途中で切ることはしません。
+- 応答は全体で 16 KiB、1項目 2 KiB、1ページ 12 KiB までです。超える部分は項目ごと省き、省いたことを応答に示します。値を途中で切ることはしません（エラーの文だけは 1,024 バイトで切り、`truncated` で示します）。`spec workflow read` の1ページはこの上限の対象外で、既定で 48,000 バイトまでです。
 - `--full` を付けるとこの上限は外れます。
 - テスト: `bounded_values_drop_the_members_whole_serialization_would`、`pages_fit_budget_and_advance_without_losing_items`。
 

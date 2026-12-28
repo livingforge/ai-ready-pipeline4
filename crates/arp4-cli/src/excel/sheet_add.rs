@@ -117,17 +117,23 @@ pub fn copied_charts(
     Ok(added)
 }
 
+/// The most characters of a sheet's name, those it cannot hold, and the name
+/// Excel keeps for itself.
+const MOST_NAME: usize = 31;
+const NOT_IN_NAMES: &str = ":\\/?*[]";
+const KEPT_NAME: &str = "History";
+
 /// Why Excel does not take `name` as a sheet's name, if it does not.
 pub fn sheet_name_problem(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
         Some("a sheet name holds a character other than spaces")
-    } else if name.chars().count() > 31 {
+    } else if name.chars().count() > MOST_NAME {
         Some("a sheet name is at most 31 characters")
-    } else if name.contains([':', '\\', '/', '?', '*', '[', ']']) {
+    } else if name.contains(|c| NOT_IN_NAMES.contains(c)) {
         Some("a sheet name holds none of : \\ / ? * [ ]")
     } else if name.starts_with('\'') || name.ends_with('\'') {
         Some("a sheet name neither starts nor ends with '")
-    } else if name.eq_ignore_ascii_case("History") {
+    } else if name.eq_ignore_ascii_case(KEPT_NAME) {
         Some("Excel keeps the name History for itself")
     } else {
         None
@@ -1117,7 +1123,7 @@ pub(super) fn add_sheets(book: &Workbook, operations: &[SheetOperation]) -> Resu
             .context("invalid sheets tag")?
             .to_owned();
         let element = format!(
-            r#"<{prefix}sheet name="{}" sheetId="{sheet_id}" r:id="{}"/>"#,
+            r#"<{prefix}sheet name="{}" sheetId="{sheet_id}" xmlns:r="{REL}" r:id="{}"/>"#,
             xml_attr(&operation.name),
             xml_attr(&relationship)
         );

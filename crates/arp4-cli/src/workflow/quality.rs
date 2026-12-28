@@ -2,6 +2,10 @@
 use super::*;
 use std::rc::Rc;
 
+/// The waves of repair in a row that may leave the diagnostics as they are.
+/// One can be necessary for a multi-step correction; three is a loop.
+const MOST_UNCHANGED_ROUNDS: u64 = 3;
+
 /// What validation keeps for the rest of a command. Process-local only:
 /// never trust a persisted validation receipt after restart.
 #[derive(Default)]
@@ -447,8 +451,7 @@ impl Workflow {
         let repeated = count.saturating_sub(1);
         self.state.quality = json!({"fingerprints":fingerprints,"fingerprint":digest,"round":round,"issue_count":signature.len(),"unchanged_rounds":repeated,
             "previous_issue_count":previous["issue_count"],"diagnostics":self.store.put_json(issues)?});
-        // One unchanged wave can be necessary for a multi-step correction. Three is a loop.
-        Ok(repeated >= 3)
+        Ok(repeated >= MOST_UNCHANGED_ROUNDS)
     }
 
     /// The quality record with its diagnostics, which are kept as an object: every

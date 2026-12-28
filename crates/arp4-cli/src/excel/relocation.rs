@@ -143,8 +143,9 @@ pub(super) fn removed_table_columns(
 
 /// Moves Excel tables on edited sheets. Columns inserted inside a table become
 /// new table columns whose header cells are written (from the user's value when
-/// present); deleted columns are removed. Rows inserted inside a table receive
-/// its calculated-column formulas, as Excel fills them. Deleting a header or
+/// present); deleted columns are removed. Rows inserted inside a table, and
+/// those written right under it, receive its calculated-column formulas, as
+/// Excel fills them. Deleting a header or
 /// totals row, the last data row or the whole table is rejected, as Excel would.
 pub(super) fn relocate_tables(
     parts: &BTreeMap<String, Vec<u8>>,
@@ -190,6 +191,122 @@ pub(super) fn relocate_tables(
     Ok(())
 }
 
+/// The operations moving an Excel table, as whole rows and columns, and how
+/// many of the rows each of them inserts right under the table join it.
+pub(super) struct TableMoves {
+    operations: Vec<StructuralOperation>,
+    joined: Vec<u32>,
+}
+
+impl TableMoves {
+    /// The operations of `operations` that move `what` over `area`. Excel
+    /// takes what is typed right under a table into it, so rows inserted
+    /// there join it down to the last that `holds` something in the table's
+    /// columns, both given where the operations leave them. Rows under a
+    /// table's totals (`closed`) stay out.
+    pub(super) fn new(
+        area: Area,
+        operations: &[&StructuralOperation],
+        what: &str,
+        closed: bool,
+        holds: impl Fn(u32, (u32, u32)) -> bool,
+    ) -> Result<Self> {
+        let without = operations_meeting(area, operations, what)?;
+        let mut moves = Self {
+            joined: vec![0; without.len()],
+            operations: without,
+        };
+        if closed || !operations.iter().any(|o| joining(o)) {
+            return Ok(moves);
+        }
+        let own: Vec<&StructuralOperation> = moves.operations.iter().collect();
+        let Some(columns) = map_area(area, &own)?.and_then(|area| area.columns) else {
+            return Ok(moves);
+        };
+        let mut current = area;
+        let mut met = vec![];
+        let mut joined = vec![];
+        for (at, operation) in operations.iter().enumerate() {
+            // Cells shifted under the table meet the rows that joined it.
+            let Some(whole) = operations_meeting(current, &operations[at..=at], what)?.pop() else {
+                continue;
+            };
+            let mut joins = 0;
+            if joining(operation) && current.rows.is_some_and(|(_, last)| last + 1 == whole.at) {
+                let after = &operations[at + 1..];
+                for offset in (0..whole.count).rev() {
+                    let row = whole.at + offset;
+                    let cells = Area {
+                        columns: current.columns,
+                        rows: Some((row, row)),
+                    };
+                    let row = moved(cells, after)?.and_then(|area| area.rows);
+                    if row.is_some_and(|(row, _)| holds(row, columns)) {
+                        joins = offset + 1;
+                        break;
+                    }
+                }
+            }
+            if let Some(mut next) = map_area(current, &[&whole])? {
+                if let Some((_, last)) = &mut next.rows {
+                    *last += joins;
+                }
+                current = next;
+            }
+            met.push(whole);
+            joined.push(joins);
+        }
+        moves.operations = met;
+        moves.joined = joined;
+        Ok(moves)
+    }
+
+    /// Where the operations leave the table over `area`, with the rows that
+    /// joined it.
+    pub(super) fn through(&self, area: Area) -> Result<Option<Area>> {
+        let mut current = area;
+        for (operation, joined) in self.operations.iter().zip(&self.joined) {
+            let Some(next) = map_area(current, &[operation])? else {
+                return Ok(None);
+            };
+            current = next;
+            if let Some((_, last)) = &mut current.rows {
+                *last += joined;
+            }
+        }
+        Ok(Some(current))
+    }
+
+    fn operations(&self) -> Vec<&StructuralOperation> {
+        self.operations.iter().collect()
+    }
+}
+
+/// Where `operations` leave the cells `cells`: whole rows and columns move
+/// them, and cells shifted in a band do where it holds them across.
+fn moved(cells: Area, operations: &[&StructuralOperation]) -> Result<Option<Area>> {
+    let mut current = cells;
+    for operation in operations {
+        let held = match operation.band {
+            None => None,
+            Some(_) => match operations_holding(current, &[operation])?.pop() {
+                None => continue,
+                held => held,
+            },
+        };
+        match map_area(current, &[held.as_ref().unwrap_or(operation)])? {
+            Some(next) => current = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(current))
+}
+
+/// Whether `operation` inserts rows, which join a table right above them.
+fn joining(operation: &StructuralOperation) -> bool {
+    matches!(operation.kind, OperationKind::InsertRows) && operation.whole()
+}
+
 fn relocate_table(
     original: &str,
     sheet: &str,
@@ -212,12 +329,18 @@ fn relocate_table(
     };
     // Cells shifted in a band move a table as whole rows or columns when the
     // band holds it across; Excel refuses to move part of one.
-    let met = operations_meeting(area, own, &format!("table {name}"))?;
-    let own: Vec<&StructuralOperation> = met.iter().collect();
-    let own = own.as_slice();
     let header_rows: u32 = root.attribute("headerRowCount").unwrap_or("1").parse()?;
     let totals_rows: u32 = root.attribute("totalsRowCount").unwrap_or("0").parse()?;
-    let mapped = map_area(area, own)?.with_context(|| {
+    let holds = |row: u32, (first, last): (u32, u32)| {
+        let cell = |column| (sheet.to_owned(), row, column);
+        changes
+            .range(cell(first)..=cell(last))
+            .any(|(_, value)| !value.is_null())
+    };
+    let through = TableMoves::new(area, own, &format!("table {name}"), totals_rows > 0, holds)?;
+    let own = through.operations();
+    let own = own.as_slice();
+    let mapped = through.through(area)?.with_context(|| {
         format!("row/column changes would delete table {name}; delete it in Excel")
     })?;
     if header_rows > 0 {
@@ -334,8 +457,9 @@ fn relocate_table(
         }
         let header = (sheet.to_owned(), new_first_row, column);
         let column_name = match (header_rows > 0).then(|| changes.get(&header)).flatten() {
-            Some(Value::String(text)) => text.clone(),
-            Some(_) => bail!("the header of a new column in table {name} must be text"),
+            Some(value) => super::table_labels::check_label(value, true)
+                .with_context(|| format!("the header of a new column in table {name}"))?
+                .to_owned(),
             None => (1..)
                 .map(|n| format!("Column{n}"))
                 .find(|candidate| !names.contains(&candidate.to_lowercase()))
@@ -381,7 +505,17 @@ fn relocate_table(
             "autoFilter" | "sortState" | "sortCondition" => {
                 if let Some(reference) = node.attribute("ref") {
                     let area = Area::parse(reference)?;
-                    match map_area(area, own)? {
+                    // The filter and the sort of all the data reach to its
+                    // end, also over rows added there above the totals.
+                    let whole = area
+                        .rows
+                        .is_some_and(|(_, last)| last == last_row - totals_rows);
+                    let mut mapped = map_area(area, own)?;
+                    if whole && let Some((_, last)) = mapped.as_mut().and_then(|m| m.rows.as_mut())
+                    {
+                        *last = new_last_data;
+                    }
+                    match mapped {
                         Some(new) if new != area => {
                             attributes.set(original, node, "ref", &new.render()?)?
                         }
@@ -712,8 +846,14 @@ mod overlay_tests {
         written: &[(u32, u32, Value)],
         attributes: &str,
     ) -> Result<Moved> {
+        // The filter leaves the totals out, as Excel writes it.
+        let filtered = if attributes.is_empty() {
+            "A1:C4"
+        } else {
+            "A1:C3"
+        };
         let table = format!(
-            r#"<table xmlns="{NS}" id="1" name="Data" displayName="Data" ref="A1:C4"{attributes}><autoFilter ref="A1:C4"><filterColumn colId="2"><filters><filter val="1"/></filters></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="品名"/><tableColumn id="2" name="数量"/><tableColumn id="7" name="金額"><calculatedColumnFormula>B2*10</calculatedColumnFormula></tableColumn></tableColumns></table>"#
+            r#"<table xmlns="{NS}" id="1" name="Data" displayName="Data" ref="A1:C4"{attributes}><autoFilter ref="{filtered}"><filterColumn colId="2"><filters><filter val="1"/></filters></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="品名"/><tableColumn id="2" name="数量"/><tableColumn id="7" name="金額"><calculatedColumnFormula>B2*10</calculatedColumnFormula></tableColumn></tableColumns></table>"#
         );
         let parts = BTreeMap::from([
             (
@@ -775,6 +915,21 @@ mod overlay_tests {
         assert_eq!(below.attribute("table", "ref"), ["A3:C6"]);
         assert_eq!(below.calculated(), "B4*10");
         assert!(below.formulas.is_empty());
+    }
+
+    /// The filter goes to the last row of the data, also when rows are put
+    /// between it and the totals.
+    #[test]
+    fn the_filter_of_a_table_reaches_the_rows_above_its_totals() {
+        for (at, filtered) in [(3, "A1:C5"), (4, "A1:C5"), (1, "A3:C5")] {
+            let moved = moved_with(
+                &[operation(OperationKind::InsertRows, at, 2)],
+                &[],
+                r#" totalsRowCount="1""#,
+            )
+            .unwrap();
+            assert_eq!(moved.attribute("autoFilter", "ref"), [filtered], "{at}");
+        }
     }
 
     #[test]

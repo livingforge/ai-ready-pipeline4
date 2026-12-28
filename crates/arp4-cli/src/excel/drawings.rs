@@ -1,5 +1,8 @@
 use super::*;
 
+/// The width of the line around a shape added, in EMU (12,700 a point).
+const LINE_EMU: u32 = 9525;
+
 pub fn validate_image_asset(path: &str, bytes: &[u8]) -> Result<()> {
     ensure!(
         path.starts_with("assets/") && path.to_ascii_lowercase().ends_with(".png"),
@@ -721,7 +724,7 @@ pub(super) fn shape_anchor_xml(operation: &ShapeAddition, doc_pr_id: u32, name: 
     };
     let line = match &operation.line {
         Some(color) => format!(
-            r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln>"#
+            r#"<a:ln w="{LINE_EMU}"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln>"#
         ),
         None => "<a:ln><a:noFill/></a:ln>".to_owned(),
     };

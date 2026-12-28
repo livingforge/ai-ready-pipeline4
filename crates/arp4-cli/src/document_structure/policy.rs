@@ -240,7 +240,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for format in ["docx", "pptx", "pdf"] {
+        let laid_out = [
+            crate::document_source::WORD_FORMATS,
+            crate::document_source::POWERPOINT_FORMATS,
+            &["pdf"],
+        ];
+        for format in laid_out.concat() {
             ext["source"]["path"] = json!(format!("input.{format}"));
             assert_eq!(
                 requirements(&crate::extraction::sample(ext.clone()), None).unwrap(),

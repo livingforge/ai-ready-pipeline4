@@ -841,8 +841,9 @@ pub fn cell(sheet: &Sheet, cell: Cell<'_>) -> Result<Value> {
     Ok(expanded)
 }
 
-/// The cells of a sheet [`StoredForm::check`] checks together.
-const VIEW_PART: usize = 4096;
+/// The cells of a sheet [`StoredForm::check`] checks together. Fewer in
+/// the unit tests, which go over several parts.
+const VIEW_PART: usize = if cfg!(test) { 256 } else { 4096 };
 
 /// Empties the lists of the sheet `sheet` besides its cells once they are
 /// checked with its first part of cells, so the later parts check the cells
@@ -2677,11 +2678,11 @@ mod tests {
             .set("anchors", Some(Lines::default()));
         let text = stored_and_read_back(&extraction);
         assert!(text.contains("\"anchors\": []"), "{text:.300}");
-        assert!(
-            text.contains(
-                r#"{"range": "A1", "text": "リンク", "url": "https://example.com/8192"}"#
-            )
+        let last = format!(
+            r#"{{"range": "A1", "text": "リンク", "url": "https://example.com/{}"}}"#,
+            2 * VIEW_PART
         );
+        assert!(text.contains(&last), "{last}");
         assert_eq!(
             extraction.sheets[0].items("links").collect::<Vec<_>>(),
             links

@@ -5,7 +5,7 @@
 //! is validated like `check` before anything is written.
 use super::sheet_edit::{base_changed, rejection};
 use super::*;
-use crate::document_source::{is_presentation_operation, slide_order};
+use crate::document_source::{FailedOperation, is_presentation_operation, slide_order};
 
 /// The kinds of operation that place rows, columns, pictures, formats,
 /// links, notes and rules on a sheet by positions the operations before them
@@ -65,12 +65,21 @@ fn dependents(recorded: &[Value], index: usize) -> Vec<String> {
                 && positioned(other)
                 && other["sheet"] == operation["sheet"];
             let naming = other.as_object().is_some_and(|fields| {
-                fields.iter().any(|(key, value)| {
-                    !matches!(key.as_str(), "id" | "kind" | "reason")
-                        && value
+                fields
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "id" | "kind" | "reason" | "name" | "text" | "description"
+                        )
+                    })
+                    // A connector names the shapes at its ends.
+                    .flat_map(|(_, value)| [value, &value["shape"]])
+                    .any(|value| {
+                        value
                             .as_str()
                             .is_some_and(|text| names.iter().any(|n| n == text))
-                })
+                    })
             });
             after_on_sheet || naming
         })
@@ -160,14 +169,7 @@ impl Store {
                 _ => false,
             }
         };
-        if let Some(records) = mappings["value_edits"].as_array_mut() {
-            for record in records.iter_mut() {
-                if let Some(edits) = record["edits"].as_array_mut() {
-                    edits.retain(|edit| !added(edit));
-                }
-            }
-            records.retain(|record| record["edits"].as_array().is_some_and(|e| !e.is_empty()));
-        }
+        super::mapping::drop_value_edits(&mut mappings["value_edits"], added);
         let sheets = &extraction.sheets;
         let before = operated_extraction(extraction, &Value::Array(recorded.clone()))?;
         let after = operated_extraction(extraction, &Value::Array(remaining.clone()))?;
@@ -743,6 +745,31 @@ impl Store {
                 Some(stored_mappings(&mappings_path, &mappings)?),
             );
         }
+        // The numbers it gave the records after the rows it inserted go back.
+        let numbers = if kind == "insert_rows" {
+            let sheet = string(&removed["sheet"])?;
+            let (_, page) = page_of(&after, sheet)?.context("operation sheet missing")?;
+            let content = inspected
+                .page_files
+                .get(&page)
+                .and_then(|file| pages.get_mut(file))
+                .context("operation sheet has no content page")?;
+            revert_numbers(
+                &mut mappings["value_edits"],
+                operation,
+                content,
+                &identity::SheetLookup::new(layout.sheet(&page)?, &page),
+                (sheet, &excel::parse_operations(&remaining, &after.sheets)?),
+            )?
+        } else {
+            Renumbered::default()
+        };
+        if numbers.found {
+            planned.insert(
+                "mappings.yml".into(),
+                Some(stored_mappings(&mappings_path, &mappings)?),
+            );
+        }
         // The value and font edits made to what comes back are made again,
         // and the formulas given to its empty cells given again.
         let reapplied =
@@ -765,6 +792,21 @@ impl Store {
         let checked = self
             .inspect_with(&dir, false, &planned)
             .map_err(|error| rejection("validation_failed", format!("{error:#}")))?;
+        // Later operations on slides may need what this one did: a shape
+        // placed that they turned, a connector deleted with its shape. Where
+        // the operations could not be written with this one either, taking
+        // them back one by one is the way out.
+        if inspected.source_current && remaining.iter().any(is_presentation_operation) {
+            let source = string(&inspected.meta["source"]["path"])?;
+            if let Err(error) = self.try_slides(&dir, source, &remaining)
+                && self.try_slides(&dir, source, &recorded).is_ok()
+            {
+                return Err(match error.downcast_ref::<FailedOperation>() {
+                    Some(FailedOperation(dependent)) => Rejection(json!({"code":"operation_has_dependents","message":format!("operation {dependent} cannot be written without {operation}; remove it first: {error:#}"),"dependents":[dependent]})).into(),
+                    None => rejection("validation_failed", format!("{error:#}")),
+                });
+            }
+        }
         let mut report = json!({"operation":removed,"content":checked.fingerprint});
         if removed_values > 0 {
             report["removed_values"] = json!(removed_values);
@@ -777,6 +819,18 @@ impl Store {
         }
         if reverted > 0 {
             report["reverted_formulas"] = json!(reverted);
+        }
+        if numbers.reverted > 0 {
+            report["reverted_numbers"] = json!(numbers.reverted);
+        }
+        if !numbers.left.is_empty() {
+            super::sheet_edit::push_warning(
+                &mut report,
+                format!(
+                    "the numbers of {} were changed after the insertion renumbered them, and stay as they are: compare them with the records around them",
+                    listed(&numbers.left)
+                ),
+            );
         }
         if !removed_pages.is_empty() {
             report["removed_pages"] = json!(removed_pages);
@@ -913,13 +967,94 @@ fn revert_framed(
             edits[*e] = Value::Null;
         }
     }
+    super::mapping::drop_value_edits(records, Value::is_null);
+    Ok(gone.len())
+}
+
+/// What became of the numbers `rows insert --renumber` gave the records after
+/// the rows it inserted, once the insertion is taken back.
+#[derive(Default)]
+struct Renumbered {
+    /// Whether any edit belonged to it.
+    found: bool,
+    reverted: usize,
+    /// The cells changed since, where the sheet shows them now.
+    left: Vec<String>,
+}
+
+/// The first of `cells`, and how many more there are.
+fn listed(cells: &[String]) -> String {
+    const LISTED: usize = 10;
+    let named = cells[..cells.len().min(LISTED)].join(", ");
+    match cells.len().saturating_sub(LISTED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// Takes back the value edits of `records` (the `value_edits` of mappings)
+/// that belong to `operation`, on the page `content` that `lookup` reads the
+/// elements of: each cell still holding the value given gets the one before,
+/// and its edit leaves the records; the others stay, as edits of their own.
+/// `remaining` are the sheet and the operations left.
+fn revert_numbers(
+    records: &mut Value,
+    operation: &str,
+    content: &mut Value,
+    lookup: &identity::SheetLookup<'_>,
+    remaining: (&str, &[excel::StructuralOperation]),
+) -> Result<Renumbered> {
+    let mut numbers = Renumbered::default();
+    let Some(list) = records.as_array_mut() else {
+        return Ok(numbers);
+    };
     for record in list.iter_mut() {
-        if let Some(edits) = record["edits"].as_array_mut() {
-            edits.retain(|edit| !edit.is_null());
+        if record["operation"] != operation {
+            continue;
         }
+        numbers.found = true;
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("operation");
+        }
+        let Some(edits) = record["edits"].as_array_mut() else {
+            continue;
+        };
+        let mut kept = vec![];
+        for edit in std::mem::take(edits) {
+            let place = if let Some(cell) = edit["cell"].as_str() {
+                let (column, row) = excel::coordinate(cell)?;
+                Some((format!("r{row}"), excel::column_name(column)?))
+            } else {
+                let (block, row, column) = lookup.binding(string(&edit["element"])?)??;
+                lookup.place(&block, &row, &column)?
+            };
+            let (row, column) = place.context("cell of a number given")?;
+            let present = content
+                .pointer_mut("/blocks/table-1/rows")
+                .and_then(|rows| rows.get_mut(&row))
+                .and_then(|cells| cells.get_mut(&column));
+            if let Some(present) = present
+                && *present == edit["after"]
+            {
+                *present = edit["before"].clone();
+                numbers.reverted += 1;
+                continue;
+            }
+            let (sheet, operations) = remaining;
+            if let (Some(row), Some(column)) = (
+                excel::key_position(sheet, &row, operations, true),
+                excel::key_position(sheet, &column, operations, false),
+            ) {
+                numbers
+                    .left
+                    .push(format!("{}{row}", excel::column_name(column)?));
+            }
+            kept.push(edit);
+        }
+        *edits = kept;
     }
     list.retain(|record| record["edits"].as_array().is_some_and(|e| !e.is_empty()));
-    Ok(gone.len())
+    Ok(numbers)
 }
 
 /// Gives the formulas the edits of `records` (the `value_edits` of
@@ -1123,10 +1258,7 @@ fn reapply(
                 (font["range"]["text"].as_str(), text, present.is_null())
             {
                 let length = wanted.chars().count();
-                let total = text.chars().count();
-                let starts: Vec<usize> = (0..(total + 1).saturating_sub(length))
-                    .filter(|&at| crate::fonts::characters(&text, &(at..at + length)) == wanted)
-                    .collect();
+                let starts = crate::fonts::occurrences(&text, wanted);
                 let start = match font["range"]["start"].as_u64() {
                     Some(start) => starts.iter().copied().find(|at| *at as u64 == start),
                     None => match starts.as_slice() {
@@ -1203,6 +1335,14 @@ mod tests {
             json!({"id":"n","kind":"insert_rows","sheet":"notes-s","reason":"r"}),
         ];
         assert_eq!(dependents(&slides, 0), ["n"]);
+        // A connector names the shapes it joins; a name is not a reference.
+        let shapes = [
+            json!({"id":"a","kind":"add_shape","slide":"slide-1","name":"箱"}),
+            json!({"id":"k","kind":"add_connector","slide":"slide-1","name":"線",
+                "begin":{"shape":"a","site":0},"end":{"shape":"ppt/slides/slide1.xml#2","site":0}}),
+            json!({"id":"b","kind":"add_shape","slide":"slide-1","name":"a","text":"a"}),
+        ];
+        assert_eq!(dependents(&shapes, 0), ["k"]);
     }
 
     #[test]

@@ -1,10 +1,21 @@
 use super::*;
 use foldhash::{HashMap, HashSet};
 
-/// The refusal of a command that takes a reviewed document.
 /// Why an edit reaching outside the document is refused, and what to do.
 const OUTSIDE_REFUSED: &str = "edits do not write what reaches outside the document unless external_references of .arp/config.yml is allow, which the user sets; tell the user what was asked for and leave the setting as it is";
 
+/// Checks the text of a formula an edit gives, without its `=`: that it
+/// reaches nothing outside the workbook, unless `outside` lets it, and that
+/// Excel reads it. What it reaches is told first, as no other notation of
+/// such a formula is taken either.
+pub(super) fn check_formula(formula: &str, outside: bool) -> Result<()> {
+    if !outside && let Some(reached) = excel::external_reference(formula) {
+        bail!("the formula ={formula} reaches {reached}: {OUTSIDE_REFUSED}");
+    }
+    excel::check_formula(formula)
+}
+
+/// The refusal of a command that takes a reviewed document.
 fn not_reviewed() -> anyhow::Error {
     Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again. The reviewer is whoever checks the document: checking a change the user asked you to make, give your own name (the agent doing the work) and do not stop to ask the user for one"})).into()
 }
@@ -330,9 +341,25 @@ impl Store {
         if validate {
             let outside = self.external_references()? == crate::project::ExternalReferences::Allow;
             if !outside {
+                // The addresses the links of each sheet go to already.
+                let links = std::cell::LazyCell::new(|| {
+                    let mut links: HashMap<&str, HashSet<String>> = HashMap::default();
+                    for sheet in &extraction.sheets {
+                        if let Some(name) = sheet["name"].as_str() {
+                            let links = links.entry(name).or_default();
+                            for link in sheet.items("links") {
+                                links.extend(link["url"].as_str().map(str::to_owned));
+                            }
+                        }
+                    }
+                    links
+                });
                 for operation in array(&mappings["operations"])? {
                     if operation["kind"] == "set_link"
                         && let Some(url) = operation["url"].as_str()
+                        && !operation["sheet"].as_str().is_some_and(|sheet| {
+                            links.get(sheet).is_some_and(|links| links.contains(url))
+                        })
                     {
                         bail!(
                             "the link of operation {} goes to {url}: {}",
@@ -350,7 +377,7 @@ impl Store {
                 &operations,
                 native_text,
                 text_format,
-                outside,
+                (!outside).then_some(&formula_places),
             )?;
         }
         let fields = content.fields;
@@ -471,6 +498,9 @@ impl Store {
 /// The inspections kept; saving another removes the oldest.
 const KNOWN_KEPT: usize = 64;
 
+/// The summaries of structure replays kept for the status rows.
+const SUMMARIES_KEPT: usize = 64;
+
 /// What an inspection found of valid files besides what it reads of them
 /// again: what [`Store::inspect_records`] gives without reading the content.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -547,8 +577,8 @@ fn indexed(extraction: &Extraction, (si, ci): (u32, u32)) -> crate::extraction::
 }
 
 /// Whether the content differs from the extraction: a row or column
-/// operation is pending, or a value written back to a cell is not the one
-/// the extraction holds there.
+/// operation is pending, a value or formula written back to a cell is not the
+/// one the extraction holds there, or a cell it leaves empty is given one.
 fn content_edited(
     extraction: &Extraction,
     mappings: &Value,
@@ -561,13 +591,25 @@ fn content_edited(
     }
     let originals = CellIndex::new(extraction)?;
     for (index, entry) in entries.iter(operated).enumerate() {
-        if entry.writeback().is_ok_and(|w| w == "cell")
-            && let Some(MappingTarget::Cell { sheet, cell }) = entry.target()?
-            && let Some(Field { value, .. }) = fields.get(index)
-            && originals
-                .get(sheet, cell)
-                .is_some_and(|old| old.value() != *value)
-        {
+        let formula = match entry.writeback() {
+            Ok("cell") => false,
+            Ok("formula" | "new_formula") => true,
+            _ => continue,
+        };
+        let Some(MappingTarget::Cell { sheet, cell }) = entry.target()? else {
+            continue;
+        };
+        let Some(Field { value, .. }) = fields.get(index) else {
+            continue;
+        };
+        let differs = match originals.get(sheet, cell) {
+            None => !value.is_null(),
+            Some(old) if formula => {
+                value.as_str().and_then(|text| text.strip_prefix('=')) != old.formula()
+            }
+            Some(old) => old.value() != *value,
+        };
+        if differs {
             return Ok(true);
         }
     }
@@ -637,7 +679,7 @@ impl Store {
             let inputs = json!({"document":inspected.meta["document_id"],
                 "source":inspected.meta["source"],"extraction":inspected.meta["extraction"],
                 "journal":journal,"axes":inspected.axes_digest});
-            self.cached_result("structure-status", &inputs, 64, compute)?
+            self.cached_result("structure-status", &inputs, SUMMARIES_KEPT, compute)?
         };
         Ok((!summary.is_null()).then_some(summary))
     }
@@ -872,6 +914,12 @@ impl Store {
             let mut r = inspected?;
             let pending = r.pending;
             r.release_content();
+            // A rule no formula is read from, which the writer refuses, is
+            // told here and not first by the export. The document opens with
+            // it, so that documents operations remove can take it back.
+            if let Some(operations) = r.mappings["operations"].as_array() {
+                excel::parse_cell_object_operations(operations, &r.extraction.sheets)?;
+            }
             let summary = self.structure_summary(&r)?;
             // The tables of the element metadata are those of the
             // interpretation the layout was classified from; the replay infers
@@ -1004,9 +1052,50 @@ fn validate_coverage(
     operations: &[excel::StructuralOperation],
     native_text: bool,
     text_format: bool,
-    outside: bool,
+    inside_only: Option<&identity::FormulaPlaces>,
 ) -> Result<()> {
     let fields = &content.fields;
+    // The formulas reaching outside the workbook that moves of rows leave
+    // elsewhere, found when an edit writes one.
+    let moved = std::cell::OnceCell::new();
+    // Whether the formula `text` an edit writes at the target of `entry` may
+    // reach outside the workbook: any may where the project allows it, and
+    // where `inside_only` gives the places of the formulas, one of the
+    // original that went with its row. True of one reaching nothing there.
+    let may_reach = |entry: EntryRef<'_>, text: &str| -> Result<bool> {
+        let Some(places) = inside_only else {
+            return Ok(true);
+        };
+        if excel::external_reference(text).is_none() {
+            return Ok(true);
+        }
+        let (Some(target), Some(position)) = (entry.target()?, entry.position()?) else {
+            return Ok(false);
+        };
+        let (MappingTarget::Cell { sheet, .. }
+        | MappingTarget::InsertionRow { sheet, .. }
+        | MappingTarget::InsertionColumn { sheet, .. }
+        | MappingTarget::Shape { sheet, .. }) = target;
+        let Some(address) = target.shown_at(operations)? else {
+            return Ok(false);
+        };
+        // The operations after the one the text is written after move it.
+        let from = places
+            .get(entry.page()?)
+            .and_then(|places| places.get(position.row))
+            .and_then(|(_, _, written_after)| written_after.as_deref())
+            .and_then(|id| operations.iter().position(|operation| operation.id == id))
+            .map_or(0, |at| at + 1);
+        let shown = (
+            sheet.to_owned(),
+            excel::coordinate(&address)?,
+            excel::rewrite_formula(text, sheet, &operations[from..])?,
+        );
+        if moved.get().is_none() {
+            let _ = moved.set(super::move_edit::external_formulas(extraction, operations)?);
+        }
+        Ok(moved.get().is_some_and(|moved| moved.contains(&shown)))
+    };
     let expected = |page: &str, block: &str| {
         content
             .expected
@@ -1052,13 +1141,17 @@ fn validate_coverage(
     let drawings = std::cell::LazyCell::new(|| drawings_by_id(extraction));
     let mut destinations = HashSet::default();
     // Written positions are checked against the merges as they stand after
-    // the operations: an insertion inside a merge grows it over the new cells.
+    // the operations: an insertion inside a merge grows it over the new
+    // cells, and a merge taken apart hides none.
     let mut merges = BTreeMap::new();
     let mut computed = BTreeMap::new();
+    let recorded = mappings["operations"].as_array();
+    let merging =
+        excel::parse_merge_operations(recorded.map_or(&[][..], Vec::as_slice), &extraction.sheets)?;
     for sheet in &extraction.sheets {
         merges.insert(
             string(&sheet["name"])?.to_owned(),
-            excel::merges_after(&sheet.fields, operations)?,
+            excel::WrittenMerges::new(&sheet.fields, operations, &merging, false)?.into_value(),
         );
         computed.insert(
             string(&sheet["name"])?,
@@ -1131,10 +1224,7 @@ fn validate_coverage(
                         .as_str()
                         .and_then(|v| v.strip_prefix('='))
                         .context("a new formula must be text starting with =")?;
-                    excel::check_formula(formula).context("new formula")?;
-                    if !outside && let Some(reached) = excel::external_reference(formula) {
-                        bail!("the new formula ={formula} reaches {reached}: {OUTSIDE_REFUSED}");
-                    }
+                    check_formula(formula, may_reach(e, formula)?).context("new formula")?;
                     if let Some(MappingTarget::Cell { sheet, cell }) = &mapped_target {
                         ensure!(
                             cells
@@ -1194,36 +1284,11 @@ fn validate_coverage(
                             })?;
                         Some((sheet, mapped))
                     }
-                    MappingTarget::InsertionRow {
-                        sheet,
-                        insertion,
-                        offset,
-                        column,
-                    } => {
-                        let mapped = excel::resolve_insertion(
-                            sheet,
-                            insertion,
-                            offset,
-                            Some(column),
-                            None,
-                            operations,
-                        )?;
-                        Some((sheet, excel::coordinate(&mapped)?))
-                    }
-                    MappingTarget::InsertionColumn {
-                        sheet,
-                        insertion,
-                        offset,
-                        row,
-                    } => {
-                        let mapped = excel::resolve_insertion(
-                            sheet,
-                            insertion,
-                            offset,
-                            None,
-                            Some(row),
-                            operations,
-                        )?;
+                    target @ (MappingTarget::InsertionRow { sheet, .. }
+                    | MappingTarget::InsertionColumn { sheet, .. }) => {
+                        let mapped = target
+                            .shown_at(operations)?
+                            .context("inserted cell without a place")?;
                         Some((sheet, excel::coordinate(&mapped)?))
                     }
                     MappingTarget::Shape { .. } => {
@@ -1286,11 +1351,8 @@ fn validate_coverage(
                         .with_context(|| {
                             format!("the formula of {sheet}!{cell} must be text starting with =")
                         })?;
-                    excel::check_formula(formula)
+                    check_formula(formula, may_reach(e, formula)?)
                         .with_context(|| format!("formula of {sheet}!{cell}"))?;
-                    if !outside && let Some(reached) = excel::external_reference(formula) {
-                        bail!("the formula of {sheet}!{cell} reaches {reached}: {OUTSIDE_REFUSED}");
-                    }
                     computed
                         .get(sheet)
                         .context("missing Excel target sheet")?

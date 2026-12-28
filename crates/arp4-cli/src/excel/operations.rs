@@ -265,7 +265,7 @@ pub fn parse_picture_operations(
 }
 
 /// Whether `value` is a row or column operation, one parse_operations takes.
-pub(super) fn structural(value: &Value) -> bool {
+pub(crate) fn structural(value: &Value) -> bool {
     !crate::document_source::is_presentation_operation(value)
         && !super::is_sheet_operation(value)
         && !matches!(

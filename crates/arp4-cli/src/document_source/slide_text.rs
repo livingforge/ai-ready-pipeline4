@@ -450,7 +450,7 @@ fn new_table_row(
     original: &str,
     template: Node<'_, '_>,
     row: usize,
-    text: impl Fn(&str) -> Option<String>,
+    text: impl Fn(&str) -> String,
 ) -> Result<String> {
     ensure!(
         !vertically_merged(template),
@@ -485,7 +485,7 @@ fn new_table_row(
             let value = if on(cell, "hMerge") {
                 String::new()
             } else {
-                text(&letter).unwrap_or_default()
+                text(&letter)
             };
             xml.push_str(&new_paragraph(original, paragraph, &value)?);
             xml.push_str(&format!("</{prefix}txBody>"));
@@ -536,6 +536,35 @@ impl SlideLayout<'_, '_> {
             rows.entry(id.to_owned()).or_default().push(row);
         }
         rows
+    }
+
+    /// The height the rows of each table add up to once `operations` (the
+    /// first row insertions and deletions of this page, in order) are done, by
+    /// the position of the table. Reads every row of the slide.
+    pub(super) fn table_heights(
+        &self,
+        operations: &[&StructuralOperation],
+    ) -> Result<BTreeMap<usize, f64>> {
+        let placed = placed_rows(
+            self.rows.last_key_value().map_or(0, |(row, _)| *row),
+            |row| self.rows.contains_key(&row),
+            operations,
+            "PowerPoint",
+        )?;
+        let mut heights = BTreeMap::new();
+        for entry in &placed {
+            let (Placed::Original(row) | Placed::Inserted { template: row, .. }) = entry;
+            if let Some(node) = self.rows.get(row).filter(|n| drawing(**n, "tr"))
+                && let Some(table) = node.parent()
+            {
+                let height: f64 = node
+                    .attribute("h")
+                    .and_then(|h| h.parse().ok())
+                    .unwrap_or(0.0);
+                *heights.entry(table.range().start).or_insert(0.0) += height;
+            }
+        }
+        Ok(heights)
     }
 
     pub fn sheet(
@@ -628,6 +657,7 @@ impl SlideLayout<'_, '_> {
             }
         }
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
+        let texts = super::word::RowTexts::new(values);
         // Shapes and tables that new rows go into, by position.
         let mut filled = BTreeSet::new();
         for (index, entry) in placed.iter().enumerate() {
@@ -642,15 +672,11 @@ impl SlideLayout<'_, '_> {
             let node = self.rows[template];
             ensure_row_editable(node, *template)?;
             let table_row = drawing(node, "tr");
-            let text = |column: &str| {
-                values
-                    .get(&(operation.clone(), *offset, column.to_owned()))
-                    .cloned()
-            };
+            let text = |column: &str| texts.of(operation, *offset, column);
             let xml = if table_row {
                 new_table_row(original, node, *template, text)?
             } else {
-                new_paragraph(original, node, &text("A").unwrap_or_default())?
+                new_paragraph(original, node, &text("A"))?
             };
             // Next to the nearest original row of the same shape or table.
             let container = node.parent().context("row outside a shape or table")?;
@@ -675,6 +701,7 @@ impl SlideLayout<'_, '_> {
             filled.insert(container.range().start);
             insertions.entry(position).or_default().push_str(&xml);
         }
+        texts.ensure_written()?;
         let mut edits: Vec<(Range<usize>, String)> = insertions
             .into_iter()
             .map(|(position, xml)| (position..position, xml))

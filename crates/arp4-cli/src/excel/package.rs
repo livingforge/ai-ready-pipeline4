@@ -68,12 +68,17 @@ pub(super) fn xml_opening(raw: &str) -> Result<(&str, &str)> {
     Ok((&raw[..end + 1], &raw[end + 1..]))
 }
 
+/// `value` as an attribute holds it: line breaks and tabs by their numbers,
+/// which a reader takes for spaces when they stand as they are.
 pub(crate) fn xml_attr(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 pub(super) fn relationships_part(part: &str) -> Result<String> {
@@ -94,7 +99,7 @@ pub(super) fn normalized_part(path: &str) -> Result<String> {
     Ok(segments.join("/"))
 }
 
-pub(super) fn relationship_target(base_part: &str, target: &str) -> Result<String> {
+pub(crate) fn relationship_target(base_part: &str, target: &str) -> Result<String> {
     if target.starts_with('/') {
         return normalized_part(target.trim_start_matches('/'));
     }

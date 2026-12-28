@@ -4,7 +4,7 @@
 //! written, and replace the document's directory in one rename.
 use super::sheet_edit::{base_changed, rejection};
 use super::*;
-use crate::document_source::{SlidePosition, slide_order};
+use crate::document_source::{SlidePosition, is_shape_operation, slide_order};
 
 pub enum SlideEditKind {
     /// A copy of slide `from`, with its notes page, placed next to a slide.
@@ -46,11 +46,7 @@ impl Store {
     /// or of the proposal of `id`, recording the operation with the content
     /// pages it adds or removes.
     pub fn edit_slides(&self, id: &str, proposal: bool, edit: &SlideEdit) -> Result<Value> {
-        let dir = if proposal {
-            self.proposal(id)?
-        } else {
-            self.document(id)?
-        };
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false).map_err(|error| {
             rejection(
                 "invalid_document",
@@ -222,6 +218,14 @@ impl Store {
                 .and_then(|(_, notes)| notes);
             Ok(std::iter::once(slide.to_owned()).chain(notes).collect())
         };
+        // The shape operations recorded on a slide.
+        let shape_operations = |slide: &str| -> Vec<String> {
+            recorded
+                .iter()
+                .filter(|o| is_shape_operation(o) && o["slide"] == slide)
+                .filter_map(|o| o["id"].as_str().map(str::to_owned))
+                .collect()
+        };
         // The row operations recorded on the pages of a slide.
         let row_operations = |pages: &[String]| -> Vec<String> {
             recorded
@@ -247,6 +251,16 @@ impl Store {
                         format!(
                             "{from} has row operations ({}); copy the slide before inserting or deleting its rows, or remove those operations",
                             edited.join(", ")
+                        ),
+                    ));
+                }
+                let shaped = shape_operations(from);
+                if !shaped.is_empty() {
+                    return Err(rejection(
+                        "invalid_slide",
+                        format!(
+                            "{from} has shape operations ({}), which its copy would not have; take them back with documents operations remove, the last first, copy the slide and change the shapes on each slide, or apply them first",
+                            shaped.join(", ")
                         ),
                     ));
                 }
@@ -282,8 +296,9 @@ impl Store {
             }
             SlideEditKind::Delete { slide } => {
                 let names = with_notes(slide)?;
-                // Rows of a deleted slide go with it.
+                // Changes to the rows and shapes of a deleted slide go with it.
                 dropped = row_operations(&names);
+                dropped.extend(shape_operations(slide));
                 values.retain(|o| {
                     !o["id"]
                         .as_str()
@@ -382,6 +397,8 @@ impl Store {
         );
         Source::open(&under(&self.root, source_path)?)?
             .ensure_slide_edits_supported(&values)
+            .map_err(|error| rejection("structural_edit_unsupported", format!("{error:#}")))?;
+        self.try_slides(&dir, source_path, &values)
             .map_err(|error| rejection("structural_edit_unsupported", format!("{error:#}")))?;
         let result = self
             .inspect_with(&dir, false, &planned)

@@ -8,7 +8,7 @@
 
 ## 繰り返し
 
-1. `<wf> status --summary`（`spec workflow --root <root> --run-id <run-id> status --summary`）を打つ。`tasks` の各行が状態を、割り当てられる行は `handoff`（`agent`・`actor`・`prompt`）を持つ。`concerns`・`blocked`・`escalation`・成果物も見る。tasksがページで切れていればページを送る。
+1. `<wf> status --summary`（`spec workflow --root <root> --run-id <run-id> status --summary`）を打つ。`tasks` の各行が状態を、割り当てられる行は `handoff`（`agent`・`actor`・`prompt`）を持つ。拒否された返信の下書きが残る行には付かないので、別の担当へ渡すときは `handoff --task <ID>` で取る。`concerns`・`blocked`・`escalation`・成果物も見る。tasksがページで切れていればページを送る。
 2. 割り当てる各行について、`handoff.agent` のカスタムAgentを `handoff.prompt` だけをプロンプトにして起動する（promptに書き足さない。本文・packet・返信・`--known-contract` の参照を渡さない）。同時に動かすのは既定で最大3。
 3. 担当が「完了」または「中断」を返したら1へ戻る。1回の `status --summary` で受理を判断する: 割り当てたtask_refが `tasks` から消えた、または `complete` なら受理。`pending`・`failed` のままなら未受理で、理由は `receipt --task <ID>` で見る。
    - 未受理で続行できる: 同じ担当に訂正を続けさせる。できない: 同じ役割の新しい担当に最新のhandoffを渡す（readの診断・draftから再開する）。

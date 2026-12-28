@@ -78,7 +78,10 @@ impl Workbook {
         Ok(())
     }
 
-    pub(super) fn patch_column_moves(
+    /// Writes the column moves of `operations`, then `changes` into the cells
+    /// where they are after them, as into any workbook: also into a cell the
+    /// original holds nothing for.
+    pub(super) fn patch_moved_columns(
         &self,
         destination: &Path,
         operations: &[StructuralOperation],
@@ -86,18 +89,63 @@ impl Workbook {
         formulas: &[Value],
         shapes: &[Value],
     ) -> Result<Value> {
-        self.ensure_column_moves_supported(operations)?;
         ensure!(shapes.is_empty(), "column move with shapes is unsupported");
+        if changes.is_empty() {
+            return self.patch_column_moves(destination, operations, formulas);
+        }
+        let mut changes = changes.to_vec();
+        for change in changes.iter_mut().filter(|c| c["formula"] == true) {
+            // A new formula reads the cells as they stand after the operation
+            // it names, or as the original holds them.
+            let after = match change["written_after"].as_str() {
+                Some(frame) => {
+                    operations
+                        .iter()
+                        .position(|o| o.id == frame)
+                        .with_context(|| {
+                            format!("a formula is written after the operation {frame}, which is not recorded")
+                        })?
+                        + 1
+                }
+                None => 0,
+            };
+            let sheet = string(&change["sheet"])?;
+            let text = string(&change["after"])?
+                .strip_prefix('=')
+                .context("a formula must start with =")?;
+            let moved = rewrite_references(text, Some(sheet), &operations[after..])?;
+            change["after"] = json!(format!("={moved}"));
+            change["written_after"] = Value::Null;
+        }
+        let staged = destination.with_extension(format!(
+            "moved.{}",
+            destination
+                .extension()
+                .context("workbook without an extension")?
+                .to_string_lossy()
+        ));
+        let mut report = self.patch_column_moves(&staged, operations, formulas)?;
+        let book = Workbook::open(&staged);
+        fs::remove_file(&staged)?;
+        let written = book?.patch_with_operations(destination, &[], &changes)?;
+        let parts: BTreeSet<&str> = [&report, &written]
+            .iter()
+            .flat_map(|report| report["changed_parts"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        report["changed_parts"] = json!(parts);
+        Ok(report)
+    }
+
+    fn patch_column_moves(
+        &self,
+        destination: &Path,
+        operations: &[StructuralOperation],
+        formulas: &[Value],
+    ) -> Result<Value> {
+        self.ensure_column_moves_supported(operations)?;
         let edits = self.formula_edits(formulas)?;
         let mut patched = BTreeMap::new();
-        let shared = SharedStrings::new(&self.parts);
-        // The first change listed for a cell is the one written.
-        let mut by_cell = BTreeMap::new();
-        for change in changes {
-            if let (Some(sheet), Some(cell)) = (change["sheet"].as_str(), change["cell"].as_str()) {
-                by_cell.entry((sheet, cell)).or_insert(change);
-            }
-        }
         for sheet in &self.sheets {
             let name = string(&sheet["name"])?;
             let part = string(&sheet["part"])?;
@@ -116,10 +164,7 @@ impl Workbook {
                     let address =
                         map_coordinate(name, old, operations)?.context("move deleted a cell")?;
                     row_changed |= address != old;
-                    let mut raw = if let Some(change) = by_cell.get(&(name, address.as_str())) {
-                        row_changed = true;
-                        render_cell(source, cell, &address, &change["after"], &shared)?
-                    } else if address == old {
+                    let mut raw = if address == old {
                         source[cell.range()].to_owned()
                     } else {
                         let raw = &source[cell.range()];
@@ -297,6 +342,7 @@ impl Workbook {
                 "column move package preservation failed: {part}"
             );
         }
+        let moved = super::writeback::cells_by_address(&reread);
         for (sheet_index, sheet) in self.sheets.iter().enumerate() {
             let name = string(&sheet["name"])?;
             ensure!(
@@ -306,9 +352,8 @@ impl Workbook {
             for cell in &self.cells[sheet_index] {
                 let address = map_coordinate(name, &cell.address, operations)?
                     .context("move deleted cell")?;
-                let written = reread.cells[sheet_index]
-                    .iter()
-                    .find(|c| *c.address == *address)
+                let written = moved
+                    .get(&(name, address.as_str()))
                     .context("moved cell missing")?;
                 if let Some(formula) = &cell.formula {
                     let original = edits
@@ -321,12 +366,7 @@ impl Workbook {
                         "moved formula mismatch"
                     );
                 } else {
-                    let expected = changes
-                        .iter()
-                        .find(|c| c["sheet"] == name && c["cell"] == address)
-                        .map(|c| &c["after"])
-                        .unwrap_or(&cell.value);
-                    ensure!(written.value == *expected, "moved cell value mismatch");
+                    ensure!(written.value == cell.value, "moved cell value mismatch");
                 }
             }
         }
@@ -479,10 +519,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("moved.xlsx");
         let report = book
-            .patch_column_moves(
+            .patch_moved_columns(
                 &destination,
                 &[swap()],
-                &[json!({"sheet":"S","cell":"A1","after":5})],
+                &[
+                    json!({"sheet":"S","cell":"A1","before":2,"after":5}),
+                    // Cells the original holds nothing for, one on a new row.
+                    json!({"sheet":"S","cell":"D1","before":null,"after":"added"}),
+                    json!({"sheet":"S","cell":"B4","before":null,"after":"=A1+C1","formula":true}),
+                    json!({"sheet":"S","cell":"C4","before":null,"after":"=A1+C1","formula":true,
+                        "written_after":"op"}),
+                ],
                 &[],
                 &[],
             )
@@ -509,16 +556,40 @@ mod tests {
         assert_eq!(values[0], ("A1".to_owned(), json!(5)));
         assert_eq!(values[1], ("B1".to_owned(), json!(1)));
         assert_eq!(values[2].0, "C1");
+        assert_eq!(values[3], ("D1".to_owned(), json!("added")));
+        assert!(sheet.contains("<f>B1+C1</f>"), "{sheet}");
+        assert!(sheet.contains("<f>A1+C1</f>"), "{sheet}");
         // Excel calculates the moved formulas again on opening.
         let book_part = std::str::from_utf8(&written.parts["xl/workbook.xml"]).unwrap();
         assert!(book_part.contains("fullCalcOnLoad=\"1\""), "{book_part}");
+    }
+
+    /// Every cell is checked against the cell written where it moved, over
+    /// rows whose cells stand in another order than before.
+    #[test]
+    fn the_cells_of_every_row_are_checked_where_they_moved() {
+        let rows: String = (1..=50)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}"><v>{}</v></c><c r="C{r}"><f>A{r}+B{r}</f><v>0</v></c></row>"#, r * 100))
+            .collect();
+        let book = workbook(&format!("<sheetData>{rows}</sheetData>"));
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("moved.xlsx");
+        let changes = [json!({"sheet":"S","cell":"B50","before":50,"after":7})];
+        book.patch_moved_columns(&destination, &[swap()], &changes, &[], &[])
+            .unwrap();
+        let written = Workbook::open(&destination).unwrap();
+        let cells = crate::excel::writeback::cells_by_address(&written);
+        assert_eq!(cells[&("S", "A50")].value, json!(5000));
+        assert_eq!(cells[&("S", "B49")].value, json!(49));
+        assert_eq!(cells[&("S", "B50")].value, json!(7));
+        assert_eq!(cells[&("S", "C50")].formula.as_deref(), Some("B50+A50"));
     }
 
     #[test]
     fn a_column_move_with_shapes_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let error = workbook(DATA)
-            .patch_column_moves(
+            .patch_moved_columns(
                 &dir.path().join("moved.xlsx"),
                 &[swap()],
                 &[],

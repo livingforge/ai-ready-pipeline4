@@ -123,22 +123,22 @@ impl Project {
     /// The cells of `sheet` as every pending change writes them, in the
     /// order of their rows: `A1=text`, and `C2==B2*10` for a formula.
     pub(super) fn shown(&self, sheet: &str) -> Vec<String> {
-        let sheets = self.store.shown_sheets(BOOK, false).unwrap();
-        let sheet = sheets.iter().find(|s| s["name"] == sheet).unwrap();
-        let mut shown: Vec<((u32, u32), String)> = vec![];
-        for cell in array(&sheet["cells"]).unwrap() {
-            let address = string(&cell["address"]).unwrap();
-            let (column, row) = excel::coordinate(address).unwrap();
-            let text = match (&cell["formula"], &cell["value"]) {
-                (Value::String(formula), _) => format!("={formula}"),
-                (_, Value::Null) => continue,
-                (_, Value::String(text)) => text.clone(),
-                (_, value) => value.to_string(),
-            };
-            shown.push(((row, column), format!("{address}={text}")));
-        }
-        shown.sort();
-        shown.into_iter().map(|(_, cell)| cell).collect()
+        listed(&self.store.shown_sheets(BOOK, false).unwrap(), sheet)
+    }
+
+    /// The part `name` of [`BOOK`] as every pending change writes it.
+    pub(super) fn part(&self, name: &str) -> String {
+        let dir = self.store.structure_dir(BOOK, false).unwrap();
+        let inspected = self.store.inspect(&dir, false).unwrap();
+        let book = self.store.written_workbook(&dir, &inspected).unwrap();
+        String::from_utf8(book.parts[name].clone()).unwrap()
+    }
+
+    /// The cells of `sheet` as [`Store::extraction_view`] reads them, as
+    /// [`Project::shown`] gives them.
+    pub(super) fn read(&self, sheet: &str) -> Vec<String> {
+        let (reading, _) = self.store.extraction_view(BOOK, false, &[]).unwrap();
+        listed(array(&reading["sheets"]).unwrap(), sheet)
     }
 
     /// The IDs of the pending operations of [`BOOK`], in order.
@@ -191,6 +191,26 @@ impl Project {
         self.store
             .edit_sheet(BOOK, false, &sheet_edit(id, Axis::Rows, kind))
     }
+}
+
+/// The cells of the sheet `name` of `sheets`, as [`Project::shown`] gives
+/// them.
+fn listed(sheets: &[Value], name: &str) -> Vec<String> {
+    let sheet = sheets.iter().find(|s| s["name"] == name).unwrap();
+    let mut shown: Vec<((u32, u32), String)> = vec![];
+    for cell in array(&sheet["cells"]).unwrap() {
+        let address = string(&cell["address"]).unwrap();
+        let (column, row) = excel::coordinate(address).unwrap();
+        let text = match (&cell["formula"], &cell["value"]) {
+            (Value::String(formula), _) => format!("={formula}"),
+            (_, Value::Null) => continue,
+            (_, Value::String(text)) => text.clone(),
+            (_, value) => value.to_string(),
+        };
+        shown.push(((row, column), format!("{address}={text}")));
+    }
+    shown.sort();
+    shown.into_iter().map(|(_, cell)| cell).collect()
 }
 
 /// An edit of the rows or columns of `S` as the operation `id`.

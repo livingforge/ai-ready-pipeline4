@@ -306,9 +306,26 @@ fn changed_places(report: &Value) -> Vec<ChangedPlace> {
             }
         }
     }
-    for operation in report["operations"].as_array().into_iter().flatten() {
+    let operations = || report["operations"].as_array().into_iter().flatten();
+    let renames = |operation: &Value| {
+        matches!(
+            operation["kind"].as_str(),
+            Some("delete_sheet" | "rename_sheet")
+        )
+    };
+    for operation in operations().filter(|operation| !renames(operation)) {
         if let Some(sheet) = operation["sheet"].as_str() {
             sheets.insert(sheet.to_owned(), None);
+        }
+    }
+    // The export deletes and renames sheets last: the changes name them as
+    // the original does, the candidate holds them under their new names.
+    for operation in operations().filter(|operation| renames(operation)) {
+        let changed = operation["sheet"]
+            .as_str()
+            .and_then(|sheet| sheets.remove(sheet));
+        if let (Some(changed), Some(name)) = (changed, operation["name"].as_str()) {
+            sheets.insert(name.to_owned(), changed);
         }
     }
     let each: Vec<Vec<ChangedPlace>> = sheets
@@ -530,6 +547,29 @@ mod tests {
             "operations":[{"sheet":"受注","kind":"delete_rows","at":3,"count":1}]
         });
         assert_eq!(ranges(&changed_places(&report)), ["受注"]);
+    }
+
+    /// A deleted sheet is not in the candidate, and a renamed one has its new
+    /// name there.
+    #[test]
+    fn export_renders_sheets_under_the_names_the_candidate_has() {
+        let report = json!({
+            "changes":[{"sheet":"受注","cell":"C20"},{"sheet":"旧","cell":"A1"}],
+            "operations":[
+                {"sheet":"受注","kind":"rename_sheet","name":"注文"},
+                {"sheet":"図","kind":"rename_sheet","name":"絵"},
+                {"sheet":"旧","kind":"delete_sheet"}
+            ]
+        });
+        assert_eq!(ranges(&changed_places(&report)), ["注文!A15:E25"]);
+        let report = json!({
+            "changes":[],
+            "operations":[
+                {"sheet":"受注","kind":"insert_rows","at":3,"count":1},
+                {"sheet":"受注","kind":"rename_sheet","name":"注文"}
+            ]
+        });
+        assert_eq!(ranges(&changed_places(&report)), ["注文"]);
     }
 
     /// Cells changed far apart on a long sheet are drawn as their rows

@@ -629,6 +629,19 @@ pub fn characters(text: &str, chars: &Range<usize>) -> String {
         .collect()
 }
 
+/// Where `text` holds `wanted`, by the character each starts at, those that
+/// overlap too. Reads the text once.
+pub fn occurrences(text: &str, wanted: &str) -> Vec<usize> {
+    if wanted.is_empty() {
+        return vec![];
+    }
+    text.char_indices()
+        .enumerate()
+        .filter(|(_, (byte, _))| text[*byte..].starts_with(wanted))
+        .map(|(at, _)| at)
+        .collect()
+}
+
 impl FontEdit {
     /// Reads the `after` of a font edit of a whole element, which names
     /// only what changes; emphasis marks are set on a range of characters.
@@ -825,6 +838,64 @@ pub fn same(a: &Value, b: &Value) -> bool {
         (Some(x), Some(y)) => (x - y).abs() < 0.005,
         _ => a == b,
     }
+}
+
+/// Checks that `cell`, an element read with its `font` and `style`, shows
+/// what `edits` give characters of its text, a later one over an earlier one.
+pub fn ensure_shown(cell: &Value, edits: &[RangeEdit]) -> Result<()> {
+    let (font, style) = (&cell["font"], &cell["style"]);
+    let length = edits.iter().map(|edit| edit.chars.end).max().unwrap_or(0);
+    let mut parts = stretches(&(0..length), edits);
+    if length == 0 {
+        // Text cleared, or a placeholder without any, still has a font.
+        parts.push((0..0, edits.iter().map(|edit| &edit.edit).collect()));
+    }
+    let overlap = |range: &Range<usize>, start: &Value, end: &Value| {
+        start
+            .as_u64()
+            .is_some_and(|start| (start as usize) < range.end)
+            && end.as_u64().is_some_and(|end| range.start < end as usize)
+    };
+    // A line break shows no font.
+    let text = cell["value"].as_str().or(cell["text"].as_str());
+    let breaks: Vec<bool> = text.unwrap_or("").chars().map(|c| c == '\n').collect();
+    for (range, taking) in &parts {
+        let own = breaks.get(range.clone()).unwrap_or(&[]);
+        if !own.is_empty() && own.iter().all(|is_break| *is_break) {
+            continue;
+        }
+        let mut wanted = Map::new();
+        for edit in taking {
+            if let Value::Object(values) = edit.json() {
+                wanted.extend(values);
+            }
+        }
+        for (key, wanted) in &wanted {
+            let shown = if let Some(set) = wanted.as_bool() {
+                let partial = style["partial"][key.as_str()]
+                    .as_array()
+                    .is_some_and(|on| on.iter().any(|at| overlap(range, &at[0], &at[1])));
+                // A cell's own format makes its style bold, whatever its runs show.
+                let every = style[key.as_str()] == true;
+                (every || partial) == set || (every && key == "bold")
+            } else if font[key.as_str()] == MIXED {
+                font["runs"].as_array().is_some_and(|runs| {
+                    runs.iter()
+                        .filter(|run| overlap(range, &run["start"], &run["end"]))
+                        .all(|run| same(&run[key.as_str()], wanted))
+                })
+            } else {
+                same(&font[key.as_str()], wanted)
+            };
+            ensure!(
+                shown,
+                "characters {} to {} are to show {key} {wanted}; the font read back is {font}, the style {style}",
+                range.start,
+                range.end
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether two element fonts agree on every editable property.
@@ -1402,12 +1473,16 @@ pub fn prefix_of(name: &str) -> &str {
     name.rfind(':').map_or("", |at| &name[..=at])
 }
 
-/// Escapes text for an XML attribute value.
+/// Escapes text for an XML attribute value; line breaks and tabs go by their
+/// numbers, as a reader takes them for spaces when they stand as they are.
 pub fn attribute_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('"', "&quot;")
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 /// The opening tag of `element` without its closing `>` or `/>`.
@@ -1565,6 +1640,15 @@ pub fn excel_name(edit: &FontEdit) -> Result<Option<String>> {
             bail!("Excel has one font name for all text; set latin and east_asian to the same name")
         }
     }
+}
+
+/// Refuses a size larger than Excel gives text.
+pub fn ensure_excel_size(edit: &FontEdit) -> Result<()> {
+    ensure!(
+        edit.size.is_none_or(|size| size <= 409.0),
+        "Excel font size must be 1 to 409 points"
+    );
+    Ok(())
 }
 
 /// The CSS families of a PDF font's names, each also as a viewer names the

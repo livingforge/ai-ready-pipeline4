@@ -14,7 +14,7 @@
 2. **判断する**: instructions・reply_schema・module_vocabulary・context・scope・診断に従う。根拠は今回の原文だけ。画像はパスがあるだけでは見ていない。見られなければ未確認と書く。
 3. **提出する**: タスクごとに返信JSON（UTF-8）と理由ファイルを書き、1回のシェル呼び出しで `validate-reply --task <ID> --reply <返信>` が成功したら `submit --task <ID> --reply <返信> --origin interactive-agent --actor <actor> --reason-file <理由>` を続ける。
    - `valid: true` でも `quality_check` に診断があれば止めて見る。原文に照らして直せるものは直す。直せないもの（CLIが直し方を示さないものを含む）は理由ファイルに根拠を書いて提出する。`quality_check.checked: false` は診断ではない。
-   - `packet`・`document` は `reply_template` の値を使うか省く（CLIが補う）。model・usageは実測できたときだけ書く。結合・適用・採番はCLIが行う。
+   - `packet`・`document` は `reply_template` の値を使うか省く（CLIが補う。`document` が `null` の雛形では `null` を書く）。model・usageは実測できたときだけ書く。結合・適用・採番はCLIが行う。
    - ファイルは新しい名前で書く（既存ファイルを上書きするWriteは失敗する）。
 4. **拒否されたら**: 診断をすべて見て、まとめて一度に直す。同じ返信を再送しない。
    - draftがある（submitの拒否）: そのschema・revisionで、変更だけの差分返信を1つ送る。

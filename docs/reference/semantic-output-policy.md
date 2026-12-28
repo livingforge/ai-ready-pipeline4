@@ -52,7 +52,7 @@ LLMが毎回記述する説明を減らし、引用・条件・数量の照合�
 
 ## 数量検査と評価
 
-数量検査は `円`・`トークン`・`チャンク`・`倍`・`枚`・`問`・`次元`・`段階`・`か所/箇所` と、`KB/チャンク`・`件/回` 等の複合単位に対応します。千/万/億はamountへの換算と、対応する接頭辞付きunitの保持を区別し、二重換算を拒否します。`A100 x2` / `A100 × 2` は個数2を照合しますが、枚などの単位はunit_basisで原文から指定します。
+数量検査が読む単位と、`KB/チャンク`・`件/回` のような複合単位で `/` の後に使える単位は、[仕様モデル](specifications.md#v1-の数量原文照合)にあります。千/万/億はamountへの換算と、対応する接頭辞付きunitの保持を区別し、二重換算を拒否します。`A100 x2` / `A100 × 2` は個数2を照合しますが、枚などの単位はunit_basisで原文から指定します。
 
 `basis` は修飾語を含む数量句全体を選びます。`p95 で 800ms 以内` のbasisは `800ms 以内` とし、p95や周辺条件はproperty/condition/evidenceに保持します。引用範囲の不一致は `quantity_basis_mismatch`、複数数量は `ambiguous_quantity_basis` として候補を返し、field_repairへ進めます。候補は解釈の承認ではなく、数値から自動選択しません。固定語彙外の単位は `interpretation.kind=opaque_unit` と `unit_basis` で原文に結び付け、登録規則のない表現は `quantity_expression` と `quantity_interpretation_required` で保持します。実際の値・単位・比較・意味種別の不一致は `quantity_source_mismatch`、字句対応不足は `unsupported_quantity_expression` / `unsupported_quantity_unit` で区別します。範囲・符号・未知の複合単位を部分引用して検査を回避することはできません。
 

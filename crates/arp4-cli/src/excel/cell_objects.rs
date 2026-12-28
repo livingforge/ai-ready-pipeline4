@@ -7,7 +7,9 @@
 //! range in the cells the operations recorded before it leave and is written
 //! last, after the row and column operations, into the cells they leave; the
 //! operations recorded after it move its range as they move the cells.
+use super::carried::{Carried, Placed};
 use super::*;
+use foldhash::{HashMap, HashSet};
 
 /// The members of a worksheet in the order its schema gives them.
 const WORKSHEET_ORDER: [&str; 39] = [
@@ -51,13 +53,6 @@ const WORKSHEET_ORDER: [&str; 39] = [
     "tableParts",
     "extLst",
 ];
-
-const HYPERLINK: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
-const COMMENTS: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
-const VML_DRAWING: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing";
 
 /// What an operation does to the cells of its range.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +145,105 @@ fn r1c1(name: &str) -> bool {
     }
 }
 
+/// The formulas of the rule of a validation or a conditional format.
+fn rule_formulas(rule: &Value) -> impl Iterator<Item = &str> {
+    let listed = rule["formulas"].as_array().into_iter().flatten();
+    [&rule["formula1"], &rule["formula2"]]
+        .into_iter()
+        .chain(listed)
+        .filter_map(Value::as_str)
+}
+
+/// The `rule` of the operation `id`, whose formulas Excel can read and which
+/// reaches nothing outside the workbook, as Excel takes no rule that does.
+fn checked_rule(id: &str, rule: &Value) -> Result<Value> {
+    for formula in rule_formulas(rule) {
+        if let Some(reached) = external_reference(formula) {
+            bail!(
+                "the rule of operation {id} reaches {reached}: a rule takes nothing from outside the workbook; documents operations remove takes it back"
+            );
+        }
+        if let Err(error) = check_formula(formula) {
+            bail!(
+                "the formula {formula} of operation {id} cannot be read: {error}; documents operations remove takes it back"
+            );
+        }
+    }
+    if let Some(code) = rule["format"]["number_format"].as_str() {
+        super::number_format::check(code).with_context(|| {
+            format!("the format of operation {id}; documents operations remove takes it back")
+        })?;
+    }
+    Ok(rule.clone())
+}
+
+/// Checks that the names the rules and links of `operations` use are defined
+/// in the workbook of `parts`: Excel shows no list, no format and no target
+/// for one that is not.
+fn ensure_names_defined(
+    parts: &BTreeMap<String, Vec<u8>>,
+    operations: &[CellObjectOperation],
+) -> Result<()> {
+    let mut defined: Option<BTreeSet<String>> = None;
+    for operation in operations {
+        let (formulas, link): (Vec<&str>, bool) = match &operation.kind {
+            CellObjectKind::Validation(rule) | CellObjectKind::ConditionalFormat(rule) => {
+                (rule_formulas(rule).collect(), false)
+            }
+            CellObjectKind::Link {
+                location: Some(location),
+                ..
+            } => (vec![location.as_str()], true),
+            _ => continue,
+        };
+        for name in formulas.into_iter().flat_map(defined_names) {
+            let known = match &defined {
+                Some(known) => known,
+                None => defined.insert(names_of(parts)?),
+            };
+            if known.contains(&name.to_lowercase())
+                || link && known.contains(&format!("[{}", name.to_lowercase()))
+            {
+                continue;
+            }
+            bail!(
+                "operation {} uses the name {name}, which the workbook does not define{}",
+                operation.id,
+                if link {
+                    "; a link goes to a cell, such as 'Sheet 2'!B5, or a defined name"
+                } else {
+                    "; a text in a formula is written in double quotes"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The names the workbook of `parts` defines, in lower case, and those of its
+/// tables after a `[`.
+fn names_of(parts: &BTreeMap<String, Vec<u8>>) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    if let Some(workbook) = parts.get("xl/workbook.xml") {
+        let doc = xml(workbook)?;
+        let list = child(doc.root_element(), "definedNames");
+        names.extend(
+            list.into_iter()
+                .flat_map(|list| list.children())
+                .filter_map(|name| Some(name.attribute("name")?.to_lowercase())),
+        );
+    }
+    for (_, table) in parts
+        .iter()
+        .filter(|(part, _)| part.starts_with("xl/tables/") && part.ends_with(".xml"))
+    {
+        let doc = xml(table)?;
+        let name = doc.root_element().attribute("displayName");
+        names.extend(name.map(|name| format!("[{}", name.to_lowercase())));
+    }
+    Ok(names)
+}
+
 /// The operations of `values` this module writes, in the order recorded.
 pub fn parse_cell_object_operations(
     values: &[Value],
@@ -194,9 +288,11 @@ pub fn parse_cell_object_operations(
                 author: text("author").unwrap_or_default(),
             },
             "clear_notes" => CellObjectKind::ClearNotes,
-            "set_validation" => CellObjectKind::Validation(value["rule"].clone()),
+            "set_validation" => CellObjectKind::Validation(checked_rule(&id, &value["rule"])?),
             "clear_validations" => CellObjectKind::ClearValidations,
-            "add_conditional_format" => CellObjectKind::ConditionalFormat(value["rule"].clone()),
+            "add_conditional_format" => {
+                CellObjectKind::ConditionalFormat(checked_rule(&id, &value["rule"])?)
+            }
             "copy_cells" => CellObjectKind::Copy {
                 to: string(&value["to"])?.to_owned(),
             },
@@ -440,19 +536,19 @@ pub(super) fn differential_formats(styles: Option<&[u8]>) -> Result<Vec<Value>> 
 // ---------------------------------------------------------------- areas
 
 /// The bounds of `area`: (first column, last column, first row, last row).
-fn bounds(area: Area) -> (u32, u32, u32, u32) {
+pub(super) fn bounds(area: Area) -> (u32, u32, u32, u32) {
     let (c0, c1) = area.columns.unwrap_or((1, MAX_COLUMN));
     let (r0, r1) = area.rows.unwrap_or((1, MAX_ROW));
     (c0, c1, r0, r1)
 }
 
-fn meets(a: Area, b: Area) -> bool {
+pub(super) fn meets(a: Area, b: Area) -> bool {
     let ((a0, a1, a2, a3), (b0, b1, b2, b3)) = (bounds(a), bounds(b));
     a0 <= b1 && b0 <= a1 && a2 <= b3 && b2 <= a3
 }
 
 /// The parts of `area` outside `cut`.
-fn subtract(area: Area, cut: Area) -> Vec<Area> {
+pub(super) fn subtract(area: Area, cut: Area) -> Vec<Area> {
     if !meets(area, cut) {
         return vec![area];
     }
@@ -479,33 +575,11 @@ fn subtract(area: Area, cut: Area) -> Vec<Area> {
     parts
 }
 
-/// The space-separated ranges `sqref` without the cells of `cut`; none when
-/// no cell is left.
-fn sqref_without(sqref: &str, cut: Area) -> Result<Option<String>> {
-    let mut kept = vec![];
-    for part in sqref.split_whitespace() {
-        for area in subtract(Area::parse(part)?, cut) {
-            kept.push(area.render()?);
-        }
-    }
-    Ok((!kept.is_empty()).then(|| kept.join(" ")))
-}
-
-fn sqref_meets(sqref: &str, cut: Area) -> Result<bool> {
-    for part in sqref.split_whitespace() {
-        if meets(Area::parse(part)?, cut) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 // ---------------------------------------------------------------- writing
 
-/// `text` (a worksheet) with `element` put among the worksheet's members
-/// where its schema orders `name`: after the last member before it.
-fn insert_member(text: &str, name: &str, element: &str) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
+/// Where the worksheet's schema has the member `name` of the worksheet `text`,
+/// which `doc` is parsed from: after the last member before it.
+pub(super) fn member_place(doc: &Document<'_>, text: &str, name: &str) -> Result<usize> {
     let root = doc.root_element();
     let rank = WORKSHEET_ORDER
         .iter()
@@ -515,13 +589,19 @@ fn insert_member(text: &str, name: &str, element: &str) -> Result<String> {
         node.tag_name().namespace() == Some(NS)
             && WORKSHEET_ORDER[..=rank].contains(&node.tag_name().name())
     });
-    let at = match after {
+    Ok(match after {
         Some(node) => node.range().end,
         None => {
             let (opening, _) = xml_opening(&text[root.range()])?;
             root.range().start + opening.len()
         }
-    };
+    })
+}
+
+/// `text` (a worksheet) with `element` put among the worksheet's members
+/// where its schema orders `name`.
+pub(super) fn insert_member(text: &str, name: &str, element: &str) -> Result<String> {
+    let at = member_place(&xml(text.as_bytes())?, text, name)?;
     let mut out = text.to_owned();
     out.insert_str(at, element);
     Ok(out)
@@ -529,7 +609,7 @@ fn insert_member(text: &str, name: &str, element: &str) -> Result<String> {
 
 /// The prefix the worksheet `text` writes its own elements with (`x:`), or
 /// none.
-fn prefix_of(text: &str) -> Result<String> {
+pub(super) fn prefix_of(text: &str) -> Result<String> {
     let doc = xml(text.as_bytes())?;
     Ok(element_tag(&text[doc.root_element().range()])?
         .strip_suffix("worksheet")
@@ -568,7 +648,7 @@ impl Writing<'_> {
     }
 
     /// The part a relationship of `kind` of `part` targets, with its ID.
-    fn related(&self, part: &str, kind: &str) -> Result<Option<(String, String)>> {
+    pub(super) fn related(&self, part: &str, kind: &str) -> Result<Option<(String, String)>> {
         let Some(rels) = self.text(&relationships_part(part)?)? else {
             return Ok(None);
         };
@@ -615,26 +695,6 @@ impl Writing<'_> {
         Ok(id)
     }
 
-    fn unrelate(&mut self, part: &str, id: &str) -> Result<()> {
-        let rels_part = relationships_part(part)?;
-        let Some(rels) = self.text(&rels_part)? else {
-            return Ok(());
-        };
-        let doc = xml(rels.as_bytes())?;
-        let Some(node) = doc
-            .root_element()
-            .children()
-            .filter(|n| n.has_tag_name((PKG_REL, "Relationship")))
-            .find(|n| n.attribute("Id") == Some(id))
-        else {
-            return Ok(());
-        };
-        let mut text = rels.clone();
-        text.replace_range(node.range(), "");
-        self.set(&rels_part, text);
-        Ok(())
-    }
-
     pub(super) fn content_type(
         &mut self,
         extension: &str,
@@ -662,48 +722,81 @@ pub(super) fn apply_cell_objects(
         return Ok(vec![]);
     }
     let book = Workbook::open(path)?;
+    ensure_names_defined(&book.parts, operations)?;
     let mut writing = Writing {
         book: &book,
         patched: BTreeMap::new(),
         removed: BTreeSet::new(),
     };
+    let mut parts: HashMap<&str, &str> = HashMap::default();
+    for sheet in &book.sheets {
+        parts
+            .entry(string(&sheet["name"])?)
+            .or_insert(string(&sheet["part"])?);
+    }
+    let mut carried = Carried::new(&mut writing);
     let mut written = vec![];
     for operation in operations {
-        let part = book
-            .sheets
-            .iter()
-            .find(|sheet| sheet["name"] == operation.sheet.as_str())
-            .map(|sheet| string(&sheet["part"]))
-            .transpose()?
-            .with_context(|| format!("sheet {} is missing", operation.sheet))?
-            .to_owned();
+        let part = *parts
+            .get(operation.sheet.as_str())
+            .with_context(|| format!("sheet {} is missing", operation.sheet))?;
         let later: Vec<&StructuralOperation> = structural[operation.preceding..]
             .iter()
             .filter(|later| later.sheet == operation.sheet)
             .collect();
+        if let CellObjectKind::Copy { to } = &operation.kind {
+            let copied = copy_objects(&mut carried, part, operation, to, &later)?;
+            let range: Vec<String> = copied
+                .iter()
+                .map(|(_, pasted)| pasted.render())
+                .collect::<Result<_>>()?;
+            written.push(Written {
+                operation,
+                range: range.join(" "),
+                copied,
+            });
+            continue;
+        }
+        if let CellObjectKind::Validation(rule) | CellObjectKind::ConditionalFormat(rule) =
+            &operation.kind
+        {
+            let later = &structural[operation.preceding..];
+            if let Some(range) = write_rule(&mut carried, part, operation, rule, later)? {
+                written.push(Written {
+                    operation,
+                    range,
+                    copied: vec![],
+                });
+            }
+            continue;
+        }
         // Rules grow into rows and columns inserted after them, as Excel
         // formats those like the cells before; links and notes stay on theirs.
         let grows = matches!(
             operation.kind,
-            CellObjectKind::Validation(_)
-                | CellObjectKind::ClearValidations
-                | CellObjectKind::ConditionalFormat(_)
-                | CellObjectKind::ClearConditionalFormats
-                | CellObjectKind::Table { .. }
+            CellObjectKind::ClearValidations | CellObjectKind::ClearConditionalFormats
         );
-        if let CellObjectKind::Copy { to } = &operation.kind {
-            copy_objects(&mut writing, &part, operation, to, &later)?;
-            continue;
-        }
-        let Some(range) = map_sqref(&operation.range, &later, grows)? else {
-            continue;
+        let range = if let CellObjectKind::Table { .. } = &operation.kind {
+            carried
+                .table_cells(part, &operation.range, &later)
+                .with_context(|| format!("operation {}", operation.id))?
+        } else {
+            match map_sqref(&operation.range, &later, grows)? {
+                Some(range) => range,
+                None => continue,
+            }
         };
         for part_range in range.split_whitespace() {
-            write_one(&mut writing, &part, operation, part_range)?;
+            write_one(&mut carried, part, operation, part_range)?;
         }
-        written.push((operation, range));
+        written.push(Written {
+            operation,
+            range,
+            copied: vec![],
+        });
     }
-    link_looks(&mut writing, &book, &written)?;
+    carried.finish()?;
+    link_looks(&mut writing, &parts, &written)?;
     let Writing {
         patched, removed, ..
     } = writing;
@@ -746,65 +839,184 @@ pub(super) fn apply_cell_objects(
     Ok(parts)
 }
 
+/// An operation written, with the range it is over in the cells every
+/// operation leaves; of a copy the place pasted to, with the cells copied to
+/// each part of it.
+struct Written<'a> {
+    operation: &'a CellObjectOperation,
+    range: String,
+    copied: Vec<(Area, Area)>,
+}
+
+/// The looks of links given to a sheet and taken off it, as the copies
+/// recorded among them carry them on. Of those of a cell the last counts: a
+/// link set and cleared leaves the cell as it was.
+#[derive(Default)]
+struct Looks {
+    /// Each with whether it is the look of a link, its cells, and whether
+    /// another took its place.
+    given: Vec<(bool, Area, bool)>,
+    placed: Placed,
+}
+
+impl Looks {
+    /// Takes the looks off the cells `area`.
+    fn take(&mut self, area: Area) {
+        for id in self.placed.meeting(area) {
+            let (link, whole, replaced) = &mut self.given[id];
+            *replaced = true;
+            let (link, whole) = (*link, *whole);
+            self.placed.remove(id, whole);
+            for left in subtract(whole, area) {
+                self.give(link, left);
+            }
+        }
+    }
+
+    fn give(&mut self, link: bool, area: Area) {
+        self.placed.add(self.given.len(), area);
+        self.given.push((link, area, false));
+    }
+
+    fn add(&mut self, link: bool, area: Area) {
+        self.take(area);
+        self.give(link, area);
+    }
+
+    /// The looks of the cells `source` replace those of the cells `target`.
+    fn copy(&mut self, source: Area, target: Area) -> Result<()> {
+        let mut copied = vec![];
+        for id in self.placed.meeting(source) {
+            let (link, area, _) = self.given[id];
+            copied.push((link, super::carried::pasted(area, source, target)?));
+        }
+        self.take(target);
+        for (link, area) in copied {
+            self.give(link, area);
+        }
+        Ok(())
+    }
+
+    /// The looks left, each cell in one of them at most.
+    fn finish(self) -> impl Iterator<Item = (bool, Area)> {
+        self.given
+            .into_iter()
+            .filter(|(_, _, replaced)| !replaced)
+            .map(|(link, area, _)| (link, area))
+    }
+}
+
 /// Gives the cells the links of `written` link the look Excel gives them,
 /// underlined in the theme's link color, and takes it off the cells whose
 /// links are cleared, leaving the rest of their format.
 fn link_looks(
     writing: &mut Writing<'_>,
-    book: &Workbook,
-    written: &[(&CellObjectOperation, String)],
+    parts: &HashMap<&str, &str>,
+    written: &[Written<'_>],
 ) -> Result<()> {
-    let linked: Vec<_> = written
-        .iter()
-        .filter(|(operation, _)| {
-            matches!(
-                operation.kind,
-                CellObjectKind::Link {
-                    keep_format: false,
-                    ..
-                } | CellObjectKind::ClearLinks
-            )
-        })
-        .collect();
-    if linked.is_empty() {
+    let mut by_part: BTreeMap<&str, Looks> = BTreeMap::new();
+    for one in written {
+        let part = *parts
+            .get(one.operation.sheet.as_str())
+            .context("linked sheet missing")?;
+        let link = match &one.operation.kind {
+            CellObjectKind::Link { keep_format, .. } if !keep_format => true,
+            CellObjectKind::ClearLinks => false,
+            CellObjectKind::Copy { .. } => {
+                if let Some(looks) = by_part.get_mut(part) {
+                    for (source, pasted) in &one.copied {
+                        looks.copy(*source, *pasted)?;
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let looks = by_part.entry(part).or_default();
+        for area in one.range.split_whitespace() {
+            looks.add(link, Area::parse(area)?);
+        }
+    }
+    if by_part.is_empty() {
         return Ok(());
     }
     let source = writing
         .text("xl/styles.xml")?
         .context("the workbook has no styles part, so ARP cannot show links")?;
     let mut styles = super::fonts::StyleFormats::new(&source)?;
-    for (operation, range) in linked {
-        let part = book
-            .sheets
-            .iter()
-            .find(|sheet| sheet["name"] == operation.sheet.as_str())
-            .map(|sheet| string(&sheet["part"]))
-            .transpose()?
-            .context("linked sheet missing")?;
-        for area in range.split_whitespace() {
-            let area = Area::parse(area)?;
+    // Each worksheet is read and written once for all the links in it.
+    for (part, looks) in by_part {
+        let text = writing.text(part)?.context("worksheet missing")?;
+        let doc = xml(text.as_bytes())?;
+        let mut painting = super::painting::Painting::new(&text, &doc)?;
+        for (link, area) in looks.finish() {
             let (c0, c1, r0, r1) = bounds(area);
-            let text = writing.text(part)?.context("worksheet missing")?;
-            let link = matches!(operation.kind, CellObjectKind::Link { .. });
-            let restyled =
-                super::formatting::restyle(&text, (c0, c1), (r0, r1), |_, _, current| {
-                    Ok(Some(if link {
-                        styles.with_link_font(current)?
-                    } else {
-                        styles.without_link_font(current)?
-                    }))
-                })?;
-            writing.set(part, restyled);
+            painting.restyle(((c0, c1), (r0, r1)), |_, _, current| {
+                Ok(Some(if link {
+                    styles.with_link_font(current)?
+                } else {
+                    styles.without_link_font(current)?
+                }))
+            })?;
         }
+        writing.set(part, painting.write()?);
     }
     let finished = styles.finish()?;
     writing.set("xl/styles.xml", finished);
     Ok(())
 }
 
+/// Writes the validation or conditional format `rule` of `operation` as the
+/// operations recorded after it on any sheet (`later`) leave its cells and
+/// the cells its formulas name, returning its ranges; none when its cells
+/// are deleted.
+fn write_rule(
+    carried: &mut Carried<'_, '_>,
+    part: &str,
+    operation: &CellObjectOperation,
+    rule: &Value,
+    later: &[StructuralOperation],
+) -> Result<Option<String>> {
+    let validation = matches!(operation.kind, CellObjectKind::Validation(_));
+    let formulas: Vec<String> = if validation {
+        ["formula1", "formula2"]
+            .iter()
+            .filter_map(|name| rule[*name].as_str())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        rule["formulas"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let rules = super::rules::recorded_rule(&operation.range, formulas, &operation.sheet, later)
+        .with_context(|| format!("the rule of {}", operation.id))?;
+    let mut ranges = vec![];
+    for (areas, _) in &rules {
+        for area in areas {
+            ranges.push(area.render()?);
+            if validation {
+                carried.clear_validations(part, *area)?;
+            }
+        }
+    }
+    for (areas, formulas) in rules {
+        if validation {
+            carried.add_validation(part, areas, rule, &formulas)?;
+        } else {
+            carried.add_conditional_format(part, areas, rule, &formulas)?;
+        }
+    }
+    Ok((!ranges.is_empty()).then(|| ranges.join(" ")))
+}
+
 /// Writes one operation over one range of the sheet `part`.
 fn write_one(
-    writing: &mut Writing<'_>,
+    carried: &mut Carried<'_, '_>,
     part: &str,
     operation: &CellObjectOperation,
     range: &str,
@@ -817,9 +1029,8 @@ fn write_one(
             tooltip,
             ..
         } => {
-            clear_links(writing, part, area)?;
-            add_link(
-                writing,
+            carried.clear_links(part, area)?;
+            carried.add_link(
                 part,
                 range,
                 location.as_deref(),
@@ -827,1186 +1038,67 @@ fn write_one(
                 tooltip.as_deref(),
             )
         }
-        CellObjectKind::ClearLinks => clear_links(writing, part, area),
+        CellObjectKind::ClearLinks => carried.clear_links(part, area),
         CellObjectKind::Note { text, author } => {
-            let cell = format!("{}{}", column_name(area.first_column())?, area.first_row());
-            set_note(writing, part, &cell, text, author)
+            carried.set_note(part, &first_cell(area)?, text, author)
         }
-        CellObjectKind::ClearNotes => clear_notes(writing, part, area),
-        CellObjectKind::Validation(rule) => {
-            clear_rules(writing, part, area, "dataValidation")?;
-            add_validation(writing, part, range, rule)
-        }
-        CellObjectKind::ClearValidations => clear_rules(writing, part, area, "dataValidation"),
-        CellObjectKind::ConditionalFormat(rule) => {
-            add_conditional_format(writing, part, range, rule)
-        }
-        CellObjectKind::ClearConditionalFormats => {
-            clear_rules(writing, part, area, "conditionalFormatting")
-        }
-        CellObjectKind::Copy { .. } => bail!("a copy is written with its source"),
+        CellObjectKind::ClearNotes => carried.clear_notes(part, area),
+        CellObjectKind::ClearValidations => carried.clear_validations(part, area),
+        CellObjectKind::ClearConditionalFormats => carried.clear_conditional_formats(part, area),
+        CellObjectKind::Copy { .. }
+        | CellObjectKind::Validation(_)
+        | CellObjectKind::ConditionalFormat(_) => bail!("written by its own function"),
         CellObjectKind::Table { name, style } => {
-            make_table(writing, part, range, name.as_deref(), style.as_deref())
+            carried.make_table(part, range, name.as_deref(), style.as_deref())
         }
     }
 }
 
-const TABLE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
-
-/// Makes the cells `range` of the sheet `part` an Excel table: its first
-/// row gives the headings, which are texts that differ, and the rows under
-/// it its values. The table has a filter and the style `style` (Excel's
-/// medium style 2 when none is named, no style for `none`), and the name
-/// `name`, or the first `Table<n>` no table of the workbook has.
-fn make_table(
-    writing: &mut Writing<'_>,
-    part: &str,
-    range: &str,
-    name: Option<&str>,
-    style: Option<&str>,
-) -> Result<()> {
-    let area = Area::parse(range)?;
-    ensure!(
-        area.columns.is_some() && area.rows.is_some() && !range.contains(' '),
-        "a table is made of one range of cells, such as B3:E9"
-    );
-    let (c0, c1, r0, r1) = bounds(area);
-    ensure!(
-        r1 > r0,
-        "a table has a row of headings and a row of values at least; {range} is one row"
-    );
-    let index = writing
-        .book
-        .sheets
-        .iter()
-        .position(|sheet| sheet["part"] == part)
-        .context("table sheet missing")?;
-    let sheet = &writing.book.sheets[index];
-    for merge in sheet["merges"].as_array().into_iter().flatten() {
-        if let Some(merge) = merge.as_str()
-            && meets(Area::parse(merge)?, area)
-        {
-            bail!(
-                "{range} holds the merged cells {merge}, which a table cannot hold; take the merge apart first (documents format --unmerge)"
-            );
-        }
-    }
-    let texts: BTreeMap<&str, &Cell> = writing.book.cells[index]
-        .iter()
-        .map(|cell| (&*cell.address, cell))
-        .collect();
-    let mut headings: Vec<String> = vec![];
-    for column in c0..=c1 {
-        let address = format!("{}{r0}", column_name(column)?);
-        let heading = texts
-            .get(address.as_str())
-            .filter(|cell| cell.formula.is_none())
-            .and_then(|cell| cell.value.as_str())
-            .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\r']));
-        let Some(heading) = heading else {
-            bail!(
-                "{address} is in the heading row of the table and holds no text of one line; give every column a heading first (documents values)"
-            );
-        };
-        ensure!(
-            !headings
-                .iter()
-                .any(|other| other.to_lowercase() == heading.to_lowercase()),
-            "the heading {heading} is given to two columns of the table; headings differ"
-        );
-        headings.push(heading.to_owned());
-    }
-    // The tables of the workbook: their names and IDs, and those of this
-    // sheet with their cells.
-    let own: BTreeSet<String> = match writing.text(&relationships_part(part)?)? {
-        Some(rels) => xml(rels.as_bytes())?
-            .root_element()
-            .children()
-            .filter(|n| n.attribute("Type") == Some(TABLE))
-            .filter_map(|n| relationship_target(part, n.attribute("Target")?).ok())
-            .collect(),
-        None => BTreeSet::new(),
-    };
-    let parts: BTreeSet<String> = writing
-        .book
-        .parts
-        .keys()
-        .chain(writing.patched.keys())
-        .filter(|name| name.starts_with("xl/tables/") && name.ends_with(".xml"))
-        .cloned()
-        .collect();
-    let (mut names, mut last_id) = (BTreeSet::new(), 0u32);
-    for table in &parts {
-        let Some(text) = writing.text(table)? else {
-            continue;
-        };
-        let doc = xml(text.as_bytes())?;
-        let root = doc.root_element();
-        for key in ["name", "displayName"] {
-            names.extend(root.attribute(key).map(str::to_lowercase));
-        }
-        last_id = last_id.max(
-            root.attribute("id")
-                .and_then(|id| id.parse().ok())
-                .unwrap_or(0),
-        );
-        if own.contains(table)
-            && let Some(cells) = root.attribute("ref")
-            && meets(Area::parse(cells)?, area)
-        {
-            bail!(
-                "{range} meets the table {} over {cells}; a cell is in one table",
-                root.attribute("displayName").unwrap_or_default()
-            );
-        }
-    }
-    let name = match name {
-        Some(name) => {
-            ensure!(
-                !names.contains(&name.to_lowercase()),
-                "the workbook has a table named {name}; give another name"
-            );
-            name.to_owned()
-        }
-        None => (1..)
-            .map(|number| format!("Table{number}"))
-            .find(|name| !names.contains(&name.to_lowercase()))
-            .context("table name")?,
-    };
-    let new = (1..)
-        .map(|number| format!("xl/tables/table{number}.xml"))
-        .find(|candidate| !writing.exists(candidate))
-        .context("table part")?;
-    let columns: String = headings
-        .iter()
-        .enumerate()
-        .map(|(at, heading)| {
-            format!(
-                r#"<tableColumn id="{}" name="{}"/>"#,
-                at + 1,
-                xml_attr(heading)
-            )
-        })
-        .collect();
-    let look = match style {
-        Some("none") => String::new(),
-        style => format!(
-            r#"<tableStyleInfo name="{}" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/>"#,
-            style.unwrap_or("TableStyleMedium2")
-        ),
-    };
-    let cells = format!("{}{r0}:{}{r1}", column_name(c0)?, column_name(c1)?);
-    writing.set(
-        &new,
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="{NS}" id="{}" name="{name}" displayName="{name}" ref="{cells}" totalsRowShown="0"><autoFilter ref="{cells}"/><tableColumns count="{}">{columns}</tableColumns>{look}</table>"#,
-            last_id + 1,
-            headings.len(),
-            name = xml_attr(&name)
-        ),
-    );
-    let relationship = writing.relate(part, TABLE, &relative_target(part, &new)?, false)?;
-    writing.content_type(
-        "xml",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
-        Some(&format!("/{new}")),
-    )?;
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let prefix = prefix_of(&text)?;
-    let member = format!(
-        r#"<{prefix}tablePart xmlns:r="{REL}" r:id="{}"/>"#,
-        xml_attr(&relationship)
-    );
-    let doc = xml(text.as_bytes())?;
-    let listed = child(doc.root_element(), "tableParts");
-    let text = match listed {
-        Some(list) if !text[list.range()].ends_with("/>") => {
-            let at = list.range().start
-                + text[list.range()]
-                    .rfind("</")
-                    .context("invalid tableParts")?;
-            let mut out = text.clone();
-            out.insert_str(at, &member);
-            recount(&out, "tableParts", "tablePart")?
-        }
-        Some(list) => {
-            let mut out = text.clone();
-            out.replace_range(
-                list.range(),
-                &format!(r#"<{prefix}tableParts count="1">{member}</{prefix}tableParts>"#),
-            );
-            out
-        }
-        None => insert_member(
-            &text,
-            "tableParts",
-            &format!(r#"<{prefix}tableParts count="1">{member}</{prefix}tableParts>"#),
-        )?,
-    };
-    writing.set(part, text);
-    Ok(())
+/// The cell at the top left of `area`, which takes a note given to it.
+fn first_cell(area: Area) -> Result<String> {
+    Ok(format!(
+        "{}{}",
+        column_name(area.first_column())?,
+        area.first_row()
+    ))
 }
 
 /// Copies the links, notes, validations and conditional formats of the
 /// cells of `operation` (a `copy_cells`) to the place at `to`, both moved by
-/// the operations recorded after it, as Excel pastes them: those of the place
-/// pasted to give way; a rule whose relative references would read other
-/// cells there is written as its own, from its new place.
+/// the operations recorded after it, returning where the two are, part by
+/// part.
 fn copy_objects(
-    writing: &mut Writing<'_>,
+    carried: &mut Carried<'_, '_>,
     part: &str,
     operation: &CellObjectOperation,
     to: &str,
     later: &[&StructuralOperation],
-) -> Result<()> {
+) -> Result<Vec<(Area, Area)>> {
     let recorded = Area::parse(&operation.range)?;
-    let (Some(source), Some(target)) = (
-        map_area(recorded, later)?,
-        map_area(Area::parse(to)?, later)?,
-    ) else {
-        return Ok(());
-    };
-    let (c0, c1, r0, r1) = bounds(source);
-    let (down, right) = (
-        i64::from(target.first_row()) - i64::from(r0),
-        i64::from(target.first_column()) - i64::from(c0),
+    let source = copied_cells(&operation.id, recorded, later)?;
+    let pieces = pasted_pieces(recorded, Area::parse(to)?, later)?;
+    // A piece is read when those before it are pasted.
+    ensure!(
+        pieces.len() < 2 || !pieces.iter().any(|piece| meets(piece.area(), source)),
+        "a later operation inserts, deletes or moves rows, columns or cells among those {} copies to, some of which it copies from ({}); record the copy after it",
+        operation.id,
+        operation.range
     );
-    let moved = |area: Area| -> Result<Area> {
-        let (a0, a1, b0, b1) = bounds(area);
-        let shift = |value: u32, by: i64| -> Result<u32> {
-            u32::try_from(i64::from(value) + by).context("copied place outside the sheet")
-        };
-        Ok(Area {
-            columns: Some((shift(a0, right)?, shift(a1, right)?)),
-            rows: Some((shift(b0, down)?, shift(b1, down)?)),
+    pieces
+        .into_iter()
+        .map(|piece| {
+            let copied = piece.copied_from(source);
+            Ok((copied, carried.copy(part, copied, piece.area())?))
         })
-    };
-    let dest = moved(source)?;
-    let within = |area: Area| -> Option<Area> {
-        let (a0, a1, b0, b1) = bounds(area);
-        let (x0, x1, y0, y1) = (a0.max(c0), a1.min(c1), b0.max(r0), b1.min(r1));
-        (x0 <= x1 && y0 <= y1).then_some(Area {
-            columns: Some((x0, x1)),
-            rows: Some((y0, y1)),
-        })
-    };
-    // What the place pasted to holds gives way.
-    clear_links(writing, part, dest)?;
-    clear_notes(writing, part, dest)?;
-    clear_rules(writing, part, dest, "dataValidation")?;
-    clear_rules(writing, part, dest, "conditionalFormatting")?;
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let doc = xml(text.as_bytes())?;
-    let root = doc.root_element();
-    // Links, with the cells they cover in the range.
-    let rels = writing.text(&relationships_part(part)?)?;
-    let rels = rels.as_ref().map(|rels| xml(rels.as_bytes())).transpose()?;
-    let rels = rels.as_ref().map(Relationships::new);
-    let mut links = vec![];
-    for link in child(root, "hyperlinks").into_iter().flat_map(|list| {
-        list.children()
-            .filter(|n| n.has_tag_name((NS, "hyperlink")))
-    }) {
-        let Some(area) = link
-            .attribute("ref")
-            .map(Area::parse)
-            .transpose()?
-            .and_then(within)
-        else {
-            continue;
-        };
-        let url = match (link.attribute((REL, "id")), &rels) {
-            (Some(id), Some(rels)) => rels.get(id)?.map(|(_, target)| target.to_owned()),
-            _ => None,
-        };
-        links.push((
-            moved(area)?.render()?,
-            link.attribute("location").map(str::to_owned),
-            url,
-            link.attribute("tooltip").map(str::to_owned),
-        ));
-    }
-    // Validations and conditional formats, as the elements to add.
-    let mut rules: Vec<(&str, String)> = vec![];
-    let mut extended: Vec<(String, String)> = vec![];
-    for (name, list) in [
-        ("dataValidation", "dataValidations"),
-        ("conditionalFormatting", ""),
-    ] {
-        let nodes: Vec<Node<'_, '_>> = if list.is_empty() {
-            root.children()
-                .filter(|n| n.has_tag_name((NS, name)))
-                .collect()
-        } else {
-            child(root, list)
-                .into_iter()
-                .flat_map(|l| l.children().filter(|n| n.has_tag_name((NS, name))))
-                .collect()
-        };
-        for node in nodes {
-            let sqref = node.attribute("sqref").unwrap_or_default();
-            let mut parts = vec![];
-            for item in sqref.split_whitespace() {
-                if let Some(area) = within(Area::parse(item)?) {
-                    parts.push(area);
-                }
-            }
-            let Some(first) = parts.first().copied() else {
-                continue;
-            };
-            // Relative references read from the top left cell of the rule.
-            let anchor = Area::parse(sqref.split_whitespace().next().unwrap_or_default())?;
-            let (rows_by, columns_by) = (
-                i64::from(first.first_row()) - i64::from(anchor.first_row()) + down,
-                i64::from(first.first_column()) - i64::from(anchor.first_column()) + right,
-            );
-            let raw = &text[node.range()];
-            let mut element = raw.to_owned();
-            let mut edits = vec![];
-            for formula in node.descendants().filter(|n| {
-                n.has_tag_name((NS, "formula"))
-                    || n.has_tag_name((NS, "formula1"))
-                    || n.has_tag_name((NS, "formula2"))
-            }) {
-                if let Some(text_node) = formula.children().find(Node::is_text) {
-                    let shifted = super::references::shift_relative(
-                        text_node.text().unwrap_or_default(),
-                        rows_by,
-                        columns_by,
-                    )?;
-                    let start = text_node.range().start - node.range().start;
-                    let end = text_node.range().end - node.range().start;
-                    edits.push((start..end, xml_text(&shifted)));
-                }
-            }
-            edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-            let same = edits
-                .iter()
-                .all(|(range, replacement)| raw[range.clone()] == *replacement);
-            for (range, replacement) in edits {
-                element.replace_range(range, &replacement);
-            }
-            let sqref = parts
-                .iter()
-                .map(|area| moved(*area)?.render())
-                .collect::<Result<Vec<_>>>()?
-                .join(" ");
-            // A validation reading the same cells from the copies covers them
-            // too, as Excel extends it.
-            if same && name == "dataValidation" {
-                extended.push((
-                    node.attribute("sqref").unwrap_or_default().to_owned(),
-                    sqref,
-                ));
-                continue;
-            }
-            let (opening, rest) = xml_opening(&element)?;
-            let opening = set_xml_attribute(opening, "sqref", &sqref)?;
-            rules.push((name, format!("{opening}{rest}")));
-        }
-    }
-    // Notes, by the cells they are on.
-    let mut notes = vec![];
-    if let Some((comments_part, _)) = note_parts(writing, part, false)? {
-        let comments = writing
-            .text(&comments_part)?
-            .context("comments part missing")?;
-        let doc = xml(comments.as_bytes())?;
-        let authors: Vec<String> = doc
-            .descendants()
-            .filter(|n| n.has_tag_name((NS, "author")))
-            .map(|n| n.text().unwrap_or_default().to_owned())
-            .collect();
-        for comment in doc
-            .descendants()
-            .filter(|n| n.has_tag_name((NS, "comment")))
-        {
-            let cell = comment.attribute("ref").unwrap_or_default();
-            let Some(area) = within(Area::parse(cell)?) else {
-                continue;
-            };
-            let text: String = comment
-                .descendants()
-                .filter(|n| n.has_tag_name((NS, "t")))
-                .filter_map(|n| n.text())
-                .collect();
-            let author = comment
-                .attribute("authorId")
-                .and_then(|id| id.parse::<usize>().ok())
-                .and_then(|id| authors.get(id).cloned())
-                .unwrap_or_default();
-            notes.push((moved(area)?.render()?, text, author));
-        }
-    }
-    for (range, location, url, tooltip) in links {
-        add_link(
-            writing,
-            part,
-            &range,
-            location.as_deref(),
-            url.as_deref(),
-            tooltip.as_deref(),
-        )?;
-    }
-    for (name, element) in rules {
-        let text = writing.text(part)?.context("worksheet missing")?;
-        let updated = if name == "conditionalFormatting" {
-            // The copies are evaluated after the rules they copy.
-            let doc = xml(text.as_bytes())?;
-            let next = doc
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "cfRule")
-                .filter_map(|n| n.attribute("priority")?.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0);
-            let mut element = element;
-            let mut priority = next;
-            let mut at = 0;
-            while let Some(found) = element[at..].find("priority=\"") {
-                let start = at + found + "priority=\"".len();
-                let end = start + element[start..].find('"').context("invalid priority")?;
-                priority += 1;
-                element.replace_range(start..end, &priority.to_string());
-                at = start;
-            }
-            insert_member(&text, "conditionalFormatting", &element)?
-        } else {
-            let prefix = prefix_of(&text)?;
-            let doc = xml(text.as_bytes())?;
-            let updated = match child(doc.root_element(), "dataValidations") {
-                Some(list) if !text[list.range()].trim_end().ends_with("/>") => {
-                    let raw = &text[list.range()];
-                    let close =
-                        list.range().start + raw.rfind("</").context("invalid dataValidations")?;
-                    let mut out = text.clone();
-                    out.insert_str(close, &element);
-                    out
-                }
-                _ => insert_member(
-                    &text,
-                    "dataValidations",
-                    &format!(
-                        r#"<{prefix}dataValidations count="1">{element}</{prefix}dataValidations>"#
-                    ),
-                )?,
-            };
-            recount(&updated, "dataValidations", "dataValidation")?
-        };
-        writing.set(part, updated);
-    }
-    for (sqref, added) in extended {
-        let text = writing.text(part)?.context("worksheet missing")?;
-        let doc = xml(text.as_bytes())?;
-        let Some(node) = doc.descendants().find(|n| {
-            n.has_tag_name((NS, "dataValidation")) && n.attribute("sqref") == Some(sqref.as_str())
-        }) else {
-            continue;
-        };
-        let opening = opening_range(&text, node)?;
-        let mut out = text.clone();
-        out.replace_range(
-            opening.clone(),
-            &set_xml_attribute(&text[opening], "sqref", &format!("{sqref} {added}"))?,
-        );
-        writing.set(part, out);
-    }
-    for (cell, text, author) in notes {
-        set_note(writing, part, &cell, &text, &author)?;
-    }
-    Ok(())
-}
-
-fn clear_links(writing: &mut Writing<'_>, part: &str, area: Area) -> Result<()> {
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let doc = xml(text.as_bytes())?;
-    let Some(list) = child(doc.root_element(), "hyperlinks") else {
-        return Ok(());
-    };
-    let links: Vec<Node<'_, '_>> = list
-        .children()
-        .filter(|n| n.has_tag_name((NS, "hyperlink")))
-        .collect();
-    let mut gone = vec![];
-    let mut ids = vec![];
-    for link in &links {
-        if sqref_meets(link.attribute("ref").unwrap_or_default(), area)? {
-            gone.push(link.range());
-            if let Some(id) = link.attribute((REL, "id")) {
-                ids.push(id.to_owned());
-            }
-        }
-    }
-    if gone.is_empty() {
-        return Ok(());
-    }
-    let edits: Vec<_> = if gone.len() == links.len() {
-        vec![(list.range(), String::new())]
-    } else {
-        gone.into_iter()
-            .map(|range| (range, String::new()))
-            .collect()
-    };
-    let updated = splice(&text, edits, "links")?;
-    writing.set(part, updated);
-    for id in ids {
-        writing.unrelate(part, &id)?;
-    }
-    Ok(())
-}
-
-fn add_link(
-    writing: &mut Writing<'_>,
-    part: &str,
-    range: &str,
-    location: Option<&str>,
-    url: Option<&str>,
-    tooltip: Option<&str>,
-) -> Result<()> {
-    let mut attributes = format!(r#" ref="{}""#, xml_attr(range));
-    if let Some(url) = url {
-        let id = writing.relate(part, HYPERLINK, url, true)?;
-        attributes.push_str(&format!(r#" xmlns:r="{REL}" r:id="{}""#, xml_attr(&id)));
-    }
-    if let Some(location) = location {
-        attributes.push_str(&format!(r#" location="{}""#, xml_attr(location)));
-    }
-    if let Some(tooltip) = tooltip {
-        attributes.push_str(&format!(r#" tooltip="{}""#, xml_attr(tooltip)));
-    }
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let prefix = prefix_of(&text)?;
-    let element = format!("<{prefix}hyperlink{attributes}/>");
-    let doc = xml(text.as_bytes())?;
-    let updated = match child(doc.root_element(), "hyperlinks") {
-        Some(list) if !text[list.range()].trim_end().ends_with("/>") => {
-            let raw = &text[list.range()];
-            let close = list.range().start + raw.rfind("</").context("invalid hyperlinks")?;
-            let mut out = text.clone();
-            out.insert_str(close, &element);
-            out
-        }
-        Some(list) => {
-            let mut out = text.clone();
-            out.replace_range(
-                list.range(),
-                &format!("<{prefix}hyperlinks>{element}</{prefix}hyperlinks>"),
-            );
-            out
-        }
-        None => insert_member(
-            &text,
-            "hyperlinks",
-            &format!("<{prefix}hyperlinks>{element}</{prefix}hyperlinks>"),
-        )?,
-    };
-    writing.set(part, updated);
-    Ok(())
-}
-
-/// Clears the cells of `area` from the rules named `name`
-/// (`dataValidation`, `conditionalFormatting`) of the worksheet and its
-/// extension list: a rule keeps the cells outside `area`, and goes when none
-/// is left.
-fn clear_rules(writing: &mut Writing<'_>, part: &str, area: Area, name: &str) -> Result<()> {
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let doc = xml(text.as_bytes())?;
-    let mut edits = vec![];
-    let mut emptied: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
-    for node in doc
-        .descendants()
-        .filter(|n| n.has_tag_name((NS, name)) || n.has_tag_name((X14, name)))
-    {
-        let extended = node.has_tag_name((X14, name));
-        let sqref_node = node.children().find(|n| n.has_tag_name((XM, "sqref")));
-        let sqref = if extended {
-            sqref_node.and_then(|n| n.text()).unwrap_or_default()
-        } else {
-            node.attribute("sqref").unwrap_or_default()
-        };
-        if !sqref_meets(sqref, area)? {
-            continue;
-        }
-        // The list holding the rule, which goes with its last rule.
-        let list = node.parent_element().context("rule without its list")?;
-        let counted = emptied
-            .entry((list.range().start, list.range().end))
-            .or_insert_with(|| {
-                (
-                    list.children()
-                        .filter(|n| n.is_element() && n.tag_name().name() == name)
-                        .count(),
-                    0,
-                )
-            });
-        match sqref_without(sqref, area)? {
-            Some(kept) if extended => {
-                let sqref_node = sqref_node.context("rule without its cells")?;
-                let inner = sqref_node
-                    .children()
-                    .find(Node::is_text)
-                    .context("rule without its cells")?;
-                edits.push((inner.range(), xml_attr(&kept)));
-            }
-            Some(kept) => {
-                let opening = opening_range(&text, node)?;
-                edits.push((
-                    opening.clone(),
-                    set_xml_attribute(&text[opening], "sqref", &kept)?,
-                ));
-            }
-            None => {
-                counted.1 += 1;
-                edits.push((node.range(), String::new()));
-            }
-        }
-    }
-    // A list left without a rule goes; a conditional format is its own list.
-    for (&(start, end), (all, gone)) in &emptied {
-        if name == "conditionalFormatting" {
-            continue;
-        }
-        if all == gone {
-            edits.retain(|(range, _)| !(range.start >= start && range.end <= end));
-            edits.push((start..end, String::new()));
-        }
-    }
-    if edits.is_empty() {
-        return Ok(());
-    }
-    edits.sort_by_key(|(range, _)| (range.start, range.end));
-    let mut updated = splice(&text, edits, "rules")?;
-    if name == "dataValidation" {
-        updated = recount(&updated, "dataValidations", "dataValidation")?;
-    }
-    writing.set(part, updated);
-    Ok(())
-}
-
-/// The worksheet `text` with the `count` of its list `list` set to the
-/// number of its `member` elements.
-fn recount(text: &str, list: &str, member: &str) -> Result<String> {
-    let doc = xml(text.as_bytes())?;
-    let Some(node) = child(doc.root_element(), list) else {
-        return Ok(text.to_owned());
-    };
-    let count = node
-        .children()
-        .filter(|n| n.has_tag_name((NS, member)))
-        .count();
-    let opening = opening_range(text, node)?;
-    let mut out = text.to_owned();
-    out.replace_range(
-        opening.clone(),
-        &set_xml_attribute(&text[opening], "count", &count.to_string())?,
-    );
-    Ok(out)
-}
-
-fn add_validation(writing: &mut Writing<'_>, part: &str, range: &str, rule: &Value) -> Result<()> {
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let prefix = prefix_of(&text)?;
-    let mut attributes = format!(r#" type="{}""#, xml_attr(string(&rule["type"])?));
-    for (key, attribute) in [("operator", "operator"), ("error_style", "errorStyle")] {
-        if let Some(value) = rule[key].as_str() {
-            attributes.push_str(&format!(r#" {attribute}="{}""#, xml_attr(value)));
-        }
-    }
-    if rule["allow_blank"] != false {
-        attributes.push_str(r#" allowBlank="1""#);
-    }
-    attributes.push_str(r#" showInputMessage="1" showErrorMessage="1""#);
-    for (key, attribute) in [
-        ("error_title", "errorTitle"),
-        ("error", "error"),
-        ("prompt_title", "promptTitle"),
-        ("prompt", "prompt"),
-    ] {
-        if let Some(value) = rule[key].as_str() {
-            attributes.push_str(&format!(r#" {attribute}="{}""#, xml_attr(value)));
-        }
-    }
-    attributes.push_str(&format!(r#" sqref="{}""#, xml_attr(range)));
-    let mut formulas = String::new();
-    for name in ["formula1", "formula2"] {
-        if let Some(formula) = rule[name].as_str() {
-            formulas.push_str(&format!(
-                "<{prefix}{name}>{}</{prefix}{name}>",
-                xml_text(formula)
-            ));
-        }
-    }
-    let element =
-        format!("<{prefix}dataValidation{attributes}>{formulas}</{prefix}dataValidation>");
-    let doc = xml(text.as_bytes())?;
-    let updated = match child(doc.root_element(), "dataValidations") {
-        Some(list) if !text[list.range()].trim_end().ends_with("/>") => {
-            let raw = &text[list.range()];
-            let close = list.range().start + raw.rfind("</").context("invalid dataValidations")?;
-            let mut out = text.clone();
-            out.insert_str(close, &element);
-            out
-        }
-        Some(list) => {
-            let mut out = text.clone();
-            out.replace_range(
-                list.range(),
-                &format!(
-                    r#"<{prefix}dataValidations count="1">{element}</{prefix}dataValidations>"#
-                ),
-            );
-            out
-        }
-        None => insert_member(
-            &text,
-            "dataValidations",
-            &format!(r#"<{prefix}dataValidations count="1">{element}</{prefix}dataValidations>"#),
-        )?,
-    };
-    writing.set(
-        part,
-        recount(&updated, "dataValidations", "dataValidation")?,
-    );
-    Ok(())
+        .collect()
 }
 
 /// Text written as the content of an element.
-fn xml_text(value: &str) -> String {
+pub(super) fn xml_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn add_conditional_format(
-    writing: &mut Writing<'_>,
-    part: &str,
-    range: &str,
-    rule: &Value,
-) -> Result<()> {
-    let dxf = add_differential_format(writing, &rule["format"])?;
-    let text = writing.text(part)?.context("worksheet missing")?;
-    let prefix = prefix_of(&text)?;
-    // A new rule goes ahead of the others, as Excel puts it.
-    let doc = xml(text.as_bytes())?;
-    let mut edits = vec![];
-    for node in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "cfRule")
-    {
-        if let Some(priority) = node
-            .attribute("priority")
-            .and_then(|p| p.parse::<u64>().ok())
-        {
-            let opening = opening_range(&text, node)?;
-            edits.push((
-                opening.clone(),
-                set_xml_attribute(&text[opening], "priority", &(priority + 1).to_string())?,
-            ));
-        }
-    }
-    let shifted = splice(&text, edits, "priorities")?;
-    let mut attributes = format!(
-        r#" type="{}" dxfId="{dxf}" priority="1""#,
-        xml_attr(string(&rule["type"])?)
-    );
-    if let Some(operator) = rule["operator"].as_str() {
-        attributes.push_str(&format!(r#" operator="{}""#, xml_attr(operator)));
-    }
-    if rule["stop"] == true {
-        attributes.push_str(r#" stopIfTrue="1""#);
-    }
-    let formulas: String = rule["formulas"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|formula| format!("<{prefix}formula>{}</{prefix}formula>", xml_text(formula)))
-        .collect();
-    let element = format!(
-        r#"<{prefix}conditionalFormatting sqref="{}"><{prefix}cfRule{attributes}>{formulas}</{prefix}cfRule></{prefix}conditionalFormatting>"#,
-        xml_attr(range)
-    );
-    writing.set(
-        part,
-        insert_member(&shifted, "conditionalFormatting", &element)?,
-    );
-    Ok(())
-}
-
-/// Adds the differential format `format` (fill, font color and emphasis,
-/// number format) to the styles part, returning its index.
-fn add_differential_format(writing: &mut Writing<'_>, format: &Value) -> Result<usize> {
-    let styles = writing
-        .text("xl/styles.xml")?
-        .context("the workbook has no styles part, so ARP cannot add a conditional format")?;
-    let doc = xml(styles.as_bytes())?;
-    let root = doc.root_element();
-    let prefix = element_tag(&styles[root.range()])?
-        .strip_suffix("styleSheet")
-        .context("invalid styleSheet tag")?
-        .to_owned();
-    let mut font = String::new();
-    for (key, name) in [("bold", "b"), ("italic", "i"), ("strike", "strike")] {
-        if format[key] == true {
-            font.push_str(&format!("<{prefix}{name}/>"));
-        }
-    }
-    if let Some(color) = format["font_color"].as_str() {
-        font.push_str(&format!(r#"<{prefix}color rgb="FF{color}"/>"#));
-    }
-    let mut dxf = String::new();
-    if !font.is_empty() {
-        dxf.push_str(&format!("<{prefix}font>{font}</{prefix}font>"));
-    }
-    if let Some(code) = format["number_format"].as_str() {
-        dxf.push_str(&format!(
-            r#"<{prefix}numFmt numFmtId="{}" formatCode="{}"/>"#,
-            200 + child(root, "dxfs")
-                .map_or(0, |list| list.children().filter(Node::is_element).count()),
-            xml_attr(code)
-        ));
-    }
-    if let Some(color) = format["fill"].as_str() {
-        dxf.push_str(&format!(
-            r#"<{prefix}fill><{prefix}patternFill><{prefix}bgColor rgb="FF{color}"/></{prefix}patternFill></{prefix}fill>"#
-        ));
-    }
-    let element = format!("<{prefix}dxf>{dxf}</{prefix}dxf>");
-    let (updated, index) = match child(root, "dxfs") {
-        Some(list) => {
-            let count = list.children().filter(Node::is_element).count();
-            let raw = &styles[list.range()];
-            let (opening, _) = xml_opening(raw)?;
-            let opening = set_xml_attribute(opening, "count", &(count + 1).to_string())?;
-            let replaced = if raw.trim_end().ends_with("/>") {
-                format!(
-                    "{}>{element}</{prefix}dxfs>",
-                    opening
-                        .trim_end_matches('>')
-                        .trim_end_matches('/')
-                        .trim_end()
-                )
-            } else {
-                let close = raw.rfind("</").context("invalid dxfs")?;
-                format!(
-                    "{opening}{}{element}{}",
-                    &raw[xml_opening(raw)?.0.len()..close],
-                    &raw[close..]
-                )
-            };
-            let mut out = styles.clone();
-            out.replace_range(list.range(), &replaced);
-            (out, count)
-        }
-        None => {
-            // dxfs follows these members of a styles part.
-            const BEFORE: [&str; 7] = [
-                "numFmts",
-                "fonts",
-                "fills",
-                "borders",
-                "cellStyleXfs",
-                "cellXfs",
-                "cellStyles",
-            ];
-            let after = root
-                .children()
-                .filter(Node::is_element)
-                .rfind(|n| BEFORE.contains(&n.tag_name().name()))
-                .context("styles part without its formats")?;
-            let mut out = styles.clone();
-            out.insert_str(
-                after.range().end,
-                &format!(r#"<{prefix}dxfs count="1">{element}</{prefix}dxfs>"#),
-            );
-            (out, 0)
-        }
-    };
-    writing.set("xl/styles.xml", updated);
-    Ok(index)
-}
-
-// ---------------------------------------------------------------- notes
-
-/// The comments part and VML drawing of the sheet `part`, made when it has
-/// none.
-fn note_parts(
-    writing: &mut Writing<'_>,
-    part: &str,
-    make: bool,
-) -> Result<Option<(String, String)>> {
-    let comments = writing.related(part, COMMENTS)?;
-    let vml = writing.related(part, VML_DRAWING)?;
-    match (comments, vml) {
-        (Some((_, comments)), Some((_, vml))) => Ok(Some((comments, vml))),
-        (None, _) if !make => Ok(None),
-        (comments, vml) => {
-            ensure!(make, "a note's parts are missing");
-            let comments = match comments {
-                Some((_, comments)) => comments,
-                None => {
-                    let name = next_part(|p| writing.exists(p), "xl", "comments");
-                    writing.set(
-                        &name,
-                        format!(r#"<comments xmlns="{NS}"><authors><author>ARP</author></authors><commentList></commentList></comments>"#),
-                    );
-                    writing.content_type(
-                        "xml",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
-                        Some(&format!("/{name}")),
-                    )?;
-                    writing.relate(part, COMMENTS, &relative_target(part, &name)?, false)?;
-                    name
-                }
-            };
-            let vml = match vml {
-                Some((_, vml)) => vml,
-                None => {
-                    let name = next_vml_part(writing);
-                    let block = next_idmap(writing)?;
-                    writing.set(&name, new_vml(block));
-                    writing.content_type(
-                        "vml",
-                        "application/vnd.openxmlformats-officedocument.vmlDrawing",
-                        None,
-                    )?;
-                    let id =
-                        writing.relate(part, VML_DRAWING, &relative_target(part, &name)?, false)?;
-                    let text = writing.text(part)?.context("worksheet missing")?;
-                    let prefix = prefix_of(&text)?;
-                    let element = format!(
-                        r#"<{prefix}legacyDrawing xmlns:r="{REL}" r:id="{}"/>"#,
-                        xml_attr(&id)
-                    );
-                    writing.set(part, insert_member(&text, "legacyDrawing", &element)?);
-                    name
-                }
-            };
-            Ok(Some((comments, vml)))
-        }
-    }
-}
-
-fn next_vml_part(writing: &Writing<'_>) -> String {
-    (1..)
-        .map(|n| format!("xl/drawings/vmlDrawing{n}.vml"))
-        .find(|name| !writing.exists(name))
-        .unwrap_or_default()
-}
-
-/// A block of shape IDs (`o:idmap`) no VML drawing of the workbook uses.
-fn next_idmap(writing: &Writing<'_>) -> Result<u32> {
-    let mut used = 0;
-    let parts: BTreeSet<String> = writing
-        .book
-        .parts
-        .keys()
-        .chain(writing.patched.keys())
-        .filter(|name| name.ends_with(".vml"))
-        .cloned()
-        .collect();
-    for name in parts {
-        if let Some(text) = writing.text(&name)? {
-            for data in text.split("data=\"").skip(1) {
-                for block in data.split('"').next().unwrap_or_default().split(',') {
-                    used = used.max(block.trim().parse::<u32>().unwrap_or(0));
-                }
-            }
-        }
-    }
-    Ok(used + 1)
-}
-
-fn new_vml(block: u32) -> String {
-    format!(
-        r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="{block}"/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype></xml>"#
-    )
-}
-
-/// The VML shapes of notes in `vml`, by their 0-based (row, column).
-fn note_shapes(vml: &str) -> Vec<((u32, u32), std::ops::Range<usize>)> {
-    let mut shapes = vec![];
-    let mut at = 0;
-    while let Some(start) = vml[at..].find("<v:shape ").map(|i| i + at) {
-        let Some(end) = vml[start..]
-            .find("</v:shape>")
-            .map(|i| start + i + "</v:shape>".len())
-        else {
-            break;
-        };
-        let shape = &vml[start..end];
-        let number = |tag: &str| -> Option<u32> {
-            let open = format!("<x:{tag}>");
-            let from = shape.find(&open)? + open.len();
-            let to = from + shape[from..].find('<')?;
-            shape[from..to].trim().parse().ok()
-        };
-        if shape.contains(r#"ObjectType="Note""#)
-            && let (Some(row), Some(column)) = (number("Row"), number("Column"))
-        {
-            shapes.push(((row, column), start..end));
-        }
-        at = end;
-    }
-    shapes
-}
-
-fn set_note(
-    writing: &mut Writing<'_>,
-    part: &str,
-    cell: &str,
-    text: &str,
-    author: &str,
-) -> Result<()> {
-    if let Some((_, threaded)) = writing.related(part, &format!("{MS_REL}/threadedComment"))?
-        && let Some(threads) = writing.text(&threaded)?
-        && threads.contains(&format!(r#"ref="{cell}""#))
-    {
-        bail!("{cell} holds a threaded comment; edit it in Excel");
-    }
-    let (comments_part, vml_part) = note_parts(writing, part, true)?.context("note parts")?;
-    let comments = writing
-        .text(&comments_part)?
-        .context("comments part missing")?;
-    let doc = xml(comments.as_bytes())?;
-    let root = doc.root_element();
-    let prefix = element_tag(&comments[root.range()])?
-        .strip_suffix("comments")
-        .context("invalid comments tag")?
-        .to_owned();
-    // The note's author, added to the authors when new.
-    let authors: Vec<Node<'_, '_>> = child(root, "authors")
-        .map(|list| {
-            list.children()
-                .filter(|n| n.has_tag_name((NS, "author")))
-                .collect()
-        })
-        .unwrap_or_default();
-    let name = if author.is_empty() { "ARP" } else { author };
-    let mut edits = vec![];
-    let author_id = match authors.iter().position(|a| a.text() == Some(name)) {
-        Some(index) => index,
-        None => {
-            let list = child(root, "authors").context("comments without authors")?;
-            let raw = &comments[list.range()];
-            let element = format!("<{prefix}author>{}</{prefix}author>", xml_text(name));
-            if raw.trim_end().ends_with("/>") {
-                edits.push((
-                    list.range(),
-                    format!("<{prefix}authors>{element}</{prefix}authors>"),
-                ));
-            } else {
-                let close = list.range().start + raw.rfind("</").context("invalid authors")?;
-                edits.push((close..close, element));
-            }
-            authors.len()
-        }
-    };
-    let body = format!(
-        r#"<{prefix}text><{prefix}t xml:space="preserve">{}</{prefix}t></{prefix}text>"#,
-        xml_text(text)
-    );
-    let list = child(root, "commentList").context("comments without their list")?;
-    let existing = list
-        .children()
-        .find(|n| n.has_tag_name((NS, "comment")) && n.attribute("ref") == Some(cell));
-    let element =
-        format!(r#"<{prefix}comment ref="{cell}" authorId="{author_id}">{body}</{prefix}comment>"#);
-    match existing {
-        Some(node) => edits.push((node.range(), element)),
-        None => {
-            let raw = &comments[list.range()];
-            if raw.trim_end().ends_with("/>") {
-                edits.push((
-                    list.range(),
-                    format!("<{prefix}commentList>{element}</{prefix}commentList>"),
-                ));
-            } else {
-                let close = list.range().start + raw.rfind("</").context("invalid commentList")?;
-                edits.push((close..close, element));
-            }
-        }
-    }
-    edits.sort_by_key(|(range, _)| range.start);
-    writing.set(&comments_part, splice(&comments, edits, "comments")?);
-    // A new note gets its shape, hidden beside the cell as Excel puts it.
-    let vml = writing.text(&vml_part)?.context("VML drawing missing")?;
-    let (column, row) = coordinate(cell)?;
-    if !note_shapes(&vml)
-        .iter()
-        .any(|(at, _)| *at == (row - 1, column - 1))
-    {
-        let id = next_shape_id(&vml);
-        let shape = format!(
-            r##"<v:shape id="_x0000_s{id}" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:108pt;height:59.25pt;z-index:{id};visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>{}, 15, {}, 10, {}, 15, {}, 4</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>{}</x:Row><x:Column>{}</x:Column></x:ClientData></v:shape>"##,
-            column,
-            row.saturating_sub(2),
-            column + 2,
-            row + 2,
-            row - 1,
-            column - 1
-        );
-        let close = vml.rfind("</xml>").context("invalid VML drawing")?;
-        let mut out = vml.clone();
-        out.insert_str(close, &shape);
-        writing.set(&vml_part, out);
-    }
-    Ok(())
-}
-
-/// A shape number the VML drawing `vml` does not use, in its ID block.
-fn next_shape_id(vml: &str) -> u32 {
-    let block: u32 = vml
-        .split("data=\"")
-        .nth(1)
-        .and_then(|data| data.split(['"', ',']).next())
-        .and_then(|data| data.trim().parse().ok())
-        .unwrap_or(1);
-    let used = vml
-        .split("_x0000_s")
-        .skip(1)
-        .filter_map(|rest| {
-            rest.split(|c: char| !c.is_ascii_digit())
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-        })
-        .max();
-    used.map_or(block * 1024 + 1, |used| used + 1)
-}
-
-fn clear_notes(writing: &mut Writing<'_>, part: &str, area: Area) -> Result<()> {
-    let Some((comments_part, vml_part)) = note_parts(writing, part, false)? else {
-        return Ok(());
-    };
-    let comments = writing
-        .text(&comments_part)?
-        .context("comments part missing")?;
-    let doc = xml(comments.as_bytes())?;
-    let mut gone = BTreeSet::new();
-    let mut edits = vec![];
-    for node in doc
-        .descendants()
-        .filter(|n| n.has_tag_name((NS, "comment")))
-    {
-        let cell = node.attribute("ref").unwrap_or_default();
-        if sqref_meets(cell, area)? {
-            let (column, row) = coordinate(cell)?;
-            gone.insert((row - 1, column - 1));
-            edits.push((node.range(), String::new()));
-        }
-    }
-    if edits.is_empty() {
-        return Ok(());
-    }
-    writing.set(&comments_part, splice(&comments, edits, "comments")?);
-    let vml = writing.text(&vml_part)?.context("VML drawing missing")?;
-    let edits: Vec<_> = note_shapes(&vml)
-        .into_iter()
-        .filter(|(at, _)| gone.contains(at))
-        .map(|(_, range)| (range, String::new()))
-        .collect();
-    writing.set(&vml_part, splice(&vml, edits, "VML drawing")?);
-    Ok(())
 }
 
 // ---------------------------------------------------------------- checking
@@ -2014,68 +1106,80 @@ fn clear_notes(writing: &mut Writing<'_>, part: &str, area: Area) -> Result<()> 
 /// Each operation is in the workbook `read` back as written: a link, note,
 /// validation or conditional format over its range, or none of the cleared
 /// ones left there.
-fn ensure_written(read: &Workbook, written: &[(&CellObjectOperation, String)]) -> Result<()> {
-    // Only the last operation of a range shows: an earlier one is replaced.
-    for (index, (operation, range)) in written.iter().enumerate() {
-        let sheet = read
-            .sheets
-            .iter()
-            .find(|sheet| sheet["name"] == operation.sheet.as_str())
-            .context("written sheet missing")?;
-        // A later operation on the same things over some of the cells
-        // decides what they read back.
-        let replaced = written[index + 1..].iter().any(|(later, later_range)| {
-            later.sheet == operation.sheet
-                && same_family(&later.kind, &operation.kind)
-                && later_range.split_whitespace().any(|part| {
-                    Area::parse(part).is_ok_and(|area| sqref_meets(range, area).unwrap_or(true))
-                })
-        });
-        if replaced {
+fn ensure_written(read: &Workbook, written: &[Written<'_>]) -> Result<()> {
+    let mut sheets: HashMap<&str, &Value> = HashMap::default();
+    for sheet in &read.sheets {
+        sheets.entry(string(&sheet["name"])?).or_insert(sheet);
+    }
+    let areas = written
+        .iter()
+        .map(|one| one.range.split_whitespace().map(Area::parse).collect())
+        .collect::<Result<Vec<Vec<Area>>>>()?;
+    // Only the last operation of a range shows: a later operation on the same
+    // things over some of the cells decides what they read back.
+    let mut later: HashMap<(&str, u8), Placed> = HashMap::default();
+    let mut replaced = vec![false; written.len()];
+    let mut next = 0;
+    for (index, Written { operation, .. }) in written.iter().enumerate().rev() {
+        for family in families(&operation.kind) {
+            let placed = later
+                .entry((operation.sheet.as_str(), *family))
+                .or_default();
+            replaced[index] |= areas[index].iter().any(|area| placed.meets(*area));
+            for area in &areas[index] {
+                placed.add(next, *area);
+                next += 1;
+            }
+        }
+    }
+    let mut lists: HashMap<(&str, &str), Placed> = HashMap::default();
+    let mut notes: HashMap<&str, HashSet<(&str, &str)>> = HashMap::default();
+    let mut tables: Option<HashSet<String>> = None;
+    for (index, one) in written.iter().enumerate() {
+        let Written {
+            operation, range, ..
+        } = one;
+        let name = operation.sheet.as_str();
+        let sheet = *sheets.get(name).context("written sheet missing")?;
+        if replaced[index] {
             continue;
         }
-        let cells = |list: &str, key: &str| -> Vec<String> {
-            sheet[list]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry[key].as_str().map(str::to_owned))
-                .collect()
+        let areas = &areas[index];
+        let mut covers = |list: &'static str, key: &str| {
+            let placed = lists
+                .entry((name, list))
+                .or_insert_with(|| listed_ranges(sheet, list, key));
+            areas.iter().all(|area| placed.meets(*area))
         };
-        let covers = |list: &str, key: &str| -> Result<bool> {
-            for part in range.split_whitespace() {
-                let area = Area::parse(part)?;
-                if !cells(list, key)
-                    .iter()
-                    .any(|sqref| sqref_meets(sqref, area).unwrap_or(false))
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        let clear = |list: &str, key: &str| -> Result<bool> { Ok(!covers(list, key)?) };
         let fine = match &operation.kind {
-            CellObjectKind::Link { .. } => covers("links", "range")?,
-            CellObjectKind::ClearLinks => clear("links", "range")?,
-            CellObjectKind::Note { text, .. } => sheet["comments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|note| {
-                    note["text"] == text.as_str()
-                        && range.starts_with(note["address"].as_str().unwrap_or("?"))
-                }),
-            CellObjectKind::ClearNotes => clear("comments", "address")?,
-            CellObjectKind::Validation(_) => covers("validations", "range")?,
-            CellObjectKind::ClearValidations => clear("validations", "range")?,
-            CellObjectKind::ConditionalFormat(_) => covers("conditional_formats", "range")?,
-            CellObjectKind::ClearConditionalFormats => clear("conditional_formats", "range")?,
+            CellObjectKind::Link { .. } => covers("links", "range"),
+            CellObjectKind::ClearLinks => !covers("links", "range"),
+            CellObjectKind::Note { text, .. } => {
+                let notes = notes.entry(name).or_insert_with(|| {
+                    sheet["comments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|note| {
+                            Some((note["address"].as_str()?, note["text"].as_str()?))
+                        })
+                        .collect()
+                });
+                let mut found = true;
+                for area in areas {
+                    found &= notes.contains(&(first_cell(*area)?.as_str(), text.as_str()));
+                }
+                found
+            }
+            CellObjectKind::ClearNotes => !covers("comments", "address"),
+            CellObjectKind::Validation(_) => covers("validations", "range"),
+            CellObjectKind::ClearValidations => !covers("validations", "range"),
+            CellObjectKind::ConditionalFormat(_) => covers("conditional_formats", "range"),
+            CellObjectKind::ClearConditionalFormats => !covers("conditional_formats", "range"),
             CellObjectKind::Copy { .. } => true,
-            CellObjectKind::Table { .. } => read.parts.iter().any(|(name, bytes)| {
-                name.starts_with("xl/tables/")
-                    && String::from_utf8_lossy(bytes).contains(&format!("ref=\"{range}\""))
-            }),
+            CellObjectKind::Table { .. } => tables
+                .get_or_insert_with(|| table_ranges(read))
+                .contains(range),
         };
         ensure!(
             fine,
@@ -2087,22 +1191,58 @@ fn ensure_written(read: &Workbook, written: &[(&CellObjectOperation, String)]) -
     Ok(())
 }
 
-/// Whether two kinds set or clear the same things.
-fn same_family(a: &CellObjectKind, b: &CellObjectKind) -> bool {
+/// The ranges the entries of `list` of the extracted `sheet` give at `key`.
+fn listed_ranges(sheet: &Value, list: &str, key: &str) -> Placed {
+    let mut placed = Placed::default();
+    let areas = sheet[list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry[key].as_str())
+        .flat_map(str::split_whitespace)
+        .filter_map(|range| Area::parse(range).ok());
+    for (id, area) in areas.enumerate() {
+        placed.add(id, area);
+    }
+    placed
+}
+
+/// What the tables of the workbook give as `ref`, their ranges among them.
+fn table_ranges(read: &Workbook) -> HashSet<String> {
+    let mut ranges = HashSet::default();
+    for (_, bytes) in read
+        .parts
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/tables/"))
+    {
+        let text = String::from_utf8_lossy(bytes);
+        ranges.extend(
+            text.split("ref=\"")
+                .skip(1)
+                .filter_map(|rest| Some(rest.split_once('"')?.0.to_owned())),
+        );
+    }
+    ranges
+}
+
+/// What a kind sets or clears: those of one number replace each other. A copy
+/// replaces the links, notes and rules of the place it is pasted to.
+fn families(kind: &CellObjectKind) -> &'static [u8] {
     use CellObjectKind::*;
-    let family = |kind: &CellObjectKind| match kind {
-        Link { .. } | ClearLinks => 0,
-        Note { .. } | ClearNotes => 1,
-        Validation(_) | ClearValidations => 2,
-        ConditionalFormat(_) | ClearConditionalFormats => 3,
-        Copy { .. } => 4,
-        Table { .. } => 5,
-    };
-    family(a) == family(b)
+    match kind {
+        Link { .. } | ClearLinks => &[0],
+        Note { .. } | ClearNotes => &[1],
+        Validation(_) | ClearValidations => &[2],
+        ConditionalFormat(_) | ClearConditionalFormats => &[3],
+        Copy { .. } => &[0, 1, 2, 3],
+        Table { .. } => &[4],
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::carried::HYPERLINK;
+    use super::super::made_tables::TABLE;
     use super::*;
     use crate::excel::test_workbook::Package;
 
@@ -2153,6 +1293,13 @@ mod tests {
             patched: BTreeMap::new(),
             removed: BTreeSet::new(),
         }
+    }
+
+    /// What `change` does to what the sheets of `writing` carry, written once.
+    fn carry(writing: &mut Writing<'_>, change: impl FnOnce(&mut Carried<'_, '_>) -> Result<()>) {
+        let mut carried = Carried::new(writing);
+        change(&mut carried).unwrap();
+        carried.finish().unwrap();
     }
 
     fn read(writing: &Writing<'_>, part: &str) -> String {
@@ -2362,29 +1509,24 @@ mod tests {
         }
     }
 
+    /// Ranges of any height are found by the cells they share, whole rows and
+    /// columns among them.
     #[test]
-    fn a_sqref_without_a_cut_keeps_its_other_ranges_and_none_when_all_go() {
-        assert_eq!(
-            sqref_without("A1:A3 C1:C3", area("A1:A3"))
-                .unwrap()
-                .as_deref(),
-            Some("C1:C3")
-        );
-        assert_eq!(
-            sqref_without("A1:A3 C1:C3", area("B2")).unwrap().as_deref(),
-            Some("A1:A3 C1:C3")
-        );
-        assert_eq!(
-            sqref_without("A1:A3  C1:C3", area("A2"))
-                .unwrap()
-                .as_deref(),
-            Some("A1 A3 C1:C3")
-        );
-        assert_eq!(sqref_without("A1:A3 C1:C3", area("A:C")).unwrap(), None);
-        assert!(!sqref_meets("A1 C1", area("B1")).unwrap());
-        assert!(sqref_meets("A1 C1", area("C:C")).unwrap());
-        assert!(sqref_meets("A1 C1", area("1:1")).unwrap());
-        assert!(sqref_meets("A1 nonsense", area("B1")).is_err());
+    fn placed_ranges_are_found_by_the_cells_they_share() {
+        let ranges = ["A1", "C:C", "A2:B9", "1:1", "D5:D6", "A1048576"];
+        let mut placed = Placed::default();
+        for (id, range) in ranges.iter().enumerate() {
+            placed.add(id, area(range));
+        }
+        for cut in ["A1", "B3", "C1048576", "D4", "D6:E7", "A:A", "2:4", "E2:F3"] {
+            let cut = area(cut);
+            assert_eq!(
+                placed.meets(cut),
+                ranges.iter().any(|range| meets(area(range), cut)),
+                "{cut:?}"
+            );
+        }
+        assert!(!placed.meets(area("E2:F3")));
     }
 
     /// A member goes after the last one its schema puts before it, whatever
@@ -2429,20 +1571,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_list_is_recounted_by_its_members_and_a_missing_list_is_left() {
-        let text = worksheet(
-            r#"<sheetData/><dataValidations count="5"><dataValidation sqref="A1"/><dataValidation sqref="B1"/></dataValidations>"#,
-        );
-        let counted = recount(&text, "dataValidations", "dataValidation").unwrap();
-        assert!(
-            counted.contains(r#"<dataValidations count="2">"#),
-            "{counted}"
-        );
-        let none = worksheet("<sheetData/>");
-        assert_eq!(recount(&none, "tableParts", "tablePart").unwrap(), none);
-    }
-
     /// A part set after it was removed is there again; a removed part reads
     /// as none though the workbook holds it.
     #[test]
@@ -2462,10 +1590,10 @@ mod tests {
     }
 
     /// A new relationship takes the first free ID, and only an external one
-    /// is marked so; taking it away leaves the others. (The kinds given are
-    /// ones the extraction does not follow, so their parts need not exist.)
+    /// is marked so. (The kinds given are ones the extraction does not
+    /// follow, so their parts need not exist.)
     #[test]
-    fn a_relationship_takes_a_free_id_and_goes_alone() {
+    fn a_relationship_takes_a_free_id() {
         const FIRST: &str = "urn:arp:first";
         const SECOND: &str = "urn:arp:second";
         let book = Package::content("<sheetData/>")
@@ -2510,12 +1638,9 @@ mod tests {
             writing.related(SHEET, SECOND).unwrap(),
             Some(("rId3".into(), "xl/drawings/second.xml".into()))
         );
-        writing.unrelate(SHEET, "rId3").unwrap();
-        writing.unrelate(SHEET, "rId9").unwrap();
-        assert_eq!(writing.related(SHEET, SECOND).unwrap(), None);
         assert_eq!(
             relationship_ids(&read(&writing, SHEET_RELS)).unwrap(),
-            BTreeSet::from(["rId1".into(), "rId2".into(), "rId4".into()])
+            BTreeSet::from(["rId1".into(), "rId2".into(), "rId3".into(), "rId4".into()])
         );
     }
 
@@ -2525,16 +1650,16 @@ mod tests {
     fn links_read_back_and_go_with_their_relationships() {
         let book = Package::content("<sheetData/><pageMargins/>").workbook();
         let mut writing = writing(&book);
-        add_link(
-            &mut writing,
-            SHEET,
-            "A1",
-            None,
-            Some("https://example.com"),
-            Some("Go & see"),
-        )
-        .unwrap();
-        add_link(&mut writing, SHEET, "B2:B3", Some("S!D1"), None, None).unwrap();
+        carry(&mut writing, |carried| {
+            carried.add_link(
+                SHEET,
+                "A1",
+                None,
+                Some("https://example.com"),
+                Some("Go & see"),
+            )?;
+            carried.add_link(SHEET, "B2:B3", Some("S!D1"), None, None)
+        });
         let text = read(&writing, SHEET);
         assert_eq!(members(&text), ["sheetData", "hyperlinks", "pageMargins"]);
         let doc = xml(text.as_bytes()).unwrap();
@@ -2547,14 +1672,14 @@ mod tests {
             ]
         );
 
-        clear_links(&mut writing, SHEET, area("A1:A5")).unwrap();
+        carry(&mut writing, |c| c.clear_links(SHEET, area("A1:A5")));
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
         let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
         assert_eq!(links, [json!({"range":"B2:B3","location":"S!D1"})]);
         assert_eq!(writing.related(SHEET, HYPERLINK).unwrap(), None);
 
-        clear_links(&mut writing, SHEET, area("3:3")).unwrap();
+        carry(&mut writing, |c| c.clear_links(SHEET, area("3:3")));
         assert_eq!(
             members(&read(&writing, SHEET)),
             ["sheetData", "pageMargins"]
@@ -2579,12 +1704,12 @@ mod tests {
                 .map(|v| v["range"].as_str().unwrap().to_owned())
                 .collect()
         };
-        clear_rules(&mut writing, SHEET, area("B2"), "dataValidation").unwrap();
+        carry(&mut writing, |c| c.clear_validations(SHEET, area("B2")));
         assert_eq!(ranges(&writing), ["A1:C1 A3:C3 A2 C2", "E1", "F1:F4"]);
-        clear_rules(&mut writing, SHEET, area("E1:F2"), "dataValidation").unwrap();
+        carry(&mut writing, |c| c.clear_validations(SHEET, area("E1:F2")));
         assert_eq!(ranges(&writing), ["A1:C1 A3:C3 A2 C2", "F3:F4"]);
         assert!(read(&writing, SHEET).contains(r#"<dataValidations count="1">"#));
-        clear_rules(&mut writing, SHEET, area("A:C"), "dataValidation").unwrap();
+        carry(&mut writing, |c| c.clear_validations(SHEET, area("A:C")));
         assert_eq!(ranges(&writing), ["F3:F4"]);
         assert_eq!(
             members(&read(&writing, SHEET)),
@@ -2599,8 +1724,10 @@ mod tests {
         )
         .workbook();
         let mut writing = writing(&book);
-        clear_rules(&mut writing, SHEET, area("A:A"), "conditionalFormatting").unwrap();
-        clear_rules(&mut writing, SHEET, area("B2"), "conditionalFormatting").unwrap();
+        carry(&mut writing, |carried| {
+            carried.clear_conditional_formats(SHEET, area("A:A"))?;
+            carried.clear_conditional_formats(SHEET, area("B2"))
+        });
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
         let formats = extract_conditional_formats(doc.root_element(), &[]);
@@ -2623,7 +1750,9 @@ mod tests {
         ] {
             let book = Package::content(content).workbook();
             let mut writing = writing(&book);
-            add_validation(&mut writing, SHEET, "C1:C3", &rule).unwrap();
+            carry(&mut writing, |c| {
+                c.add_validation(SHEET, vec![area("C1:C3")], &rule, &["\"a,<b>\"".to_owned()])
+            });
             let text = read(&writing, SHEET);
             assert_eq!(
                 members(&text),
@@ -2656,7 +1785,9 @@ mod tests {
         .workbook();
         let mut writing = writing(&book);
         let rule = json!({"type":"expression","stop":true,"formulas":["B1<0"],"format":{"bold":true,"font_color":"FF0000","fill":"FFFF00","number_format":"0.0%"}});
-        add_conditional_format(&mut writing, SHEET, "B1:B5", &rule).unwrap();
+        carry(&mut writing, |c| {
+            c.add_conditional_format(SHEET, vec![area("B1:B5")], &rule, &["B1<0".to_owned()])
+        });
         let formats =
             differential_formats(Some(read(&writing, "xl/styles.xml").as_bytes())).unwrap();
         assert_eq!(
@@ -2716,7 +1847,7 @@ mod tests {
         )
         .workbook();
         let mut writing = writing(&book);
-        make_table(&mut writing, SHEET, "A1:B3", None, None).unwrap();
+        carry(&mut writing, |c| c.make_table(SHEET, "A1:B3", None, None));
 
         let table = read(&writing, "xl/tables/table2.xml");
         let doc = xml(table.as_bytes()).unwrap();
@@ -2767,7 +1898,7 @@ mod tests {
         let book = Package::content(&texts(&[&["Q&amp;A", "a&lt;b", "\"x\""], &["1", "2", "3"]]))
             .workbook();
         let mut writing = writing(&book);
-        make_table(&mut writing, SHEET, "A1:C2", None, None).unwrap();
+        carry(&mut writing, |c| c.make_table(SHEET, "A1:C2", None, None));
         let table = read(&writing, "xl/tables/table1.xml");
         let doc = xml(table.as_bytes()).unwrap();
         let columns: Vec<&str> = doc
@@ -2800,7 +1931,9 @@ mod tests {
         )
         .workbook();
         let mut writing = writing(&book);
-        make_table(&mut writing, SHEET, "D1:E2", Some("Prices"), Some("none")).unwrap();
+        carry(&mut writing, |c| {
+            c.make_table(SHEET, "D1:E2", Some("Prices"), Some("none"))
+        });
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
         let list = child(doc.root_element(), "tableParts").unwrap();
@@ -2850,10 +1983,11 @@ mod tests {
             ("D1:E3", None, "given to two columns"),
             ("G1:G3", None, "merged cells G1:G2"),
             ("H1:H3", None, "meets the table Sales"),
-            ("A1:A3", Some("SALES"), "has a table named SALES"),
+            ("A1:A3", Some("SALES"), "a table or a defined name SALES"),
         ] {
             let mut writing = writing(&book);
-            let error = make_table(&mut writing, SHEET, range, name, None)
+            let error = Carried::new(&mut writing)
+                .make_table(SHEET, range, name, None)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(problem), "{range}: {error}");
@@ -2873,7 +2007,9 @@ mod tests {
         .workbook();
         let mut writing = writing(&book);
         let copy = operation("c", "A1:A2", CellObjectKind::Copy { to: "C1".into() });
-        copy_objects(&mut writing, SHEET, &copy, "C1", &[]).unwrap();
+        carry(&mut writing, |c| {
+            copy_objects(c, SHEET, &copy, "C1", &[]).map(drop)
+        });
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
         let root = doc.root_element();
@@ -2901,6 +2037,494 @@ mod tests {
                 json!({"range":"C1","rules":[{"type":"expression","priority":2,"formulas":["C1>0"]}]})
             ]
         );
+    }
+
+    /// The conditional formats and validations of `text` as (ranges,
+    /// formulas), those evaluated first before the others.
+    fn rules_of(text: &str) -> Vec<(String, Vec<String>)> {
+        let doc = xml(text.as_bytes()).unwrap();
+        let mut rules = vec![];
+        for format in extract_conditional_formats(doc.root_element(), &[]) {
+            for rule in format["rules"].as_array().unwrap() {
+                let formulas = rule["formulas"].as_array().unwrap();
+                rules.push((
+                    rule["priority"].as_u64().unwrap(),
+                    format["range"].as_str().unwrap().to_owned(),
+                    formulas
+                        .iter()
+                        .map(|formula| formula.as_str().unwrap().to_owned())
+                        .collect(),
+                ));
+            }
+        }
+        rules.sort();
+        let mut rules: Vec<_> = rules.into_iter().map(|(_, r, f)| (r, f)).collect();
+        for rule in extract_validations(doc.root_element()) {
+            rules.push((
+                rule["range"].as_str().unwrap().to_owned(),
+                ["formula1", "formula2"]
+                    .iter()
+                    .filter_map(|name| rule[*name].as_str().map(str::to_owned))
+                    .collect(),
+            ));
+        }
+        rules
+    }
+
+    fn seen(rules: &[(&str, &str)]) -> Vec<(String, Vec<String>)> {
+        rules
+            .iter()
+            .map(|(range, formula)| ((*range).to_owned(), vec![(*formula).to_owned()]))
+            .collect()
+    }
+
+    /// Cells copied to a place sharing cells with them carry all they had
+    /// before the place was cleared, whichever way they go.
+    #[test]
+    fn cells_copied_over_themselves_carry_what_they_had() {
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="B2:B3"><cfRule type="expression" priority="1"><formula>B2&gt;0</formula></cfRule></conditionalFormatting><dataValidations count="2"><dataValidation type="whole" sqref="B2"><formula1>A2</formula1></dataValidation><dataValidation type="list" sqref="B3"><formula1>$D$1:$D$3</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="B2" r:id="rId1"/><hyperlink ref="B3" location="S!D1"/></hyperlinks>"#,
+        )
+        .part(
+            SHEET_RELS,
+            relationships(&format!(
+                r#"<Relationship Id="rId1" Type="{HYPERLINK}" Target="https://example.com" TargetMode="External"/>"#
+            )),
+        )
+        .workbook();
+        for (to, links, notes, rules) in [
+            // Down: B3 is both read and written over.
+            (
+                "B3",
+                ["B3", "B4"],
+                ["B2", "B3", "B4"],
+                vec![
+                    ("B2", "B2>0"),
+                    ("B3:B4", "B3>0"),
+                    ("B2", "A2"),
+                    ("B3", "A3"),
+                    ("B4", "$D$1:$D$3"),
+                ],
+            ),
+            // Up: so is B2.
+            (
+                "B1",
+                ["B1", "B2"],
+                ["B1", "B2", "B3"],
+                vec![
+                    ("B3", "B3>0"),
+                    ("B1:B2", "B1>0"),
+                    ("B2 B3", "$D$1:$D$3"),
+                    ("B1", "A1"),
+                ],
+            ),
+        ] {
+            let mut writing = writing(&book);
+            let copied = area("B2:B3");
+            carry(&mut writing, |carried| {
+                carried.set_note(SHEET, "B2", "first", "")?;
+                carried.set_note(SHEET, "B3", "second", "")?;
+                carried.copy(SHEET, copied, area(to)).map(drop)
+            });
+            let text = read(&writing, SHEET);
+            let doc = xml(text.as_bytes()).unwrap();
+            let read_links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
+            for (at, target) in links.iter().zip(["https://example.com", "S!D1"]) {
+                assert!(
+                    read_links
+                        .iter()
+                        .any(|link| link["range"] == *at && link.to_string().contains(target)),
+                    "{to}: {read_links:?}"
+                );
+            }
+            let comments = read(&writing, "xl/comments1.xml");
+            for cell in notes {
+                assert!(comments.contains(&format!(r#"ref="{cell}""#)), "{comments}");
+            }
+            assert_eq!(rules_of(&text), seen(&rules), "{to}: {text}");
+        }
+    }
+
+    /// A rule keeps testing the cells it tested when its first cell, row or
+    /// column is cleared: its formulas are written as seen from the cell
+    /// left at its top left.
+    #[test]
+    fn a_rule_cleared_from_its_first_cells_still_tests_the_others() {
+        let book = Package::content(&format!(
+            r#"<sheetData/><conditionalFormatting sqref="B4:C6"><cfRule type="expression" priority="3"><formula>B4&gt;5</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="B4:C6"><formula1>A4&lt;&gt;""</formula1></dataValidation></dataValidations><extLst><ext uri="y"><x14:dataValidations xmlns:x14="{X14}" xmlns:xm="{XM}" count="1"><x14:dataValidation type="custom"><x14:formula1><xm:f>T!B4=1</xm:f></x14:formula1><xm:sqref>B4:C6</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#
+        ))
+        .styles(STYLES)
+        .workbook();
+        for (cut, expected) in [
+            // The first row, the first column, and cells not at the top left.
+            ("B4:C4", vec![("B5:C6", "B5")]),
+            ("B4:B6", vec![("C4:C6", "C4")]),
+            ("C5", vec![("B4:C4 B6:C6 B5", "B4")]),
+            // The corner alone: no range left starts there.
+            ("B4", vec![("B5:C6", "B5"), ("C4", "C4")]),
+        ] {
+            let mut writing = writing(&book);
+            carry(&mut writing, |carried| {
+                carried.clear_conditional_formats(SHEET, area(cut))?;
+                carried.clear_validations(SHEET, area(cut))
+            });
+            let text = read(&writing, SHEET);
+            let left = |cell: &str| format!("A{}", &cell[1..]);
+            let mut rules: Vec<(String, Vec<String>)> = vec![];
+            for (range, cell) in &expected {
+                rules.push(((*range).to_owned(), vec![format!("{cell}>5")]));
+            }
+            for (range, cell) in &expected {
+                let before = if cell.starts_with('B') {
+                    left(cell)
+                } else {
+                    format!("B{}", &cell[1..])
+                };
+                rules.push(((*range).to_owned(), vec![format!("{before}<>\"\"")]));
+            }
+            for (range, cell) in &expected {
+                rules.push(((*range).to_owned(), vec![format!("T!{cell}=1")]));
+            }
+            assert_eq!(rules_of(&text), rules, "{cut}: {text}");
+            assert_eq!(
+                text.matches(&format!(r#"count="{}""#, expected.len()))
+                    .count(),
+                2,
+                "{text}"
+            );
+        }
+
+        // A new rule ahead of the others moves the priority of both parts.
+        let mut writing = writing(&book);
+        let rule = json!({"type":"expression","format":{"bold":true}});
+        carry(&mut writing, |carried| {
+            carried.clear_conditional_formats(SHEET, area("B4"))?;
+            carried.add_conditional_format(SHEET, vec![area("E1")], &rule, &["E1>0".to_owned()])
+        });
+        assert_eq!(read(&writing, SHEET).matches(r#"priority="4""#).count(), 2);
+
+        // Rules comparing all the cells of a range cannot be parted.
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="B4:C6"><cfRule type="expression" priority="1"><formula>B4&gt;5</formula></cfRule><cfRule type="top10" priority="2" rank="3"/></conditionalFormatting>"#,
+        )
+        .workbook();
+        let mut writing = self::writing(&book);
+        let mut carried = Carried::new(&mut writing);
+        carried
+            .clear_conditional_formats(SHEET, area("B4"))
+            .unwrap();
+        let error = carried.finish().unwrap_err().to_string();
+        assert!(
+            error.contains("top10") && error.contains("B5:C6 C4"),
+            "{error}"
+        );
+    }
+
+    /// A validation the extension list holds, as Excel writes one naming
+    /// another sheet, goes with the cells copied: it covers the copies when
+    /// they read the same cells, and is written as the worksheet's own when
+    /// they read others.
+    #[test]
+    fn a_validation_of_the_extension_list_is_copied() {
+        let book = Package::content(&format!(
+            r#"<sheetData/><extLst><ext uri="y"><x14:dataValidations xmlns:x14="{X14}" xmlns:xm="{XM}" count="2"><x14:dataValidation type="list" allowBlank="1"><x14:formula1><xm:f>T!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>B1:B4</xm:sqref></x14:dataValidation><x14:dataValidation type="custom" error="a&amp;b"><x14:formula1><xm:f>T!C1&lt;3</xm:f></x14:formula1><xm:sqref>C1:C4</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#
+        ))
+        .workbook();
+        let mut writing = writing(&book);
+        carry(&mut writing, |carried| {
+            carried.copy(SHEET, area("B2:C2"), area("B6")).map(drop)
+        });
+        let text = read(&writing, SHEET);
+        assert_eq!(
+            rules_of(&text),
+            seen(&[
+                ("C6", "T!C6<3"),
+                ("B1:B4 B6", "T!$A$1:$A$3"),
+                ("C1:C4", "T!C1<3")
+            ]),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"<dataValidation type="custom" error="a&amp;b" sqref="C6">"#),
+            "{text}"
+        );
+    }
+
+    /// The conditional formats of the extension list go with the cells copied
+    /// as those of the worksheet do, the two halves of a data bar naming each
+    /// other by an identity no other has.
+    #[test]
+    fn conditional_formats_of_the_extension_list_are_copied() {
+        let bar = "{DA7ABA51-AAAA-BBBB-0001-000000000001}";
+        let book = Package::content(&format!(
+            r#"<sheetData/><conditionalFormatting sqref="A1:A4"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF0000FF"/></dataBar><extLst><ext xmlns:x14="{X14}" uri="{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}"><x14:id>{bar}</x14:id></ext></extLst></cfRule></conditionalFormatting><extLst><ext uri="y"><x14:conditionalFormattings xmlns:x14="{X14}" xmlns:xm="{XM}"><x14:conditionalFormatting><x14:cfRule type="dataBar" id="{bar}"><x14:dataBar><x14:cfvo type="autoMin"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A4</xm:sqref></x14:conditionalFormatting><x14:conditionalFormatting><x14:cfRule type="expression" priority="2" id="{{11111111-2222-3333-4444-555555555555}}"><xm:f>B1&gt;T!$A$1</xm:f></x14:cfRule><xm:sqref>B1:B4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+        ))
+        .workbook();
+        let mut writing = writing(&book);
+        carry(&mut writing, |carried| {
+            carried.copy(SHEET, area("A2:B3"), area("D5"))?;
+            // Over part of the copy itself, and part of it cleared.
+            carried.copy(SHEET, area("D5:E5"), area("D6"))?;
+            carried.clear_conditional_formats(SHEET, area("E5"))
+        });
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let mut rules: Vec<(String, String, String)> = vec![];
+        for format in extract_conditional_formats(doc.root_element(), &[]) {
+            for rule in format["rules"].as_array().unwrap() {
+                rules.push((
+                    format["range"].as_str().unwrap().to_owned(),
+                    rule["type"].as_str().unwrap().to_owned(),
+                    rule["formulas"].to_string(),
+                ));
+            }
+        }
+        let expected = [
+            ("A1:A4", "dataBar", "[]"),
+            ("D5", "dataBar", "[]"),
+            ("D6", "dataBar", "[]"),
+            ("A1:A4", "dataBar", "[]"),
+            ("B1:B4", "expression", r#"["B1>T!$A$1"]"#),
+            ("D5", "dataBar", "[]"),
+            ("D6", "dataBar", "[]"),
+            ("E6", "expression", r#"["E6>T!$A$1"]"#),
+        ]
+        .map(|(range, kind, formulas)| (range.to_owned(), kind.to_owned(), formulas.to_owned()));
+        assert_eq!(rules, expected, "{text}");
+        // Each half of a bar has the identity of the half over its cells.
+        let halves = |name: &str| -> Vec<String> {
+            doc.descendants()
+                .filter(|n| n.has_tag_name((X14, name)))
+                .filter_map(|n| match name {
+                    "id" => n.text(),
+                    _ => n
+                        .attribute("id")
+                        .filter(|_| n.attribute("type") == Some("dataBar")),
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(halves("id"), halves("cfRule"), "{text}");
+        assert_eq!(halves("id").iter().collect::<HashSet<_>>().len(), 3);
+        // No two rules have one priority.
+        let priorities: Vec<&str> = doc
+            .descendants()
+            .filter_map(|n| n.attribute("priority"))
+            .collect();
+        assert_eq!(
+            priorities.iter().collect::<HashSet<_>>().len(),
+            priorities.len()
+        );
+    }
+
+    /// Operations held together and written once leave the parts that writing
+    /// each before the next one leaves, over sheets that carry links, notes
+    /// and rules already and over one that carries none.
+    #[test]
+    fn operations_written_together_leave_what_one_after_another_does() {
+        // Headings and values for the tables made, right of the cells the
+        // other operations are of.
+        let data: String = (1..=24)
+            .map(|row| {
+                format!(
+                    r#"<row r="{row}"><c r="J{row}" t="inlineStr"><is><t>a</t></is></c><c r="K{row}" t="inlineStr"><is><t>b</t></is></c></row>"#
+                )
+            })
+            .collect();
+        let data = format!("<sheetData>{data}</sheetData>");
+        let carrying = format!(
+            r#"{data}<conditionalFormatting sqref="A1:C4 E1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule><cfRule type="expression" priority="4"><formula>A1&gt;1</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B2"><cfRule type="expression" priority="2"><formula>B2&gt;0</formula></cfRule></conditionalFormatting><dataValidations count="2" disablePrompts="1"><dataValidation type="whole" sqref="A1:C3"><formula1>1</formula1></dataValidation><dataValidation type="list" sqref="E1"><formula1>"a,b"</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A1" r:id="rId1"/><hyperlink ref="B2:C3" location="S!D1"/></hyperlinks><pageMargins/><extLst><ext uri="x"><x14:conditionalFormattings xmlns:x14="{X14}" xmlns:xm="{XM}"><x14:conditionalFormatting><x14:cfRule type="expression" priority="3"/><xm:sqref>B1:B4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext><ext uri="y"><x14:dataValidations xmlns:x14="{X14}" xmlns:xm="{XM}" count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>T!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>D1:D4</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#
+        );
+        let rels = relationships(&format!(
+            r#"<Relationship Id="rId1" Type="{HYPERLINK}" Target="https://example.com" TargetMode="External"/>"#
+        ));
+        let books = [
+            Package::content(&carrying)
+                .part(SHEET_RELS, rels)
+                .styles(STYLES)
+                .workbook(),
+            Package::content(&format!("{data}<pageMargins/>"))
+                .styles(STYLES)
+                .workbook(),
+        ];
+        // The number of a shape taken away is used again only when the drawing
+        // is read again.
+        let number = regex::Regex::new(r#"_x0000_s\d+|z-index:\d+"#).unwrap();
+        // Numbers that look random and are the same in each run.
+        let mut state = 7u32;
+        let mut pick = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        // The rules of each cell in the order they are evaluated, as seen
+        // from it, and the worksheet without them: one written after another
+        // may be parted into more elements that say the same.
+        let rules = regex::Regex::new(
+            r"(?s)<conditionalFormatting .*?</conditionalFormatting>|<dataValidations .*?</dataValidations>|<x14:(conditionalFormattings|dataValidations) .*?</x14:(conditionalFormattings|dataValidations)>",
+        )
+        .unwrap();
+        let read_rules = |text: &str| {
+            let doc = xml(text.as_bytes()).unwrap();
+            let root = doc.root_element();
+            let mut held: BTreeMap<(u32, u32), Vec<(u64, String)>> = BTreeMap::new();
+            let mut hold = |range: &Value, priority: u64, rule: &Value, formulas: &[&Value]| {
+                let areas: Vec<Area> = range
+                    .as_str()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(area)
+                    .collect();
+                for one in &areas {
+                    let (c0, c1, r0, r1) = bounds(*one);
+                    for (column, row) in (c0..=c1).flat_map(|c| (r0..=r1).map(move |r| (c, r))) {
+                        let seen: Vec<String> = formulas
+                            .iter()
+                            .filter_map(|formula| formula.as_str())
+                            .map(|formula| {
+                                shift_relative(
+                                    formula,
+                                    i64::from(row) - i64::from(areas[0].first_row()),
+                                    i64::from(column) - i64::from(areas[0].first_column()),
+                                )
+                                .unwrap()
+                            })
+                            .collect();
+                        held.entry((column, row)).or_default().push((
+                            priority,
+                            format!("{} {seen:?} {}", rule["type"], rule["format"]),
+                        ));
+                    }
+                }
+            };
+            for rule in extract_validations(root) {
+                hold(&rule["range"], 0, &rule, &[&rule["formula1"]]);
+            }
+            for format in extract_conditional_formats(root, &[]) {
+                for rule in format["rules"].as_array().unwrap() {
+                    let formulas: Vec<&Value> =
+                        rule["formulas"].as_array().unwrap().iter().collect();
+                    let priority = rule["priority"].as_u64().unwrap();
+                    hold(&format["range"], priority, rule, &formulas);
+                }
+            }
+            let held: BTreeMap<(u32, u32), Vec<String>> = held
+                .into_iter()
+                .map(|(cell, mut rules)| {
+                    rules.sort();
+                    (cell, rules.into_iter().map(|(_, rule)| rule).collect())
+                })
+                .collect();
+            (rules.replace_all(text, "").into_owned(), held)
+        };
+        // A copy goes to the place of its size at this cell.
+        enum Step {
+            Write(CellObjectOperation),
+            Copy(Area, Area),
+            Table(String),
+        }
+        for round in 0..90 {
+            let steps: Vec<Step> = (0..12)
+                .map(|index| {
+                    let (column, row) = (pick(5) + 1, pick(4) + 1);
+                    let (last, below) = (column + pick(2), row + pick(3));
+                    let range = Area {
+                        columns: Some((column, last)),
+                        rows: Some((row, below)),
+                    };
+                    let kind = match pick(14) {
+                        10..=12 => {
+                            let (down, right) = (pick(6), pick(4));
+                            let to = Area {
+                                columns: Some((column + right, column + right)),
+                                rows: Some((row + down, row + down)),
+                            };
+                            return Step::Copy(range, to);
+                        }
+                        13 => {
+                            let top = 2 * index + 1;
+                            return Step::Table(format!("J{top}:K{}", top + 1));
+                        }
+                        0 | 1 => CellObjectKind::Link {
+                            location: None,
+                            url: Some(format!("https://example.com/{index}")),
+                            tooltip: None,
+                            keep_format: true,
+                        },
+                        2 => CellObjectKind::ClearLinks,
+                        3 | 4 => CellObjectKind::Note {
+                            text: format!("note {index}"),
+                            author: ["", "Ann", "Bo"][pick(3) as usize].into(),
+                        },
+                        5 => CellObjectKind::ClearNotes,
+                        6 => CellObjectKind::Validation(json!({"type":"list","formula1":"$A$1"})),
+                        7 => CellObjectKind::ClearValidations,
+                        8 => CellObjectKind::ConditionalFormat(
+                            json!({"type":"expression","formulas":["A1<0"],"format":{"bold":true}}),
+                        ),
+                        _ => CellObjectKind::ClearConditionalFormats,
+                    };
+                    Step::Write(operation(
+                        &index.to_string(),
+                        &range.render().unwrap(),
+                        kind,
+                    ))
+                })
+                .collect();
+            let book = &books[round % 2];
+            let apply = |carried: &mut Carried<'_, '_>, step: &Step| match step {
+                Step::Write(operation) => match &operation.kind {
+                    CellObjectKind::Validation(rule) | CellObjectKind::ConditionalFormat(rule) => {
+                        write_rule(carried, SHEET, operation, rule, &[]).map(drop)
+                    }
+                    _ => write_one(carried, SHEET, operation, &operation.range),
+                },
+                Step::Copy(source, to) => carried.copy(SHEET, *source, *to).map(drop),
+                Step::Table(range) => carried.make_table(SHEET, range, None, None),
+            };
+            let mut together = writing(book);
+            carry(&mut together, |carried| {
+                steps.iter().try_for_each(|one| apply(carried, one))
+            });
+            let mut apart = writing(book);
+            for one in &steps {
+                carry(&mut apart, |carried| apply(carried, one));
+            }
+            // A link given and taken away again leaves relationships that name
+            // nothing, unless the two are written together.
+            let [together, apart] = [together, apart].map(|writing| {
+                let mut parts = parts(&writing);
+                parts.retain(|name, bytes| {
+                    !name.ends_with(".rels")
+                        || String::from_utf8_lossy(bytes).contains("<Relationship ")
+                });
+                parts
+            });
+            assert_eq!(
+                together.keys().collect::<Vec<_>>(),
+                apart.keys().collect::<Vec<_>>()
+            );
+            for (name, bytes) in &together {
+                let mut texts =
+                    [bytes, &apart[name]].map(|b| String::from_utf8(b.clone()).unwrap());
+                if name.ends_with(".vml") {
+                    texts = texts.map(|text| number.replace_all(&text, "").into_owned());
+                }
+                // The parts are declared in no order that means anything.
+                if name == "[Content_Types].xml" {
+                    texts = texts.map(|text| {
+                        let mut declared: Vec<&str> = text.split('<').collect();
+                        declared.sort_unstable();
+                        declared.join("<")
+                    });
+                }
+                if name == SHEET {
+                    let [together, apart] = [&texts[0], &texts[1]].map(|text| read_rules(text));
+                    assert_eq!(together, apart, "round {round}: {}\n{}", texts[0], texts[1]);
+                    continue;
+                }
+                assert_eq!(texts[0], texts[1], "round {round}: {name}");
+            }
+        }
     }
 
     /// Operations written to a file move with the row operations recorded
@@ -2975,6 +2599,101 @@ mod tests {
         assert_eq!(sheet["validations"][0]["range"], "C2:C3");
         // No staged file is left beside the workbook.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A copy recorded over cells given links, notes and rules before it
+    /// replaces them, and the look of the links with them; rows recorded
+    /// after a rule move the cells its formulas name.
+    #[test]
+    fn a_copy_replaces_what_operations_before_it_gave_the_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let bytes = Package::content(&texts(&[&["x", "p", "q"], &["y", "r", "s"]]))
+            .styles(STYLES)
+            .bytes();
+        fs::write(&path, bytes).unwrap();
+        let link = |url: &str| CellObjectKind::Link {
+            location: None,
+            url: Some(url.into()),
+            tooltip: None,
+            keep_format: false,
+        };
+        let note = |text: &str| CellObjectKind::Note {
+            text: text.into(),
+            author: String::new(),
+        };
+        let format = json!({"type":"expression","formulas":["$B1>0"],"format":{"bold":true}});
+        let operations = [
+            operation("a", "A1", link("https://example.com/a")),
+            operation("b", "B1", link("https://example.com/b")),
+            operation("c", "C2", note("old")),
+            operation("d", "C1:C2", CellObjectKind::ConditionalFormat(format)),
+            operation(
+                "e",
+                "C1",
+                CellObjectKind::Validation(json!({"type":"custom","formula1":"A1<>T!A1"})),
+            ),
+            // Nothing is on A2, so C2 is left with nothing, and C1 with the
+            // link of A1.
+            operation("f", "A1:A2", CellObjectKind::Copy { to: "C1".into() }),
+            operation("g", "B2", CellObjectKind::Copy { to: "B1".into() }),
+            operation(
+                "h",
+                "A1:A2",
+                CellObjectKind::Validation(json!({"type":"custom","formula1":"B1<>T!A1"})),
+            ),
+        ];
+        let above = |sheet: &str, count: u32| StructuralOperation {
+            id: "rows".into(),
+            sheet: sheet.into(),
+            kind: OperationKind::InsertRows,
+            at: 1,
+            count,
+            style_from: None,
+            style_rows: 1,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+        };
+        apply_cell_objects(&path, &[above("S", 1), above("T", 4)], &operations).unwrap();
+        let book = Workbook::open(&path).unwrap();
+        let sheet = &book.sheets[0];
+        let links: Vec<(&str, &str)> = sheet["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| {
+                (
+                    link["range"].as_str().unwrap(),
+                    link["url"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("A2", "https://example.com/a"),
+                ("C2", "https://example.com/a")
+            ]
+        );
+        assert_eq!(sheet["comments"].as_array().map_or(0, Vec::len), 0);
+        assert!(sheet["conditional_formats"].as_array().unwrap().is_empty());
+        assert_eq!(sheet["validations"].as_array().unwrap().len(), 1);
+        assert_eq!(sheet["validations"][0]["range"], "A2:A3");
+        assert_eq!(sheet["validations"][0]["formula1"], "B2<>T!A5");
+        // The link's look goes with it: A2 and C2 have it, B2 no longer.
+        let text = String::from_utf8(book.parts[SHEET].clone()).unwrap();
+        let doc = xml(text.as_bytes()).unwrap();
+        let style = |cell: &str| {
+            doc.descendants()
+                .find(|n| n.has_tag_name((NS, "c")) && n.attribute("r") == Some(cell))
+                .and_then(|n| n.attribute("s"))
+                .unwrap_or("0")
+                .to_owned()
+        };
+        assert_ne!(style("A2"), "0");
+        assert_eq!(style("C2"), style("A2"));
+        assert_eq!(style("B2"), "0");
     }
 
     /// Clearing what no cell carries changes no part, and the file is left

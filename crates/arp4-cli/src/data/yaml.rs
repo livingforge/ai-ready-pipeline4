@@ -15,7 +15,17 @@ use std::borrow::Cow;
 const MAX_DEPTH: usize = 64;
 
 pub(super) fn parse(text: &str) -> Result<Value> {
-    let mut events = Events(Parser::new_from_str(text));
+    parse_with(text, false)
+}
+
+/// [`parse`] of what a person or an agent keys by row numbers and headings:
+/// a key that reads as a number (`8: 備考`) is its text as written.
+pub(super) fn parse_keyed(text: &str) -> Result<Value> {
+    parse_with(text, true)
+}
+
+fn parse_with(text: &str, number_keys: bool) -> Result<Value> {
+    let mut events = Events(Parser::new_from_str(text), number_keys);
     ensure!(
         matches!(events.next()?.0, Event::StreamStart),
         "YAML stream must start"
@@ -52,7 +62,7 @@ pub(super) fn parse(text: &str) -> Result<Value> {
 /// for a document of any other shape or that [`parse`] refuses, which it then
 /// reads whole to say why.
 pub(super) fn parse_listing(text: &str, list: &str) -> Option<(Map<String, Value>, ListItems)> {
-    let mut events = Events(Parser::new_from_str(text));
+    let mut events = Events(Parser::new_from_str(text), false);
     let mut next = || events.next().ok();
     matches!(next()?.0, Event::StreamStart).then_some(())?;
     matches!(next()?.0, Event::DocumentStart(..)).then_some(())?;
@@ -91,7 +101,8 @@ pub(super) fn parse_listing(text: &str, list: &str) -> Option<(Map<String, Value
 /// The key and value of each item of a list [`parse_listing`] reads.
 pub(super) type ListItems = Vec<(String, Value)>;
 
-struct Events<'a>(Parser<'a, StrInput<'a>>);
+/// The events of a document, and whether a key may read as a number.
+struct Events<'a>(Parser<'a, StrInput<'a>>, bool);
 
 impl Events<'_> {
     /// A list of mappings of one member each, as [`parse_listing`] reads it.
@@ -176,8 +187,9 @@ impl<'a> Events<'a> {
                                 !(style == ScalarStyle::Plain && key == "<<"),
                                 "YAML line {line}: merge keys are not allowed"
                             );
-                            match scalar(key, style, span)? {
+                            match scalar(key.clone(), style, span)? {
                                 Value::String(key) => (key, line),
+                                Value::Number(_) if self.1 => (key.into_owned(), line),
                                 _ => bail!("YAML line {line}: keys must be strings"),
                             }
                         }
@@ -216,7 +228,7 @@ pub(crate) struct Reader<'a>(Events<'a>);
 impl<'a> Reader<'a> {
     /// The reader of `text`, at the start of the node of its document.
     pub(crate) fn new(text: &'a str) -> Result<Self> {
-        let mut events = Events(Parser::new_from_str(text));
+        let mut events = Events(Parser::new_from_str(text), false);
         ensure!(
             matches!(events.next()?.0, Event::StreamStart),
             "YAML stream must start"
@@ -546,6 +558,17 @@ page_id: sheet-1
         .unwrap();
         let node = reader.node(0).unwrap();
         assert!(reader.skip(node, 0).is_err());
+    }
+
+    #[test]
+    fn a_number_is_a_key_only_where_rows_and_headings_are() {
+        let text = "- 8: 備考\n  1.50: b\n  '01': c\n";
+        assert!(parse(text).is_err());
+        let keyed = parse_keyed(text).unwrap();
+        assert_eq!(keyed, serde_json::json!([{"8":"備考","1.50":"b","01":"c"}]));
+        for text in ["- {true: a}", "- {null: a}", "- {8: a, '8': b}"] {
+            assert!(parse_keyed(text).is_err(), "{text}");
+        }
     }
 
     #[test]

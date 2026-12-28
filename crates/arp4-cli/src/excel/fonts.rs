@@ -255,7 +255,9 @@ pub(super) fn shape_runs(shape: Node<'_, '_>, theme: Option<&Theme>) -> (Vec<Tex
 impl Workbook {
     /// Writes the edits of [`Workbook::patch_with_operations_and_assets`] after
     /// the original cells and shapes of `fonts` are given their new fonts, so
-    /// that the fonts move with row and column operations as the cells do.
+    /// that the fonts move with row and column operations as the cells do. A
+    /// font of a range of characters goes in after them, to the characters it
+    /// names of the text they leave.
     pub fn patch_with_fonts(
         &self,
         destination: &Path,
@@ -420,7 +422,17 @@ impl Workbook {
                 .any(|n| n.to_lowercase().starts_with("_xmlsignatures/")),
             "signed Excel cannot be modified"
         );
-        let (edited, font_parts) = self.with_fonts(fonts)?;
+        let (ranged, whole): (Vec<Value>, Vec<Value>) = fonts
+            .iter()
+            .cloned()
+            .partition(|change| change.get("range").is_some());
+        let edited = (!whole.is_empty())
+            .then(|| self.with_fonts(&whole))
+            .transpose()?;
+        let (edited, mut font_parts) = match &edited {
+            Some((edited, parts)) => (edited, parts.clone()),
+            None => (self, vec![]),
+        };
         let mut report = edited.patch_with_operations_and_assets(
             destination,
             operations,
@@ -428,6 +440,24 @@ impl Workbook {
             formulas,
             assets,
         )?;
+        if !ranged.is_empty() {
+            let structural = super::parse_operations(operations, &self.sheets)?;
+            let shown = super::CoordinateMap::new(&structural);
+            let mut placed = ranged;
+            for change in &mut placed {
+                if let Some(cell) = change["cell"].as_str() {
+                    let sheet = string(&change["sheet"])?;
+                    let moved = shown.map(sheet, cell)?.with_context(|| {
+                        format!("the font of {sheet}!{cell} is edited, but an operation deletes the cell")
+                    })?;
+                    change["cell"] = json!(moved);
+                }
+            }
+            let (written, parts) = Workbook::open(destination)?.with_font_ranges(&placed)?;
+            fs::write(destination, &written.raw)?;
+            // It wrote its own parts alone, and read their values back.
+            font_parts.extend(parts);
+        }
         let mut parts: BTreeSet<String> = report["changed_parts"]
             .as_array()
             .into_iter()
@@ -444,26 +474,6 @@ impl Workbook {
     /// the font `after` sets) written: a cell gets a format with the new font,
     /// and the runs of its rich text and of shape text get the new properties.
     fn with_fonts(&self, fonts: &[Value]) -> Result<(Workbook, Vec<String>)> {
-        // The fonts of whole cells and shapes go in first; the ranges of
-        // their characters are parted from the runs those leave.
-        let (ranged, fonts): (Vec<Value>, Vec<Value>) = fonts
-            .iter()
-            .cloned()
-            .partition(|change| change.get("range").is_some());
-        if !ranged.is_empty() {
-            let (whole, mut parts) = if fonts.is_empty() {
-                (None, vec![])
-            } else {
-                let (written, parts) = self.with_fonts(&fonts)?;
-                (Some(written), parts)
-            };
-            let (written, more) = whole.as_ref().unwrap_or(self).with_font_ranges(&ranged)?;
-            parts.extend(more);
-            parts.sort();
-            parts.dedup();
-            return Ok((written, parts));
-        }
-        let fonts = fonts.as_slice();
         let mut cell_edits: BTreeMap<String, BTreeMap<String, FontEdit>> = BTreeMap::new();
         let mut shape_edits: BTreeMap<String, BTreeMap<String, FontEdit>> = BTreeMap::new();
         for change in fonts {
@@ -473,10 +483,7 @@ impl Workbook {
                 .find(|s| s["name"] == change["sheet"])
                 .with_context(|| format!("font edit sheet {} is missing", change["sheet"]))?;
             let edit = FontEdit::parse(&change["after"])?;
-            ensure!(
-                edit.size.is_none_or(|size| size <= 409.0),
-                "Excel font size must be 1 to 409 points"
-            );
+            crate::fonts::ensure_excel_size(&edit)?;
             if let Some(shape) = change["shape"].as_str() {
                 let (part, id) = shape
                     .rsplit_once('#')
@@ -904,18 +911,8 @@ impl<'a> StyleFormats<'a> {
     /// The ID of the number format `code`: a built-in one, one the part
     /// defines, or one defined for it.
     fn number_format_id(&mut self, code: &str) -> u32 {
-        const BUILT_IN: [(u32, &str); 8] = [
-            (0, "General"),
-            (1, "0"),
-            (2, "0.00"),
-            (3, "#,##0"),
-            (4, "#,##0.00"),
-            (9, "0%"),
-            (10, "0.00%"),
-            (49, "@"),
-        ];
-        if let Some((id, _)) = BUILT_IN.iter().find(|(_, built)| *built == code) {
-            return *id;
+        if let Some(id) = super::import::built_in_format(code) {
+            return id;
         }
         if let Some((id, _)) = self
             .number_formats

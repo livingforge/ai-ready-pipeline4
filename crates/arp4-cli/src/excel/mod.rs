@@ -1,7 +1,8 @@
 pub use coordinates::{
-    ComputedRanges, CoordinateMap, Merges, Origin, axis_key, cell_coordinate, column_name,
-    column_number, coordinate, key_position, map_coordinate, merges_after, origin_of,
-    resolve_insertion,
+    ComputedRanges, CoordinateMap, FilledRanges, FormatSources, Merges, Origin, axis_key,
+    cell_coordinate, cell_position, column_name, column_number, coordinate, inserted_line,
+    key_position, line_key, line_position, map_coordinate, merges_after, origin_of, original_line,
+    range_after, resolve_insertion,
 };
 mod coordinates;
 pub(crate) use coordinates::MergeState;
@@ -28,9 +29,13 @@ pub use sheet_add::{
 };
 mod drawings;
 use drawings::*;
-pub use formula_edit::{check_formula, external_reference};
 mod formula_edit;
 use formula_edit::*;
+mod formula_syntax;
+use formula_syntax::defined_names;
+pub use formula_syntax::{
+    SheetNames, check_formula, check_rule_formula, external_reference, literal, reads_cells,
+};
 mod font_ranges;
 mod fonts;
 mod import;
@@ -39,17 +44,21 @@ pub mod number_format;
 mod visuals;
 pub(crate) use visuals::line_marks;
 mod worksheet;
+pub use worksheet::ensure_cell_text;
 pub(crate) use worksheet::original_position;
 use worksheet::*;
 mod package;
 mod references;
 use references::*;
+pub(crate) use references::{Followed, Shift, Shifts};
 mod relocation;
 mod sheet_objects;
 use package::*;
 pub(crate) use package::{
-    archive_bytes, write_archive, write_archive_without, write_unchanged, xml_attr,
+    archive_bytes, relationship_target, write_archive, write_archive_without, write_unchanged,
+    xml_attr,
 };
+pub(crate) use pictures::shown_image;
 use relocation::*;
 use sheet_objects::*;
 mod calculation;
@@ -58,15 +67,20 @@ mod fit;
 pub mod glyphs;
 pub use fit::{FitTarget, Place, layout_warnings, line_height, wide};
 mod look;
+mod made_tables;
 mod overlays;
 pub use look::{
     BorderSide, CustomPath, DrawingLook, FormatLook, Gradient, Paint, ShapeExtras, SheetLook,
     blank_sheet_look, drawing_looks, shape_extras, sheet_looks,
 };
 pub use overlays::{ConditionalLook, DifferentialLook, Rule, Span, TableLook, Test, Threshold};
+mod carried;
 mod cell_objects;
 mod column_move;
 mod formatting;
+pub use formatting::{WrittenMerges, number_formats_at, parse_merge_operations};
+pub(crate) use operations::structural as is_structural;
+mod painting;
 mod pictures;
 mod placing;
 mod render;
@@ -75,7 +89,7 @@ mod render_native;
 mod rules;
 mod shifted;
 mod text_edit;
-use text_edit::SharedStrings;
+use text_edit::{HeldText, OwnText, SharedStrings, held_text, own_text};
 mod vba;
 pub use vba::VbaNotUpdated;
 mod writeback;
@@ -102,6 +116,9 @@ use std::{
     path::Path,
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+/// The font of a cell, the runs of its characters, and its text.
+type TextLook<'a> = (Value, &'a [crate::fonts::TextRun], &'a str);
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -209,6 +226,40 @@ impl Workbook {
                 (sheet["name"].as_str().unwrap_or_default(), fonts)
             })
             .collect()
+    }
+    /// How the texts in the rows `rows` of the sheet `name` look, by column
+    /// and row. Results of formulas are left out.
+    pub fn text_looks(
+        &self,
+        name: &str,
+        rows: (u32, u32),
+    ) -> Result<BTreeMap<(u32, u32), TextLook<'_>>> {
+        let index = self
+            .sheets
+            .iter()
+            .position(|sheet| sheet["name"] == name)
+            .context("worksheet missing")?;
+        let mut looks = BTreeMap::new();
+        for cell in &self.cells[index] {
+            let place = coordinate(&cell.address)?;
+            if let Some(text) = cell.value.as_str().filter(|text| !text.is_empty())
+                && cell.formula.is_none()
+                && (rows.0..=rows.1).contains(&place.1)
+            {
+                looks.insert(place, (self.appearance(cell).1, &*cell.runs, text));
+            }
+        }
+        Ok(looks)
+    }
+    /// The cells of the worksheet `sheet` holding a value or a formula, by
+    /// address, with their number formats.
+    pub fn number_formats(&self, sheet: &str) -> impl Iterator<Item = (&str, &str)> {
+        let index = self.sheets.iter().position(|s| s["name"] == sheet);
+        let cells = index.and_then(|index| self.cells.get(index));
+        cells.into_iter().flatten().map(|cell| {
+            let format = &self.formats[cell.format as usize];
+            (&*cell.address, format.number_format.as_str())
+        })
     }
     /// The worksheets as the extraction records them, each with its cells.
     pub fn sheet_values(&self) -> Vec<Value> {
@@ -648,6 +699,27 @@ pub(crate) fn formula_reference_equivalent(
     operations: &[StructuralOperation],
 ) -> bool {
     references::reference_equivalence(before, after, sheet, operations)
+}
+
+/// Whether the formula `after` is what Excel makes of `before`, on the sheet
+/// `sheet`, when the rows and columns went as `sheets` tells and the sheets
+/// `renamed` (from, to) were then renamed: a range a row is inserted in grows.
+/// None when the formula cannot be read.
+pub(crate) fn formula_followed(
+    before: &str,
+    after: &str,
+    sheet: &str,
+    sheets: &foldhash::HashMap<String, Followed>,
+    renamed: &[(String, String)],
+) -> Option<bool> {
+    let mut followed = follow_formula(before, sheet, sheets).ok()?;
+    // Only another sheet is named.
+    let named = followed.contains('!');
+    for (from, to) in renamed.iter().filter(|_| named) {
+        followed = references::rename_sheet(&followed, from, to).ok()?;
+    }
+    // Which names are quoted is the writer's choice.
+    Some(followed == after || followed.replace('\'', "") == after.replace('\'', ""))
 }
 
 #[cfg(test)]
