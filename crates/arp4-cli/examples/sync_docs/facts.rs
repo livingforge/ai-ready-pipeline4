@@ -10,7 +10,12 @@ use super::{Tree, cell, separated, source::Source};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    fs,
+    path::Path,
+};
 
 /// The documents a source distribution leaves out, as package_source tells.
 const NOT_DISTRIBUTED: [&str; 4] = [
@@ -348,39 +353,26 @@ fn settings() -> Result<String> {
     Ok(out)
 }
 
-/// The commands whose result comes in pages, as `paged` of arguments.rs
-/// tells them.
+/// The commands whose result comes in pages, as `PAGED` of arguments.rs
+/// tells them, each with the option its pages are without.
 fn paged_commands(tree: &Tree, source: &Source) -> Result<String> {
-    let text = source.body("arguments.rs", "fn paged(")?;
-    let variant = Regex::new(
-        r"\b(Spec|Workflow|Document|Operation)Command::([A-Za-z]+)(?:\s*\{\s*(out|pointer): None)?",
-    )?;
-    let mut listed = Vec::new();
-    for found in variant.captures_iter(text) {
-        let group = match &found[1] {
-            "Spec" => "spec",
-            "Workflow" => "spec workflow",
-            "Document" => "documents",
-            _ => "documents operations",
-        };
-        let path = format!("{group} {}", separated(&found[2], '-'));
-        let (_, holds_commands) = tree
-            .get(&path)
-            .with_context(|| format!("arguments.rs pages {path}, which is no command"))?;
-        if *holds_commands {
-            continue;
+    let mut listed: Vec<String> = Vec::new();
+    for text in source.texts("arguments.rs", "PAGED")? {
+        if text.contains(' ') {
+            ensure!(
+                tree.get(&text).is_some_and(|(_, group)| !group),
+                "arguments.rs pages {text}, which is no command"
+            );
+            listed.push(format!("`{text}`"));
+        } else if let Some(command) = listed.last_mut() {
+            command.push_str(&format!("（`--{text}` なし）"));
         }
-        let without = found
-            .get(3)
-            .map(|option| format!("（`--{}` なし）", option.as_str()));
-        listed.push(format!("`{path}`{}", without.unwrap_or_default()));
     }
-    ensure!(!listed.is_empty(), "paged of arguments.rs names no command");
     Ok(listed.join("、"))
 }
 
-/// The commands a plan of `documents edit` runs: those `edit_result` of
-/// main.rs takes, and the values.
+/// The commands a plan of `documents edit` runs, which are those `edit_result`
+/// of main.rs takes, and the values.
 fn plan_commands(tree: &Tree, source: &Source) -> Result<String> {
     let text = source.body("main.rs", "fn edit_result(")?;
     let variant = Regex::new(r"\bDocumentCommand::([A-Za-z]+)")?;
@@ -398,7 +390,13 @@ fn plan_commands(tree: &Tree, source: &Source) -> Result<String> {
         "edit_result of main.rs names no command"
     );
     listed.push("values".to_owned());
-    Ok(codes(listed, "・"))
+    let steps = source.texts("edit_steps.rs", "COMMANDS")?;
+    let sorted = |names: &[String]| names.iter().cloned().collect::<BTreeSet<_>>();
+    ensure!(
+        sorted(&steps) == sorted(&listed),
+        "COMMANDS of edit_steps.rs are not the commands edit_result of main.rs takes"
+    );
+    Ok(codes(steps, "・"))
 }
 
 /// The shortest names of the commands that take `--root`. `spec workflow`

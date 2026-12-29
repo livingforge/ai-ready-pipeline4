@@ -10,8 +10,23 @@ use foldhash::HashSet;
 /// The names of what is on a sheet.
 struct Names {
     /// The headings of each cell, by its address.
-    cells: BTreeMap<String, String>,
+    cells: BTreeMap<String, Heading>,
+    /// The headings each row of headings gives the cells of a column below.
+    columns: HashMap<(u32, u32), String>,
+    /// The rows with a cell headed by another row, each with the last one
+    /// that does, the rows heading others, and those with a text.
+    headed: HashMap<u32, u32>,
+    heading: HashSet<u32>,
+    filled: HashSet<u32>,
     rows: Groups,
+}
+
+/// What heads a cell: the texts, from the widest heading to its own, and the
+/// row of that one.
+#[derive(Clone)]
+pub(super) struct Heading {
+    pub(super) text: String,
+    pub(super) row: u32,
 }
 
 /// The groups the rows of a sheet are in.
@@ -46,9 +61,34 @@ impl<'a> Headings<'a> {
         })
     }
 
-    /// The headings of the cell at `address`, from the widest to its own.
-    pub(super) fn of(&mut self, sheet: usize, address: &str) -> Result<Option<&str>> {
-        Ok(self.names(sheet)?.cells.get(address).map(String::as_str))
+    /// The headings of the cell at `address`.
+    pub(super) fn of(&mut self, sheet: usize, address: &str) -> Result<Option<&Heading>> {
+        Ok(self.names(sheet)?.cells.get(address))
+    }
+
+    /// The headings a cell left blank has as the others of its row do.
+    pub(super) fn blank(
+        &mut self,
+        (sheet, row): (usize, u32),
+        column: u32,
+    ) -> Result<Option<Heading>> {
+        let names = self.names(sheet)?;
+        Ok(names.headed.get(&row).and_then(|&row| {
+            let text = names.columns.get(&(column, row))?.clone();
+            Some(Heading { text, row })
+        }))
+    }
+
+    /// Whether the row holds a record of a table: other rows head it, and it
+    /// heads none.
+    pub(super) fn record(&mut self, (sheet, row): (usize, u32)) -> Result<bool> {
+        let names = self.names(sheet)?;
+        Ok(names.headed.contains_key(&row) && !names.heading.contains(&row))
+    }
+
+    /// Whether the row right above one holds no text.
+    pub(super) fn apart(&mut self, (sheet, row): (usize, u32)) -> Result<bool> {
+        Ok(!self.names(sheet)?.filled.contains(&row.wrapping_sub(1)))
     }
 
     /// The labels of the groups a row is in, from the widest, as pairs of
@@ -85,20 +125,53 @@ impl Names {
             .collect();
         let found = headings(read)?;
         let rows = Groups::read(read, &texts, &found)?;
-        let cells = found
+        let row_of = |address: &str| excel::coordinate(address).map(|(_, row)| row);
+        let (mut headed, mut heading) = (HashMap::default(), HashSet::default());
+        for (address, headings) in &found {
+            let row = row_of(address)?;
+            for above in headings {
+                let above = row_of(above)?;
+                if above != row {
+                    let last: &mut u32 = headed.entry(row).or_default();
+                    *last = above.max(*last);
+                    heading.insert(above);
+                }
+            }
+        }
+        let filled = texts.keys().map(|address| row_of(address));
+        let filled = filled.collect::<Result<_>>()?;
+        let cells: BTreeMap<String, Heading> = found
             .into_iter()
             .map(|(address, headings)| {
+                let row = headings.last().map_or(Ok(0), |own| row_of(own))?;
                 let mut texts: Vec<&str> = headings
                     .iter()
                     .filter_map(|heading| texts.get(heading.as_str()))
                     .map(String::as_str)
                     .collect();
                 texts.dedup();
-                (address, texts.join(" / "))
+                let text = texts.join(" / ");
+                Ok((address, Heading { text, row }))
             })
-            .filter(|(_, text)| !text.is_empty())
-            .collect();
-        Ok(Self { cells, rows })
+            .filter(|named| named.as_ref().map_or(true, |(_, own)| !own.text.is_empty()))
+            .collect::<Result<_>>()?;
+        let mut columns = HashMap::default();
+        for (address, own) in &cells {
+            let (column, row) = excel::coordinate(address)?;
+            if own.row != row {
+                columns
+                    .entry((column, own.row))
+                    .or_insert_with(|| own.text.clone());
+            }
+        }
+        Ok(Self {
+            cells,
+            columns,
+            headed,
+            heading,
+            filled,
+            rows,
+        })
     }
 }
 
@@ -251,7 +324,10 @@ mod tests {
     }
 
     fn heading<'n>(names: &'n Names, address: &str) -> Option<&'n str> {
-        names.cells.get(address).map(String::as_str)
+        names
+            .cells
+            .get(address)
+            .map(|heading| heading.text.as_str())
     }
 
     /// The labels of the group a row is in, from the innermost.

@@ -301,14 +301,14 @@ fn expand(passage: &mut Value, formats: &[i64]) -> Result<()> {
     for source in passage["sources"].as_array_mut().into_iter().flatten() {
         if let Value::Array(pointer) = &source["pointer"] {
             let (Some(sheet), Some(step)) = (pointer[0].as_u64(), pointer[1].as_i64()) else {
-                bail!("invalid search index; run documents search-refresh --rebuild");
+                bail!(INVALID);
             };
             cell += step;
             source["pointer"] = json!(format!("/sheets/{sheet}/cells/{cell}/value"));
         }
         if let Value::Array(address) = &source["address"] {
             let (Some(column), Some(step)) = (address[0].as_str(), address[1].as_i64()) else {
-                bail!("invalid search index; run documents search-refresh --rebuild");
+                bail!(INVALID);
             };
             row += step;
             source["address"] = json!(format!("{column}{row}"));
@@ -317,7 +317,7 @@ fn expand(passage: &mut Value, formats: &[i64]) -> Result<()> {
             let id = part[2]
                 .as_u64()
                 .and_then(|place| formats.get(place as usize))
-                .context("invalid search index; run documents search-refresh --rebuild")?;
+                .context(INVALID)?;
             part[2] = json!(id);
         }
     }
@@ -382,8 +382,10 @@ impl<'a> Blocks<'a> {
                 [document],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            self.documents
-                .insert(document, (id, source, serde_json::from_str(&state)?));
+            self.documents.insert(
+                document,
+                (id, source, serde_json::from_str(&state).context(INVALID)?),
+            );
         }
         let (id, source, state) = &self.documents[&document];
         placed(&mut passage, id, source);
@@ -403,17 +405,19 @@ impl<'a> Blocks<'a> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let mut json = vec![];
-            flate2::read::DeflateDecoder::new(&stored[..]).read_to_end(&mut json)?;
-            self.read
-                .insert(block, (json, serde_json::from_str(&formats)?));
+            flate2::read::DeflateDecoder::new(&stored[..])
+                .read_to_end(&mut json)
+                .context(INVALID)?;
+            let formats = serde_json::from_str(&formats).context(INVALID)?;
+            self.read.insert(block, (json, formats));
         }
         let (json, formats) = &self.read[&block];
         let line = json
             .split(|byte| *byte == b'\n')
             .nth(slot)
             .filter(|line| !line.is_empty())
-            .context("invalid search index; run documents search-refresh --rebuild")?;
-        let mut passage = serde_json::from_slice(line)?;
+            .context(INVALID)?;
+        let mut passage = serde_json::from_slice(line).context(INVALID)?;
         expand(&mut passage, formats)?;
         Ok(passage)
     }

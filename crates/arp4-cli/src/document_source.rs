@@ -41,7 +41,9 @@ mod word_fonts;
 
 pub use html::{BlockShape, BlockShapes};
 pub(crate) use object_ids::tell_apart as tell_objects_apart;
-pub(crate) use package::{office_archive, office_package, read_entry, uncompressed_size};
+pub(crate) use package::{
+    office_archive, office_package, open_package, read_entry, uncompressed_size,
+};
 pub use page_layout::Piece as PdfPiece;
 pub use slide_shapes::{
     ConnectorEnd, FailedOperation, ShapeEdit, ShapeOperation, ShapeProperties, is_shape_operation,
@@ -80,6 +82,31 @@ pub(crate) const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
 /// The code of the refusal of a text original in another encoding than UTF-8.
 pub const TEXT_NOT_UTF8: &str = "text_not_utf8";
 
+/// The text of a text original (.txt, .md, .csv, .tsv), which is read in
+/// UTF-8 alone. One in another encoding is refused as [`TEXT_NOT_UTF8`]; so
+/// is one holding NUL, as UTF-16 without a byte order mark does.
+pub fn text(raw: &[u8]) -> Result<&str> {
+    let refused = |message: &str| {
+        anyhow::Error::from(crate::data::Rejection(
+            json!({"code":TEXT_NOT_UTF8,"message":message}),
+        ))
+    };
+    let text = std::str::from_utf8(raw)
+        .ok()
+        .filter(|_| !crate::text_conversion::is_iso_2022_jp(raw))
+        .ok_or_else(|| {
+            refused(
+                "text documents are read in UTF-8 (optional BOM); with the user's approval convert the original with documents convert --approved-by, which finds its encoding or reads it in --encoding, then import it",
+            )
+        })?;
+    if text.contains('\0') {
+        return Err(refused(
+            "text document contains NUL: it is binary, or UTF-16 without a byte order mark, which documents convert --encoding utf-16le or utf-16be converts to UTF-8 with the user's approval",
+        ));
+    }
+    Ok(text)
+}
+
 /// Excel packages read as workbooks; templates share the workbook body.
 pub const EXCEL_FORMATS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm"];
 /// Word packages sharing the WordprocessingML body. VBA and template parts are
@@ -90,6 +117,12 @@ pub const WORD_FORMATS: &[&str] = &["docx", "docm", "dotx", "dotm"];
 /// are copied unchanged on writeback.
 pub const POWERPOINT_FORMATS: &[&str] = &["pptx", "pptm", "potx", "potm"];
 const NATIVE_FORMATS: &[&str] = &["txt", "md", "csv", "tsv"];
+/// Whether `format` is a plain text, which is edited in the original itself.
+pub(crate) fn is_native_text(format: &str) -> bool {
+    NATIVE_FORMATS.contains(&format)
+}
+/// Why a plain text is neither exported nor applied.
+pub(crate) const NATIVE_UNEXPORTED: &str = "text documents use direct editing; edit the original and re-import with the same document ID (export/apply is not supported)";
 /// HTML pages, laid out as Word text is and written back in their encoding.
 pub const HTML_FORMATS: &[&str] = &["html", "htm"];
 
@@ -201,7 +234,7 @@ pub fn html_shapes(path: &Path) -> Result<BlockShapes> {
         fs::metadata(path)?.len() <= MAX_BYTES as u64,
         "document exceeds size budget"
     );
-    let raw = fs::read(path)?;
+    let raw = crate::data::read_original(path)?;
     let decoded = html_parse::decode(&raw)?;
     drop(raw);
     let layout = html::layout(&html_parse::parse(&decoded.text), &decoded.text)?;
@@ -291,10 +324,7 @@ impl Source {
                     "picture {} exceeds size budget",
                     file.display()
                 );
-                images.insert(
-                    name.clone(),
-                    fs::read(file).with_context(|| format!("read {}", file.display()))?,
-                );
+                images.insert(name.clone(), crate::data::read_original(file)?);
             }
             return Ok(files(images));
         }
@@ -581,9 +611,9 @@ impl Source {
         if !is_excel(&format) {
             return Ok(false);
         }
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         let package = office_package(&raw)?;
-        let archive = zip::ZipArchive::new(std::io::Cursor::new(&*package))?;
+        let archive = open_package(&*package)?;
         Ok(archive.file_names().any(|name| {
             name.is_ok_and(|name| name.to_ascii_lowercase().ends_with("vbaproject.bin"))
         }))
@@ -603,7 +633,7 @@ impl Source {
             let size = fs::metadata(path)?.len();
             ensure!(size <= MAX_BYTES as u64, "document exceeds size budget");
         }
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         Self::from_bytes(path, raw)
     }
 
@@ -622,7 +652,7 @@ impl Source {
             "unsupported document format: {format}"
         );
         ensure!(raw.len() <= MAX_BYTES, "document exceeds size budget");
-        let native = matches!(format.as_str(), "txt" | "md" | "csv" | "tsv");
+        let native = is_native_text(&format);
         // A presentation's pictures, which the XML parts leave out.
         let media = if is_powerpoint(&format) {
             slide_drawings::media(&raw)?
@@ -632,17 +662,7 @@ impl Source {
         let mut pictures = html::Pictures::default();
         let mut picture_mib = 0;
         let (backend, mut sheets) = if native {
-            let text = std::str::from_utf8(&raw)
-                .ok()
-                .filter(|_| !crate::text_conversion::is_iso_2022_jp(&raw))
-                .ok_or_else(|| {
-                    crate::data::Rejection(json!({"code":TEXT_NOT_UTF8,
-                        "message":"text documents are read in UTF-8 (optional BOM); with the user's approval convert the original with documents convert --approved-by, which finds its encoding or reads it in --encoding, then import it"}))
-                })?;
-            ensure!(
-                !text.contains('\0'),
-                "text document contains NUL: it is binary, or UTF-16 without a byte order mark, which documents convert --encoding utf-16le or utf-16be converts to UTF-8"
-            );
+            let text = text(&raw)?;
             let (sheet, uneven) = match format.as_str() {
                 "md" => (crate::native_text::markdown(text)?, None),
                 "csv" => crate::native_text::delimited(text, b',')?,
@@ -1029,6 +1049,19 @@ impl Source {
             }
         }
         if let Self::Text(TextSource {
+            backend: TextBackend::Native(_),
+            raw,
+            ..
+        }) = self
+            && let Some((encoding, sample)) = crate::text_conversion::utf16_read_as_ascii(raw)
+        {
+            note.push_str(&format!(
+                "原本の文字はすべてASCIIですが、BOMのない{}として読むと「{sample}」です。そちらが正しければ、利用者の承認を得て documents convert の --encoding {} でUTF-8に変換してから再取込してください。",
+                encoding.name(),
+                crate::text_conversion::label(encoding)
+            ));
+        }
+        if let Self::Text(TextSource {
             backend: TextBackend::Native(Some(uneven)),
             ..
         }) = self
@@ -1235,7 +1268,7 @@ impl Source {
         }
         let format = extension(path);
         ensure!(word(&format), "not a Word document");
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         ensure!(raw.len() <= MAX_BYTES, "document exceeds size budget");
         let parts = office_parts(&raw, false)?;
         let pages: BTreeMap<String, String> =
@@ -1327,6 +1360,15 @@ pub struct Edits<'a> {
     pub fonts: &'a [Value],
     /// Image assets of image operations by path.
     pub assets: &'a BTreeMap<String, Vec<u8>>,
+}
+
+impl Edits<'_> {
+    /// Whether they change nothing.
+    pub fn is_empty(&self) -> bool {
+        [self.operations, self.changes, self.formulas, self.fonts]
+            .iter()
+            .all(|edits| edits.is_empty())
+    }
 }
 
 /// The sheet of a page's text strings, each with the font it is drawn in
@@ -1700,7 +1742,7 @@ pub fn base_note(format: &str) -> &'static str {
             "セル値・数式原文・結合範囲・書式の識別情報・Excelテーブル定義とDrawingMLの図形文字・配置・明示的な接続を抽出します。埋込み画像はassetsに保存し、WindowsではOCRを自動実行して結果を記録します。表・見出しの推定はstructure initで行い、レビューが必要です。グループ内位置は変換情報を保持します。メモ・スレッドコメント、図形に割り当てたマクロ、フォームコントロールの種類・リンク先セル・選択肢範囲も抽出します。接続のない矢印の意味とActiveXコントロールの内部設定は未抽出です。印刷設定とグラフXMLは読み取り専用で抽出し、ActiveX部品はハッシュで記録します。"
         }
         format if html(format) => {
-            "HTMLの<title>と本文を、見出し・段落・リスト項目・表のセルなどのブロック単位で抽出します。<title>を先頭行に置き、表の外のブロックは1ブロック1行でA列に並べます。表は行・列の位置を保ち、colspan・rowspanをmerges、表の範囲をtablesに記録します。見出し行はthead、なければthだけの先頭行、合計行はtfootの行です。ブラウザの表示と同じく、theadの行は表の先頭、tfootの行は末尾に置き、rowspanは行グループ（thead・tbody・tfoot）の外へ伸ばしません。表のセルの外に書いた文字は表の前のブロックにします。表を含む表はレイアウト用の枠とみなし、中の段落と表を本文として並べます。空白はブラウザと同じく連続を1つにまとめ、ブロックの先頭・末尾と<br>の前後で除き、preでは原文どおり保ちます。<br>は改行、セル内の段落は改行で表し、ブロック末尾の<br>は表示どおり除きます。空白と&nbsp;だけのブロックは行にしません。pre内のブロック要素（行ごとに要素を置くハイライト済みのコード）は、preのブロックの中の行として改行で区切ります。文字参照は文字に直します。CSSは解釈せず、文字の大きさはブラウザ標準の値（本文12pt、h1 24pt〜h6 8pt）、太字はh1〜h6・th・b・strongから決めます。<main>かrole=\"main\"の要素があればその中だけを本文とし、navとrole=\"navigation\"・\"banner\"・\"contentinfo\"・\"search\"の要素は除きます。head・script・style・template・hidden属性の要素（選ばれていないタブのrole=\"tabpanel\"は除く）・svg・mathの中身、フォーム部品は抽出しません。CSSで非表示にした文字は抽出します。<a href>はlinks（ブロックのセル・url・リンクの文字）、idとaのnameはanchorsに記録します。リンクの行き先になるため、本文から除いた部分やhidden属性の要素のものも、その位置か後のブロックのセルとして記録します（templateの中は除きます）。<img>（遅延読み込みのdata-srcを優先）と、画像の<input>・<object>・<embed>、SVGの中の<image>、style属性の背景画像はimagesにブロックのセル・src・altを記録し（相対パスは<base>からたどります）、data URLの画像と、ページから相対パスで指す画像ファイルのうち取り込み元フォルダと設定のpicture_folders（.arp/config.ymlはプロジェクト内、Git管理外の.arp/local.ymlはこのマシンのプロジェクト外も可）の中にあるものは取込時にassetsへ保存し、その外の画像ファイルは読みません。保存した画像にはWindowsでOCRを自動実行します。画像ファイルは取込時点の内容で、画像だけを変えても原本の変更として検出しません。書き戻しは変更した文字だけを原本の文字コードで書き換え、ほかのバイトは保ちます。改行は<br>として書き、要素をまたぐ変更は最初の要素が新しい文字を受け取ります。表せない文字、HTMLの表示で失われる空白（連続・行頭・行末の空白とタブ）、表のセル内の段落やpre内のブロックをまたぐ変更は拒否します。段落・リスト項目・表の行はdocuments rowsで追加・削除できます。出力をブラウザで開いて表示を確認してください。"
+            "HTMLの<title>と本文を、見出し・段落・リスト項目・表のセルなどのブロック単位で抽出します。<title>を先頭行に置き、表の外のブロックは1ブロック1行でA列に並べます。表は行・列の位置を保ち、colspan・rowspanをmerges、表の範囲をtablesに記録します。見出し行はthead、なければthだけの先頭行、合計行はtfootの行です。ブラウザの表示と同じく、theadの行は表の先頭、tfootの行は末尾に置き、rowspanは行グループ（thead・tbody・tfoot）の外へ伸ばしません。表のセルの外に書いた文字は表の前のブロックにします。表を含む表はレイアウト用の枠とみなし、中の段落と表を本文として並べます。空白はブラウザと同じく連続を1つにまとめ、ブロックの先頭・末尾と<br>の前後で除き、preでは原文どおり保ちます。<br>は改行、セル内の段落は改行で表し、ブロック末尾の<br>は表示どおり除きます。空白と&nbsp;だけのブロックは行にしません。pre内のブロック要素（行ごとに要素を置くハイライト済みのコード）は、preのブロックの中の行として改行で区切ります。文字参照は文字に直します。CSSは解釈せず、文字の大きさはブラウザ標準の値（本文12pt、h1 24pt〜h6 8pt）、太字はh1〜h6・th・b・strongから決めます。<main>かrole=\"main\"の要素があればその中だけを本文とし、navとrole=\"navigation\"・\"banner\"・\"contentinfo\"・\"search\"の要素は除きます。head・script・style・template・hidden属性の要素（選ばれていないタブのrole=\"tabpanel\"は除く）・svg・mathの中身と、入力欄・選択欄（input・select・textarea・datalist）は抽出しません。ボタンとラベルの文字は抽出します。CSSで非表示にした文字は抽出します。<a href>はlinks（ブロックのセル・url・リンクの文字）、idとaのnameはanchorsに記録します。リンクの行き先になるため、本文から除いた部分やhidden属性の要素のものも、その位置か後のブロックのセルとして記録します（templateの中は除きます）。<img>（遅延読み込みのdata-srcを優先）と、画像の<input>・<object>・<embed>、SVGの中の<image>、style属性の背景画像はimagesにブロックのセル・src・altを記録し（相対パスは<base>からたどります）、data URLの画像と、ページから相対パスで指す画像ファイルのうち取り込み元フォルダと設定のpicture_folders（.arp/config.ymlはプロジェクト内、Git管理外の.arp/local.ymlはこのマシンのプロジェクト外も可）の中にあるものは取込時にassetsへ保存し、その外の画像ファイルは読みません。保存した画像にはWindowsでOCRを自動実行します。画像ファイルは取込時点の内容で、画像だけを変えても原本の変更として検出しません。書き戻しは変更した文字だけを原本の文字コードで書き換え、ほかのバイトは保ちます。改行は<br>として書き、要素をまたぐ変更は最初の要素が新しい文字を受け取ります。表せない文字、HTMLの表示で失われる空白（連続・行頭・行末の空白とタブ）、表のセル内の段落やpre内のブロックをまたぐ変更は拒否します。段落・リスト項目・表の行はdocuments rowsで追加・削除できます。出力をブラウザで開いて表示を確認してください。"
         }
         "pdf" => {
             "ページが描く文字列を、描く位置と罫線から行・列・表に並べて抽出します。同じ行で続く文字列は、描く順や分け方（1文字ずつ等）によらず1つのセルにまとめ、間隔の空く箇所を空白で表します（日本語の文字どうしと、日本語と英数字の間の字間は空白にしません）。交わる罫線は表とし、罫線のないセルどうしは結合としてmerges、表の範囲はtablesに記録します。罫線がなくても、同じ列に2行以上並ぶ文字列は表とします（列をまたぐ文字列のある行と、表の前後の1項目だけの行は表に含めません）。同じ行で文字の大きさの1.8倍以上離れた文字列は別の文字列とし、それより狭い間隔でも、3行以上にわたって縦に通る空白（文字の大きさの0.5倍以上）は列の境目として分けます（箇条書きの記号・番号の後の空白は分けません）。罫線なしの表では、上の行が折り返されている行（上の行が列幅いっぱいまで続く長い文で、文末で終わっていない行）を同じセルにまとめ、折り返しは改行にせずつなぎます。左右の文がそれぞれ別の行で折り返している場合と、どの列も箇条書きである場合は表にせず、左の列から順に読みます。3行以下の表のすぐ下に、同じ行間で一方の列だけが続く場合（長さの違う文が左右に並ぶ場合）も表にしません。2段組みの本文は段ごとに読みます。表の外は1行ずつA列から並べ、同じ行で離れた文字列はB列以降に置き、段組みは列ごとに上から読みます。セル内の行は改行で表します。タグ付きPDFは構造ツリーから段落・見出し・リスト項目・表のセルごとに文字列をまとめ、折り返した行（次の語が入らなかった行）は改行を入れずにつなぎ、余白を残して改めた行は改行で表します。1文字ずつ下へ並ぶ行は縦書きとして1つにつなぎます。段落が次の段へ続くときは段ごとに読んで1つにつなぎます。同じ行に並ぶ段落は、間隔がなくても別々のセルとし、上下の行と重なる位置から列を決めます（Wordは罫線のない表を表としてタグ付けせず、セルを段落として出力します）。構造ツリーが表として示す表は、ページが罫線で描いていればセルが1つずつ罫線の枠に入る限り罫線から読み（結合セルと、ページごとに繰り返す見出し行が分かるため）、罫線がない表と罫線どうしが重なる表は構造ツリーの行・セル・見出し行を使います。結合で省かれたセルのある行は、セルの位置から列を決めます。Excelがシート全体を1つの表としたタグと、入れ子の表は使わず、罫線から読みます。タグが疑わしいと記録されたPDF（Suspects）はタグを使いません。見出し行は、構造ツリーの見出し行、網掛けの先頭行、3列以上の表の先頭行から推定するため、構造のレビューで確認してください。回転した文字列は1つずつ別の行にします。不可視の文字（スキャンページに重ねたOCRの文字）は見える文字と別のセルにします。Form XObjectの中の文字と、注釈の表示の文字（コメント・入力済みのフォーム欄。チェックボックス等のボタンを除く）も描く位置で並べますが、書き戻せません。ページが描く画像（Form XObjectの中のもの、インライン画像、スタンプ・署名など注釈の表示に描く画像、タイリングパターン・ソフトマスク・Type3フォントの字形の中の画像を含む。インライン画像は短い辺が8画素未満か1024画素未満の記号・罫線を除く）は取込時に画像ファイルにしてassetsへ保存し、描くページをpagesに記録して、WindowsでOCRを自動実行します。帯状・格子状に分けて描かれた1枚の画像と、ページのType3フォントの字形の画像は、それぞれ1枚の画像にまとめます。JPEGはそのまま（Decodeで反転するものは解読してPNG）、そのほか（CCITT Fax・JBIG2・JPEG 2000を含む）は解読してPNGにし、ソフトマスク・マスク・JPEG 2000のアルファによる透明度はPNGの透明度として保ちます。OCRは透明な部分を画像と見分けられる背景色の上で読み、OCRの上限より大きい画像は縮小して読みます。色空間を読めない画像と解読できない画像は保存せず、注記にページと理由を記録します。ページが線と塗りで描く図（Word・Excel・PowerPointの図形、グラフ、ブラウザで印刷したSVGなど）は、近くに描かれた線と塗りをまとめて図ごとのSVGにし、figure-001.svgのようにassetsへ保存します。SVGは範囲内の線と塗り、文字（ページのセルごとに1つのtext要素）、保存した画像への参照からなり、viewBoxはページ上の位置（ポイント、左上から）です。文字はocr.textにも記録します。図の範囲は推定です。曲線か斜めの線を含むまとまりと、水平・垂直の線と塗りが3個以上あり表でも枠でもないまとまりを図とし、6ポイント以内に描かれたものを1つの図にまとめます。図に重なる枠や線、画像の上に描いた印（画面の一部を囲む枠など）も図に含め、ページの半分以上を囲む枠は図に含めません。文字のない罫線の格子と、罫線のない表のセルの網掛けは表とみなし、図にしません。中に何も描かれず、隣に箱がなく、辺の罫線が角の先へ続かない箱が3個以上あるまとまりは、シートが表と読んでいても図とします（矢印のない組織図、画面レイアウトなど）。線が辺につながる箱のまとまり（名前の帯と列を重ねたER図のエンティティなど）も図とします。塗りとその輪郭は1個と数え、同じ画像の上の印は1つの図にまとめます。図の線（箱と、箱をつなぐ線）はシートの表にせず、図の中の文字は図の位置に1行ずつ並べます。図の中の罫線は、2列・2行以上で4つ以上のセルに文字がある場合だけ表とし、箱の図では表にしません。表の中に描いた小さな図では、表を表のまま読みます。罫線が線で描かれ、2列・2行以上で4つ以上のセルに文字がある表は、接して描かれた図に含めず、接した図形の箱もその表のセルにしません。罫線の交点どうしを結ぶ斜線は表のセルの斜線として表に含め、短辺が16ポイント未満のものは記号とみなして除きます。表の中の小さな図は図だけを切り出します。グラデーションは始まりの色の単色で塗ります。クリップ・破線・不透明度、横書きでない文字は図に描きません。長辺が短辺の20倍を超える画像と図は、罫線や帯などの飾りとみなして保存せず、注意事項にページと件数を記録します（倍率は.arp/config.ymlのassets.max_aspect_ratioで変更でき、nullにすると縦横比では除外しません）。相互参照表からページをたどれないPDFは、ファイル内のオブジェクトを探して読み、注記に記録します。OCRは読み取った単語の位置と画像の罫線から、ページの文字列と同じ規則で行・列・表に並べ、textに行を改行、セルをタブで区切って読む順に記録し、layoutにセルごとの文字・画像上の位置・結合・表の範囲を記録します。OCRの文字はセルの値にしません。書き戻しは変更した文字を含む文字列だけを書き換え、複数の文字列にまたがる変更は最初の文字列が新しい文字を受け取ります。元フォントで表現可能な文字だけ書き戻せます。文字列の間の空白とセル内の改行は文字ではなく配置から決まるため、それを追加・削除する変更は拒否します。自動改行・再配置はしないため、文字の重なりやはみ出しを出力PDFで確認してください。"
@@ -1752,7 +1794,7 @@ fn oversized_note(mib: u64, pictures: &[String]) -> String {
 /// Whether the format `format` (an extension in lower case) is a text
 /// original, which import reads up to [`crate::project::TextOriginalLimit`].
 pub(crate) fn is_text_original(format: &str) -> bool {
-    matches!(format, "txt" | "md" | "csv" | "tsv") || html(format)
+    is_native_text(format) || html(format)
 }
 
 /// `text` with its percent-encoded UTF-8 decoded, as a URL path names a
@@ -1807,9 +1849,9 @@ fn pages_take_rows(
         let xml = Document::parse(&text)?;
         if word_parts {
             let drawn = word_drawn_texts(parts, &part(name)?);
-            word::rows_layout(&xml, &drawn)?.restructure(&text, &own, values)
+            word::rows_layout(&xml, &drawn)?.restructure(&text, &own, values, None)
         } else {
-            slide_text::layout(&xml)?.restructure(&text, &own, values)
+            slide_text::layout(&xml)?.restructure(&text, &own, values, None)
         }
         .with_context(|| name.to_owned())?;
     }
@@ -2294,7 +2336,7 @@ fn canonical_xml(node: Node<'_, '_>, out: &mut String) {
 }
 
 pub(crate) fn xml_text(value: &str) -> Result<String> {
-    ensure!(value.chars().all(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')), "invalid XML character in replacement");
+    ensure_no_control(value)?;
     Ok(value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2839,6 +2881,50 @@ struct PartFonts {
     ranged: BTreeMap<usize, (String, Vec<crate::fonts::RangeEdit>)>,
 }
 
+impl PartFonts {
+    /// Whether characters of a text take a font of their own.
+    fn ranged(&self) -> bool {
+        !self.ranged.is_empty()
+    }
+}
+
+/// The places among `blocks` of the paragraphs that begin at each offset.
+fn paragraph_places(blocks: &[word::Block<'_, '_>]) -> BTreeMap<usize, usize> {
+    let mut places = BTreeMap::new();
+    for (place, block) in blocks.iter().enumerate() {
+        for paragraph in block.paragraphs() {
+            places.entry(paragraph).or_insert(place);
+        }
+    }
+    places
+}
+
+/// The elements of `after` that those of `rows`, elements of `before`, are:
+/// paragraphs and table rows, of which edits of their texts leave as many in
+/// the same order, though a row without text is none of the layout.
+fn same_elements<'a, 'input>(
+    rows: &BTreeMap<usize, Node<'_, '_>>,
+    before: &Document<'_>,
+    after: &'a Document<'input>,
+) -> Result<BTreeMap<usize, Node<'a, 'input>>> {
+    let element = |node: &Node<'_, '_>| matches!(node.tag_name().name(), "p" | "tr");
+    let order: foldhash::HashMap<usize, usize> = before
+        .descendants()
+        .filter(element)
+        .enumerate()
+        .map(|(order, node)| (node.range().start, order))
+        .collect();
+    let elements: Vec<Node<'a, 'input>> = after.descendants().filter(|n| element(n)).collect();
+    ensure!(
+        elements.len() == order.len(),
+        "the edits of the texts changed the paragraphs of the page"
+    );
+    Ok(rows
+        .iter()
+        .map(|(row, node)| (*row, elements[order[&node.range().start]]))
+        .collect())
+}
+
 /// Where the places of a text go when edits of it are made.
 struct Moved(Vec<(usize, isize)>);
 
@@ -2862,6 +2948,14 @@ impl Moved {
         let before = self.0.partition_point(|(end, _)| *end <= at);
         let by = before.checked_sub(1).map_or(0, |last| self.0[last].1);
         at.wrapping_add_signed(by)
+    }
+
+    /// Which of `places` ([`paragraph_places`] of the edited text) the text
+    /// `block` is at now.
+    fn place(&self, block: &word::Block<'_, '_>, places: &BTreeMap<usize, usize>) -> Option<usize> {
+        block
+            .paragraphs()
+            .find_map(|at| places.get(&self.to(at)).copied())
     }
 }
 
@@ -2998,8 +3092,8 @@ impl TextSource {
     /// `cell` and the font properties `after` sets, of all its text or of the
     /// characters `range` of its new text. A page takes them once it is there,
     /// so a slide and its copy each take their own; the font of a whole text
-    /// is written before its rows and text change, so that they keep it, and
-    /// that of a range after, to the characters it names.
+    /// is written before its text changes, so that it keeps it, and that of a
+    /// range after, to the characters it names. Rows go in and out last.
     fn patch_with(
         &self,
         output: &Path,
@@ -3010,7 +3104,7 @@ impl TextSource {
     ) -> Result<Value> {
         ensure!(
             !matches!(self.backend, TextBackend::Native(_)),
-            "text documents use direct editing; edit the original and re-import with the same document ID (export/apply is not supported)"
+            "{NATIVE_UNEXPORTED}"
         );
         ensure!(!output.exists(), "output already exists");
         ensure!(
@@ -3030,6 +3124,13 @@ impl TextSource {
             .iter()
             .enumerate()
             .filter_map(|(index, operation)| Some((operation["id"].as_str()?, index)))
+            .collect();
+        // The insertions recorded after characters of the row they copy took
+        // fonts.
+        let fonted: BTreeSet<&str> = operations
+            .iter()
+            .filter(|operation| operation["character_fonts"] == true)
+            .filter_map(|operation| operation["id"].as_str())
             .collect();
         let mut shapes_by_sheet: BTreeMap<&str, Vec<&ShapeOperation>> = BTreeMap::new();
         for operation in &shape_operations {
@@ -3216,12 +3317,7 @@ impl TextSource {
                 file.sync_all()?;
             }
             TextBackend::Office(parts) => {
-                ensure!(
-                    !parts
-                        .keys()
-                        .any(|p| p.to_ascii_lowercase().starts_with("_xmlsignatures/")),
-                    "signed Office writeback is not supported"
-                );
+                ensure_unsigned(parts.keys())?;
                 let (mut patched, mut removed) = match &restructured {
                     Some(restructured) => {
                         (restructured.patched.clone(), restructured.removed.clone())
@@ -3330,7 +3426,13 @@ impl TextSource {
                         .with_context(|| name.clone())?;
                         let written = splice(text, std::mem::take(&mut shaped.edits), "shape")?;
                         let left = slide_shapes::named_relationships(&Document::parse(&written)?);
-                        let unnamed = &slide_shapes::named_relationships(&xml) - &left;
+                        // Those given to pictures too: one replaced again
+                        // or deleted after shows its image no more.
+                        let mut named = slide_shapes::named_relationships(&xml);
+                        if let Some(given) = pictures.get(part.as_str()) {
+                            named.extend(given.values().cloned());
+                        }
+                        let unnamed = &named - &left;
                         (written, shaped, unnamed)
                     };
                     texts[index].0 = Cow::Owned(written);
@@ -3346,32 +3448,18 @@ impl TextSource {
                 // Text written into empty slide placeholders, by part.
                 let mut fills: Vec<Vec<(std::ops::Range<usize>, String)>> =
                     vec![vec![]; read.len()];
-                // Paragraphs and table rows inserted or deleted, by part.
-                let mut structural = vec![vec![]; read.len()];
                 let no_values = word::InsertedText::new();
                 for (index, part) in read.iter().enumerate() {
                     let sheet_name = pages[index].0.as_str();
-                    let part_operations = operations_by_sheet
-                        .get(sheet_name)
-                        .cloned()
-                        .unwrap_or_default();
-                    let changes = replacements.get(part);
-                    if changes.is_none() && part_operations.is_empty() {
+                    let Some(changes) = replacements.get(part) else {
                         continue;
-                    }
+                    };
                     let xml = &docs[index];
                     if word(&self.format) {
                         let fields = word_field_results(xml);
                         let drawn = word_drawn_texts(parts, part);
                         let layout = word::layout(xml, &drawn)?;
-                        structural[index] = layout
-                            .restructure(
-                                &texts[index].0,
-                                &part_operations,
-                                inserted.get(sheet_name).unwrap_or(&no_values),
-                            )
-                            .with_context(|| format!("{sheet_name} ({part})"))?;
-                        for (i, text) in changes.into_iter().flatten() {
+                        for (i, text) in changes {
                             let block = layout.blocks.get(*i).context("text block disappeared")?;
                             let edited = word::edit(block, text, &|node| {
                                 fields.contains(&node.range().start)
@@ -3390,14 +3478,7 @@ impl TextSource {
                         }
                     } else {
                         let layout = slide_text::layout(xml)?;
-                        structural[index] = layout
-                            .restructure(
-                                &texts[index].0,
-                                &part_operations,
-                                inserted.get(sheet_name).unwrap_or(&no_values),
-                            )
-                            .with_context(|| format!("{sheet_name} ({part})"))?;
-                        for (i, text) in changes.into_iter().flatten() {
+                        for (i, text) in changes {
                             let block = layout.blocks.get(*i).context("text block disappeared")?;
                             if let Some(paragraph) = block.empty {
                                 if !text.is_empty() {
@@ -3426,25 +3507,6 @@ impl TextSource {
                                 edits[index].push((node, new));
                             }
                         }
-                        // A table all of whose rows go leaves the slide with them.
-                        if let Some(expected) = expected_shapes.get_mut(sheet_name)
-                            && !structural[index].is_empty()
-                        {
-                            let removed: BTreeSet<usize> = structural[index]
-                                .iter()
-                                .filter(|(range, text)| !range.is_empty() && text.is_empty())
-                                .map(|(range, _)| range.start)
-                                .collect();
-                            let tables: BTreeSet<u64> = xml
-                                .descendants()
-                                .filter(|n| {
-                                    n.has_tag_name((PRESENTATION, "graphicFrame"))
-                                        && removed.contains(&n.range().start)
-                                })
-                                .filter_map(slide_shapes::drawing_id)
-                                .collect();
-                            expected.retain(|shape| !tables.contains(&shape.id));
-                        }
                     }
                 }
                 let bound = if word(&self.format) {
@@ -3456,8 +3518,10 @@ impl TextSource {
                 let mut shown_fonts: BTreeMap<String, Vec<(usize, Vec<crate::fonts::RangeEdit>)>> =
                     BTreeMap::new();
                 for ((index, edits), part) in edits.into_iter().enumerate().zip(&read) {
+                    let name = pages[index].0.as_str();
+                    let rows = operations_by_sheet.get(name);
                     if edits.is_empty()
-                        && structural[index].is_empty()
+                        && rows.is_none()
                         && fills[index].is_empty()
                         && !unused.contains_key(part)
                         && !fonts_by_part.contains_key(part)
@@ -3476,9 +3540,7 @@ impl TextSource {
                         }
                         targets.push((node, text));
                     }
-                    // Insertions sort ahead of an element removed at the same place.
                     let mut text_edits = std::mem::take(&mut fills[index]);
-                    text_edits.extend(std::mem::take(&mut structural[index]));
                     for (node, text) in targets {
                         if !word(&self.format) {
                             text_edits.push(slide_text::replacement(original, node, &text)?);
@@ -3530,20 +3592,21 @@ impl TextSource {
                     }
                     let fonts = fonts_by_part.get(&part);
                     let moved = fonts.map(|_| Moved::by(&text_edits));
+                    let edited = !text_edits.is_empty() || fonts.is_some_and(PartFonts::ranged);
                     let mut result = splice(original, text_edits, "text")?;
-                    let written = Document::parse(&result)?;
+                    // The texts the fonts are given to, by their places in the
+                    // layout, with what their characters take.
+                    let mut shown = vec![];
+                    // The page before characters took fonts, where rows
+                    // recorded before that copy it.
+                    let mut plain = None;
                     if let (Some(fonts), Some(moved)) = (fonts, moved) {
+                        let written = Document::parse(&result)?;
                         let drawn = word_drawn_texts(parts, &part);
                         // Each text is where its paragraph went.
                         let before = self.blocks(&docs[index], &drawn)?;
                         let after = self.blocks(&written, &drawn)?;
-                        let mut places = BTreeMap::new();
-                        for (place, block) in after.iter().enumerate() {
-                            for paragraph in block.paragraphs() {
-                                places.entry(paragraph).or_insert(place);
-                            }
-                        }
-                        let mut shown = vec![];
+                        let places = paragraph_places(&after);
                         let mut ranged = vec![];
                         let targets: BTreeSet<usize> = fonts
                             .whole
@@ -3553,11 +3616,8 @@ impl TextSource {
                             .collect();
                         for target in targets {
                             let block = before.get(target).context("text block disappeared")?;
-                            let place = block
-                                .paragraphs()
-                                .find_map(|at| places.get(&moved.to(at)).copied());
                             let own = fonts.ranged.get(&target);
-                            let Some(place) = place else {
+                            let Some(place) = moved.place(block, &places) else {
                                 // Text cleared shows no font.
                                 ensure!(
                                     own.is_none(),
@@ -3579,13 +3639,103 @@ impl TextSource {
                             }
                             shown.push((place, edits));
                         }
-                        shown_fonts.insert(part.clone(), shown);
                         if !ranged.is_empty() {
                             let ranged = self.with_font_ranges(&result, &drawn, &ranged)?;
                             drop(after);
                             drop(written);
-                            result = ranged;
+                            let before = std::mem::replace(&mut result, ranged);
+                            plain = rows
+                                .into_iter()
+                                .flatten()
+                                .any(|row| row.insertion() && !fonted.contains(row.id.as_str()))
+                                .then_some(before);
                         }
+                    }
+                    // Rows go in and out last, so that a new one copies the
+                    // row above it as the edits leave it: the same as when
+                    // these are in the original already.
+                    if let Some(rows) = rows {
+                        let drawn = word_drawn_texts(parts, &part);
+                        let own;
+                        let xml = if edited {
+                            own = Document::parse(&result)?;
+                            &own
+                        } else {
+                            &docs[index]
+                        };
+                        let values = inserted.get(name).unwrap_or(&no_values);
+                        let plain = plain.as_deref();
+                        let plain_doc = plain.map(Document::parse).transpose()?;
+                        let changed = if word(&self.format) {
+                            let mut layout = word::layout(xml, &drawn)?;
+                            let mut unfonted = None;
+                            if edited {
+                                let before = word::layout(&docs[index], &drawn)?;
+                                let same = |doc| same_elements(before.rows(), &docs[index], doc);
+                                layout.number_rows(same(xml)?);
+                                unfonted = plain_doc.as_ref().map(same).transpose()?;
+                            }
+                            let plain = plain.zip(unfonted.as_ref());
+                            let plain = plain.map(|(text, rows)| word::PlainRows {
+                                text,
+                                rows,
+                                after: &fonted,
+                            });
+                            layout.restructure(&result, rows, values, plain.as_ref())
+                        } else {
+                            let mut layout = slide_text::layout(xml)?;
+                            let mut unfonted = None;
+                            if edited {
+                                let before = slide_text::layout(&docs[index])?;
+                                let same = |doc| same_elements(before.rows(), &docs[index], doc);
+                                layout.number_rows(same(xml)?);
+                                unfonted = plain_doc.as_ref().map(same).transpose()?;
+                            }
+                            let plain = plain.zip(unfonted.as_ref());
+                            let plain = plain.map(|(text, rows)| word::PlainRows {
+                                text,
+                                rows,
+                                after: &fonted,
+                            });
+                            layout.restructure(&result, rows, values, plain.as_ref())
+                        }
+                        .with_context(|| format!("{name} ({part})"))?;
+                        // A table all of whose rows go leaves the slide with them.
+                        if let Some(expected) = expected_shapes.get_mut(name) {
+                            let removed: BTreeSet<usize> = changed
+                                .iter()
+                                .filter(|(range, text)| !range.is_empty() && text.is_empty())
+                                .map(|(range, _)| range.start)
+                                .collect();
+                            let tables: BTreeSet<u64> = xml
+                                .descendants()
+                                .filter(|n| {
+                                    n.has_tag_name((PRESENTATION, "graphicFrame"))
+                                        && removed.contains(&n.range().start)
+                                })
+                                .filter_map(slide_shapes::drawing_id)
+                                .collect();
+                            expected.retain(|shape| !tables.contains(&shape.id));
+                        }
+                        let moved = Moved::by(&changed);
+                        let written = splice(&result, changed, "row")?;
+                        let doc = Document::parse(&written)?;
+                        if !shown.is_empty() {
+                            let before = self.blocks(xml, &drawn)?;
+                            let after = self.blocks(&doc, &drawn)?;
+                            let places = paragraph_places(&after);
+                            shown = shown
+                                .into_iter()
+                                .filter_map(|(place, edits)| {
+                                    Some((moved.place(&before[place], &places)?, edits))
+                                })
+                                .collect();
+                        }
+                        drop(doc);
+                        result = written;
+                    }
+                    if fonts.is_some() {
+                        shown_fonts.insert(part.clone(), shown);
                     }
                     patched.insert(part, encode_part(&result, encoding));
                 }
@@ -3886,7 +4036,8 @@ impl TextSource {
 
     /// Reads the written presentation back and compares its slides and notes
     /// pages, in order, with the pages the operations and `edits` should make.
-    /// A page whose rows change (`rows_changed`) is compared by its place only.
+    /// A page whose rows change (`rows_changed`) is compared by its place only,
+    /// and a paragraph left without text, which is not read, by nothing.
     fn ensure_slides_read_back(
         &self,
         output: &Path,
@@ -3902,6 +4053,7 @@ impl TextSource {
             .iter()
             .map(|sheet| Ok((string(&sheet["name"])?, sheet)))
             .collect::<Result<_>>()?;
+        let shown = |text: &str| !text.trim().is_empty();
         let expected_page = |name: &str| -> Result<Option<Vec<String>>> {
             if rows_changed.contains(name) {
                 return Ok(None);
@@ -3915,6 +4067,7 @@ impl TextSource {
                 values[*index] = text.clone();
             }
             values.extend(appended.get(name).into_iter().flatten().cloned());
+            values.retain(|text| shown(text));
             Ok(Some(values))
         };
         let mut expected = vec![];
@@ -3936,6 +4089,7 @@ impl TextSource {
                 Ok(array(&sheet["cells"])?
                     .iter()
                     .map(|cell| cell["value"].as_str().unwrap_or("").to_owned())
+                    .filter(|text| shown(text))
                     .collect::<Vec<_>>())
             })
             .collect::<Result<Vec<_>>>()?;
@@ -4082,6 +4236,31 @@ pub fn is_office(format: &str) -> bool {
     is_excel(format) || WORD_FORMATS.contains(&format) || is_powerpoint(format)
 }
 
+/// Refuses to write to an Office package with a digital signature, whose
+/// `parts` these are: a package changed is not what was signed.
+pub(crate) fn ensure_unsigned(parts: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
+    ensure!(
+        !parts.into_iter().any(|p| p
+            .as_ref()
+            .to_ascii_lowercase()
+            .starts_with("_xmlsignatures/")),
+        "the original is digitally signed, and a change would break its signature: ask the user to remove the signature in Office (File > Info > View Signatures), then import the original again"
+    );
+    Ok(())
+}
+
+/// [`ensure_unsigned`] of the Office original at `path`, of which no part
+/// is unpacked.
+pub(crate) fn ensure_original_unsigned(path: &Path) -> Result<()> {
+    let raw = crate::data::read_original(path)?;
+    let archive = office_archive(&raw)?;
+    let names = archive
+        .file_names()
+        .map(|name| Ok(name?.into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    ensure_unsigned(names)
+}
+
 /// The protection of the loaded PDF `doc` that keeps its pages from being read.
 fn pdf_protection(doc: &Pdf) -> Option<encryption::Protected> {
     if doc.is_encrypted() || doc.trailer.get(b"Encrypt").is_ok() {
@@ -4124,10 +4303,10 @@ fn pdf_encrypted_payload(doc: &Pdf) -> Option<String> {
 
 /// The PDF `raw` holds, and whether it had to be repaired. A file whose
 /// cross-reference table does not lead to its pages (offsets moved by bytes
-/// before its header or by an edit, a table that is missing, an encryption
-/// dictionary written in the trailer, which lopdf does not take) is read as
-/// PDF readers read it: its objects found by reading it through, and its
-/// trailer's entries kept.
+/// before its header or by an edit, a table that is missing) is read as PDF
+/// readers read it: its objects found by reading it through, and its
+/// trailer's entries kept. One whose encryption dictionary is written in the
+/// trailer, which lopdf does not take, is whole and is not repaired.
 fn pdf_load(raw: &[u8]) -> Result<(Pdf, bool)> {
     // Object and cross-reference streams are inflated as the file is loaded:
     // each within what a page's content may take.
@@ -4141,13 +4320,76 @@ fn pdf_load(raw: &[u8]) -> Result<(Pdf, bool)> {
     if loaded.as_ref().is_ok_and(|doc| !doc.get_pages().is_empty()) {
         return Ok((loaded?, false));
     }
+    if let Some(referred) = pdf_encryption_referred(raw)
+        && let Ok(doc) = load(&referred)
+        && !doc.get_pages().is_empty()
+    {
+        return Ok((doc, false));
+    }
     if let Some(rebuilt) = pdf_rebuilt(raw)
         && let Ok(doc) = load(&rebuilt)
         && !doc.get_pages().is_empty()
     {
         return Ok((doc, true));
     }
-    Ok((loaded?, false))
+    let loaded = loaded
+        .context("the file is no PDF, whatever its extension says, or is too damaged to read")?;
+    Ok((loaded, false))
+}
+
+/// `raw` updated so that its trailer refers to its encryption dictionary as
+/// an object, when the trailer its last `startxref` leads to holds the
+/// dictionary itself; its own cross-reference table stays in use.
+fn pdf_encryption_referred(raw: &[u8]) -> Option<Vec<u8>> {
+    let after = |at: usize, word: &[u8]| -> usize {
+        let rest = &raw[at + word.len()..];
+        at + word.len() + rest.iter().take_while(|b| b.is_ascii_whitespace()).count()
+    };
+    let number_at = |at: usize| -> Option<usize> {
+        let digits = raw[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        std::str::from_utf8(&raw[at..at + digits])
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let start = raw.windows(9).rposition(|w| w == b"startxref")?;
+    let table = number_at(after(start, b"startxref")).filter(|at| *at < start)?;
+    // The dictionary after a table's `trailer`, or of a cross-reference stream.
+    let from = match raw[table..].starts_with(b"xref") {
+        true => table + raw[table..].windows(7).position(|w| w == b"trailer")?,
+        false => table,
+    };
+    let open = from + raw[from..].windows(2).position(|w| w == b"<<")?;
+    let trailer = &raw[open..open + pdf_value_end(&raw[open..])?];
+    let encrypt = entry(trailer, b"/Encrypt").filter(|value| value.starts_with(b"<<"))?;
+    let size = open + trailer.windows(5).position(|w| w == b"/Size")?;
+    let number = number_at(after(size, b"/Size"))?;
+    let mut out = raw.to_vec();
+    out.extend_from_slice(b"\n");
+    let object = out.len();
+    out.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+    out.extend_from_slice(encrypt);
+    out.extend_from_slice(b"\nendobj\n");
+    let xref = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref\n{number} 1\n{object:010} 00000 n\r\ntrailer\n<< /Size {} /Prev {table}",
+            number + 1
+        )
+        .as_bytes(),
+    );
+    for key in [b"/Root".as_slice(), b"/Info", b"/ID"] {
+        if let Some(value) = entry(trailer, key) {
+            out.extend_from_slice(b" ");
+            out.extend_from_slice(key);
+            out.extend_from_slice(b" ");
+            out.extend_from_slice(value);
+        }
+    }
+    out.extend_from_slice(
+        format!(" /Encrypt {number} 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    Some(out)
 }
 
 /// `raw` from its header on, with a cross-reference table of the objects

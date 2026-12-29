@@ -25,6 +25,25 @@ impl std::fmt::Display for NoCell {
 
 impl std::error::Error for NoCell {}
 
+/// The rows as they were before their characters took fonts of their own, for
+/// the operations inserting rows like them that were recorded before that.
+pub(super) struct PlainRows<'r, 'a, 'input> {
+    /// The text the rows are in.
+    pub(super) text: &'r str,
+    pub(super) rows: &'r BTreeMap<usize, Node<'a, 'input>>,
+    /// The operations recorded after, whose rows take those fonts.
+    pub(super) after: &'r BTreeSet<&'r str>,
+}
+
+impl<'a, 'input> PlainRows<'_, 'a, 'input> {
+    /// The text and the element the rows of `operation` like `row` copy, none
+    /// where they copy the row as it is.
+    pub(super) fn of(&self, operation: &str, row: usize) -> Option<(&str, Node<'a, 'input>)> {
+        let node = self.rows.get(&row)?;
+        (!self.after.contains(operation)).then_some((self.text, *node))
+    }
+}
+
 /// The text of the rows operations insert as the rows are written, to tell a
 /// text no cell of its row takes.
 pub(super) struct RowTexts<'a> {
@@ -78,13 +97,16 @@ impl<'a> RowTexts<'a> {
 }
 
 /// A row after row operations: an original row, or one an operation inserted
-/// that copies the paragraph or table row of the original row `template`.
+/// that copies the paragraph or table row of the original row `template`, and
+/// was put below the original row `beside` (at the very top, above it), which
+/// may be deleted since.
 pub(super) enum Placed {
     Original(usize),
     Inserted {
         operation: String,
         offset: u32,
         template: usize,
+        beside: usize,
     },
 }
 
@@ -149,7 +171,8 @@ fn copied_properties(original: &str, properties: Node<'_, '_>) -> String {
 }
 
 /// A paragraph like `template` (its properties and the format of its first
-/// run, less what is [`NOT_COPIED`]) holding `text`.
+/// run, else that of its mark, which text typed there takes, less what is
+/// [`NOT_COPIED`]) holding `text`.
 fn new_paragraph(original: &str, template: Node<'_, '_>, text: &str) -> Result<String> {
     let raw = &original[template.range()];
     let (name, prefix) = element_names(raw)?;
@@ -166,7 +189,10 @@ fn new_paragraph(original: &str, template: Node<'_, '_>, text: &str) -> Result<S
         let format = template
             .descendants()
             .find(|n| word_element(*n, "r") && nearest(*n, "p") == Some(template) && !deleted(*n))
-            .and_then(|run| run.children().find(|n| word_element(*n, "rPr")))
+            .map_or_else(
+                || property(template, "pPr", "rPr"),
+                |run| run.children().find(|n| word_element(*n, "rPr")),
+            )
             .map(|properties| copied_properties(original, properties))
             .unwrap_or_default();
         let content = super::word_run_content(
@@ -258,7 +284,9 @@ fn ensure_row_editable(
 /// The rows after `operations` (row insertions and deletions, in order) of a
 /// document whose rows run to `last`, those that `copyable` holds having a
 /// paragraph or table row to copy. A new row copies `style_from`, else the
-/// row above it.
+/// row above it, else, where none is left, the last row there was: of a page
+/// that never had any the row 0, where `copyable` holds the paragraph without
+/// text such a page has.
 pub(super) fn placed_rows(
     last: usize,
     copyable: impl Fn(usize) -> bool,
@@ -276,24 +304,31 @@ pub(super) fn placed_rows(
                 );
                 let template = match operation.style_from {
                     Some(row) => row as usize,
-                    None => match placed
-                        .get(at.saturating_sub(2))
-                        .context("the document has no row to copy")?
-                    {
-                        Placed::Original(row) => *row,
-                        Placed::Inserted { template, .. } => *template,
+                    None => match placed.get(at.saturating_sub(2)) {
+                        Some(Placed::Original(row)) => *row,
+                        Some(Placed::Inserted { template, .. }) => *template,
+                        None if copyable(last) => last,
+                        None => bail!(
+                            "the document has no row to copy; add its first text in {application}"
+                        ),
                     },
                 };
                 ensure!(
                     copyable(template),
                     "row {template} has no paragraph or table row to copy"
                 );
+                let beside = match placed.get(at.saturating_sub(2)) {
+                    Some(Placed::Original(row)) => *row,
+                    Some(Placed::Inserted { beside, .. }) => *beside,
+                    None => template,
+                };
                 placed.splice(
                     at - 1..at - 1,
                     (0..count).map(|offset| Placed::Inserted {
                         operation: operation.id.clone(),
                         offset: offset as u32,
                         template,
+                        beside,
                     }),
                 );
             }
@@ -340,37 +375,71 @@ impl<'a, 'input> Layout<'a, 'input> {
     pub(super) fn rows(&self) -> &BTreeMap<usize, Node<'a, 'input>> {
         &self.rows
     }
+
+    /// Makes the elements of `rows` the rows, by these numbers.
+    pub(super) fn number_rows(&mut self, rows: BTreeMap<usize, Node<'a, 'input>>) {
+        self.rows = rows;
+    }
 }
 
 impl Layout<'_, '_> {
     /// Edits that insert and delete paragraphs and table rows as `operations`
     /// (the row insertions and deletions of this part, in order) do. A new row
     /// copies the paragraph or table row it takes its format from (the row
-    /// above it, or `style_from`), with the text `values` gives it; a table
-    /// whose rows are all deleted is deleted.
+    /// above it, or `style_from`), with the text `values` gives it, and stays
+    /// in the header, footer, note or comment it was put in, or in the table
+    /// it is a row of, when the rows around it are deleted. A table whose rows
+    /// are all deleted is deleted. Rows inserted before characters of the row
+    /// they copy took a font copy it as `plain` has it.
     pub(super) fn restructure(
         &self,
         original: &str,
         operations: &[&StructuralOperation],
         values: &InsertedText,
+        plain: Option<&PlainRows<'_, '_, '_>>,
     ) -> Result<Vec<(Range<usize>, String)>> {
         if operations.is_empty() {
             return Ok(vec![]);
         }
+        // The paragraph without text of a page that has no other stands as
+        // the row 0: the first text of the page takes its place.
+        let blank;
+        let rows = match self.blank {
+            Some(paragraph) => {
+                blank = BTreeMap::from([(0, paragraph)]);
+                &blank
+            }
+            None => &self.rows,
+        };
         let placed = placed_rows(
-            self.rows.last_key_value().map_or(0, |(row, _)| *row),
-            |row| self.rows.contains_key(&row),
+            rows.last_key_value().map_or(0, |(row, _)| *row),
+            |row| rows.contains_key(&row),
             operations,
             "Word",
         )?;
         let (before_rows, after_rows) = original_neighbors(&placed);
+        let kept: BTreeSet<usize> = placed
+            .iter()
+            .filter_map(|p| match p {
+                Placed::Original(row) => Some(*row),
+                Placed::Inserted { .. } => None,
+            })
+            .collect();
+        let mut kept_tables: BTreeSet<usize> = kept
+            .iter()
+            .filter_map(|row| {
+                let node = rows[row];
+                word_element(node, "tr")
+                    .then(|| nearest(node, "tbl").map(|table| table.range().start))
+                    .flatten()
+            })
+            .collect();
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
         let mut nested = BTreeMap::new();
         let texts = RowTexts::new(values);
         // Where the element of each row starts: a text box has rows of its
         // own inside the paragraph that holds it.
-        let mut starts: Vec<(usize, usize)> = self
-            .rows
+        let mut starts: Vec<(usize, usize)> = rows
             .iter()
             .map(|(row, node)| (node.range().start, *row))
             .collect();
@@ -380,26 +449,35 @@ impl Layout<'_, '_> {
                 operation,
                 offset,
                 template,
+                beside: put,
             } = entry
             else {
                 continue;
             };
-            let node = self.rows[template];
+            let node = rows[template];
             ensure_row_editable(node, *template, &mut nested)?;
             let table_row = word_element(node, "tr");
             let text = |column: &str| texts.of(operation, *offset, column);
+            let (source, copied) = plain
+                .and_then(|plain| plain.of(operation, *template))
+                .unwrap_or((original, node));
             let xml = if table_row {
-                new_table_row(original, node, *template, text)?
+                new_table_row(source, copied, *template, text)?
             } else {
-                new_paragraph(original, node, &text("A"))?
+                new_paragraph(source, copied, &text("A"))?
             };
             // Next to the nearest original row that can hold it: a paragraph goes
             // after a paragraph or a table, a table row next to a row of its
             // table. A row of a text box stands for the paragraph or table row
-            // that holds the box.
+            // that holds the box. It stays in the note it was put in.
             let table = nearest(node, "tbl");
+            let home = story(rows[put]);
             let beside = |row: Option<usize>| {
-                let mut around = self.rows[&row?].ancestors();
+                let row = rows[&row?];
+                if story(row) != home {
+                    return None;
+                }
+                let mut around = row.ancestors();
                 if table_row {
                     around.find(|n| word_element(*n, "tr") && nearest(*n, "tbl") == table)
                 } else {
@@ -415,6 +493,11 @@ impl Layout<'_, '_> {
                         .filter(|n| !word_element(*n, "tbl"))
                         .map(|n| n.range().start)
                 })
+                // Where the row it was put beside was, all around it deleted.
+                .or_else(|| {
+                    beside(Some(*put).filter(|row| !kept.contains(row)))
+                        .map(|n| n.range().end)
+                })
             .with_context(|| {
                 format!(
                     "a {} copied from row {template} has no place next to the rows around it; choose --style-from a row of the same kind",
@@ -428,48 +511,39 @@ impl Layout<'_, '_> {
                 .map(|(_, row)| *row);
             if let (Some(next), Some(last)) = (after_rows[index], above) {
                 ensure!(
-                    self.rows[&next].range().start >= position,
+                    rows[&next].range().start >= position,
                     "a {} copied from row {template} cannot go between rows {} and {next} of the original, which are in one {}; insert it with --after r{last} --style-from r{template}{}",
                     if table_row { "table row" } else { "paragraph" },
                     next - 1,
-                    if nearest(self.rows[&next], "txbxContent").is_some() {
+                    if nearest(rows[&next], "txbxContent").is_some() {
                         "paragraph and the text box it holds"
                     } else {
                         "table"
                     },
-                    if word_element(self.rows[&next], "tr") && !table_row {
+                    if word_element(rows[&next], "tr") && !table_row {
                         ", or choose --style-from a row of the table to insert a table row"
                     } else {
                         ""
                     }
                 );
             }
+            if let Some(table) = table.filter(|_| table_row) {
+                kept_tables.insert(table.range().start);
+            }
             insertions.entry(position).or_default().push_str(&xml);
         }
         texts.ensure_written()?;
-        let kept: BTreeSet<usize> = placed
-            .iter()
-            .filter_map(|p| match p {
-                Placed::Original(row) => Some(*row),
-                Placed::Inserted { .. } => None,
-            })
-            .collect();
-        let kept_tables: BTreeSet<usize> = kept
-            .iter()
-            .filter_map(|row| {
-                let node = self.rows[row];
-                word_element(node, "tr")
-                    .then(|| nearest(node, "tbl").map(|table| table.range().start))
-                    .flatten()
-            })
-            .collect();
+        let filled = !insertions.is_empty();
         let mut edits: Vec<(Range<usize>, String)> = insertions
             .into_iter()
             .map(|(position, xml)| (position..position, xml))
             .collect();
         let mut removed_tables = BTreeSet::new();
-        for (row, node) in &self.rows {
-            if kept.contains(row) {
+        for (row, node) in rows {
+            // The paragraph without text stays where no text takes its place,
+            // or where it holds something else, as a picture or a field.
+            let stays = *row == 0 && (!filled || !bare(*node));
+            if kept.contains(row) || stays {
                 continue;
             }
             ensure_row_editable(*node, *row, &mut nested)?;
@@ -504,8 +578,121 @@ impl Layout<'_, '_> {
             }
             edits.push((node.range(), String::new()));
         }
+        keep_a_paragraph(original, rows, &mut edits)?;
         Ok(edits)
     }
+}
+
+/// Whether the paragraph holds nothing but its properties and the mark of
+/// where Word was last edited.
+fn bare(paragraph: Node<'_, '_>) -> bool {
+    let id = |n: Node<'_, '_>| n.attribute((WORD, "id")).map(str::to_owned);
+    let last_edited = paragraph
+        .children()
+        .find(|n| n.attribute((WORD, "name")) == Some("_GoBack"))
+        .and_then(id);
+    paragraph.children().filter(Node::is_element).all(|n| {
+        word_element(n, "pPr")
+            || word_element(n, "proofErr")
+            || (last_edited.is_some()
+                && (word_element(n, "bookmarkStart") || word_element(n, "bookmarkEnd"))
+                && id(n) == last_edited)
+    })
+}
+
+/// Whether the paragraph stands in a body, header or footer itself, or in a
+/// content control there that takes text: no cell or text box holds it, and
+/// no control that shows a prompt or the data it is bound to.
+fn takes_first_text(paragraph: Node<'_, '_>) -> bool {
+    let open = |n: &Node<'_, '_>| {
+        word_element(*n, "sdtContent")
+            || (word_element(*n, "sdt")
+                && ["showingPlcHdr", "dataBinding"]
+                    .iter()
+                    .all(|name| property(*n, "sdtPr", name).is_none()))
+    };
+    property(paragraph, "pPr", "sectPr").is_none()
+        && paragraph
+            .ancestors()
+            .skip(1)
+            .find(|n| !open(n))
+            .is_some_and(|holder| {
+                ["body", "hdr", "ftr"]
+                    .iter()
+                    .any(|name| word_element(holder, name))
+            })
+}
+
+/// The body, header, footer, note or comment holding `node`.
+fn story(node: Node<'_, '_>) -> Option<roxmltree::NodeId> {
+    const STORIES: [&str; 6] = ["body", "hdr", "ftr", "footnote", "endnote", "comment"];
+    node.ancestors()
+        .skip(1)
+        .find(|n| STORIES.iter().any(|name| word_element(*n, name)))
+        .map(|n| n.id())
+}
+
+/// Leaves an empty paragraph where `edits` delete every paragraph and table
+/// of the body, a header, footer, note or comment, as Word does: all but the
+/// body must hold one, and a new first text is written like it.
+/// It keeps the paragraph properties of the last one deleted.
+fn keep_a_paragraph(
+    original: &str,
+    rows: &BTreeMap<usize, Node<'_, '_>>,
+    edits: &mut [(Range<usize>, String)],
+) -> Result<()> {
+    let deleted: BTreeMap<usize, usize> = edits
+        .iter()
+        .enumerate()
+        .filter(|(_, (range, _))| !range.is_empty())
+        .map(|(index, (range, _))| (range.start, index))
+        .collect();
+    let inserted: BTreeSet<usize> = edits
+        .iter()
+        .filter(|(range, _)| range.is_empty())
+        .map(|(range, _)| range.start)
+        .collect();
+    let mut seen = foldhash::HashSet::default();
+    for node in rows.values() {
+        let Some(holder) = story(*node).filter(|holder| seen.insert(*holder)) else {
+            continue;
+        };
+        let holder = node
+            .document()
+            .get_node(holder)
+            .context("text without its part")?;
+        let mut blocks = holder.descendants().filter(|n| {
+            (word_element(*n, "p") || word_element(*n, "tbl")) && story(*n) == Some(holder.id())
+        });
+        // A deleted table holds paragraphs that go with it.
+        let mut last: Option<Node<'_, '_>> = None;
+        let whole = blocks.all(|block| {
+            if last.is_some_and(|last| block.range().start < last.range().end) {
+                return true;
+            }
+            last = Some(block);
+            deleted.contains_key(&block.range().start)
+        });
+        let range = holder.range();
+        let Some(last) = last.filter(|_| whole && inserted.range(range).next().is_none()) else {
+            continue;
+        };
+        let raw = &original[last.range()];
+        let name = raw[1..]
+            .split([' ', '\t', '\r', '\n', '/', '>'])
+            .next()
+            .context("invalid XML element")?;
+        let prefix = name
+            .rsplit_once(':')
+            .map(|(prefix, _)| format!("{prefix}:"));
+        let prefix = prefix.as_deref().unwrap_or_default();
+        let properties = last
+            .children()
+            .find(|n| word_element(*n, "pPr"))
+            .map_or("", |n| &original[n.range()]);
+        edits[deleted[&last.range().start]].1 = format!("<{prefix}p>{properties}</{prefix}p>");
+    }
+    Ok(())
 }
 
 pub(super) struct Segment<'a, 'input> {
@@ -726,6 +913,8 @@ pub(super) struct Layout<'a, 'input> {
     table_names: BTreeSet<String>,
     /// The element of each row: a paragraph or a table row.
     rows: BTreeMap<usize, Node<'a, 'input>>,
+    /// The last paragraph of a body, header or footer that has no row.
+    blank: Option<Node<'a, 'input>>,
 }
 
 /// The extraction sheet `name` of the Word part `part`, whose document is
@@ -1563,6 +1752,7 @@ fn laid_out<'a, 'input>(
         tables: vec![],
         table_names: BTreeSet::new(),
         rows: BTreeMap::new(),
+        blank: None,
     };
     let hidden = HiddenBranches::new(xml, "docx");
     let instructions = field_instructions(xml, &hidden);
@@ -1584,6 +1774,11 @@ fn laid_out<'a, 'input>(
                 row += 1;
             }
         }
+    }
+    if output.rows.is_empty() {
+        output.blank = xml
+            .descendants()
+            .rfind(|n| word_element(*n, "p") && takes_first_text(*n));
     }
     Ok(output)
 }
@@ -2380,12 +2575,14 @@ mod tests {
             count: 1,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let error = layout
-            .restructure(&body, &[&delete], &InsertedText::new())
+            .restructure(&body, &[&delete], &InsertedText::new(), None)
             .err()
             .unwrap();
         assert!(error.to_string().contains("holds other tables"), "{error}");
@@ -2435,9 +2632,11 @@ mod tests {
             count: 1,
             style_from,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let body = document(&format!(
             "{}<w:tbl><w:tr>{}</w:tr><w:tr>{}</w:tr></w:tbl>{}",
@@ -2453,7 +2652,7 @@ mod tests {
             let values = InsertedText::from([(("op".into(), 0, "A".into()), "新".into())]);
             splice(
                 &body,
-                layout.restructure(&body, &operations, &values)?,
+                layout.restructure(&body, &operations, &values, None)?,
                 "test",
             )
         };
@@ -2579,24 +2778,39 @@ mod tests {
 
     /// The document `body` after row `kind` at row `at`.
     fn row_edited(body: &str, kind: OperationKind, at: u32) -> Result<String> {
+        rows_edited(body, &[(kind, at, None)])
+    }
+
+    /// `body` after row operations: the kind, the row and the row to copy.
+    fn rows_edited(body: &str, edits: &[(OperationKind, u32, Option<u32>)]) -> Result<String> {
         let xml = Document::parse(body)?;
         let layout = layout(&xml, &BTreeMap::new())?;
-        let operation = StructuralOperation {
-            id: "op".into(),
-            sheet: "document".into(),
-            kind,
-            at,
-            count: 1,
-            style_from: None,
-            style_rows: 1,
-            merges: false,
-            vba_unchanged: false,
-            band: None,
-        };
-        let values = InsertedText::from([(("op".into(), 0, "A".into()), "新".into())]);
+        let operations: Vec<StructuralOperation> = edits
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, at, style_from))| StructuralOperation {
+                id: format!("op{index}"),
+                sheet: "document".into(),
+                kind: kind.clone(),
+                at: *at,
+                count: 1,
+                style_from: *style_from,
+                style_rows: 1,
+                style_above: false,
+                merges: false,
+                vba_unchanged: false,
+                band: None,
+                unmerged: vec![],
+            })
+            .collect();
+        let values: InsertedText = operations
+            .iter()
+            .filter(|operation| operation.kind == OperationKind::InsertRows)
+            .map(|operation| ((operation.id.clone(), 0, "A".into()), "新".into()))
+            .collect();
         splice(
             body,
-            layout.restructure(body, &[&operation], &values)?,
+            layout.restructure(body, &operations.iter().collect::<Vec<_>>(), &values, None)?,
             "test",
         )
     }
@@ -2624,6 +2838,149 @@ mod tests {
             inserted.matches("w:author").count(),
             body.matches("w:author").count()
         );
+    }
+
+    /// A header, footer, note or comment holds a paragraph at least: one is
+    /// left empty where all are deleted, with the format of the last.
+    #[test]
+    fn a_story_whose_text_is_all_deleted_keeps_an_empty_paragraph() {
+        let formatted = "<w:p><w:pPr><w:jc w:val=\"right\"/></w:pPr><w:r><w:t>秘</w:t></w:r></w:p>";
+        let table = format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", tc("", &p("表")));
+        let deleted = |story: &str, blocks: &str, rows: u32| -> String {
+            let body = format!(r#"<w:{story} xmlns:w="{WORD}">{blocks}</w:{story}>"#);
+            let mut text = body.clone();
+            for _ in 0..rows {
+                text = row_edited(&text, OperationKind::DeleteRows, 1).unwrap();
+            }
+            text.strip_prefix(&format!(r#"<w:{story} xmlns:w="{WORD}">"#))
+                .unwrap()
+                .strip_suffix(&format!("</w:{story}>"))
+                .unwrap()
+                .to_owned()
+        };
+        let empty = "<w:p><w:pPr><w:jc w:val=\"right\"/></w:pPr></w:p>";
+        for story in ["hdr", "ftr", "footnote", "endnote", "comment"] {
+            assert_eq!(deleted(story, formatted, 1), empty, "{story}");
+        }
+        assert_eq!(deleted("ftr", &table, 1), "<w:p></w:p>");
+        assert_eq!(
+            deleted("ftr", &format!("{}{formatted}", p("前")), 1),
+            formatted
+        );
+        // An empty paragraph of its own is enough.
+        assert_eq!(deleted("ftr", &format!("{formatted}<w:p/>"), 1), "<w:p/>");
+        let bare = row_edited(&document(&p("一")), OperationKind::DeleteRows, 1).unwrap();
+        assert_eq!(bare, document("<w:p></w:p>"));
+    }
+
+    /// The first text of a page without any takes the place of its empty
+    /// paragraph, with its format: that of an emptied header or body, which
+    /// could be filled in Word alone. One holding a picture stays.
+    #[test]
+    fn the_first_text_of_an_empty_page_takes_the_place_of_its_paragraph() {
+        use OperationKind::{DeleteRows, InsertRows};
+        let page = |story: &str, blocks: &str| {
+            format!(r#"<w:{story} xmlns:w="{WORD}">{blocks}</w:{story}>"#)
+        };
+        let format = r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#;
+        let empty = format!("<w:p>{format}</w:p>");
+        let new = r#"<w:r><w:t xml:space="preserve">新</w:t></w:r>"#;
+        let filled = format!("<w:p>{format}{new}</w:p>");
+        for story in ["hdr", "ftr"] {
+            let body = page(story, &empty);
+            let two = rows_edited(&body, &[(InsertRows, 1, None), (InsertRows, 2, None)]);
+            assert_eq!(two.unwrap(), page(story, &filled.repeat(2)));
+            // Taken out again, it is as it was.
+            let none = rows_edited(&body, &[(InsertRows, 1, None), (DeleteRows, 1, None)]);
+            assert_eq!(none.unwrap(), body);
+        }
+        let first = |body: &str| row_edited(body, InsertRows, 1);
+        assert_eq!(first(&document(&empty)).unwrap(), document(&filled));
+        let picture = "<w:p><w:r><w:drawing/></w:r></w:p>";
+        assert_eq!(
+            first(&page("hdr", picture)).unwrap(),
+            page("hdr", &format!("{picture}<w:p>{new}</w:p>"))
+        );
+        // So does one holding a field without a result; a field code is not
+        // told as text.
+        let field = r#"<w:p><w:fldSimple w:instr=" PAGE "/></w:p>"#;
+        assert_eq!(
+            first(&page("ftr", field)).unwrap(),
+            page("ftr", &format!("{field}<w:p>{new}</w:p>"))
+        );
+        let edited_here =
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="_GoBack"/><w:bookmarkEnd w:id="1"/></w:p>"#;
+        let bare = page("hdr", &format!("<w:p>{new}</w:p>"));
+        assert_eq!(first(&page("hdr", edited_here)).unwrap(), bare);
+        let named = edited_here.replace("_GoBack", "章");
+        assert_eq!(
+            first(&page("hdr", &named)).unwrap(),
+            page("hdr", &format!("{named}<w:p>{new}</w:p>"))
+        );
+        // The mark tells the font of the text, as where Word types it, and a
+        // content control, as those of page numbers, takes text too.
+        let small = r#"<w:rPr><w:sz w:val="14"/></w:rPr>"#;
+        let control = |inner: &str| {
+            let gallery = "<w:sdtPr><w:docPartObj/></w:sdtPr>";
+            page(
+                "ftr",
+                &format!("<w:sdt>{gallery}<w:sdtContent>{inner}</w:sdtContent></w:sdt>"),
+            )
+        };
+        assert_eq!(
+            first(&control(&format!("<w:p><w:pPr>{small}</w:pPr></w:p>"))).unwrap(),
+            control(&format!(
+                "<w:p><w:pPr>{small}</w:pPr>{}</w:p>",
+                new.replace("<w:r>", &format!("<w:r>{small}"))
+            ))
+        );
+        let prompt = control("<w:p/>").replace("docPartObj", "showingPlcHdr");
+        assert!(first(&prompt).is_err());
+        // Which note a text goes into is not told by its place alone.
+        let notes = page("footnotes", &format!("<w:footnote>{empty}</w:footnote>"));
+        let refused = first(&notes).unwrap_err().to_string();
+        assert!(refused.contains("add its first text in Word"), "{refused}");
+    }
+
+    /// A row put beside one deleted since stays where it was put: in its note,
+    /// not in the next one, in its table and in a story left with no other.
+    #[test]
+    fn a_new_row_replaces_the_one_it_was_put_beside() {
+        use OperationKind::{DeleteRows, InsertRows};
+        let replaced = |body: &str, row: u32| {
+            rows_edited(
+                body,
+                &[(InsertRows, row + 1, None), (DeleteRows, row, None)],
+            )
+            .unwrap()
+        };
+        let note =
+            |id: u32, blocks: &str| format!(r#"<w:footnote w:id="{id}">{blocks}</w:footnote>"#);
+        let notes = |blocks: [&str; 2]| {
+            format!(
+                r#"<w:footnotes xmlns:w="{WORD}">{}{}</w:footnotes>"#,
+                note(1, blocks[0]),
+                note(2, blocks[1])
+            )
+        };
+        let new = r#"<w:p><w:r><w:t xml:space="preserve">新</w:t></w:r></w:p>"#;
+        let (one, two) = (p("一"), p("二"));
+        let body = notes([&one, &two]);
+        assert_eq!(replaced(&body, 1), notes([new, &two]));
+        assert_eq!(replaced(&body, 2), notes([&one, new]));
+        // A paragraph like one of another note goes where it is put.
+        assert_eq!(
+            rows_edited(&body, &[(InsertRows, 2, Some(2)), (DeleteRows, 1, None)]).unwrap(),
+            notes([new, &two])
+        );
+        assert_eq!(replaced(&document(&one), 1), document(new));
+        let table = |cell: &str| {
+            document(&format!(
+                "{one}<w:tbl><w:tr>{}</w:tr></w:tbl>{two}",
+                tc("", cell)
+            ))
+        };
+        assert_eq!(replaced(&table(&p("表")), 2), table(new));
     }
 
     /// The text of a text box has rows of its own below the paragraph that

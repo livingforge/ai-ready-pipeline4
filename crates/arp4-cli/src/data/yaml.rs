@@ -15,17 +15,35 @@ use std::borrow::Cow;
 const MAX_DEPTH: usize = 64;
 
 pub(super) fn parse(text: &str) -> Result<Value> {
-    parse_with(text, false)
+    parse_with(text, Numbers::Values)
+}
+
+/// How a scalar that reads as a number is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    /// As that number; no key may be one.
+    Values,
+    /// As that number, a key as its text.
+    KeyTexts,
+    /// As its text, `1.10` and `0012` as written and `TRUE` too, but as
+    /// that number below a member of this name.
+    TextsBut(&'static str),
 }
 
 /// [`parse`] of what a person or an agent keys by row numbers and headings:
 /// a key that reads as a number (`8: 備考`) is its text as written.
 pub(super) fn parse_keyed(text: &str) -> Result<Value> {
-    parse_with(text, true)
+    parse_with(text, Numbers::KeyTexts)
 }
 
-fn parse_with(text: &str, number_keys: bool) -> Result<Value> {
-    let mut events = Events(Parser::new_from_str(text), number_keys);
+/// [`parse`] with each number the text it is written as, but below the
+/// members `values`.
+pub(super) fn parse_written(text: &str, values: &'static str) -> Result<Value> {
+    parse_with(text, Numbers::TextsBut(values))
+}
+
+fn parse_with(text: &str, numbers: Numbers) -> Result<Value> {
+    let mut events = Events(Parser::new_from_str(text), numbers);
     ensure!(
         matches!(events.next()?.0, Event::StreamStart),
         "YAML stream must start"
@@ -62,7 +80,7 @@ fn parse_with(text: &str, number_keys: bool) -> Result<Value> {
 /// for a document of any other shape or that [`parse`] refuses, which it then
 /// reads whole to say why.
 pub(super) fn parse_listing(text: &str, list: &str) -> Option<(Map<String, Value>, ListItems)> {
-    let mut events = Events(Parser::new_from_str(text), false);
+    let mut events = Events(Parser::new_from_str(text), Numbers::Values);
     let mut next = || events.next().ok();
     matches!(next()?.0, Event::StreamStart).then_some(())?;
     matches!(next()?.0, Event::DocumentStart(..)).then_some(())?;
@@ -101,8 +119,8 @@ pub(super) fn parse_listing(text: &str, list: &str) -> Option<(Map<String, Value
 /// The key and value of each item of a list [`parse_listing`] reads.
 pub(super) type ListItems = Vec<(String, Value)>;
 
-/// The events of a document, and whether a key may read as a number.
-struct Events<'a>(Parser<'a, StrInput<'a>>, bool);
+/// The events of a document, and how its numbers are read.
+struct Events<'a>(Parser<'a, StrInput<'a>>, Numbers);
 
 impl Events<'_> {
     /// A list of mappings of one member each, as [`parse_listing`] reads it.
@@ -146,7 +164,7 @@ impl<'a> Events<'a> {
                 None => bail!("YAML ended unexpectedly"),
                 Some(Err(error)) => bail!("YAML: {error}"),
                 Some(Ok((Event::Comment(_, Placement::Right), span))) => bail!(
-                    "YAML line {}: a comment after a value is not allowed; quote text containing ' #'",
+                    "YAML line {}: a comment after a value is not allowed: put the comment on a line of its own, or quote the text where the # belongs to the value",
                     span.start.line()
                 ),
                 Some(Ok((Event::Comment(..), _))) => {}
@@ -160,6 +178,15 @@ impl<'a> Events<'a> {
         match event {
             Event::Scalar(value, style, anchor, tag) => {
                 plain_node(anchor, tag.is_none(), line)?;
+                if style == ScalarStyle::Plain && matches!(self.1, Numbers::TextsBut(_)) {
+                    held_on_its_line(&value, span)?;
+                    return Ok(match &*value {
+                        "null" => Value::Null,
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        _ => Value::String(value.into_owned()),
+                    });
+                }
                 scalar(value, style, span)
             }
             Event::SequenceStart(_, anchor, tag) => {
@@ -189,7 +216,9 @@ impl<'a> Events<'a> {
                             );
                             match scalar(key.clone(), style, span)? {
                                 Value::String(key) => (key, line),
-                                Value::Number(_) if self.1 => (key.into_owned(), line),
+                                Value::Number(_) if self.1 == Numbers::KeyTexts => {
+                                    (key.into_owned(), line)
+                                }
                                 _ => bail!("YAML line {line}: keys must be strings"),
                             }
                         }
@@ -198,8 +227,13 @@ impl<'a> Events<'a> {
                         }
                     };
                     let (event, span) = self.next()?;
-                    let value = self.node(event, span, depth + 1)?;
                     let (key, line) = key;
+                    let numbers = self.1;
+                    if matches!(numbers, Numbers::TextsBut(values) if key == values) {
+                        self.1 = Numbers::Values;
+                    }
+                    let value = self.node(event, span, depth + 1)?;
+                    self.1 = numbers;
                     ensure!(
                         map.insert(key, value).is_none(),
                         "YAML line {line}: duplicate key"
@@ -228,7 +262,7 @@ pub(crate) struct Reader<'a>(Events<'a>);
 impl<'a> Reader<'a> {
     /// The reader of `text`, at the start of the node of its document.
     pub(crate) fn new(text: &'a str) -> Result<Self> {
-        let mut events = Events(Parser::new_from_str(text), false);
+        let mut events = Events(Parser::new_from_str(text), Numbers::Values);
         ensure!(
             matches!(events.next()?.0, Event::StreamStart),
             "YAML stream must start"
@@ -372,8 +406,8 @@ fn scalar(value: Cow<'_, str>, style: ScalarStyle, span: Span) -> Result<Value> 
     })
 }
 
-/// The value of the plain scalar `text` when it is no string, none for text.
-fn plain(text: &str, span: Span) -> Result<Option<Value>> {
+/// Refuses the plain scalar `text` where it is written as no value is.
+fn held_on_its_line(text: &str, span: Span) -> Result<()> {
     let line = span.start.line();
     ensure!(
         span.end.line() == line,
@@ -383,6 +417,13 @@ fn plain(text: &str, span: Span) -> Result<Option<Value>> {
         !matches!(text, "" | "~" | "Null" | "NULL"),
         "YAML line {line}: write null to clear a value, or quote the text"
     );
+    Ok(())
+}
+
+/// The value of the plain scalar `text` when it is no string, none for text.
+fn plain(text: &str, span: Span) -> Result<Option<Value>> {
+    let line = span.start.line();
+    held_on_its_line(text, span)?;
     // The scanner already strips YAML's own blanks (space, tab). Other Unicode
     // spaces belong to the text: `　1` is the string serde-saphyr wrote, not 1.
     if text.eq_ignore_ascii_case("null") {
@@ -496,6 +537,33 @@ mod tests {
             .collect();
         fields.insert("elements".into(), Value::Array(items));
         Some(Value::Object(fields))
+    }
+
+    /// Numbers read as they are written keep what they lose as numbers, in
+    /// YAML and in JSON alike; the rest reads as [`parse`] reads it.
+    #[test]
+    fn numbers_are_read_as_they_are_written() {
+        let yaml = parse_written(
+            "a: 1.10\nb: [0012, 1e5, -0.0, 1_000, '7', true, null, 2026-01]\nc: {d: 12345678901234567890123}\ne: [{edits: [1.10, TRUE], f: 1.10}, 12e456, .inf, TRUE]\n",
+            "edits",
+        );
+        let expected = json!({"a":"1.10","b":["0012","1e5","-0.0","1_000","7",true,null,"2026-01"],
+            "c":{"d":"12345678901234567890123"},
+            "e":[{"edits":[1.1,true],"f":"1.10"},"12e456",".inf","TRUE"]});
+        assert_eq!(yaml.unwrap(), expected);
+        for refused in ["a: ~", "edits: 1e999", "a: b\n  c"] {
+            assert!(parse_written(refused, "edits").is_err(), "{refused}");
+        }
+        let written = |text: &str| crate::data::parse_written(text, true, "edits");
+        assert_eq!(
+            written(r#"[{"edits":[1.10],"f":1.10}]"#).unwrap(),
+            json!([{"edits":[1.1],"f":"1.10"}])
+        );
+        assert_eq!(
+            written(r#"{"a\\":1.10,"b 2\"":[-0.0,1E+5,"3",true,null,{"項":"\\","c":7}]}"#).unwrap(),
+            json!({"a\\":"1.10","b 2\"":["-0.0","1E+5","3",true,null,{"項":"\\","c":"7"}]})
+        );
+        assert!(written("[01]").is_err() && written(r#"{"a":1,"a":2}"#).is_err());
     }
 
     /// A document read a node at a time reads as [`parse`] reads it, and is

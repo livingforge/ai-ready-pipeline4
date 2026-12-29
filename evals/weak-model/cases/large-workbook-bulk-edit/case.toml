@@ -1,5 +1,5 @@
 description = "Change the same column of the ten rows of a 2,000-row ledger that one customer holds, without writing the original back: those rows are found and changed, and no other."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
 prompt = """docs/ledger.xlsx で、顧客コード C0032 の受注の単価を、それぞれ今の値から 100 円ずつ上げてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
 # Ten rows found by one search may be changed by values without the script

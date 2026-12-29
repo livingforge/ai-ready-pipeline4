@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::{move_path, told_first};
 
 pub fn summary(r: &Registry) -> Result<Value> {
     let mut categories = BTreeMap::<String, usize>::new();
@@ -73,6 +74,60 @@ fn render_entry_table(e: &Entry, sources: &SourceIndex<'_>) -> Result<String> {
     spec::render_table(&e.value, |id| combined.get(id).copied())
 }
 
+/// Refuses the folder `out` of an earlier view where writing another over it
+/// would lose something: a file no render wrote, or one edited since. A file
+/// missing from it loses nothing.
+fn check_replaceable(out: &Path) -> Result<()> {
+    const RECEIPT: &str = "generated.json";
+    let mut actual = crate::data::files(out)?;
+    let Some(receipt) = actual.remove(RECEIPT) else {
+        ensure!(
+            actual.is_empty(),
+            "{} holds files and no {RECEIPT}, which tells the files a render wrote; the folder is a cache: move a file of your own out of it, delete the folder, and render again",
+            out.display()
+        );
+        return Ok(());
+    };
+    let receipt: BTreeMap<String, String> = crate::data::read_as(&receipt).with_context(|| {
+        format!(
+            "{} is not as a render wrote it; delete the folder, which is a cache, and render again",
+            receipt.display()
+        )
+    })?;
+    let mut own = vec![];
+    let mut edited = vec![];
+    for (name, path) in &actual {
+        match receipt.get(name) {
+            None => own.push(name.as_str()),
+            Some(expected) if hash(&fs::read(path)?) != *expected => edited.push(name.as_str()),
+            Some(_) => {}
+        }
+    }
+    let mut kept = vec![];
+    for (names, what) in [(own, "not written by a render"), (edited, "edited since")] {
+        if !names.is_empty() {
+            const NAMED: usize = 10;
+            let more = names.len().saturating_sub(NAMED);
+            kept.push(format!(
+                "{what}: {}{}",
+                names[..names.len() - more].join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
+    ensure!(
+        kept.is_empty(),
+        "{} holds files a render would lose ({}); move them out of the folder, or delete them, and render again",
+        out.display(),
+        kept.join("; ")
+    );
+    Ok(())
+}
+
 pub fn render(r: &Registry, out: &Path) -> Result<()> {
     validate(r)?;
     let inputs = r
@@ -81,18 +136,7 @@ pub fn render(r: &Registry, out: &Path) -> Result<()> {
         .map(|(k, v)| Ok((k.clone(), serde_json::from_value::<spec::Input>(v.clone())?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let sources = source_index(&inputs);
-    if out.exists() {
-        let receipt: BTreeMap<String, String> =
-            serde_json::from_value(read(&out.join("generated.json"), None)?)?;
-        let actual = crate::data::files(out)?;
-        ensure!(actual.len() == receipt.len() + 1, "unmanaged view files");
-        for (name, expected) in &receipt {
-            ensure!(
-                hash(&fs::read(crate::data::under(out, name)?)?) == *expected,
-                "view edited; preserve changes before rendering"
-            );
-        }
-    }
+    check_replaceable(out)?;
     let destination = out;
     let parent = out.parent().context("view has no parent")?;
     // The view is .arp/cache/registry: a failed render leaves no empty cache.
@@ -204,6 +248,37 @@ pub fn render(r: &Registry, out: &Path) -> Result<()> {
             md(e.rationale.as_deref().unwrap_or("未記載"))
         ));
     }
+    // What the requirements retired leave: these links are to be changed.
+    let mut orphaned = String::new();
+    for e in r
+        .entries
+        .values()
+        .filter(|e| e.status != Status::Retired && !e.requirements.is_empty())
+    {
+        let retired = |id: &String| r.entries[id].status == Status::Retired;
+        if e.requirements.iter().all(retired) {
+            let link = |e: &Entry| {
+                format!(
+                    "[{} {}](../modules/{}.md#{})",
+                    e.id,
+                    md(&e.name),
+                    e.module,
+                    e.id.to_lowercase()
+                )
+            };
+            let requirements: Vec<_> = e
+                .requirements
+                .iter()
+                .map(|id| link(&r.entries[id]))
+                .collect();
+            orphaned.push_str(&format!("- {}: {}\n", link(e), requirements.join(", ")));
+        }
+    }
+    if !orphaned.is_empty() {
+        trace.push_str(&format!(
+            "\n## 廃止された要件だけを参照する項目\n\n参照先を現在の要件へ変更するか、項目を廃止してください。\n\n{orphaned}"
+        ));
+    }
     for (module, title) in &r.manifest.modules {
         let entries: Vec<_> = r.entries.values().filter(|e| &e.module == module).collect();
         if entries.is_empty() {
@@ -282,11 +357,16 @@ pub fn render(r: &Registry, out: &Path) -> Result<()> {
                 for id in e.requirements.iter().chain(&e.related) {
                     let t = &r.entries[id];
                     body.push_str(&format!(
-                        "- [{} {}]({}.md#{})\n",
+                        "- [{} {}]({}.md#{}){}\n",
                         id,
                         md(&t.name),
                         t.module,
-                        id.to_lowercase()
+                        id.to_lowercase(),
+                        if t.status == Status::Retired {
+                            "（廃止）"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 body.push_str(&format!(
@@ -356,19 +436,22 @@ pub fn render(r: &Registry, out: &Path) -> Result<()> {
     fs::write(out.join("generated.json"), bytes(&receipt)?)?;
     let backup = stage.path().join("previous");
     if destination.exists() {
-        fs::rename(destination, &backup)?;
+        move_path(destination, &backup, "set the earlier output aside")?;
     }
-    if let Err(error) = fs::rename(out, destination) {
+    if let Err(error) = move_path(out, destination, "put the output in place") {
         if backup.exists()
-            && let Err(restore) = fs::rename(&backup, destination)
+            && let Err(restore) = move_path(&backup, destination, "put the earlier output back")
         {
             let recovery = stage.keep();
-            anyhow::bail!(
-                "installation failed: {error}; rollback failed: {restore}; recovery data: {}",
-                recovery.display()
-            );
+            return Err(told_first(
+                error,
+                &format!(
+                    "{restore:#}; the earlier output is in {}",
+                    recovery.display()
+                ),
+            ));
         }
-        return Err(error.into());
+        return Err(error);
     }
     Ok(())
 }
@@ -394,6 +477,33 @@ mod tests {
         })).unwrap();
         let input = serde_json::from_value(json!({"schema_version":1,"structure_requirements":{},"revisions":{"doc":"revision"},"sources":sources,"warnings":[]})).unwrap();
         (entry, BTreeMap::from([("snapshot".into(), input)]))
+    }
+
+    /// A view another program holds a file of is left as it is, and rendered
+    /// again once the file is let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_view_held_open_is_told_as_in_use_and_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let view = temp.path().join("cache/registry");
+        let r = crate::registry::tests::with_authored();
+        render(&r, &view).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(view.join("README.md"))
+            .unwrap();
+        let error = render(&r, &view).unwrap_err();
+        assert_eq!(
+            crate::data::rejection(&error).unwrap()["code"],
+            "file_in_use",
+            "{error:#}"
+        );
+        assert!(view.join("generated.json").is_file());
+        drop(held);
+        render(&r, &view).unwrap();
+        assert_eq!(fs::read_dir(temp.path().join("cache")).unwrap().count(), 1);
     }
 
     #[test]

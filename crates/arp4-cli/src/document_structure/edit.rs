@@ -288,7 +288,12 @@ pub(super) fn execute(
     let request = read(input, None)?;
     jsonschema::validator_for(&schema())?
         .validate(&request)
-        .map_err(|e| anyhow::anyhow!("invalid structure edit: {e}"))?;
+        .map_err(|error| {
+            let told = crate::data::Violation::told(&error);
+            crate::data::Rejection(
+                json!({"code":"invalid_request","message":format!("invalid structure edit: {told}")}),
+            )
+        })?;
     let ext = extraction(extraction_path)?;
     let before = read(structure, None)?;
     validate(root, &ext, &before)?;
@@ -381,6 +386,7 @@ pub(super) fn execute(
     }
     if !changes.is_empty() {
         after["review"] = json!({"status":"pending"});
+        drop_lost_regions(root, &mut after)?;
     }
     let mut report = validate(root, &ext, &after)?;
     ensure!(

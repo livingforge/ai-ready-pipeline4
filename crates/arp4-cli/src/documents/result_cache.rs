@@ -26,20 +26,7 @@ impl Store {
         let key = hash(&encoded(
             &json!({"program":crate::data::program()?,"inputs":inputs}),
         ));
-        let path = directory.join(format!("{key}.json"));
-        if let Some(saved) = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        {
-            return Ok(saved);
-        }
-        let result = compute()?;
-        // A command that cannot save its result still answers; the next page
-        // computes it again.
-        if crate::data::replace_cache(&path, &serde_json::to_vec(&result)?).is_ok() {
-            crate::data::keep_newest(&directory, kept);
-        }
-        Ok(result)
+        crate::data::kept_result(&directory, &key, kept, compute)
     }
 
     /// The hash of every file the document or proposal in `dir` is made from.
@@ -56,6 +43,7 @@ impl Store {
         let compute = || self.compare(proposal, document, false);
         let inputs = if let Some(id) = proposal {
             let dir = self.proposal(id)?;
+            self.ensure_proposal_comparable(id)?;
             let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
             let current = self.document(string(&plan["document_id"])?)?;
             let registry = under(&self.arp, "registry")?;
@@ -70,7 +58,7 @@ impl Store {
                 "registry":files})
         } else {
             let id = document.context("document or proposal required")?;
-            let dir = self.document(id)?;
+            let dir = self.structure_dir(id, false)?;
             let head = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&self.root)
@@ -93,7 +81,8 @@ impl Store {
     /// same. Not in `.arp/cache/export`: the files exports wrote are there,
     /// which saving a plan must not remove.
     pub fn export_plan(&self, id: &str) -> Result<Value> {
-        let inputs = json!({"document":id,"own":self.stamp_of(&self.document(id)?)?});
+        let dir = self.structure_dir(id, false)?;
+        let inputs = json!({"document":id,"own":self.stamp_of(&dir)?});
         self.cached_result("export-plan", &inputs, KEPT, || {
             self.export(id, None, false)
         })
@@ -125,5 +114,26 @@ mod tests {
         assert_eq!(fs::read_dir(&folder).unwrap().count(), KEPT + 1);
         let plans = project.store.arp.join("cache/export-plan");
         assert_eq!(fs::read_dir(plans).unwrap().count(), KEPT);
+    }
+
+    /// A file of another content than the results kept is no result: it is
+    /// made again, where a list or a number taken for one ended the command.
+    #[test]
+    fn a_damaged_result_is_made_again() {
+        let project = Project::orders();
+        let plan = project.store.export_plan(BOOK).unwrap();
+        let folder = project.store.arp.join("cache/export-plan");
+        let kept = fs::read_dir(&folder)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let written = fs::read(&kept).unwrap();
+        for damage in ["[]", "{}", "3", "{\"key\":\"other\",\"result\":[]}", "{"] {
+            fs::write(&kept, damage).unwrap();
+            assert_eq!(project.store.export_plan(BOOK).unwrap(), plan, "{damage}");
+            assert_eq!(fs::read(&kept).unwrap(), written, "{damage}");
+        }
     }
 }

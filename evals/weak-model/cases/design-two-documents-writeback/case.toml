@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents (no .arp project yet), carry one change through two design documents: add a column to a table definition (renumbering the columns after it) and record a one-change version in its revision history like the other one-change version, raise the cover's version, then add a check and its message to the function design and record a version there, and write both back. The new rows look like their neighbours, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 prompt = """受注に「配送希望日」の項目を追加するので、設計書を2つ直してください。
 

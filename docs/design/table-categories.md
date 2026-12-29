@@ -23,7 +23,8 @@ rows:
 - 分類: オンライン
   モジュールID: SPW0010
   モジュール名: 生産指示登録
-- モジュールID: SPW0020        # どの区分か、本文からは分からない
+# どの区分か、本文からは分からない
+- モジュールID: SPW0020
   モジュール名: 生産実績照会
 ```
 
@@ -138,12 +139,16 @@ rows:
 
 ```yaml
 categories:
-  cell_r6_B: {}                          # 上の区分なし、セルは cell_r6_B だけ
+  # 上の区分なし、セルは cell_r6_B だけ
+  cell_r6_B: {}
   cell_r9_B: {}
-  cell_r20_B: {cells: [cell_r20_C]}      # 説明の列も同じノード
-  cell_r20_D: {parent: cell_r20_B}       # 中分類
+  # 説明の列も同じノード
+  cell_r20_B: {cells: [cell_r20_C]}
+  # 中分類
+  cell_r20_D: {parent: cell_r20_B}
 parents:
-  r6: cell_r6_B                          # 1件目の記録も区分の子
+  # 1件目の記録も区分の子
+  r6: cell_r6_B
   r7: cell_r6_B
   r8: cell_r6_B
   r9: cell_r9_B

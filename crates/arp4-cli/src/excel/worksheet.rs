@@ -48,9 +48,11 @@ mod efficiency_measurement {
             count: 4_000,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let operations = [&operation];
         let start = Instant::now();
@@ -93,9 +95,11 @@ mod efficiency_measurement {
                     count,
                     style_from: None,
                     style_rows: 1,
+                    style_above: false,
                     merges: false,
                     vba_unchanged: false,
                     band: None,
+                    unmerged: vec![],
                 });
                 length = if insertion {
                     length + count
@@ -150,9 +154,11 @@ mod efficiency_measurement {
             count: 500_000,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let start = Instant::now();
         for _ in 0..10 {
@@ -197,9 +203,11 @@ mod efficiency_measurement {
                             count: 2,
                             style_from: None,
                             style_rows: 1,
+                            style_above: false,
                             merges: false,
                             vba_unchanged: false,
                             band: None,
+                            unmerged: vec![],
                         };
                         let second = StructuralOperation {
                             id: "second".into(),
@@ -209,9 +217,11 @@ mod efficiency_measurement {
                             count: 2,
                             style_from: None,
                             style_rows: 1,
+                            style_above: false,
                             merges: false,
                             vba_unchanged: false,
                             band: None,
+                            unmerged: vec![],
                         };
                         let operations = [&first, &second];
                         let expected = (1..=8).find(|&index| {
@@ -306,17 +316,7 @@ pub fn ensure_cell_text(text: &str) -> Result<()> {
         length <= CELL_TEXT,
         "the text has {length} characters, and an Excel cell holds at most {CELL_TEXT}: shorten it, or write it in several cells"
     );
-    let control = |c: &char| {
-        (*c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
-    };
-    if let Some(at) = text.chars().position(|c| control(&c)) {
-        let found = text.chars().nth(at).map_or(0, u32::from);
-        bail!(
-            "the text holds the control character U+{found:04X} (character {} of it), which an Excel file cannot hold: leave it out",
-            at + 1
-        );
-    }
-    Ok(())
+    ensure_no_control(text)
 }
 
 pub(super) fn scalar_body(prefix: &str, value: &Value) -> Result<String> {
@@ -963,10 +963,8 @@ pub(super) fn anchor_shift(sqref: &str, operations: &[&StructuralOperation]) -> 
 }
 
 pub(super) fn opening_range(original: &str, node: Node<'_, '_>) -> Result<std::ops::Range<usize>> {
-    let end = original[node.range()]
-        .find('>')
-        .context("invalid XML element")?;
-    Ok(node.range().start..node.range().start + end + 1)
+    let start = node.range().start;
+    Ok(start..start + opening_length(&original[node.range()])?)
 }
 
 /// Attribute changes collected per element, so that several attributes of
@@ -988,6 +986,16 @@ impl AttributeEdits {
             .entry(range.start)
             .or_insert_with(|| (range.clone(), original[range].to_owned()));
         *opening = replace_xml_attribute(opening, name, &xml_attr(value))?;
+        Ok(())
+    }
+
+    fn remove(&mut self, original: &str, node: Node<'_, '_>, name: &str) -> Result<()> {
+        let range = opening_range(original, node)?;
+        let (_, opening) = self
+            .0
+            .entry(range.start)
+            .or_insert_with(|| (range.clone(), original[range].to_owned()));
+        *opening = remove_xml_attribute(opening, name)?;
         Ok(())
     }
 
@@ -1018,7 +1026,7 @@ pub(super) fn apply_edits(
 
 /// Containers that become invalid when their last item is removed, with the
 /// number of ancestor levels removed along with them.
-const CONTAINERS: [(&str, &str, usize); 12] = [
+const CONTAINERS: [(&str, &str, usize); 13] = [
     (NS, "mergeCells", 0),
     (NS, "rowBreaks", 0),
     (NS, "colBreaks", 0),
@@ -1027,6 +1035,7 @@ const CONTAINERS: [(&str, &str, usize); 12] = [
     (NS, "cols", 0),
     (NS, "protectedRanges", 0),
     (NS, "ignoredErrors", 0),
+    (NS, "cellWatches", 0),
     (X14, "conditionalFormattings", 0),
     (X14, "dataValidations", 0),
     (X14, "sparklines", 1),
@@ -1134,11 +1143,28 @@ pub(super) fn tidy_containers(mut text: String) -> Result<String> {
     apply_edits(&text, attributes.into_edits().collect(), vec![])
 }
 
+/// Whether each conditional format and data validation of a sheet with the
+/// `operations` is written again whole, split as Excel splits it, and so as
+/// any number of elements: where cells shift within a band, and where lines
+/// are deleted after others were inserted or deleted, as a range may then
+/// begin with a line inserted, which no cell of the original reads the
+/// formulas from, or with one whose own cells read a line deleted before.
+pub(super) fn rules_written_whole(operations: &[&StructuralOperation]) -> bool {
+    let mut changed = (false, false);
+    operations.iter().any(|operation| {
+        let rows = operation.row_operation();
+        let before = if rows { &mut changed.0 } else { &mut changed.1 };
+        let first = !std::mem::replace(before, true);
+        !operation.whole() || !operation.insertion() && !first
+    })
+}
+
 /// Rewrites references held outside cell values. Every sheet updates formulas
 /// that point at edited sheets (cell formulas only when `cells_transformed` is
 /// false, because row transformation already rewrote them); edited sheets also
 /// move their own ranges: merges, conditional formats, validations, hyperlink
-/// cells, filters, sorting, protected ranges, column widths and extension ranges.
+/// cells, filters, sorting, protected ranges, What-If scenarios, watched
+/// cells, column widths and extension ranges.
 pub(super) fn rewrite_sheet_references(
     original: &str,
     sheet: &str,
@@ -1174,9 +1200,7 @@ pub(super) fn rewrite_sheet_references(
             _ => Ok((0, 0)),
         }
     };
-    // On a sheet whose cells shift within a band, each conditional format
-    // and data validation is written again whole, split as Excel splits it.
-    let banded = own.iter().any(|operation| !operation.whole());
+    let one_by_one = rules_written_whole(&own);
     let others: Vec<StructuralOperation> = moves
         .operations
         .iter()
@@ -1191,7 +1215,7 @@ pub(super) fn rewrite_sheet_references(
         {
             continue;
         }
-        if banded
+        if one_by_one
             && matches!(
                 (node.tag_name().namespace(), node.tag_name().name()),
                 (
@@ -1257,14 +1281,39 @@ pub(super) fn rewrite_sheet_references(
                 if !edited {
                     continue;
                 }
+                // One element is of one range, so a link is written again for
+                // each other part cells shifted in a band leave it in.
+                if name == "hyperlink"
+                    && let Some(reference) = node.attribute("ref")
+                {
+                    let area = Area::parse(reference)?;
+                    let parts = map_parts(area, own.iter().copied(), false)?;
+                    if parts.is_empty() {
+                        removals.push(node.range());
+                    } else if parts != [area] {
+                        let opening = opening_range(original, node)?;
+                        let mut written = String::new();
+                        for (index, part) in parts.iter().enumerate() {
+                            let text = &original[opening.clone()];
+                            // Excel gives each element an identity of its own.
+                            let text = if index > 0 && text.contains("xr:uid") {
+                                remove_xml_attribute(text, "xr:uid")?
+                            } else {
+                                text.to_owned()
+                            };
+                            written.push_str(&replace_xml_attribute(
+                                &text,
+                                "ref",
+                                &xml_attr(&part.render()?),
+                            )?);
+                            written.push_str(&original[opening.end..node.range().end]);
+                        }
+                        edits.push((node.range(), written));
+                    }
+                }
                 if matches!(
                     name,
-                    "mergeCell"
-                        | "dimension"
-                        | "hyperlink"
-                        | "autoFilter"
-                        | "sortState"
-                        | "sortCondition"
+                    "mergeCell" | "dimension" | "autoFilter" | "sortState" | "sortCondition"
                 ) && let Some(reference) = node.attribute("ref")
                 {
                     let area = Area::parse(reference)?;
@@ -1295,6 +1344,16 @@ pub(super) fn rewrite_sheet_references(
                             attributes.set(original, node, "sqref", &mapped)?
                         }
                         Some(_) => {}
+                        None => removals.push(node.range()),
+                    }
+                }
+                if name == "scenarios" {
+                    scenarios_edit(original, node, &own, &mut removals, &mut attributes)?;
+                }
+                if name == "cellWatch" {
+                    let cell = node.attribute("r").context("watched cell without r")?;
+                    match map_area(Area::parse(cell)?, &own)? {
+                        Some(mapped) => attributes.set(original, node, "r", &mapped.render()?)?,
                         None => removals.push(node.range()),
                     }
                 }
@@ -1458,6 +1517,29 @@ pub(crate) fn original_position(
     Some(position)
 }
 
+/// The pre-operation position a final position is, or takes its format from:
+/// an inserted row or column is formatted like the one before it as it is
+/// inserted, also when that one is deleted since. None for one inserted
+/// before every other.
+pub(super) fn formatted_position(
+    mut position: u32,
+    operations: &[&StructuralOperation],
+    row: bool,
+) -> Option<u32> {
+    for (done, operation) in operations.iter().enumerate().rev() {
+        if operation.insertion()
+            && operation.whole()
+            && operation.row_operation() == row
+            && (operation.at..operation.at + operation.count).contains(&position)
+        {
+            position = operation.at.checked_sub(1).filter(|&before| before > 0)?;
+        } else {
+            position = original_position(position, &operations[done..=done], row)?;
+        }
+    }
+    Some(position)
+}
+
 /// Surviving inserted positions in final coordinates, as half-open intervals.
 /// Adjacent intervals are joined so the position immediately before an interval
 /// is always an original row or column.
@@ -1527,12 +1609,9 @@ impl InsertedIntervals {
         (start <= position && position < stop).then_some(stop)
     }
 
-    /// The inserted positions that take their format from an original one.
-    pub(super) fn inheriting(&self) -> impl Iterator<Item = u32> + '_ {
-        self.0
-            .iter()
-            .filter(|&&(start, _)| start > 1)
-            .flat_map(|&(start, stop)| start..stop)
+    /// The inserted positions.
+    pub(super) fn positions(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().flat_map(|&(start, stop)| start..stop)
     }
 }
 
@@ -1670,6 +1749,126 @@ fn frozen_pane_edit(
             "topLeftCell",
             &format!("{}{row}", column_name(column)?),
         )?;
+    }
+    Ok(())
+}
+
+impl Workbook {
+    /// The cells of `sheet` its What-If scenarios change or show, its watch
+    /// window watches and its protection leaves open to edits, which no
+    /// operation records: what names each, and its ranges. Reads the whole
+    /// worksheet when it holds any.
+    pub(crate) fn other_cell_ranges(&self, sheet: &str) -> Result<Vec<(&'static str, String)>> {
+        let fields = self
+            .sheets
+            .iter()
+            .find(|fields| fields["name"] == sheet)
+            .context("sheet missing")?;
+        let text = std::str::from_utf8(&self.parts[string(&fields["part"])?])?;
+        if !["scenarios", "cellWatches", "protectedRanges"]
+            .iter()
+            .any(|name| text.contains(name))
+        {
+            return Ok(vec![]);
+        }
+        let mut ranges = vec![];
+        for node in xml(text.as_bytes())?.descendants() {
+            let (what, name) = match node.tag_name().name() {
+                _ if node.tag_name().namespace() != Some(NS) => continue,
+                "inputCells" => ("a What-If scenario", "r"),
+                "scenarios" => ("a What-If scenario", "sqref"),
+                "cellWatch" => ("the watch window", "r"),
+                "protectedRange" => ("a range open to edits on the protected sheet", "sqref"),
+                _ => continue,
+            };
+            if let Some(range) = node.attribute(name) {
+                ranges.push((what, range.to_owned()));
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// The text Excel keeps with each link of `sheet` that has one, by the
+    /// range the link is on. Reads the whole worksheet when it holds any.
+    pub(crate) fn link_texts(&self, sheet: &str) -> Result<BTreeMap<String, String>> {
+        let fields = self
+            .sheets
+            .iter()
+            .find(|fields| fields["name"] == sheet)
+            .context("sheet missing")?;
+        let text = std::str::from_utf8(&self.parts[string(&fields["part"])?])?;
+        if !text.contains("display=") {
+            return Ok(BTreeMap::new());
+        }
+        Ok(child(xml(text.as_bytes())?.root_element(), "hyperlinks")
+            .into_iter()
+            .flat_map(|links| links.children())
+            .filter_map(|link| {
+                let range = link.attribute("ref")?;
+                Some((range.to_owned(), link.attribute("display")?.to_owned()))
+            })
+            .collect())
+    }
+}
+
+/// Moves the changing cells and the result cells of the What-If scenarios
+/// `node` with their rows and columns. A deleted cell leaves its scenario, a
+/// scenario without cells left is removed, and the scenario the dialog shows
+/// (`current` and `show`, counted from the first) is counted again.
+fn scenarios_edit(
+    original: &str,
+    node: Node<'_, '_>,
+    own: &[&StructuralOperation],
+    removals: &mut Vec<std::ops::Range<usize>>,
+    attributes: &mut AttributeEdits,
+) -> Result<()> {
+    let mut kept = 0;
+    let mut places = vec![];
+    for scenario in node
+        .children()
+        .filter(|child| child.has_tag_name((NS, "scenario")))
+    {
+        let (mut cells, mut left) = (0, 0);
+        for cell in scenario
+            .children()
+            .filter(|child| child.has_tag_name((NS, "inputCells")))
+        {
+            cells += 1;
+            let address = cell.attribute("r").context("scenario cell without r")?;
+            match map_area(Area::parse(address)?, own)? {
+                Some(mapped) => {
+                    left += 1;
+                    attributes.set(original, cell, "r", &mapped.render()?)?;
+                }
+                None => removals.push(cell.range()),
+            }
+        }
+        if cells > 0 && left == 0 {
+            removals.push(scenario.range());
+            places.push(None);
+            continue;
+        }
+        if left < cells && scenario.attribute("count").is_some() {
+            attributes.set(original, scenario, "count", &left.to_string())?;
+        }
+        places.push(Some(kept));
+        kept += 1;
+    }
+    if kept == 0 {
+        removals.push(node.range());
+        return Ok(());
+    }
+    for name in ["current", "show"] {
+        if let Some(shown) = node.attribute(name) {
+            let place = places.get(shown.parse::<usize>()?).copied().flatten();
+            attributes.set(original, node, name, &place.unwrap_or(0).to_string())?;
+        }
+    }
+    if let Some(results) = node.attribute("sqref") {
+        match map_sqref(results, own, false)? {
+            Some(mapped) => attributes.set(original, node, "sqref", &mapped)?,
+            None => attributes.remove(original, node, "sqref")?,
+        }
     }
     Ok(())
 }

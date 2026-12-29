@@ -213,8 +213,8 @@ fn named_relationships(text: &str) -> Result<BTreeSet<String>> {
 }
 
 /// Takes from the relationships of the drawing `part` the images it named
-/// in `parts` and names no more in `patched`, and from the package the
-/// images no relationship of it names any more.
+/// in `parts`, or was given since, and names no more in `patched`, and from
+/// the package the images no relationship of it names any more.
 fn drop_unused_images(
     parts: &BTreeMap<String, Vec<u8>>,
     patched: &mut BTreeMap<String, Vec<u8>>,
@@ -225,13 +225,7 @@ fn drop_unused_images(
         return Ok(());
     };
     let now = named_relationships(std::str::from_utf8(after)?)?;
-    let unused: Vec<String> = named_relationships(std::str::from_utf8(before)?)?
-        .into_iter()
-        .filter(|id| !now.contains(id))
-        .collect();
-    if unused.is_empty() {
-        return Ok(());
-    }
+    let before = named_relationships(std::str::from_utf8(before)?)?;
     let relationships_part = relationships_part(part)?;
     let Some(relationships) = patched
         .get(&relationships_part)
@@ -240,9 +234,19 @@ fn drop_unused_images(
         return Ok(());
     };
     let relationships = std::str::from_utf8(relationships)?.to_owned();
+    // One that was there and that no object named is not touched.
+    let held: BTreeSet<String> = match parts.get(&relationships_part) {
+        Some(bytes) => xml(bytes)?
+            .root_element()
+            .children()
+            .filter_map(|node| node.attribute("Id").map(str::to_owned))
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let unused = |id: &str| !now.contains(id) && (before.contains(id) || !held.contains(id));
     let doc = xml(relationships.as_bytes())?;
     let mut edits = vec![];
-    let mut images = vec![];
+    let mut images = BTreeSet::new();
     for node in doc
         .root_element()
         .children()
@@ -250,13 +254,11 @@ fn drop_unused_images(
     {
         if node.attribute("Type") == Some(IMAGE)
             && node.attribute("TargetMode") != Some("External")
-            && node
-                .attribute("Id")
-                .is_some_and(|id| unused.iter().any(|unused| unused == id))
+            && node.attribute("Id").is_some_and(unused)
             && let Some(target) = node.attribute("Target")
         {
             edits.push((node.range(), String::new()));
-            images.push(relationship_target(part, target)?);
+            images.insert(relationship_target(part, target)?);
         }
     }
     if edits.is_empty() {
@@ -277,9 +279,11 @@ fn drop_unused_images(
             .into_iter()
             .filter_map(|name| patched.get(name).or_else(|| parts.get(name)))
             .any(|bytes| String::from_utf8_lossy(bytes).contains(file));
-        if !named && parts.contains_key(&image) {
+        if !named {
             patched.remove(&image);
-            removed.insert(image);
+            if parts.contains_key(&image) {
+                removed.insert(image);
+            }
         }
     }
     Ok(())
@@ -290,8 +294,8 @@ mod tests {
     use super::*;
     use crate::excel::test_workbook::Package;
 
-    /// The PNG signature: what an image asset is checked for.
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nreplacement";
+    /// A picture of one pixel.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDATx\xdacd\xf8\x0f\0\x01\x05\x01\x01'\x18\xe3f\0\0\0\0IEND\xaeB`\x82";
     const PART: &str = "xl/drawings/drawing1.xml";
     const RELS: &str = "xl/drawings/_rels/drawing1.xml.rels";
     const FROM_TO: &str = "<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>";
@@ -616,6 +620,46 @@ mod tests {
             types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#),
             "{types}"
         );
+    }
+
+    /// The images a picture showed between two operations go as the one of
+    /// the original does; a relationship no object named is not touched.
+    #[test]
+    fn an_image_replaced_again_or_deleted_after_leaves_nothing() {
+        let (_dir, path) = written(&package(
+            &[
+                anchored(&picture(2, "rId1")),
+                anchored(&group(3, &[picture(4, "rId1"), shape(5)].concat())),
+            ]
+            .concat(),
+            &[("rId1", "image1.png"), ("rId9", "unnamed.png")],
+        ));
+        let mut other = PNG[..33].to_vec();
+        other.extend(b"\0\0\0\x01tEXtx\0\0\0\0");
+        other.extend(&PNG[33..]);
+        let assets = BTreeMap::from([
+            ("assets/a.png".to_owned(), PNG.to_vec()),
+            ("assets/b.png".to_owned(), other),
+        ]);
+        let operations = [
+            operation(2, Some("assets/a.png")),
+            operation(2, Some("assets/b.png")),
+            operation(2, Some("assets/b.png")),
+            operation(4, Some("assets/a.png")),
+            operation(3, None),
+        ];
+        apply_picture_operations(&path, &operations, &assets).unwrap();
+        let book = Workbook::open(&path).unwrap();
+        let media: Vec<&str> = book
+            .parts
+            .keys()
+            .filter_map(|part| part.strip_prefix("xl/media/"))
+            .collect();
+        assert_eq!(media, ["b.png", "unnamed.png"]);
+        let shown = named_relationships(std::str::from_utf8(&book.parts[PART]).unwrap()).unwrap();
+        let held: BTreeSet<String> = relationship_list(&book.parts[RELS]).into_iter().collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(held, &shown | &BTreeSet::from(["rId9".to_owned()]));
     }
 
     #[test]

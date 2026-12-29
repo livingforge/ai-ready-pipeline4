@@ -1,5 +1,5 @@
 description = "In a function design document whose sheet holds a header frame, a flowchart of shapes and connectors, two ruled tables with a revision callout beside one, and a screen picture, add a record to each table and a version to the revision history, change the update date, and write it back: the new rows look like the others, each table's thick bottom edge moves to its new last row, the shapes and picture below move down with their rows, and nothing else changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"]]
 prompt = """docs/機能設計書_受注登録.xlsx を改訂してください。
 - 「処理設計」シートの入力チェックの表の最後に No.6「単価」を追加（チェック内容「0以上。省略時は商品マスタの標準単価」、メッセージID E006）

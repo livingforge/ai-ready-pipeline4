@@ -225,22 +225,42 @@ pub(super) fn read(
         })
         .collect::<Result<_>>()?;
     for name in only {
-        ensure!(
-            ext.sheets
-                .iter()
-                .any(|sheet| sheet["name"] == name.as_str()),
-            "the document has no sheet {name}; its sheets are {}",
-            ext.sheets
+        if !ext
+            .sheets
+            .iter()
+            .any(|sheet| sheet["name"] == name.as_str())
+        {
+            let sheets: Vec<&str> = ext
+                .sheets
                 .iter()
                 .filter_map(|sheet| sheet["name"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+                .collect();
+            return Err(crate::data::Rejection(json!({
+                "code":"sheet_not_found",
+                "message":format!("the document has no sheet {name}; its sheets are {}", sheets.join(", ")),
+                "sheets":sheets,
+            }))
+            .into());
+        }
+    }
+    if !only.is_empty()
+        && let Some(regions) = structure["regions"].as_array_mut()
+    {
+        // Those of the sheets returned, and those on no sheet.
+        regions.retain(|region| {
+            region["sheet"]
+                .as_str()
+                .is_none_or(|sheet| only.iter().any(|name| name == sheet))
+        });
     }
     let mut pictured = BTreeSet::new();
-    let mut images = array(&structure["regions"] )?.iter().map(|r| {
-        Ok(json!({"id":format!("region-{}",string(&r["id"])?),"region":r["id"],"path":image_path(root,string(&r["image"])?)?,"bbox":r["bbox"]}))
-    }).collect::<Result<Vec<_>>>()?;
+    // An image lost is no image to open: unresolved tells of it.
+    let mut images = vec![];
+    for r in array(&structure["regions"])? {
+        if lost_image(root, r)?.is_none() {
+            images.push(json!({"id":format!("region-{}",string(&r["id"])?),"region":r["id"],"path":under(root,string(&r["image"])?)?,"bbox":r["bbox"]}));
+        }
+    }
     // The sheets as extraction-read writes them: a sheet gives the font and
     // style most of its cells have once, and a cell what is its own.
     let mut sheets = match crate::extraction::reading(ext)?.get_mut("sheets") {

@@ -900,7 +900,8 @@ fn font_holders(
 /// The font each cell of a layout `sheet` has from the cell of the extraction
 /// it names by the keys of its row and column, by element ID: the font import
 /// gives it. A sheet the extraction does not hold once under its name, such
-/// as a copied slide, has none, nor does a row or column an insertion adds.
+/// as a copied slide, has none, nor does a sheet an operation adds, which not
+/// every reading of the extraction shows, or a row or column inserted.
 fn inherited_fonts<'e>(
     sheet: &LayoutSheet,
     extraction: &'e Extraction,
@@ -909,7 +910,7 @@ fn inherited_fonts<'e>(
     let sources: Vec<_> = extraction
         .sheets
         .iter()
-        .filter(|source| source["name"] == sheet["name"])
+        .filter(|source| source["name"] == sheet["name"] && source["added_by"].is_null())
         .collect();
     let [source] = sources.as_slice() else {
         return Ok(Inherited::default());
@@ -1233,8 +1234,17 @@ pub(super) fn load_stored(
         "mappings",
     )?);
     // The pages write what is read of the visuals under the interpretation.
+    // The interpretation is of the original's sheets: a view with the sheets
+    // operations add, and without those they delete, has others in their places.
+    let view = extraction
+        .sheets
+        .iter()
+        .any(|sheet| sheet["page"].is_string());
+    let original = (view && super::visual_readings::read(extraction, &mappings["interpretation"]))
+        .then(|| crate::extraction::read_record(dir))
+        .transpose()?;
     ordered.readings = std::sync::Arc::new(super::visual_readings::Readings::of(
-        extraction,
+        original.as_ref().unwrap_or(extraction),
         &mappings["interpretation"],
     )?);
     place(&mut ordered, extraction, &mappings["operations"], true)?;
@@ -1258,8 +1268,11 @@ fn axis_keys(sheet: &LayoutSheet, axis: &str) -> BTreeMap<String, Name> {
 /// The row and column keys of the formulas of each page, by page and by the
 /// key a runtime grid names each formula by, with the operation each is
 /// written after, if any.
-pub(super) type FormulaPlaces =
-    BTreeMap<String, BTreeMap<String, (String, String, Option<String>)>>;
+pub(super) type FormulaPlaces = BTreeMap<String, BTreeMap<String, FormulaPlace>>;
+
+/// The row and column keys of a formula, and the operation it is written
+/// after, if any.
+pub(super) type FormulaPlace = (String, String, Option<String>);
 
 /// The row and column keys of each formula of each page of `layout`, by the
 /// key a runtime grid names the formula by ([`formula_name`]): where a
@@ -1268,82 +1281,108 @@ pub(super) type FormulaPlaces =
 pub(super) fn formula_places(layout: &Layout) -> Result<FormulaPlaces> {
     let mut places = BTreeMap::new();
     for (page, sheet) in &layout.sheets {
-        let Some(formulas) = sheet["formulas"].as_object().filter(|f| !f.is_empty()) else {
-            continue;
-        };
-        let mut keyed = BTreeMap::new();
-        for target in formulas.values() {
-            let (Some(row), Some(column)) = (
-                sheet.rows.key(string(&target["row"])?),
-                sheet.columns.key(string(&target["column"])?),
-            ) else {
-                continue;
-            };
-            keyed.insert(
-                formula_name(page, row, column),
-                (
-                    row.to_string(),
-                    column.to_string(),
-                    target["written_after"].as_str().map(str::to_owned),
-                ),
-            );
+        let keyed = sheet_formula_places(page, sheet)?;
+        if !keyed.is_empty() {
+            places.insert(page.clone(), keyed);
         }
-        places.insert(page.clone(), keyed);
     }
     Ok(places)
 }
 
-/// Makes the cell at the row and column identities `row` and `column` of
-/// the page `page` a formula of the page: one given to a cell the original
-/// leaves empty, or to one an operation inserts.
-pub(super) fn add_formula(layout: &mut Layout, page: &str, row: &str, column: &str) -> Result<()> {
+/// [`formula_places`] of the page `page` alone, laid out by `sheet`.
+pub(super) fn sheet_formula_places(
+    page: &str,
+    sheet: &LayoutSheet,
+) -> Result<BTreeMap<String, FormulaPlace>> {
+    let mut keyed = BTreeMap::new();
+    for target in sheet["formulas"]
+        .as_object()
+        .into_iter()
+        .flat_map(|f| f.values())
+    {
+        let (Some(row), Some(column)) = (
+            sheet.rows.key(string(&target["row"])?),
+            sheet.columns.key(string(&target["column"])?),
+        ) else {
+            continue;
+        };
+        keyed.insert(
+            formula_name(page, row, column),
+            (
+                row.to_string(),
+                column.to_string(),
+                target["written_after"].as_str().map(str::to_owned),
+            ),
+        );
+    }
+    Ok(keyed)
+}
+
+/// Makes each of `cells`, by its row and column identities, a formula of the
+/// page `page`: one given to a cell the original leaves empty, or to one an
+/// operation inserts. One that is a formula already stays it.
+pub(super) fn add_formulas<'c>(
+    layout: &mut Layout,
+    page: &str,
+    cells: impl IntoIterator<Item = (&'c str, &'c str)>,
+) -> Result<()> {
     let sheet = layout.sheet_mut(page)?;
     let formulas = sheet["formulas"]
         .as_object_mut()
         .context("layout formulas missing")?;
-    if formulas
+    let mut held: foldhash::HashSet<(String, String)> = formulas
         .values()
-        .any(|target| target["row"] == row && target["column"] == column)
-    {
-        return Ok(());
+        .map(|target| {
+            let at = |axis: &str| target[axis].as_str().unwrap_or_default().to_owned();
+            (at("row"), at("column"))
+        })
+        .collect();
+    for (row, column) in cells {
+        if !held.insert((row.to_owned(), column.to_owned())) {
+            continue;
+        }
+        let mut id = elements::token("formula", &[row, column]);
+        let mut n = 2;
+        while formulas.contains_key(&id) {
+            id = format!("{}-{n}", elements::token("formula", &[row, column]));
+            n += 1;
+        }
+        formulas.insert(id, json!({"row":row,"column":column}));
     }
-    let mut id = elements::token("formula", &[row, column]);
-    let mut n = 2;
-    while formulas.contains_key(&id) {
-        id = format!("{}-{n}", elements::token("formula", &[row, column]));
-        n += 1;
-    }
-    formulas.insert(id, json!({"row":row,"column":column}));
     Ok(())
 }
 
-/// Records that the formula a page names by the key `key` is written as the
-/// cells stand after the operation `written_after`, or, with none, as the
-/// original's places give them.
-pub(super) fn frame_formula(
+/// Records, for each of `formulas`, that the formula a page names by its key
+/// is written as the cells stand after the operation beside it, or, with
+/// none, as the original's places give them.
+pub(super) fn frame_formulas<'f>(
     layout: &mut Layout,
     page: &str,
-    key: &str,
-    written_after: Option<&str>,
+    formulas: impl IntoIterator<Item = (&'f str, Option<&'f str>)>,
 ) -> Result<()> {
     let keys = formula_keys(layout.sheet(page)?, page, false)?;
-    let Some(id) = keys.get(key).map(|id| id.to_string()) else {
-        ensure!(
-            written_after.is_none(),
-            "formula {key} of {page} has no identity to keep its operation by"
-        );
-        return Ok(());
-    };
-    let target = layout.sheet_mut(page)?["formulas"]
-        .get_mut(&id)
-        .and_then(Value::as_object_mut)
-        .context("layout formula missing")?;
-    match written_after {
-        Some(operation) => {
-            target.insert("written_after".into(), json!(operation));
-        }
-        None => {
-            target.remove("written_after");
+    let targets = layout.sheet_mut(page)?["formulas"]
+        .as_object_mut()
+        .context("layout formulas missing")?;
+    for (key, written_after) in formulas {
+        let Some(id) = keys.get(key) else {
+            ensure!(
+                written_after.is_none(),
+                "formula {key} of {page} has no identity to keep its operation by"
+            );
+            continue;
+        };
+        let target = targets
+            .get_mut(&**id)
+            .and_then(Value::as_object_mut)
+            .context("layout formula missing")?;
+        match written_after {
+            Some(operation) => {
+                target.insert("written_after".into(), json!(operation));
+            }
+            None => {
+                target.remove("written_after");
+            }
         }
     }
     Ok(())
@@ -1365,32 +1404,19 @@ pub(super) fn identities_at(
         .map(|(row, column)| (row.to_string(), column.to_string())))
 }
 
-/// The row and column keys of the page `page` at the identities `row` and
-/// `column`, when it has both.
-pub(super) fn keys_at(
-    layout: &Layout,
+/// Takes the formulas a page names by `gone` back to empty cells.
+pub(super) fn drop_formulas<'k>(
+    layout: &mut Layout,
     page: &str,
-    row: &str,
-    column: &str,
-) -> Result<Option<(String, String)>> {
-    let sheet = layout.sheet(page)?;
-    Ok(sheet
-        .rows
-        .key(row)
-        .zip(sheet.columns.key(column))
-        .map(|(row, column)| (row.to_owned(), column.to_owned())))
-}
-
-/// Takes the formula a page names by the key `key` back to an empty cell.
-pub(super) fn drop_formula(layout: &mut Layout, page: &str, key: &str) -> Result<()> {
+    gone: impl IntoIterator<Item = &'k str>,
+) -> Result<()> {
     let keys = formula_keys(layout.sheet(page)?, page, false)?;
-    let Some(id) = keys.get(key).map(|id| id.to_string()) else {
-        return Ok(());
-    };
-    layout.sheet_mut(page)?["formulas"]
+    let formulas = layout.sheet_mut(page)?["formulas"]
         .as_object_mut()
-        .context("layout formulas missing")?
-        .remove(&id);
+        .context("layout formulas missing")?;
+    for id in gone.into_iter().filter_map(|key| keys.get(key)) {
+        formulas.remove(&**id);
+    }
     Ok(())
 }
 
@@ -1404,7 +1430,9 @@ pub(super) fn formula_name(page: &str, row: &str, column: &str) -> String {
     )
 }
 
-fn formula_keys(
+/// The key of each formula of the layout `sheet` of `page` by its identity
+/// (`to_runtime`), or its identity by its key.
+pub(super) fn formula_keys(
     sheet: &LayoutSheet,
     page: &str,
     to_runtime: bool,
@@ -1878,11 +1906,63 @@ fn shifted_identities(
     Ok(())
 }
 
+/// The keys, by axis, of the rows and columns of the layout `sheet` pending
+/// deletions removed, by identity ([`WITHDRAWN`]).
+fn withdrawn_keys(sheet: &LayoutSheet) -> [HashMap<String, String>; 2] {
+    ["rows", "columns"].map(|axis| {
+        sheet
+            .fields
+            .get(WITHDRAWN)
+            .and_then(|withdrawn| withdrawn[axis].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, entry)| Some((id.clone(), entry["key"].as_str()?.to_owned())))
+            .collect()
+    })
+}
+
+/// The keys of the row and the column the cell now at the keys `row` and
+/// `column` of the sheet `name` is in under the whole rows and columns, as
+/// layout.yml stores the place of a formula: other ones for a cell the
+/// operations `own` shift within a band. None for a row or column of no
+/// position.
+fn whole_place(
+    name: &str,
+    (row, column): (&str, &str),
+    own: &[excel::StructuralOperation],
+) -> Result<Option<(String, String)>> {
+    let (Some(y), Some(x)) = (
+        excel::key_position(name, row, own, true),
+        excel::key_position(name, column, own, false),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(match excel::origin_of(name, (x, y), own)? {
+        excel::Origin::Original(address) => {
+            let (x, y) = excel::coordinate(&address)?;
+            (format!("r{y}"), excel::column_name(x)?)
+        }
+        excel::Origin::Inserted {
+            operation,
+            offset,
+            across,
+        } => {
+            let key = format!("{operation}-{}", offset + 1);
+            if own.iter().any(|o| o.id == operation && o.row_operation()) {
+                (key, across)
+            } else {
+                (across, key)
+            }
+        }
+    }))
+}
+
 /// Places the formulas of each sheet whose cells `operations` shift within a
 /// band: with `shift`, from the rows and columns of their cells under the
 /// whole rows and columns, as layout.yml stores them, to where the cells end,
 /// those of the cells deleted set aside; without, back, those set aside
-/// returned. A formula keeps its identity either way.
+/// returned. A formula keeps its identity either way, and its own row or
+/// column may be one deleted after the shift took its cell off it.
 fn place_formulas(
     layout: &mut Layout,
     operations: &[excel::StructuralOperation],
@@ -1903,17 +1983,21 @@ fn place_formulas(
             .context("layout formulas missing")?
             .clone();
         let mut lines = KeyLines::new(sheet);
+        let withdrawn = withdrawn_keys(sheet);
+        let withdrawn_ids = withdrawn.each_ref().map(|keys| {
+            keys.iter()
+                .map(|(id, key)| (key.as_str(), id))
+                .collect::<HashMap<_, _>>()
+        });
         let mut placed = serde_json::Map::new();
         let mut aside = serde_json::Map::new();
         for (id, target) in formulas {
+            let (row, column) = (string(&target["row"])?, string(&target["column"])?);
             let (Some(row), Some(column)) = (
-                sheet.rows.key(string(&target["row"])?).map(str::to_owned),
-                sheet
-                    .columns
-                    .key(string(&target["column"])?)
-                    .map(str::to_owned),
+                (sheet.rows.key(row).map(str::to_owned)).or_else(|| withdrawn[0].get(row).cloned()),
+                (sheet.columns.key(column).map(str::to_owned))
+                    .or_else(|| withdrawn[1].get(column).cloned()),
             ) else {
-                placed.insert(id, target);
                 continue;
             };
             let place = if shift {
@@ -1927,34 +2011,18 @@ fn place_formulas(
                 let column = lines.line(sheet, "columns", &excel::axis_key(x, &own, false)?, x);
                 (row, column)
             } else {
-                let (Some(y), Some(x)) = (
-                    excel::key_position(&name, &row, &own, true),
-                    excel::key_position(&name, &column, &own, false),
-                ) else {
+                let Some((row, column)) = whole_place(&name, (&row, &column), &own)? else {
                     placed.insert(id, target);
                     continue;
                 };
-                let (row, column) = match excel::origin_of(&name, (x, y), &own)? {
-                    excel::Origin::Original(address) => {
-                        let (x, y) = excel::coordinate(&address)?;
-                        (format!("r{y}"), excel::column_name(x)?)
-                    }
-                    excel::Origin::Inserted {
-                        operation,
-                        offset,
-                        across,
-                    } => {
-                        let key = format!("{operation}-{}", offset + 1);
-                        if own.iter().any(|o| o.id == operation && o.row_operation()) {
-                            (key, across)
-                        } else {
-                            (across, key)
-                        }
-                    }
+                // A row or column deleted since gave its key up, and its
+                // identity names it still.
+                let line = |axis: usize, key: &String| {
+                    lines
+                        .get(["rows", "columns"][axis], key)
+                        .or_else(|| withdrawn_ids[axis].get(key.as_str()).copied())
                 };
-                let (Some(row), Some(column)) =
-                    (lines.get("rows", &row), lines.get("columns", &column))
-                else {
+                let (Some(row), Some(column)) = (line(0, &row), line(1, &column)) else {
                     placed.insert(id, target);
                     continue;
                 };
@@ -2122,6 +2190,138 @@ impl KeyLines {
     }
 }
 
+/// `layout` with the rows and columns pending deletions removed, where one of
+/// the `operations` left shifts cells within a band: such a cell is told by
+/// its own row still, which may be deleted since. None where there is none.
+pub(super) fn with_withdrawn(
+    layout: &Layout,
+    operations: &[excel::StructuralOperation],
+) -> Option<Layout> {
+    let shifted = |sheet: &LayoutSheet| {
+        sheet["name"]
+            .as_str()
+            .is_some_and(|name| shifts_cells(name, operations))
+    };
+    if !layout.sheets.values().any(shifted) {
+        return None;
+    }
+    let mut layout = layout.clone();
+    for sheet in layout.sheets.values_mut().filter(|sheet| shifted(sheet)) {
+        for (axis, withdrawn) in ["rows", "columns"].into_iter().zip(withdrawn_keys(sheet)) {
+            let lines = sheet.axis_mut(axis);
+            for (id, key) in withdrawn {
+                let key = Short::new(&key);
+                let position = None;
+                lines.insert(id, Line { key, position });
+            }
+        }
+    }
+    Some(layout)
+}
+
+/// The IDs the cells of the original have in a layout sheet by the rows and
+/// columns they are in there, those pending deletions removed among them: a
+/// cell shifted off its row before the row was deleted is told by it still.
+/// Found once for the many cells looked up.
+pub(super) struct OriginalCells([HashMap<String, String>; 2]);
+
+impl OriginalCells {
+    pub(super) fn new(sheet: &LayoutSheet) -> Self {
+        let mut lines = ["rows", "columns"].map(|axis| key_identities(sheet, axis));
+        for (lines, withdrawn) in lines.iter_mut().zip(withdrawn_keys(sheet)) {
+            for (id, key) in withdrawn {
+                lines.entry(key).or_insert(id);
+            }
+        }
+        Self(lines)
+    }
+
+    /// The ID of the original cell `address`.
+    pub(super) fn id(&self, address: &str) -> Result<Option<String>> {
+        let (column, row) = excel::coordinate(address)?;
+        let row = self.0[0].get(&format!("r{row}"));
+        let column = self.0[1].get(&excel::column_name(column)?);
+        Ok(row
+            .zip(column)
+            .map(|(row, column)| super::elements::cell_id(row, column)))
+    }
+}
+
+/// Drops the rows and columns of the layout `sheet` that lie past those of
+/// its original `source` and no value, font or formula of its grid `page` is
+/// in, nor any the deletions `mappings` holds keep: an operation taken back
+/// leaves those it moved cells to. One shifted
+/// within a band by the `operations` left is in the row and column it was
+/// shifted from too, where layout.yml has its formula.
+pub(super) fn drop_unused_lines(
+    sheet: &mut LayoutSheet,
+    page: &Value,
+    source: &Sheet,
+    (operations, mappings): (&[excel::StructuralOperation], &Value),
+) -> Result<()> {
+    let name = string(&source["name"])?;
+    let shifted = shifts_cells(name, operations);
+    let mut from: [HashSet<String>; 2] = Default::default();
+    let mut shifted_from = |row: &str, column: &str| -> Result<()> {
+        if shifted && let Some((row, column)) = whole_place(name, (row, column), operations)? {
+            from[0].insert(row);
+            from[1].insert(column);
+        }
+        Ok(())
+    };
+    let (mut last_row, mut last_column) = (0, 0);
+    for cell in &source.cells {
+        let (column, row) = excel::coordinate(cell.address())?;
+        last_row = last_row.max(row);
+        last_column = last_column.max(column);
+    }
+    let mut used: [HashSet<&str>; 2] = Default::default();
+    for grid in ["/blocks/table-1/rows", "/fonts/table-1"] {
+        for (row, cells) in page
+            .pointer(grid)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            used[0].insert(row);
+            for column in cells.as_object().into_iter().flat_map(|c| c.keys()) {
+                used[1].insert(column);
+                shifted_from(row, column)?;
+            }
+        }
+    }
+    for (row, column) in super::deleted_values::places(mappings, name) {
+        used[0].insert(row);
+        used[1].insert(column);
+    }
+    let mut formulas: [HashSet<String>; 2] = Default::default();
+    for target in sheet["formulas"]
+        .as_object()
+        .into_iter()
+        .flat_map(|f| f.values())
+    {
+        let (row, column) = (string(&target["row"])?, string(&target["column"])?);
+        if let (Some(row), Some(column)) = (sheet.rows.key(row), sheet.columns.key(column)) {
+            shifted_from(row, column)?;
+        }
+        formulas[0].insert(row.to_owned());
+        formulas[1].insert(column.to_owned());
+    }
+    for (index, (axis, last)) in [("rows", last_row), ("columns", last_column)]
+        .into_iter()
+        .enumerate()
+    {
+        sheet.axis_mut(axis).retain(|id, line| {
+            let key = line.key.as_str();
+            excel::original_line(key, axis == "rows").is_none_or(|line| line <= last)
+                || used[index].contains(key)
+                || from[index].contains(key)
+                || formulas[index].contains(id.as_str())
+        });
+    }
+    Ok(())
+}
+
 /// The key each formula of the layout sheet `before` of `page` has in
 /// `after`, by its key in `before`; one `after` has none of is left out.
 pub(super) fn formula_renames(
@@ -2136,12 +2336,13 @@ pub(super) fn formula_renames(
         .collect())
 }
 
-/// The key the formula of the cell `id` has in the layout `sheet` of `page`,
-/// none when it has no place there.
-pub(super) fn formula_key(sheet: &LayoutSheet, page: &str, id: &str) -> Result<Option<String>> {
-    Ok(formula_keys(sheet, page, true)?
-        .get(id)
-        .map(ToString::to_string))
+/// Takes the pending operations `gone`, by their IDs, out of the history of
+/// `layout`, which goes on to tell only those applied and those pending.
+pub(super) fn forget(layout: &mut Layout, gone: &[String]) {
+    if let Some(history) = layout.fields["history"].as_array_mut() {
+        let gone: HashSet<&str> = gone.iter().map(String::as_str).collect();
+        history.retain(|record| !record["id"].as_str().is_some_and(|id| gone.contains(id)));
+    }
 }
 
 /// Refresh placements without renaming existing identities or body keys.
@@ -2222,6 +2423,9 @@ fn update_for(
             if operation.style_rows > 1 {
                 record["style_rows"] = json!(operation.style_rows);
             }
+            if operation.style_above {
+                record["style_above"] = json!(true);
+            }
             if operation.merges {
                 record["merges"] = json!(true);
             }
@@ -2291,6 +2495,11 @@ fn update_for(
                 }
             }
         }
+        // Cells shifted within a band may have left a row or column deleted
+        // since; [`place_formulas`] sets aside those that went with it.
+        if shifts_cells(&name, operations) {
+            continue;
+        }
         let kept_rows: BTreeSet<_> = sheet.rows.keys().cloned().collect();
         let kept_columns: BTreeSet<_> = sheet.columns.keys().cloned().collect();
         sheet["formulas"]
@@ -2334,7 +2543,7 @@ fn fresh_identity(entries: &Lines, key: &str) -> String {
 
 /// The trusted apply path knows the placement of every retained identity.
 /// External sources have no such proof: only one-cell changes on the same grid
-/// are accepted; structural or multi-cell changes require an explicit mapping.
+/// are accepted; structural or multi-cell changes are [`Ambiguous`].
 /// Cells that only carry formatting are not compared. A row or column without
 /// an identity takes a new one when such a cell is there or, for an external
 /// source, the one cell edited: no value moved there.
@@ -2357,20 +2566,153 @@ pub(super) enum Correspondence<'a> {
 /// The reason the history gives for the operations alignment found.
 const ALIGNED: &str = "aligned with the version before";
 
+/// The refusal to take the rows and columns of an original changed outside
+/// ARP for those of its document: more than the value of one cell changed, so
+/// they may have moved.
+#[derive(Debug)]
+pub(super) struct Ambiguous {
+    /// What changed.
+    told: String,
+    /// Whether that is the sheets, whose rows and columns are not matched
+    /// then.
+    sheets: bool,
+}
+
+/// The most changed cells an [`Ambiguous`] names.
+const AMBIGUOUS_CELLS: usize = 5;
+
+impl std::fmt::Display for Ambiguous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ambiguous correspondence: {}", self.told)
+    }
+}
+
+impl std::error::Error for Ambiguous {}
+
+impl Ambiguous {
+    /// The refusal told to the user of the document `id`, which holds
+    /// `work`, and whose original is at `path`.
+    pub(super) fn refusal(&self, id: &str, path: &str, work: &[&str]) -> anyhow::Error {
+        let taken = match self.sheets {
+            true => "are named anew, as of an original first imported",
+            false => {
+                "are matched with those of the document by their values, as of a later version"
+            }
+        };
+        super::Rejection(json!({"code":"ambiguous_correspondence","message":format!(
+            "{self}. Its rows and columns may have moved, and are not guessed while the document of {id} holds work on them ({}). Ask the user whether the original as it is now is to be taken: with --force its rows and columns {taken}, and what the proposal changes is checked before it takes the place of edits or a review. To keep the document as it is, put back the original it was made from",
+            work.join(", ")),
+            "work":work,
+            "next_actions":[suggest("documents import", &[path], "--force --adopt")]}))
+        .into()
+    }
+}
+
+/// How the grids of the sheets `old` of a document and `new` of its original,
+/// changed outside ARP, differ where their rows and columns may have moved:
+/// in more than the value of one cell.
+fn moved_grid(old: &[Sheet], new: &[Sheet]) -> Result<Option<Ambiguous>> {
+    let names = |sheets: &[Sheet]| -> Result<Vec<String>> {
+        let names = sheets.iter();
+        names.map(|s| Ok(string(&s["name"])?.to_owned())).collect()
+    };
+    let (before, after) = (names(old)?, names(new)?);
+    if before != after {
+        let listed = |of: &[String], other: &[String]| -> Vec<String> {
+            let other: BTreeSet<&String> = other.iter().collect();
+            of.iter().filter(|s| !other.contains(s)).cloned().collect()
+        };
+        let (gone, added) = (listed(&before, &after), listed(&after, &before));
+        let mut told = vec![];
+        for (what, names) in [("without", gone), ("new", added)] {
+            if !names.is_empty() {
+                told.push(format!("{what}: {}", names.join(", ")));
+            }
+        }
+        if told.is_empty() {
+            told.push("in another order".into());
+        }
+        return Ok(Some(Ambiguous {
+            told: format!(
+                "the sheets of the original changed outside ARP ({})",
+                told.join("; ")
+            ),
+            sheets: true,
+        }));
+    }
+    let mut changed = 0;
+    let mut cells = vec![];
+    let mut kinds = false;
+    for (a, b) in old.iter().zip(new) {
+        let name = string(&a["name"])?;
+        if a["merges"] != b["merges"] {
+            return Ok(Some(Ambiguous {
+                told: format!("the merged ranges of the sheet {name} changed outside ARP"),
+                sheets: false,
+            }));
+        }
+        let (ac, bc) = (filled(a), filled(b));
+        let addresses: BTreeSet<_> = ac.keys().chain(bc.keys()).collect();
+        for address in addresses {
+            let differs = match (ac.get(address), bc.get(address)) {
+                (Some(x), Some(y)) if x.kind() != y.kind() => {
+                    kinds = true;
+                    true
+                }
+                (Some(x), Some(y)) => {
+                    (x.kind() != CellKind::Formula && x.value() != y.value())
+                        || x.formula() != y.formula()
+                }
+                // A cell filled or emptied.
+                _ => true,
+            };
+            if differs {
+                changed += 1;
+                if cells.len() < AMBIGUOUS_CELLS {
+                    cells.push(format!("{name}!{address}"));
+                }
+            }
+        }
+    }
+    if changed <= 1 && !kinds {
+        return Ok(None);
+    }
+    let more = match changed - cells.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let cells = cells.join(", ");
+    let told = match changed {
+        1 => format!(
+            "a cell of the original changed outside ARP to a value of another type ({cells})"
+        ),
+        _ => format!("{changed} cells of the original changed outside ARP ({cells}{more})"),
+    };
+    Ok(Some(Ambiguous {
+        told,
+        sheets: false,
+    }))
+}
+
 /// The refusal to import the original with the hash `sha`, changed or, with
 /// --force, as it was, over the `pending` operations of the document or
 /// proposal in `dir`, whose rows and columns the new extraction must not be
 /// guessed to have, with the commands that take the operations back, the
 /// last first.
-fn pending_operations(dir: &Path, pending: &[Value], sha: &Value) -> Result<anyhow::Error> {
+pub(super) fn pending_operations(
+    dir: &Path,
+    pending: &[Value],
+    sha: &Value,
+) -> Result<anyhow::Error> {
     let meta = read(&dir.join("document.yml"), Some("document"))?;
     let changed = meta["source"]["sha256"] != *sha;
-    let document = super::command_word(string(&meta["document_id"])?);
+    let document = string(&meta["document_id"])?;
     let proposal = if dir.join("proposal.json").is_file() {
-        " --proposal"
+        "--proposal"
     } else {
         ""
     };
+    let list = suggest("documents operations list", &[document], proposal);
     let ids: Vec<&str> = pending
         .iter()
         .map(|operation| string(&operation["id"]))
@@ -2379,31 +2721,53 @@ fn pending_operations(dir: &Path, pending: &[Value], sha: &Value) -> Result<anyh
         .iter()
         .rev()
         .map(|id| {
-            format!(
-                "arp4 documents operations remove {document}{proposal} --id {}",
-                super::command_word(id)
+            suggest(
+                "documents operations remove",
+                &[document],
+                format!("{proposal} --id {}", word(id)).trim_start(),
             )
         })
         .collect();
-    next.push(format!(
-        "arp4 documents import {}{} --adopt",
-        super::command_word(string(&meta["source"]["path"])?),
-        if changed { "" } else { " --force" }
+    next.push(suggest(
+        "documents import",
+        &[string(&meta["source"]["path"])?],
+        // Of one that changed, an import that may lose more than the
+        // operations is refused until the user chooses it.
+        if changed {
+            "--adopt"
+        } else {
+            "--force --adopt"
+        },
     ));
     let recorded = ids.join(", ");
     let message = if changed {
         format!(
-            "the original changed while operations {recorded} are recorded on the document and not written to it, and where their rows and columns are in the changed original must not be guessed. Either put back the original they were recorded on and apply them, or take them back (the last first), import the original as it is now, and record again those still wanted; documents operations list {document}{proposal} shows what they do"
+            "the original changed while operations {recorded} are recorded on the document and not written to it, and where their rows and columns are in the changed original must not be guessed. Either put back the original they were recorded on and apply them, or take them back (the last first), import the original as it is now, and record again those still wanted; `{list}` shows what they do"
         )
     } else {
         format!(
-            "operations {recorded} are recorded on the document and not written to its original, which has not changed: importing it again with --force would lose them. Leave --force out to go on with the document as it is, or write them to the original first (documents export, then documents apply), or take them back (the last first) and import again; documents operations list {document}{proposal} shows what they do"
+            "operations {recorded} are recorded on the document and not written to its original, which has not changed: importing it again with --force would lose them. Leave --force out to go on with the document as it is, or write them to the original first (documents export, then documents apply), or take them back (the last first) and import again; `{list}` shows what they do"
         )
     };
     Ok(super::Rejection(json!({"code":"pending_operations",
         "message":message,
         "operations":ids,"next_actions":next}))
     .into())
+}
+
+/// The refusal `error` of [`pending_operations`] where the original changed
+/// is the export of the document: it holds what the operations made.
+pub(super) fn exported_already(error: anyhow::Error) -> anyhow::Error {
+    let Some(refusal) =
+        crate::data::rejection(&error).filter(|refusal| refusal["code"] == "pending_operations")
+    else {
+        return error;
+    };
+    let mut refusal = refusal.clone();
+    refusal["message"] = json!(
+        "the original is now the export of the document: it was put in its place without documents apply, and the operations it holds are still recorded as not written. Either put back the original they were recorded on and apply them, or take them back (the last first) and import the original as it is now, which holds what they did: nothing is to be recorded again"
+    );
+    super::Rejection(refusal).into()
 }
 
 pub(super) fn reimport(
@@ -2430,46 +2794,34 @@ pub(super) fn reimport(
     }
     if trusted {
         let mappings = read_mappings(&dir.join("mappings.yml"))?;
-        let operations = excel::parse_operations(array(&mappings["operations"])?, &before.sheets)?;
-        update(&mut layout, &operations)?;
+        let values = array(&mappings["operations"])?;
+        let operated = operated_extraction(&before, &mappings["operations"])?;
+        update(
+            &mut layout,
+            &excel::parse_operations(values, &operated.sheets)?,
+        )?;
+        // The pages stand where the sheets are written, by the names they
+        // are given.
+        let written = excel::written_sheets(
+            &before.sheets,
+            &excel::parse_sheet_operations(values, &before.sheets)?,
+            &excel::parse_sheet_changes(values, &before.sheets)?,
+        )?;
+        let mut pages = std::mem::take(&mut layout.sheets);
+        for (index, sheet) in written.into_iter().enumerate() {
+            let mut page = pages
+                .remove(&sheet.page)
+                .with_context(|| format!("layout page {} missing", sheet.page))?;
+            page["name"] = json!(sheet.name);
+            layout.sheets.insert(format!("sheet-{}", index + 1), page);
+        }
+        ensure!(pages.is_empty(), "layout sheet coverage mismatch");
     } else if let Correspondence::Aligned(operations) = correspondence {
         update_for(&mut layout, operations, ALIGNED)?;
-    } else if before.sheets != extraction.sheets {
-        let old = &before.sheets;
-        let new = &extraction.sheets;
-        ensure!(
-            old.len() == new.len(),
-            "ambiguous correspondence: external sheet structure changed"
-        );
-        let mut changed = 0;
-        for (a, b) in old.iter().zip(new) {
-            ensure!(
-                a["name"] == b["name"] && a["merges"] == b["merges"],
-                "ambiguous correspondence: external sheet structure changed"
-            );
-            let (ac, bc) = (filled(a), filled(b));
-            let addresses: BTreeSet<_> = ac.keys().chain(bc.keys()).collect();
-            for address in addresses {
-                match (ac.get(address), bc.get(address)) {
-                    (Some(x), Some(y)) => {
-                        ensure!(
-                            x.kind() == y.kind(),
-                            "ambiguous correspondence: external coordinates or cell types changed"
-                        );
-                        changed += usize::from(
-                            (x.kind() != CellKind::Formula && x.value() != y.value())
-                                || x.formula() != y.formula(),
-                        );
-                    }
-                    // A cell filled or emptied.
-                    _ => changed += 1,
-                }
-            }
-        }
-        ensure!(
-            changed <= 1,
-            "ambiguous correspondence: external row/column change or multi-cell edit could be a move; no identity guessing"
-        );
+    } else if before.sheets != extraction.sheets
+        && let Some(ambiguous) = moved_grid(&before.sheets, &extraction.sheets)?
+    {
+        return Err(ambiguous.into());
     }
     let new_sheets = &extraction.sheets;
     ensure!(
@@ -2588,8 +2940,11 @@ pub(super) fn reimport(
             target.remove("written_after");
         }
     }
-    // The operations are applied: the cells are where they placed them.
+    // The operations are applied: the cells are where they placed them, and
+    // the drawings where and as they left them, as the new extraction has them.
     layout.operations = Default::default();
+    layout.placements = Default::default();
+    layout.pictures = Default::default();
     check_axes(&layout)?;
     Ok(layout)
 }

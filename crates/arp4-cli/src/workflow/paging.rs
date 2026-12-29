@@ -1,5 +1,6 @@
 //! Bounded agent reading pages. Logical values and pointers remain format independent.
 use crate::agent_format::AgentFormat;
+use crate::suggested::{posix_word, powershell_word};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -237,8 +238,8 @@ fn next_command(
         pointer.strip_prefix('/').unwrap_or(pointer)
     };
     json!({
-        "bash":format!("{command} --pointer '{}'", pointer.replace('\'', "'\"'\"'")),
-        "powershell":format!("{command} --pointer '{}'", pointer.replace('\'', "''"))
+        "bash":format!("{command} --pointer {}", posix_word(pointer)),
+        "powershell":format!("{command} --pointer {}", powershell_word(pointer))
     })
 }
 
@@ -531,7 +532,7 @@ mod tests {
         );
         assert_eq!(
             result["page"]["next_command"]["bash"],
-            format!("{prefix} --pointer 'packet/日本語 '\"'\"'quoted'\"'\"' $x; `echo`'")
+            format!("{prefix} --pointer 'packet/日本語 '\\''quoted'\\'' $x; `echo`'")
         );
         assert_eq!(
             result["page"]["next_command"]["powershell"],

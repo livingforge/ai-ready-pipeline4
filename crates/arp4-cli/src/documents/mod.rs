@@ -3,11 +3,13 @@ mod move_edit;
 use mapping::*;
 mod adoption;
 mod approval;
-pub use adoption::Batch;
+mod as_one;
+pub use adoption::{Adoptions, Batch};
 mod compare;
 mod diagrams;
 mod diff;
 mod export;
+pub use export::form_remedies;
 mod history;
 /// The file --export or export --out stands for when given without one: the
 /// original's name in .arp/cache/export, numbered past earlier exports.
@@ -31,6 +33,7 @@ mod elements;
 pub(crate) use elements::{CONTENT_VERSION, Description};
 mod cell_edit;
 mod copy_edit;
+mod deleted_values;
 mod drawing_add;
 mod drawing_edit;
 mod export_confirmation;
@@ -47,6 +50,7 @@ pub(crate) use layout::{
 mod object_edit;
 mod ocr_words;
 mod operation_edit;
+pub mod option_values;
 mod reading;
 mod relocation;
 mod render;
@@ -56,6 +60,7 @@ mod setting_batch;
 pub use script_store::ScriptRun;
 mod shape_edit;
 mod slide_edit;
+mod structure_view;
 mod value_edit;
 mod versions;
 pub use versions::Supersession;
@@ -82,10 +87,11 @@ pub use slide_edit::{SlideEdit, SlideEditKind};
 pub use worksheet_edit::{SheetChangeEdit, WorksheetEdit};
 
 use crate::{
-    data::*,
+    data::{transaction::Transaction, *},
     document_source::{Source, is_slide_operation, parse_slide_operations, slide_view},
     excel,
     extraction::{Cell, CellKind, CellValue, Extraction, Sheet},
+    suggested::{option, suggest, word},
 };
 use anyhow::{Context, Result, bail, ensure};
 use foldhash::{HashMap, HashSet};
@@ -136,6 +142,7 @@ fn next_unapplied_id(dir: &Path, recorded: &[Value], prefix: &str) -> Result<Str
 pub struct Store {
     pub root: PathBuf,
     pub arp: PathBuf,
+    as_one: as_one::AsOne,
 }
 pub struct Inspection {
     pub meta: Value,
@@ -175,6 +182,13 @@ impl Inspection {
     /// The complete mapping entries, as mappings.yml writes them.
     pub fn entries_json(&self) -> Vec<Value> {
         self.entries().map(|e| e.json().into_owned()).collect()
+    }
+
+    /// The content fingerprint and the hash of the original an edit is based
+    /// on.
+    fn bases(&self) -> (String, Value) {
+        let original = self.meta["source"]["sha256"].clone();
+        (self.fingerprint.clone(), original)
     }
 
     /// The extraction as the original gives it, without the sheets
@@ -252,11 +266,38 @@ pub struct Field {
     pub value: Value,
     pub font: Option<Arc<Value>>,
 }
-fn nonempty(value: &str) -> Result<()> {
+/// The image assets the `operations` on `sheets` show: those of pictures
+/// added to sheets and slides and of pictures replaced.
+fn operation_assets(
+    operations: &[Value],
+    sheets: &[impl crate::extraction::Fields],
+) -> Result<Vec<String>> {
+    let added = excel::parse_image_operations(operations, sheets)?;
+    let shapes = crate::document_source::parse_shape_operations(operations)?;
+    let replaced = excel::parse_picture_operations(operations, sheets)?;
+    let shapes = shapes.iter().filter_map(|o| o.asset().map(str::to_owned));
+    Ok(added
+        .into_iter()
+        .map(|o| o.asset)
+        .chain(shapes)
+        .chain(replaced.into_iter().filter_map(|o| o.asset))
+        .collect())
+}
+/// Refuses a blank `value` of `option`, which takes `what`.
+fn nonempty(option: &str, value: &str, what: &str) -> Result<()> {
     ensure!(
-        !value.trim().is_empty(),
-        "nonempty actor/model/reviewer required"
+        !crate::data::blank(value),
+        "{option} must not be empty: give {what}"
     );
+    Ok(())
+}
+/// Refuses a blank --reason, by the code the editing commands give it.
+fn nonempty_reason(reason: &str, what: &str) -> Result<()> {
+    if crate::data::blank(reason) {
+        return Err(Rejection(json!({"code":"invalid_reason",
+            "message":format!("--reason must not be empty: give {what}")}))
+        .into());
+    }
     Ok(())
 }
 
@@ -271,8 +312,7 @@ impl Store {
     ) -> Result<(crate::document_structure::Structure, Value)> {
         let dir = self.structure_dir(id, proposal)?;
         let (inspected, _) = self.inspect_records(&dir, false, false)?;
-        self.interpretation(&inspected)?
-            .context("document has no structure interpretation")
+        self.current_interpretation(&inspected)
     }
 
     /// The element metadata of every page of the adopted document, or of its
@@ -312,14 +352,14 @@ impl Store {
     ) -> Result<(Value, Value)> {
         let dir = self.structure_dir(id, proposal)?;
         let records = self.inspect_records(&dir, false, false)?.0;
-        let base = edit_base(&records);
+        let base = self.edit_base(&records)?;
         let original = records.original_extraction();
         if !records.content_edited
             && records.mappings["operations"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
         {
-            let extraction = extraction_pages(id, original, original, pages)?;
+            let extraction = extraction_pages(id, original, original, pages, &Value::Null)?;
             return Ok((crate::extraction::reading(&extraction)?, base));
         }
         drop(records);
@@ -332,12 +372,135 @@ impl Store {
             inspected.operated(),
             inspected.original_extraction(),
             pages,
+            &inspected.mappings["operations"],
         )?;
-        let mut reading = crate::extraction::reading(&extraction)?;
-        shown_reading(&dir, &inspected, &mut reading, || {
-            self.written_workbook(&dir, &inspected)
-        })?;
+        let beside = self.beside_cells(&dir, &inspected)?;
+        let mut reading = match &beside {
+            Some(beside) => {
+                let mut extraction = extraction.into_owned();
+                place_beside_cells(&mut extraction, beside);
+                crate::extraction::reading(&extraction)?
+            }
+            None => crate::extraction::reading(&extraction)?,
+        };
+        shown_reading(
+            &dir,
+            &inspected,
+            &mut reading,
+            beside.as_ref(),
+            self.blank_formats(&inspected),
+        )?;
         Ok((reading, base))
+    }
+
+    /// What the worksheets of the changed workbook in `dir` hold beside the
+    /// values of their cells ([`BESIDE_CELLS`] and the drawings), and which
+    /// cells only Excel can tell the value of (`uncalculated`), a formula
+    /// that reads a changed cell: by sheet, as the workbook export writes has
+    /// it. None for other documents, and where export refuses the changes,
+    /// which check tells. Writes the whole workbook the first time the
+    /// document is read as it stands, from the content values and entries:
+    /// `inspected` is no inspection of the records alone.
+    fn beside_cells(&self, dir: &Path, inspected: &Inspection) -> Result<Option<Value>> {
+        if !inspected.source_current || !identity::is_excel(&inspected.extraction) {
+            return Ok(None);
+        }
+        let inputs = json!({
+            "content":inspected.fingerprint,
+            "source":inspected.meta["source"]["sha256"],
+        });
+        let kept = self.cached_result("beside-cells", &inputs, result_cache::KEPT, || {
+            let (mut written, book) = self.written_from(dir, inspected)?;
+            let unknown = written.keep_results(&book)?;
+            // Edits name a sheet as the original does until it is written.
+            let renamed = object_edit::renamed_sheets(inspected);
+            let original =
+                excel::SheetsFollowed::renamed(renamed.into_iter().map(|(from, to)| (to, from)));
+            let mut sheets = serde_json::Map::new();
+            let sheets_written = written.sheets.into_iter().zip(&written.cells).zip(unknown);
+            for ((mut sheet, cells), unknown) in sheets_written {
+                let name = string(&sheet["name"])?.to_owned();
+                let mut held = serde_json::Map::new();
+                let unknown = unknown.iter().map(|&index| json!(cells[index].address));
+                held.insert("uncalculated".into(), unknown.collect());
+                for member in BESIDE_CELLS.iter().chain(&["drawings"]) {
+                    let mut value = sheet[*member].take();
+                    let [a, b, c] = RULE_FORMULAS;
+                    each_formula(&mut value, &[a, b, c, LINK_PLACE], &mut |text| {
+                        *text = original.formula(text)?;
+                        Ok(())
+                    })?;
+                    held.insert((*member).to_owned(), value);
+                }
+                sheets.insert(name, Value::Object(held));
+            }
+            Ok(Value::Object(sheets))
+        });
+        Ok(kept.ok())
+    }
+
+    /// The cells of the original of `inspected`, in `dir`, that hold results
+    /// the pending changes may have made others, or delete, by sheet, at
+    /// their addresses in the original: those a formula fills beside the one
+    /// holding it, and with `formulas` the cells holding formulas too. Writes
+    /// the workbook as [`Store::beside_cells`] does where it has any such
+    /// cell; where it cannot be written, every such result is unknown.
+    fn unknown_results(
+        &self,
+        dir: &Path,
+        inspected: &Inspection,
+        formulas: bool,
+    ) -> Result<HashMap<String, HashSet<String>>> {
+        let recorded = array(&inspected.mappings["operations"]).is_ok_and(|o| !o.is_empty());
+        let mut results: Vec<(&str, Vec<&str>)> = vec![];
+        if identity::is_excel(&inspected.extraction) && (inspected.content_edited || recorded) {
+            for sheet in &inspected.extraction.sheets {
+                let filled = excel::FilledRanges::new(&sheet.fields, &[])?;
+                let mut held = vec![];
+                for cell in &sheet.cells {
+                    let result = match cell.formula() {
+                        Some(_) => formulas,
+                        None if filled.is_empty() => false,
+                        None => filled.at(excel::coordinate(cell.address())?).is_some(),
+                    };
+                    if result {
+                        held.push(cell.address());
+                    }
+                }
+                if !held.is_empty() {
+                    results.push((string(&sheet["name"])?, held));
+                }
+            }
+        }
+        if results.is_empty() {
+            return Ok(HashMap::default());
+        }
+        let beside = self.beside_cells(dir, inspected)?;
+        let operations = view::excel_operations(inspected)?.0;
+        let map = excel::CoordinateMap::new(&operations);
+        let mut unknown = HashMap::default();
+        for (sheet, held) in results {
+            let now: Option<HashSet<&str>> = beside.as_ref().map(|beside| {
+                let cells = beside[sheet]["uncalculated"].as_array();
+                (cells.into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect()
+            });
+            let mut cells = HashSet::default();
+            for address in held {
+                let known = match &now {
+                    // The written workbook tells nothing of a cell deleted.
+                    Some(now) => (map.map(sheet, address)?)
+                        .is_some_and(|address| !now.contains(address.as_str())),
+                    None => false,
+                };
+                if !known {
+                    cells.insert(address.to_owned());
+                }
+            }
+            unknown.insert(sheet.to_owned(), cells);
+        }
+        Ok(unknown)
     }
 
     /// Writes [`Store::elements`] to `out`, made as it is written and checked
@@ -381,9 +544,21 @@ impl Store {
         let (inspected, layout) = self.inspect_records(&dir, false, true)?;
         let mut layout = layout.context("layout kept")?;
         let interpretation = self.interpret(&inspected, &layout)?;
-        keep_pages(id, &mut layout, pages)?;
-        let values = ElementValues::read(&dir, &inspected, &layout)?;
-        Ok((layout, interpretation, edit_base(&inspected), values))
+        keep_pages(id, &mut layout, pages, &inspected.mappings["operations"])?;
+        // The content values and entries, which the records leave out, are
+        // read where cells a formula fills may have lost their results.
+        let fills = (inspected.extraction.sheets.iter())
+            .any(|sheet| sheet["computed"].as_array().is_some_and(|c| !c.is_empty()));
+        let edited = inspected.content_edited
+            || array(&inspected.mappings["operations"]).is_ok_and(|o| !o.is_empty());
+        let unknown = if fills && edited && identity::is_excel(&inspected.extraction) {
+            let whole = self.inspect(&dir, false)?;
+            held_places(&whole, &self.unknown_results(&dir, &whole, false)?)?
+        } else {
+            HeldPlaces::default()
+        };
+        let values = ElementValues::read(&dir, &inspected, &layout, unknown)?;
+        Ok((layout, interpretation, self.edit_base(&inspected)?, values))
     }
 
     /// The roles and headers the structure interpretation of the document
@@ -395,13 +570,7 @@ impl Store {
     ) -> Result<elements::Interpretation> {
         // The interpretation of the stored extraction, as import classifies
         // the layout from, whether or not the original has changed since.
-        let (structure, _) = crate::document_structure::replay_verified_corrections(
-            &self.root,
-            &inspected.mappings["interpretation"],
-            inspected.original_extraction(),
-            string(&inspected.meta["extraction"])?,
-            &inspected.axes,
-        )?;
+        let (structure, _) = self.replayed(inspected)?;
         elements::interpret(layout, structure.elements)
     }
 
@@ -419,9 +588,23 @@ impl Store {
         let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect_records(&dir, false, false)?.0;
         let original = inspected.original_extraction();
-        let extraction = extraction_pages(id, original, original, pages)?;
+        // The file is the record of the original, without the sheets added.
+        let added = array(&inspected.mappings["operations"])?
+            .iter()
+            .filter(|operation| {
+                matches!(operation["kind"].as_str(), Some("add_sheet" | "copy_sheet"))
+            })
+            .find(|operation| pages.iter().any(|page| operation["name"] == page.as_str()));
+        if let Some(added) = added {
+            bail!(
+                "{} is added by the pending operation {}, and --out writes the extraction of the original as it was imported; read the sheet without --out, or with documents elements-read",
+                added["name"].as_str().unwrap_or_default(),
+                added["id"].as_str().unwrap_or_default()
+            );
+        }
+        let extraction = extraction_pages(id, original, original, pages, &Value::Null)?;
         crate::extraction::write_reading(&extraction, out)?;
-        Ok(edit_base(&inspected))
+        self.edit_base(&inspected)
     }
 
     /// Saves `structure` as the corrections of the adopted document, or of its
@@ -429,14 +612,17 @@ impl Store {
     pub fn save_structure(&self, id: &str, structure: &Value, proposal: bool) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false)?;
+        // The corrections held are replaced, so they are not read here.
+        self.ensure_original(&inspected)?;
         ensure!(
-            inspected.source_current,
-            "source changed; re-import before saving structure"
+            inspection::structure_format(&inspected.meta)?,
+            structure_view::no_structure(id)
         );
-        ensure!(
-            self.interpretation(&inspected)?.is_some(),
-            "document has no structure interpretation"
-        );
+        if let Some((message, next)) = self.pending_before_structure(id, proposal)? {
+            let refusal =
+                json!({"code":"operations_pending","message":message,"next_actions":next});
+            return Err(Rejection(refusal).into());
+        }
         let journal = crate::document_structure::record_corrections(
             &self.root,
             inspected.original_extraction(),
@@ -463,10 +649,6 @@ impl Store {
         let mut planned = Planned::new();
         {
             let mut layout = identity::load(&dir, &inspected.extraction, &Planned::new())?;
-            ensure!(
-                array(&mappings["operations"])?.is_empty(),
-                "apply row/column operations before changing element structure"
-            );
             let mut classified =
                 elements::classify(&mut layout, &inspected.extraction, &reconstructed.elements)?;
             // The pages write what is read of the visuals as saved now.
@@ -493,6 +675,38 @@ impl Store {
         self.inspect_with(&dir, false, &planned)?;
         self.commit(&dir, &planned, &inspected.fingerprint)?;
         Ok(report)
+    }
+
+    /// Why no structure of the adopted document `id`, or of its proposal, is
+    /// saved, and the commands that go on, while operations wait to be
+    /// written to its original: applied, they make another original of it,
+    /// of which the structure is taken then.
+    pub fn pending_before_structure(
+        &self,
+        id: &str,
+        proposal: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let pending = self.operations(id, proposal)?.len();
+        if pending == 0 {
+            return Ok(None);
+        }
+        let which = if proposal { "--proposal" } else { "" };
+        let mut next = vec![suggest("documents operations list", &[id], which)];
+        if proposal {
+            next.push(record_proposal(id));
+            next.push(suggest("documents adopt", &[id], ""));
+        }
+        next.push(suggest(
+            "documents export",
+            &[id],
+            "--reviewer <your-own-name> --out",
+        ));
+        Ok(Some((
+            format!(
+                "{id} has operations pending ({pending}), and documents structure-save is refused until none is left: apply them to the original first (documents export, then documents apply), or take them back (documents operations remove), then take the structure with documents structure-read, as applying them makes a view taken before outdated"
+            ),
+            next,
+        )))
     }
 
     /// The folder of the document, or of its proposal, from the project
@@ -522,10 +736,23 @@ impl Store {
         let root = crate::project::init(root, sources)?;
         Self::open(&root)
     }
+    /// The project at `root`, once what a command killed in the midst of its
+    /// changes left is put back.
     pub fn open(root: &Path) -> Result<Self> {
+        let store = Self::as_left(root)?;
+        transaction::settle(&store.arp)?;
+        Ok(store)
+    }
+    /// The project at `root` with its documents as they are, some perhaps in
+    /// the midst of a change: to tell which one a path names.
+    pub fn as_left(root: &Path) -> Result<Self> {
         let root = crate::project::open(root)?;
         let arp = under(&root, ".arp")?;
-        Ok(Self { root, arp })
+        Ok(Self {
+            root,
+            arp,
+            as_one: Default::default(),
+        })
     }
     /// The directory holding the originals; document IDs are paths below it.
     pub fn sources(&self) -> Result<PathBuf> {
@@ -595,7 +822,8 @@ impl Store {
         }
         if let Some(by) = self.superseded()?.get(path) {
             bail!(
-                "{path} is superseded by {by} and is no document; documents supersede {path} --restore makes it one again"
+                "{path} is superseded by {by} and is no document; `{}` makes it one again",
+                suggest("documents supersede", &[path], "--restore")
             );
         }
         Ok(())
@@ -706,11 +934,7 @@ impl Store {
         if proposal || adopted {
             return Ok(proposal);
         }
-        let held = |area: &str, file: &str| {
-            self.entry(area, id)
-                .is_ok_and(|dir| dir.join(file).is_file())
-        };
-        match (held("documents", "document.yml"), held("changes", "proposal.json")) {
+        match (self.holds("documents", id), self.holds("changes", id)) {
             (true, true) => Err(Rejection(json!({"code":"ambiguous_document","message":format!(
                 "{id} has an adopted document and a proposal: add --proposal for the proposal (an import not adopted yet, or edits before record), or --adopted for the adopted document"
             )})).into()),
@@ -728,6 +952,21 @@ impl Store {
         self.entry(area, id)
             .is_ok_and(|dir| dir.join(file).is_file())
     }
+    /// The document or folder ID `given` names: itself where documents or
+    /// proposals are at or below it, else that of the original at the path
+    /// `given`, also of one moved or removed since.
+    pub fn id_named(&self, given: &str) -> String {
+        let held = ["documents", "changes"].iter().any(|area| {
+            under(&self.arp, area)
+                .and_then(|base| under(&base, given))
+                .is_ok_and(|dir| dir.is_dir())
+        });
+        let at = || self.id_at(Path::new(given));
+        (!held)
+            .then(at)
+            .flatten()
+            .unwrap_or_else(|| given.to_owned())
+    }
     /// The folder of the originals, from the project root.
     fn sources_folder(&self) -> Option<String> {
         let sources = self.sources().ok()?;
@@ -737,7 +976,8 @@ impl Store {
     /// The document ID of the original at `given`, its path from the project
     /// root, when `given` is no document or proposal ID itself and the original
     /// is imported: agents gave the path they imported for the ID. Or the
-    /// one document whose ID is `given` and an extension.
+    /// one document whose ID is `given` and an extension, unless `given` is
+    /// the ID of a folder of documents.
     pub fn id_of_original(&self, given: &str) -> Option<String> {
         let held = |id: &str| self.holds("documents", id) || self.holds("changes", id);
         if held(given) {
@@ -755,6 +995,16 @@ impl Store {
         // The ID without its extension, as agents shorten order.xlsx to
         // order: the one document or proposal of that name, if one alone.
         if given.is_empty() || given.contains('.') {
+            return None;
+        }
+        // A folder of that ID is what it names: order.xlsx alone would be
+        // searched, adopted or reviewed for all that lies in order/.
+        let folder = |area: &str| {
+            under(&self.arp, area)
+                .and_then(|base| under(&base, given))
+                .is_ok_and(|dir| dir.is_dir())
+        };
+        if folder("documents") || folder("changes") {
             return None;
         }
         let mut named: Vec<String> = ["documents", "changes"]
@@ -790,7 +1040,8 @@ impl Store {
         }
         if !proposal && exists("changes", id) {
             return format!(
-                "{id} is not adopted yet: leave out --adopted to read or change its proposal, or adopt it first"
+                "{id} is not adopted yet: leave out --adopted, where it is given, to read or change its proposal, or adopt it first (`{}`)",
+                suggest("documents adopt", &[id], "")
             );
         }
         let unprefixed = folder
@@ -800,12 +1051,22 @@ impl Store {
         if let Some(reason) = self.superseded_reason(unprefixed) {
             return reason;
         }
+        // One import would refuse is told with why and the command it takes.
+        if let Some(path) = sources
+            .as_ref()
+            .map(|sources| sources.join(unprefixed))
+            .filter(|path| path.is_file())
+            && let Ok((Some(reason), next)) = self.import_step(&path, unprefixed)
+        {
+            return format!("{id} is not imported: {reason}{}", commands(&next));
+        }
         match (&sources, &folder) {
             (Some(sources), Some(folder)) if sources.join(id).is_file() => {
                 // Agents followed an import without --adopt to a proposal
                 // they then had to record and adopt.
                 format!(
-                    "{id} is not imported: `documents import {folder}/{id} --adopt` imports and adopts it as extracted, to read and edit at once (without --adopt it is a proposal to form, record and adopt first)"
+                    "{id} is not imported: `{}` imports and adopts it as extracted, to read and edit at once (without --adopt it is a proposal to form, record and adopt first)",
+                    suggest("documents import", &[&format!("{folder}/{id}")], "--adopt")
                 )
             }
             // The path of an original not imported, as agents read it
@@ -817,12 +1078,46 @@ impl Store {
             {
                 let rest = &id[folder.len() + 1..];
                 format!(
-                    "{id} is not imported: `documents import {id} --adopt` imports and adopts it as extracted, to read and edit at once; its document ID is then {rest}"
+                    "{id} is not imported: `{}` imports and adopts it as extracted, to read and edit at once; its document ID is then {rest}",
+                    suggest("documents import", &[id], "--adopt")
                 )
             }
             _ if search_key(id) => no_such_id(id),
-            _ => "documents status lists the document IDs".into(),
+            _ if !self.below(id).is_empty() => {
+                let below = self.below(id);
+                format!(
+                    "{id} is a folder of documents, and this command takes one document: give the ID of one of them ({}{})",
+                    below.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                    if below.len() > 5 { ", …" } else { "" }
+                )
+            }
+            _ => near_named(&self.known_ids().unwrap_or_default(), id),
         }
+    }
+    /// Why no document or proposal is at `scope` or below it, and what to
+    /// give instead.
+    pub(crate) fn none_below(&self, scope: &str) -> String {
+        format!(
+            "no document at or below {scope}: {}",
+            self.whereabouts(scope, false)
+        )
+    }
+    /// The IDs of the adopted documents and the proposals, in order. Lists
+    /// every folder of them at each call.
+    fn known_ids(&self) -> Result<Vec<String>> {
+        let mut known = self.ids("documents", None)?;
+        known.extend(self.ids("changes", None)?);
+        known.sort();
+        known.dedup();
+        Ok(known)
+    }
+    /// The documents and proposals below the folder `id`.
+    fn below(&self, id: &str) -> BTreeSet<String> {
+        ["documents", "changes"]
+            .iter()
+            .filter_map(|area| self.ids(area, Some(id)).ok())
+            .flatten()
+            .collect()
     }
     /// The error for a document or proposal folder `dir` that holds no document.
     pub(crate) fn not_found(&self, dir: &Path) -> anyhow::Error {
@@ -878,17 +1173,12 @@ impl Store {
     fn logical(&self, dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
         files(dir)
     }
-    /// The bytes of the image assets (`assets/…` paths) operations add.
+    /// The bytes of the image assets (`assets/…` paths) operations show.
     fn image_assets(&self, dir: &Path, assets: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
         let logical = self.logical(dir)?;
         let mut images = BTreeMap::new();
         for asset in assets {
-            let path = logical
-                .get(asset)
-                .with_context(|| format!("image asset missing: {asset}"))?;
-            let bytes = fs::read(path)?;
-            excel::validate_image_asset(asset, &bytes)?;
-            images.insert(asset.clone(), bytes);
+            images.insert(asset.clone(), image_asset(&logical, asset)?);
         }
         Ok(images)
     }
@@ -985,8 +1275,9 @@ impl Store {
                 !name
                     .strip_prefix("assets/")
                     .is_some_and(crate::migrate::taken_metafile),
-                "{} keeps a copy of a picture its original holds, as an earlier build stored it; run arp4 upgrade --apply",
-                dir.display()
+                "{} keeps a copy of a picture its original holds, as an earlier build stored it; run {}",
+                dir.display(),
+                suggest("upgrade", &[], "--apply")
             );
             // A file a part at a time.
             let text = hashed_as_text(&path);
@@ -999,8 +1290,14 @@ impl Store {
         // The extraction is no file of the folder: the documents of originals
         // with the same content share one, which each names by its hash. It
         // is hashed as the file it was, so that what the fingerprint names
-        // is the same.
-        let extraction = crate::extraction::file_of(&self.management(dir)?)?;
+        // is the same. Of one gone missing the name is that hash: the
+        // document is told from others by it, as import takes a new version
+        // of its original, and whatever reads the extraction tells it is gone.
+        let (extraction, key) = crate::extraction::named_by(&self.management(dir)?)?;
+        if !extraction.is_file() {
+            map.insert("extraction.json".to_owned(), json!(key));
+            return Ok(Some(map));
+        }
         map.insert(
             "extraction.json".to_owned(),
             json!(crate::data::hash_file(&extraction, true)?),
@@ -1017,6 +1314,29 @@ impl Store {
     }
 }
 
+/// The refusal to read or edit a document that fails `check` with `error`:
+/// one that says what is wrong and the way out says it here too.
+fn fails_check(error: anyhow::Error) -> anyhow::Error {
+    if crate::data::rejection(&error).is_some() {
+        return error;
+    }
+    sheet_edit::rejection(
+        "invalid_document",
+        format!("the document fails check; fix that first: {error:#}"),
+    )
+}
+
+/// The bytes of the image `asset` (`assets/…`) among `files`, the files of a
+/// document's folder.
+fn image_asset(files: &BTreeMap<String, PathBuf>, asset: &str) -> Result<Vec<u8>> {
+    let path = files
+        .get(asset)
+        .with_context(|| format!("image asset missing: {asset}"))?;
+    let bytes = fs::read(path)?;
+    excel::validate_image_asset(asset, &bytes).with_context(|| asset.to_owned())?;
+    Ok(bytes)
+}
+
 /// Files an edit writes (Some) or removes (None), by name like `mappings.yml`.
 type Planned = BTreeMap<String, Option<Vec<u8>>>;
 
@@ -1031,14 +1351,21 @@ fn read_planned(name: &str, path: &Path, planned: &Planned, schema: &str) -> Res
     Ok(value)
 }
 
-/// `word` as one word of a command a reply suggests: quoted when it holds a
-/// space or a quote.
-pub fn command_word(word: &str) -> String {
-    if word.contains([' ', '"']) {
-        format!("\"{}\"", word.replace('"', "\\\""))
-    } else {
-        word.to_owned()
+/// The commands `next` after a sentence that says why they are to be run.
+pub(crate) fn commands(next: &[String]) -> String {
+    match next {
+        [] => String::new(),
+        next => format!("; run `{}`", next.join("`, then `")),
     }
+}
+
+/// The command recording how the proposal of the document `id` was formed.
+pub fn record_proposal(id: &str) -> String {
+    suggest(
+        "documents record",
+        &[id],
+        "--model <model> --actor <actor> --prompt <file>",
+    )
 }
 
 /// Reads and validates the stored `layout.yml` at `path` of a document or
@@ -1122,42 +1449,201 @@ fn element_font(sheet: &LayoutSheet) -> Result<Option<Value>> {
     Ok(Some(elements::font(&sheet.fields, &json!({"font":index}))?))
 }
 
-/// The `document-elements` read of `layout`, the interpreted layout of the
-/// document `id` or of its proposal, made as it is written: the fonts of
-/// every table cell resolved held several times the memory of the layout.
-/// The base and source_sha256 a value edit of the document `inspected`
-/// gives, which a reading returns: agents read the document, then ran check
-/// for these alone. `values` tells whether documents values edits it: a text
-/// document is edited in its original. `edited` tells whether its content
-/// differs from what was extracted of the original, which a reading of the
-/// extraction does not show.
+/// The members of a worksheet of an extraction that tell of its cells beside
+/// their values: they go where the operations move the cells, and operations
+/// add to them and take of them.
+const BESIDE_CELLS: [&str; 10] = [
+    "merges",
+    "tables",
+    "comments",
+    "links",
+    "validations",
+    "conditional_formats",
+    "hidden_rows",
+    "hidden_columns",
+    "bordered_blanks",
+    "computed",
+];
+
+/// The members of a link or rule, of an extraction or an operation, holding
+/// formulas or the place in the workbook a link goes to.
+const RULE_FORMULAS: [&str; 3] = ["formula1", "formula2", "formulas"];
+const LINK_PLACE: &str = "location";
+
+/// Gives each text of the members `named` in `value` to `each`.
+fn each_formula(
+    value: &mut Value,
+    named: &[&str],
+    each: &mut dyn FnMut(&mut String) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| each_formula(item, named, each)),
+        Value::Object(members) => members.iter_mut().try_for_each(|(key, member)| {
+            if !named.contains(&key.as_str()) {
+                return each_formula(member, named, each);
+            }
+            let formulas = match member {
+                Value::Array(items) => items.as_mut_slice(),
+                one => std::slice::from_mut(one),
+            };
+            formulas.iter_mut().try_for_each(|formula| match formula {
+                Value::String(text) => each(text),
+                _ => Ok(()),
+            })
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Why no edit finds the sheet `sheet` though the operations `recorded` name
+/// it, and what to give in its place; none when they do not.
+fn why_no_sheet<'a>(sheet: &str, recorded: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    recorded.into_iter().find_map(|operation| {
+        let (id, original) = (operation["id"].as_str()?, operation["sheet"].as_str());
+        match operation["kind"].as_str()? {
+            "rename_sheet" if operation["name"] == sheet => {
+                let original = original?;
+                Some(format!(
+                    "the pending operation {id} renames {original} to {sheet} when the document is exported; until it is applied, name the sheet {original}"
+                ))
+            }
+            "delete_sheet" if original == Some(sheet) => Some(format!(
+                "the pending operation {id} deletes it; take that operation back (documents operations remove) to have the sheet again"
+            )),
+            _ => None,
+        }
+    })
+}
+
+/// The refusal, as JSON, of `sheet`, which is none of the sheets `names` a
+/// document has under the operations `recorded`.
+fn missing_sheet<'a>(
+    sheet: &str,
+    names: Vec<Value>,
+    recorded: impl IntoIterator<Item = &'a Value>,
+) -> Value {
+    let mut message = format!("the document has no sheet {sheet}");
+    if let Some(why) = why_no_sheet(sheet, recorded) {
+        message = format!("{message}: {why}");
+    }
+    json!({"code":"sheet_not_found","message":message,"sheets":names})
+}
+
+/// [`missing_sheet`] of the `sheets` of an extraction.
+fn sheet_not_found(sheet: &str, sheets: &[Sheet], recorded: &Value) -> anyhow::Error {
+    let names = sheets.iter().map(|sheet| sheet["name"].clone()).collect();
+    let recorded = recorded.as_array().into_iter().flatten();
+    Rejection(missing_sheet(sheet, names, recorded)).into()
+}
+
+/// Refuses an edit of `sheet` when the document `inspected` has no such sheet.
+fn ensure_sheet(inspected: &Inspection, sheet: &str) -> Result<()> {
+    let sheets = &inspected.extraction.sheets;
+    if sheets.iter().any(|other| other["name"] == sheet) {
+        return Ok(());
+    }
+    let recorded = &inspected.mappings["operations"];
+    Err(sheet_not_found(sheet, sheets, recorded))
+}
+
+/// Gives the sheets of `extraction` what `beside` ([`Store::beside_cells`])
+/// tells of them. A drawing keeps its picture, and one export adds is none
+/// of the original's to name.
+fn place_beside_cells(extraction: &mut crate::extraction::Extraction, beside: &Value) {
+    for sheet in &mut extraction.sheets {
+        let held = sheet["name"].as_str().and_then(|name| beside.get(name));
+        let Some(held) = held else {
+            continue;
+        };
+        for member in BESIDE_CELLS {
+            // One the workbook does not have is not told as none.
+            if held[member].is_null() {
+                sheet.fields.as_object_mut().map(|f| f.remove(member));
+            } else {
+                sheet.fields[member] = held[member].clone();
+            }
+        }
+        // Links and tables are held as lines.
+        let listed = crate::extraction::Lists::take(&mut sheet.fields);
+        for (key, lines) in listed.iter() {
+            sheet.lists.set(key, Some(lines.clone()));
+        }
+        let now: HashMap<&str, &Value> = held["drawings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|drawing| Some((drawing["id"].as_str()?, drawing)))
+            .collect();
+        if let Some(drawings) = sheet.fields["drawings"].as_array_mut() {
+            drawings.retain_mut(|drawing| {
+                let Some(now) = drawing["id"].as_str().and_then(|id| now.get(id)) else {
+                    return false;
+                };
+                for member in ["anchor", "transform", "text"] {
+                    if let Some(value) = now.get(member) {
+                        drawing[member] = value.clone();
+                    }
+                }
+                true
+            });
+        }
+    }
+}
+
 /// Makes the cells of the `reading` of an extraction the cells the sheets
 /// and pages show now: each at its address after the row, column and cell
 /// operations recorded, with the value the content holds for it, without the
 /// cells deleted or emptied, and with the cells given values since (those of
 /// inserted rows and columns among them). A formula is the one the content
 /// holds, its references where the cells they name are now, as export
-/// writes it; one edited or given since has no value until Excel calculates
-/// it. A value edit names a cell by the address read here. The merges and
-/// tables of each sheet move with their cells; those operations add are not
-/// listed. A number given since has the number format of its cell in the
-/// workbook `written` with every change, which tells a date.
+/// writes it; one edited or given since, or that reads a cell changed, has
+/// no value until Excel calculates it. A value edit names a cell by the
+/// address read here. Without `beside` ([`Store::beside_cells`]), which holds
+/// them and those formulas, the merges and tables of each sheet are moved
+/// with their cells here, and no formula of a workbook has a value, nor has a
+/// cell one fills. Each cell
+/// has the number format the operations leave it, one that held nothing that
+/// of `blank`, which tells a date given since.
 fn shown_reading(
     dir: &Path,
     inspected: &Inspection,
     reading: &mut Value,
-    written: impl Fn() -> Result<excel::Workbook>,
+    beside: Option<&Value>,
+    blank: view::BlankCells,
 ) -> Result<()> {
     let operated = inspected.operated();
-    let operations = excel::parse_operations(
-        inspected.mappings["operations"]
-            .as_array()
-            .map_or(&[], Vec::as_slice),
-        &operated.sheets,
-    )?;
-    if operations.is_empty() && !inspected.content_edited {
+    let recorded = inspected.mappings["operations"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let recorded = (
+        excel::parse_operations(recorded, &operated.sheets)?,
+        excel::parse_format_operations(recorded, &operated.sheets)?,
+    );
+    let (operations, formats) = &recorded;
+    if operations.is_empty() && formats.is_empty() && !inspected.content_edited {
         return Ok(());
     }
+    // The cells of other documents have no number formats.
+    let number_formats = identity::is_excel(&inspected.extraction)
+        .then(|| view::NumberFormatsNow::new(inspected, &recorded, blank))
+        .transpose()?;
+    let give_format = |sheet: &str, address: &str, cell: &mut Value| -> Result<()> {
+        let Some(formats) = &number_formats else {
+            return Ok(());
+        };
+        let format = formats.of(sheet, excel::cell_coordinate(address)?)?;
+        if format != "General" {
+            cell["number_format"] = json!(format);
+        } else if let Some(cell) = cell.as_object_mut() {
+            cell.remove("number_format");
+        }
+        Ok(())
+    };
+    let formatted: HashSet<&str> = (operations.iter().map(|o| o.sheet.as_str()))
+        .chain(formats.iter().map(|o| o.sheet.as_str()))
+        .collect();
     let mut pages = BTreeMap::new();
     let mut held = HashSet::default();
     for (index, sheet) in operated.sheets.iter().enumerate() {
@@ -1168,7 +1654,7 @@ fn shown_reading(
     let mut current: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
     // What the cells given a value or a formula since show, by address.
     let mut added: BTreeMap<&str, BTreeMap<String, Value>> = BTreeMap::new();
-    let formulas = shown_formulas(dir, inspected, &operations)?;
+    let formulas = shown_formulas(dir, inspected, operations)?;
     for ((sheet, address), formula) in &formulas {
         if !formula.original {
             let cell = json!({"address":address,"value":null,"formula":formula.now});
@@ -1195,7 +1681,7 @@ fn shown_reading(
             && let Some(sheet) = pages.get(page)
             && !field.value.is_null()
             && let Some(target) = entry.target()?
-            && let Ok(Some(address)) = target.shown_at(&operations)
+            && let Ok(Some(address)) = target.shown_at(operations)
         {
             let cell = json!({"address":address,"value":field.value});
             added.entry(*sheet).or_default().insert(address, cell);
@@ -1206,9 +1692,7 @@ fn shown_reading(
         Some(Value::Object(sheets)) => sheets.values_mut().collect(),
         _ => vec![],
     };
-    let renamed = object_edit::renamed_sheets(inspected);
-    let mut book: Option<Option<excel::Workbook>> = None;
-    let coordinates = excel::CoordinateMap::new(&operations);
+    let coordinates = excel::CoordinateMap::new(operations);
     for sheet in sheets {
         let Some(name) = sheet["name"].as_str().map(str::to_owned) else {
             continue;
@@ -1218,7 +1702,16 @@ fn shown_reading(
             .iter()
             .filter(|operation| operation.sheet == name)
             .collect();
-        if let Some(Value::Array(merges)) = sheet.get_mut("merges") {
+        let placed = beside.is_some();
+        let uncalculated: Option<HashSet<&str>> = beside
+            .and_then(|beside| beside[name]["uncalculated"].as_array())
+            .map(|cells| cells.iter().filter_map(Value::as_str).collect());
+        // Where it cannot be told which results are left, none is.
+        let filled = match uncalculated {
+            None => Some(excel::FilledRanges::new(sheet, &[])?),
+            Some(_) => None,
+        };
+        if let Some(Value::Array(merges)) = sheet.get_mut("merges").filter(|_| !placed) {
             let mut moved = vec![];
             for range in merges.iter().filter_map(Value::as_str) {
                 // A merge left with one cell is none.
@@ -1232,7 +1725,7 @@ fn shown_reading(
             *merges = moved;
         }
         // A table reaches over the rows and columns inserted within it.
-        if let Some(Value::Array(tables)) = sheet.get_mut("tables") {
+        if let Some(Value::Array(tables)) = sheet.get_mut("tables").filter(|_| !placed) {
             let mut shown = vec![];
             for mut table in std::mem::take(tables) {
                 if let Some(range) = table["range"].as_str() {
@@ -1249,20 +1742,8 @@ fn shown_reading(
         let Some(Value::Array(cells)) = sheet.get_mut("cells") else {
             continue;
         };
-        if let Some(cells) = added.get_mut(name)
-            && cells.values().any(|cell| cell["value"].is_number())
-            // Changes the writer refuses are told by check, not here.
-            && let Some(book) = book.get_or_insert_with(|| written().ok())
-        {
-            for (address, format) in book.number_formats(renamed.get(name).copied().unwrap_or(name))
-            {
-                if let Some(cell) = cells.get_mut(address)
-                    && cell["value"].is_number()
-                    && format != "General"
-                {
-                    cell["number_format"] = json!(format);
-                }
-            }
+        for (address, cell) in added.get_mut(name).into_iter().flatten() {
+            give_format(name, address, cell)?;
         }
         let mut shown = vec![];
         for mut cell in std::mem::take(cells) {
@@ -1284,12 +1765,24 @@ fn shown_reading(
             if let Some(text) = cell["formula"].as_str() {
                 let (formula, edited) = match formulas.get(&(name.to_owned(), now.clone())) {
                     Some(formula) => (formula.now.clone(), formula.edited),
-                    None => (excel::rewrite_formula(text, name, &operations)?, false),
+                    None => (excel::rewrite_formula(text, name, operations)?, false),
                 };
                 cell["formula"] = json!(formula);
-                if edited {
+                if edited || uncalculated.is_none() {
                     cell["value"] = Value::Null;
                 }
+            }
+            // A cell an array formula fills holds a result as well.
+            let unknown = match (&uncalculated, &filled) {
+                (Some(cells), _) => cells.contains(now.as_str()),
+                (None, Some(filled)) => filled.at(excel::coordinate(&address)?).is_some(),
+                (None, None) => false,
+            };
+            if unknown {
+                cell["value"] = Value::Null;
+            }
+            if formatted.contains(name) {
+                give_format(name, &now, &mut cell)?;
             }
             cell["address"] = json!(now);
             shown.push(cell);
@@ -1413,12 +1906,37 @@ fn shown_formulas(
     Ok(shown)
 }
 
-fn edit_base(inspected: &Inspection) -> Value {
-    let text = inspected.extraction["parser"]
-        .as_str()
-        .is_some_and(|parser| parser.split(';').any(|part| part == "native-text/1"));
-    json!({"base":inspected.fingerprint,"source_sha256":inspected.meta["source"]["sha256"],
-        "values":!text,"edited":inspected.content_edited})
+impl Store {
+    /// The base and source_sha256 a value edit of the document `inspected`
+    /// gives, which a reading returns: agents read the document, then ran check
+    /// for these alone. `values` tells whether documents values edits it: a text
+    /// document is edited in its original. `edited` tells whether its content
+    /// differs from what was extracted of the original, which a reading of the
+    /// extraction does not show. `since`, if any, tells what became of
+    /// the original since ([`Store::original_since`]): no edit takes such a
+    /// document until its original is imported again.
+    fn edit_base(&self, inspected: &Inspection) -> Result<Value> {
+        let text = inspected.extraction["parser"]
+            .as_str()
+            .is_some_and(|parser| parser.split(';').any(|part| part == "native-text/1"));
+        let mut base = json!({"base":inspected.fingerprint,"source_sha256":inspected.meta["source"]["sha256"],
+            "values":!text,"edited":inspected.content_edited});
+        if let Some((message, next)) =
+            self.original_since(&inspected.meta, inspected.source_current)?
+        {
+            base["since"] = json!({"message":message,"next_actions":next});
+        }
+        Ok(base)
+    }
+}
+
+/// Whether the document `id` is at or below `scope`, a document or folder
+/// ID; every document is below an empty one.
+fn within(id: &str, scope: &str) -> bool {
+    scope.is_empty()
+        || id
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether `id` is a key of the documents of a search reply, as `d1`.
@@ -1427,21 +1945,54 @@ fn search_key(id: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Why `id` names no document or folder, when no document has its name:
-/// agents gave a key of a search reply's documents as a document's ID.
-fn no_such_id(id: &str) -> String {
-    if search_key(id) {
-        format!(
-            "no document or folder of that ID: {id} is no document ID but, in a search reply, the key under documents of a document found, which that reply alone uses; give the document_id listed under it (documents status lists the document IDs)"
-        )
-    } else {
-        "no document or folder of that ID; documents status lists the document IDs".to_owned()
+/// Those of `known`, document IDs, whose file name is that of `id`, in
+/// whatever folder. A name without its extension names the documents it is
+/// the stem of: agents gave order for order.xlsx.
+fn same_named<'a>(known: &'a [String], id: &str) -> Vec<&'a str> {
+    let file = id.rsplit('/').next().unwrap_or(id).to_lowercase();
+    known
+        .iter()
+        .map(String::as_str)
+        .filter(|known| {
+            let name = known.rsplit('/').next().unwrap_or(known).to_lowercase();
+            name == file || name.rsplit_once('.').is_some_and(|(stem, _)| stem == file)
+        })
+        .take(5)
+        .collect()
+}
+
+/// Those of `known`, the IDs of the documents, that `id`, none of them, may
+/// have meant.
+fn near_named(known: &[String], id: &str) -> String {
+    match same_named(known, id).as_slice() {
+        [] => "documents status lists the document IDs".to_owned(),
+        near => format!("the documents of that name are {}", near.join(", ")),
     }
+}
+
+/// Why `id` is none of `known`, the IDs of the documents, and those it may
+/// have meant.
+fn not_among(known: &[String], id: &str) -> String {
+    if search_key(id) {
+        return no_such_id(id);
+    }
+    format!(
+        "no document or folder of that ID; {}",
+        near_named(known, id)
+    )
+}
+
+/// Why `id`, a key of a search reply's documents ([`search_key`]), names no
+/// document or folder: agents gave one as a document's ID.
+fn no_such_id(id: &str) -> String {
+    format!(
+        "no document or folder of that ID: {id} is no document ID but, in a search reply, the key under documents of a document found, which that reply alone uses; give the document_id listed under it (documents status lists the document IDs)"
+    )
 }
 
 /// Keeps of `layout` the pages of those IDs or sheet names `pages`; every
 /// page when `pages` is empty. A name no page has is refused with the pages.
-fn keep_pages(id: &str, layout: &mut Layout, pages: &[String]) -> Result<()> {
+fn keep_pages(id: &str, layout: &mut Layout, pages: &[String], recorded: &Value) -> Result<()> {
     if pages.is_empty() {
         return Ok(());
     }
@@ -1474,14 +2025,17 @@ fn keep_pages(id: &str, layout: &mut Layout, pages: &[String]) -> Result<()> {
                 })
                 .collect();
             all.sort();
-            let all: Vec<String> = all
+            let all: Vec<(String, &str)> = all
                 .iter()
-                .map(|(number, name, page)| match number {
-                    &u32::MAX => format!("{name} ({page})"),
-                    number => format!("{number}: {name}"),
+                .map(|&(number, name, page)| {
+                    let shown = match number {
+                        u32::MAX => format!("{name} ({page})"),
+                        number => format!("{number}: {name}"),
+                    };
+                    (shown, name)
                 })
                 .collect();
-            return Err(no_page(id, name, &all));
+            return Err(no_page(id, name, &all, recorded));
         }
     }
     layout
@@ -1490,12 +2044,25 @@ fn keep_pages(id: &str, layout: &mut Layout, pages: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The refusal of `--page name`, which names none of the pages `listed`.
-fn no_page(id: &str, name: &str, listed: &[String]) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{id} has no page {name}: give --sheet a page's name or number; its pages are {}",
-        listed.join(", ")
-    )
+/// The refusal of `--sheet name`, which names none of the pages `listed` (as
+/// told and by name) of the document `id` under the operations `recorded`.
+fn no_page(id: &str, name: &str, listed: &[(String, &str)], recorded: &Value) -> anyhow::Error {
+    let why = why_no_sheet(name, recorded.as_array().into_iter().flatten())
+        .map(|why| format!("{why}. Otherwise "))
+        .unwrap_or_default();
+    let (shown, sheets): (Vec<&str>, Vec<&str>) = listed
+        .iter()
+        .map(|(shown, name)| (shown.as_str(), *name))
+        .unzip();
+    Rejection(json!({
+        "code":"sheet_not_found",
+        "message":format!(
+            "{id} has no page {name}: {why}give --sheet a page's name or number; its pages are {}",
+            shown.join(", ")
+        ),
+        "sheets":sheets,
+    }))
+    .into()
 }
 
 /// The sheets of `extraction` that `pages` name, by their name or their
@@ -1506,6 +2073,7 @@ fn extraction_pages<'a>(
     extraction: &'a crate::extraction::Extraction,
     original: &crate::extraction::Extraction,
     pages: &[String],
+    recorded: &Value,
 ) -> Result<std::borrow::Cow<'a, crate::extraction::Extraction>> {
     if pages.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(extraction));
@@ -1525,26 +2093,58 @@ fn extraction_pages<'a>(
     };
     for name in pages {
         if !extraction.sheets.iter().any(|sheet| named(name, sheet)) {
-            let all: Vec<String> = extraction
+            let all: Vec<(String, &str)> = extraction
                 .sheets
                 .iter()
                 .map(|sheet| {
                     let own = sheet["name"].as_str().unwrap_or("");
-                    match numbers.get(own) {
+                    let shown = match numbers.get(own) {
                         Some(number) => format!("{number}: {own}"),
                         None => own.to_owned(),
-                    }
+                    };
+                    (shown, own)
                 })
                 .collect();
-            return Err(no_page(id, name, &all));
+            return Err(no_page(id, name, &all, recorded));
         }
+    }
+    // The pictures the pages read show, and those only others show, which
+    // are no part of the reading.
+    let (mut here, mut elsewhere) = (HashSet::default(), HashSet::default());
+    let mut read_numbers = HashSet::default();
+    for sheet in &extraction.sheets {
+        let read = pages.iter().any(|name| named(name, sheet));
+        if read && let Some(number) = numbers.get(sheet["name"].as_str().unwrap_or("")) {
+            read_numbers.insert(*number as u64);
+        }
+        let list = |key: &str| sheet[key].as_array().into_iter().flatten();
+        let shown = if read { &mut here } else { &mut elsewhere };
+        shown.extend(list("drawings").filter_map(|drawing| drawing["image"]["asset"].as_str()));
+        shown.extend(list("images").filter_map(|image| image["asset"].as_str()));
     }
     let mut kept = extraction.clone();
     kept.sheets
         .retain(|sheet| pages.iter().any(|name| named(name, sheet)));
+    if let Some(assets) = kept.fields["assets"].as_array_mut() {
+        assets.retain(|asset| {
+            // A picture of a PDF names the pages it is on.
+            if let Some(on) = asset["pages"].as_array() {
+                return on.iter().any(|page| {
+                    page.as_u64()
+                        .is_some_and(|page| read_numbers.contains(&page))
+                });
+            }
+            asset["path"]
+                .as_str()
+                .is_none_or(|path| here.contains(path) || !elsewhere.contains(path))
+        });
+    }
     Ok(std::borrow::Cow::Owned(kept))
 }
 
+/// The `document-elements` read of `layout`, the interpreted layout of the
+/// document `id` or of its proposal, made as it is written: the fonts of
+/// every table cell resolved held several times the memory of the layout.
 fn elements_view<'a>(
     id: &'a str,
     proposal: bool,
@@ -1560,18 +2160,53 @@ fn elements_view<'a>(
     ]))
 }
 
+/// Places in content pages, by page: the block, row and column of each.
+type HeldPlaces = HashMap<String, HashSet<(String, String, String)>>;
+
+/// Where the content of `inspected` holds the values of `cells`, by sheet and
+/// address in the original. Reads every entry when there are any.
+fn held_places(
+    inspected: &Inspection,
+    cells: &HashMap<String, HashSet<String>>,
+) -> Result<HeldPlaces> {
+    let mut places = HeldPlaces::default();
+    if cells.values().all(HashSet::is_empty) {
+        return Ok(places);
+    }
+    for entry in inspected.entries() {
+        if let (Some(MappingTarget::Cell { sheet, cell }), Some(position)) =
+            (entry.target()?, entry.position()?)
+            && cells.get(sheet).is_some_and(|cells| cells.contains(cell))
+        {
+            places.entry(entry.page()?.to_owned()).or_default().insert((
+                entry.block()?.to_owned(),
+                position.row.to_owned(),
+                position.column.to_owned(),
+            ));
+        }
+    }
+    Ok(places)
+}
+
 /// The value each element of a document holds, as its content gives it:
 /// agents read an element's ID, then read the document again for its text.
 pub(super) struct ElementValues {
     /// The content page of each page read, by page ID.
     pages: HashMap<String, elements::GridPage>,
+    /// Where they hold results that are not known now ([`held_places`]).
+    unknown: HeldPlaces,
 }
 
 impl ElementValues {
     /// The values of the pages of `layout`, of the document `inspected` in
     /// `dir`: only their content pages are read, which an inspection of
     /// files it found valid before does not read.
-    fn read(dir: &Path, inspected: &Inspection, layout: &Layout) -> Result<Self> {
+    fn read(
+        dir: &Path,
+        inspected: &Inspection,
+        layout: &Layout,
+        unknown: HeldPlaces,
+    ) -> Result<Self> {
         let mut pages = HashMap::default();
         for page in layout.sheets.keys() {
             let Some(name) = inspected.page_files.get(page) else {
@@ -1584,7 +2219,7 @@ impl ElementValues {
                 .with_context(|| name.clone())?;
             pages.insert(page.clone(), grid);
         }
-        Ok(Self { pages })
+        Ok(Self { pages, unknown })
     }
 
     /// The text, number or boolean the element `id` of `page`, looked up in
@@ -1605,6 +2240,11 @@ impl ElementValues {
         let Some((row, column)) = lookup.place(&block, &row, &column)? else {
             return Ok(None);
         };
+        let place = (block, row, column);
+        if (self.unknown.get(page)).is_some_and(|places| places.contains(&place)) {
+            return Ok(None);
+        }
+        let (block, row, column) = place;
         Ok(self
             .pages
             .get(page)
@@ -1806,6 +2446,44 @@ fn hashed_as_text(path: &Path) -> bool {
 
 #[cfg(test)]
 mod shown_reading_tests {
+    /// A page is read with its own pictures: not those other pages show, but
+    /// one no page is known to.
+    #[test]
+    fn a_page_is_read_with_the_pictures_it_shows() {
+        let asset = |name: &str| super::json!({"path":name,"sha256":name,"ocr":{}});
+        let mut paged = asset("d.png");
+        paged["pages"] = super::json!([1, 3]);
+        let sheet = |name: &str, drawn: &str, linked: &str| {
+            super::json!({"name":name,"state":"visible",
+                "drawings":[{"id":drawn,"image":{"asset":drawn}}],"images":[{"asset":linked}]})
+        };
+        let extraction = crate::extraction::sample(super::json!({
+            "schema_version":crate::extraction::SCHEMA_VERSION,"document_id":"a",
+            "source":{"path":"a","sha256":"0"},"parser":"test","findings":[],
+            "assets":[asset("a.png"),asset("b.png"),asset("c.png"),paged,asset("e.png")],
+            "sheets":[sheet("甲","a.png","b.png"),sheet("乙","a.png","c.png")]}));
+        for (page, shown) in [
+            ("甲", &["a.png", "b.png", "d.png", "e.png"][..]),
+            ("2", &["a.png", "c.png", "e.png"]),
+        ] {
+            let read = super::extraction_pages(
+                "a",
+                &extraction,
+                &extraction,
+                &[page.to_owned()],
+                &Value::Null,
+            )
+            .unwrap();
+            let kept: Vec<&str> = read["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|asset| asset["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(kept, shown, "{page}");
+        }
+    }
+
     use super::sheet_edit::Position;
     use super::test_project::*;
     use super::*;
@@ -1901,7 +2579,8 @@ mod shown_reading_tests {
         assert_eq!(project.read("S"), project.shown("S"));
     }
 
-    /// The result the original keeps for a formula is not that of another.
+    /// The result the original keeps for a formula is not that of another,
+    /// nor its own once a cell it is calculated from is changed.
     #[test]
     fn a_formula_edited_is_read_without_a_value() {
         let project = Project::orders();
@@ -1910,18 +2589,22 @@ mod shown_reading_tests {
                 {"sheet":"S","cell":"C2","before":"=B2*10","after":"=B2*11"},
             ]))
             .unwrap();
-        let (reading, _) = project.store.extraction_view(BOOK, false, &[]).unwrap();
-        let cell = |address: &str| {
-            array(&reading["sheets"][0]["cells"])
-                .unwrap()
-                .iter()
-                .find(|cell| cell["address"] == address)
-                .unwrap()
-                .clone()
+        let cell = |sheet: usize, address: &str| {
+            let (reading, _) = project.store.extraction_view(BOOK, false, &[]).unwrap();
+            let cells = array(&reading["sheets"][sheet]["cells"]).unwrap();
+            let cell = cells.iter().find(|cell| cell["address"] == address);
+            cell.unwrap().clone()
         };
-        assert_eq!(cell("C2")["formula"], "B2*11");
-        assert!(cell("C2")["value"].is_null());
-        assert!(!cell("C3")["value"].is_null());
+        assert_eq!(cell(0, "C2")["formula"], "B2*11");
+        assert!(cell(0, "C2")["value"].is_null());
+        assert!(!cell(0, "C3")["value"].is_null());
+        assert!(!cell(1, "A1")["value"].is_null());
+        // Through C3 to the other sheet.
+        project
+            .values(json!([{"sheet":"S","cell":"B3","before":3,"after":4}]))
+            .unwrap();
+        assert!(cell(0, "C3")["value"].is_null());
+        assert!(cell(1, "A1")["value"].is_null());
     }
 }
 

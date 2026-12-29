@@ -83,17 +83,22 @@ pub fn regions(config: &Value, doc: &str, packet: &Value) -> Result<Vec<Value>> 
         for v in arr(&r["sources"])?.iter().chain(arr(&r["context"])?) {
             let value = s(v)?.to_owned();
             ensure!(
-                known.contains(&value) && local.insert(value),
-                "unknown or duplicate region source"
+                known.contains(&value) && local.insert(value.clone()),
+                "unknown or duplicate region source: {value}"
             );
         }
         for v in arr(&r["sources"])? {
-            ensure!(seen.insert(s(v)?.to_owned()), "overlapping regions");
+            ensure!(
+                seen.insert(s(v)?.to_owned()),
+                "overlapping regions: {} is in two of them",
+                s(v)?
+            );
         }
     }
     ensure!(
         seen == known,
-        "regions must audit every source exactly once"
+        "regions must audit every source exactly once: they leave out {}",
+        super::submission::left_out(&known, &seen)
     );
     Ok(regions.clone())
 }
@@ -702,7 +707,7 @@ pub fn expand(
         obj(request)?.len() == 3
             && request["base"] == fingerprint(base)
             && scope["base"] == request["base"]
-            && !s(&request["reason"])?.trim().is_empty(),
+            && !crate::data::blank(s(&request["reason"])?),
         "invalid context request"
     );
     let indexes = |v: &Value| -> Result<BTreeSet<usize>> {
@@ -1068,6 +1073,29 @@ mod tests {
 
     fn prepare(base: &Value, keys: &BTreeSet<String>, findings: Value) -> Result<Value> {
         Items::new(base)?.scope(keys, findings)
+    }
+
+    #[test]
+    fn a_region_plan_is_refused_by_the_sources_at_fault() {
+        let packet =
+            json!({"packet":"p","sources":{"columns":["ref"],"rows":[["s1"],["s2"],["s3"]]}});
+        let plan = |regions: Value| {
+            let config = json!({"a.xlsx":{"packet":"p","regions":regions}});
+            super::regions(&config, "a.xlsx", &packet).map_err(|error| error.to_string())
+        };
+        let of = |sources: Value| json!({"sources":sources,"context":[]});
+        assert!(plan(json!([of(json!(["s1", "s2"])), of(json!(["s3"]))])).is_ok());
+        for (regions, told) in [
+            (json!([of(json!(["s1"]))]), "they leave out s2, s3"),
+            (json!([of(json!(["s1", "s9"]))]), "region source: s9"),
+            (
+                json!([of(json!(["s1", "s2"])), of(json!(["s2", "s3"]))]),
+                "s2 is in two of them",
+            ),
+        ] {
+            let error = plan(regions).unwrap_err();
+            assert!(error.ends_with(told), "{error}");
+        }
     }
 
     #[test]

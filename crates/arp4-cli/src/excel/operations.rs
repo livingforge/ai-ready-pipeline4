@@ -11,7 +11,7 @@ pub(super) fn operation_header(
     let sheet = string(&value["sheet"])?;
     ensure!(sheet_names.contains(sheet), "unknown operation sheet");
     ensure!(
-        !string(&value["reason"])?.trim().is_empty(),
+        !crate::data::blank(string(&value["reason"])?),
         "operation reason required"
     );
     Ok((id.to_owned(), sheet.to_owned()))
@@ -389,6 +389,13 @@ pub fn parse_format_operations(
             Value::String(text) if text == "auto" => Some(None),
             height => Some(Some(height.as_f64().context("row height must be points")?)),
         };
+        if let Some(code) = value["number_format"].as_str() {
+            super::number_format::check(code).with_context(|| {
+                format!(
+                    "the number format of operation {id}; documents operations remove takes it back"
+                )
+            })?;
+        }
         let borders = value["borders"]
             .as_array()
             .into_iter()
@@ -447,7 +454,8 @@ pub fn parse_operations(
         .map(|sheet| string(&sheet.fields()["name"]).map(str::to_owned))
         .collect::<Result<_>>()?;
     let mut ids = BTreeSet::new();
-    let mut operations = Vec::with_capacity(values.len());
+    let mut operations: Vec<StructuralOperation> = Vec::with_capacity(values.len());
+    let mut unmerged = Unmerged::new(values);
     for value in values {
         // Slide operations name slides, not sheets, and sheet operations add
         // sheets; they are parsed on their own.
@@ -457,7 +465,9 @@ pub fn parse_operations(
             continue;
         }
         let (id, sheet) = operation_header(value, &sheet_names, &mut ids)?;
-        if let Some(operation) = cell_shift(value, &id, &sheet)? {
+        unmerged.follow(&operations)?;
+        if let Some(mut operation) = cell_shift(value, &id, &sheet)? {
+            operation.unmerged = unmerged.ranges(&sheet)?;
             operations.push(operation);
             continue;
         }
@@ -469,9 +479,11 @@ pub fn parse_operations(
             "move_columns" => OperationKind::MoveColumns {
                 to: u32::try_from(value["to"].as_u64().context("move to must be integer")?)?,
             },
-            "add_image" | "add_drawing" | "format_cells" | "copy_cells" | "place_drawing" => {
+            "format_cells" | "copy_cells" => {
+                unmerged.record(value, &sheet)?;
                 continue;
             }
+            "add_image" | "add_drawing" | "place_drawing" => continue,
             kind if PICTURE_KINDS.contains(&kind) => continue,
             kind if super::cell_objects::KINDS.contains(&kind) => continue,
             other => bail!("unsupported Excel operation: {other}"),
@@ -524,6 +536,11 @@ pub fn parse_operations(
         }
         let style_rows = u32::try_from(value["style_rows"].as_u64().unwrap_or(1))?;
         let merges = value["merges"].as_bool().unwrap_or(false);
+        let style_above = value["style_above"].as_bool().unwrap_or(false);
+        ensure!(
+            !style_above || kind == OperationKind::InsertRows && at > 1 && style_rows == 1,
+            "style_above applies to insert_rows under another row, without style_rows"
+        );
         if style_rows != 1 || merges {
             let style_from = style_from.context("style_rows and merges need style_from")?;
             ensure!(
@@ -546,12 +563,89 @@ pub fn parse_operations(
             count,
             style_from,
             style_rows,
+            style_above,
             merges,
             vba_unchanged: value["vba_unchanged"].as_bool().unwrap_or(false),
             band: None,
+            unmerged: vec![],
         });
     }
     Ok(operations)
+}
+
+/// The ranges of each sheet whose merges format operations took apart, as the
+/// row and column operations recorded since leave them. Followed only on the
+/// sheets where cells are shifted within a band, which these are for.
+struct Unmerged<'v> {
+    sheets: BTreeMap<&'v str, Vec<Area>>,
+    /// How many operations the ranges were followed through.
+    through: usize,
+}
+
+impl<'v> Unmerged<'v> {
+    fn new(values: &'v [Value]) -> Self {
+        let shifting = values
+            .iter()
+            .filter(|value| {
+                matches!(
+                    value["kind"].as_str(),
+                    Some("insert_cells" | "delete_cells")
+                )
+            })
+            .filter_map(|value| value["sheet"].as_str());
+        Self {
+            sheets: shifting.map(|sheet| (sheet, vec![])).collect(),
+            through: 0,
+        }
+    }
+
+    /// Follows the ranges through the operations recorded since.
+    fn follow(&mut self, operations: &[StructuralOperation]) -> Result<()> {
+        for (index, operation) in operations.iter().enumerate().skip(self.through) {
+            let Some(ranges) = self.sheets.get_mut(operation.sheet.as_str()) else {
+                continue;
+            };
+            let mut moved = Vec::with_capacity(ranges.len());
+            for &range in ranges.iter() {
+                let before = &operations[..index];
+                let (own, alike) =
+                    super::formatting::through(range, operation, before, Some(false))?;
+                moved.extend(own.into_iter().chain(alike));
+            }
+            *ranges = moved;
+        }
+        self.through = operations.len();
+        Ok(())
+    }
+
+    /// Notes what the format or copy `value` does to the merges of `sheet`.
+    fn record(&mut self, value: &Value, sheet: &str) -> Result<()> {
+        let Some(ranges) = self.sheets.get_mut(sheet) else {
+            return Ok(());
+        };
+        let area = Area::parse(string(&value["range"])?)?;
+        match (value["merge"].as_bool(), value["to"].as_str()) {
+            (Some(false), _) => ranges.push(area),
+            // Cells merged since are held by that merge.
+            (Some(true), _) => ranges.retain(|range| !super::coordinates::overlap(*range, area)),
+            (None, Some(to)) => {
+                let ((first, last), (top, bottom)) = super::painting::span_of(area)?;
+                let (column, row) = coordinate(to)?;
+                let pasted = Area {
+                    columns: Some((column, column.saturating_add(last - first))),
+                    rows: Some((row, row.saturating_add(bottom - top))),
+                };
+                ranges.retain(|range| !super::coordinates::overlap(*range, pasted));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn ranges(&self, sheet: &str) -> Result<Vec<String>> {
+        let ranges = self.sheets.get(sheet).into_iter().flatten();
+        ranges.map(Area::render).collect()
+    }
 }
 
 /// An `insert_cells` or `delete_cells` operation as the row or column
@@ -597,9 +691,11 @@ fn cell_shift(value: &Value, id: &str, sheet: &str) -> Result<Option<StructuralO
         count: last - at + 1,
         style_from: None,
         style_rows: 1,
+        style_above: false,
         merges: false,
         vba_unchanged: value["vba_unchanged"].as_bool().unwrap_or(false),
         band: Some(band),
+        unmerged: vec![],
     }))
 }
 
@@ -639,7 +735,7 @@ pub fn recorded_on_rows(
         if operation.sheet != sheet {
             continue;
         }
-        if let CellObjectKind::Copy { to } = &operation.kind {
+        if let CellObjectKind::Copy { to, .. } = &operation.kind {
             recorded.push((operation.id.clone(), to.clone(), operation.preceding));
         }
         recorded.push((operation.id, operation.range, operation.preceding));
@@ -793,9 +889,11 @@ mod tests {
                 count: 2,
                 style_from: None,
                 style_rows: 1,
+                style_above: false,
                 merges: false,
                 vba_unchanged: false,
                 band: None,
+                unmerged: vec![],
             }
         );
         for (kind, at, count) in [

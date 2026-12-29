@@ -223,6 +223,9 @@ pub struct Shown {
     pub original: Option<Box<Value>>,
     /// The value is a formula, written `=…`.
     pub formula: bool,
+    /// The result the original holds is not that of the content: a cell it is
+    /// calculated from has changed.
+    pub unknown: bool,
     /// The font the content gives the value, as the original's font is
     /// written; none for the original's.
     pub font: Option<Arc<Value>>,
@@ -723,6 +726,7 @@ mod tests {
             value: serde_json::json!(value),
             original: None,
             formula: false,
+            unknown: false,
             font: None,
             font_changed: false,
         };
@@ -764,6 +768,7 @@ mod tests {
             value: serde_json::json!("新"),
             original: Some(Box::new(serde_json::json!("旧"))),
             formula: false,
+            unknown: false,
             font: None,
             font_changed: false,
         };
@@ -773,6 +778,7 @@ mod tests {
                 value: serde_json::json!("同"),
                 original: None,
                 formula: false,
+                unknown: false,
                 font: None,
                 font_changed: false,
             }

@@ -213,7 +213,7 @@ pub fn validate_visuals(extraction: &Extraction, value: &Value) -> Result<Vec<Va
 }
 
 pub fn visual_ready(v: &Value) -> bool {
-    let nonempty = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    let nonempty = |value: &Value| value.as_str().is_some_and(|s| !crate::data::blank(s));
     v["state"] == "read"
         && nonempty(&v["actor"])
         && nonempty(&v["description"])

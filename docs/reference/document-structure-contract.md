@@ -65,6 +65,7 @@
 | <code>/$defs/correction_journal/properties/carried/properties/affected/items/properties/id</code> | <code>{"$ref":"#/$defs/text"}</code> |
 | <code>/$defs/correction_journal/properties/carried/properties/affected/items/properties/kind</code> | <code>{"enum":["element","visual","region"]}</code> |
 | <code>/$defs/correction_journal/properties/carried/properties/affected/items/properties/reason</code> | <code>{"enum":["moved","added","removed","changed","inferred","parent_removed"]}</code> |
+| <code>/$defs/correction_journal/properties/carried/properties/as_inferred</code> | <code>{"const":true,"description":"Given when nobody had recorded an interpretation of the version before: what was carried is what ARP inferred of it, no work of a reader an import must keep."}</code> |
 | <code>/$defs/correction_journal/properties/carried/properties/by</code> | <code>{"enum":["apply","alignment"]}</code> |
 | <code>/$defs/correction_journal/properties/carried/properties/moved</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/$defs/correction_journal/properties/carried/properties/operations</code> | <code>{"$ref":"#/$defs/ids"}</code> |

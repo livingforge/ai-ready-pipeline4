@@ -20,14 +20,16 @@ pub fn render(
 }
 
 /// A place of a sheet to render: a range of it, its used range when none;
-/// or with `rows`, only those rows and the heading of their table above
-/// them, the rows between them hidden, from column A to the right of the
-/// sheet's cells (at most 30 columns) or of the range when it goes further.
+/// or with `rows`, only those rows and the `heading` rows above them, the
+/// rows between them hidden, from column A to the right of the sheet's cells
+/// (at most 30 columns) or of the range when it goes further.
 #[derive(Clone, Copy)]
 pub struct SheetPlace<'a> {
     pub sheet: &'a str,
     pub range: Option<&'a str>,
     pub rows: Option<&'a [u32]>,
+    /// The rows of the headings of the tables `rows` are in.
+    pub heading: &'a [u32],
     /// Grow the range to what a reader sees of it: the merged cells its
     /// edges cut, the text its cells spill to the right and the shapes over
     /// it whole; the shapes and pictures outside the used range too when
@@ -64,7 +66,10 @@ pub fn render_places(
         "render timeout must be 1..600 seconds"
     );
     ensure!(!places.is_empty(), "no place to render");
-    let original = validate_source(source)?;
+    let original = validate_source(source).map_err(|error| {
+        let refused = json!({"stage":"source","message":format!("{error:#}")});
+        Rejection(failed(Some(refused), "", places[0].sheet, places[0].range))
+    })?;
     let stage = tempfile::tempdir()?;
     // Excel opens a copy in the short temporary folder, as it does not open
     // a workbook whose path is too long.
@@ -81,7 +86,7 @@ pub fn render_places(
         .iter()
         .enumerate()
         .map(|(index, place)| {
-            json!({"sheet":place.sheet,"range":place.range,"rows":place.rows,"widen":place.widen,"output":file(index, "png"),
+            json!({"sheet":place.sheet,"range":place.range,"rows":place.rows,"heading":place.heading,"widen":place.widen,"output":file(index, "png"),
                 "result":file(index, "result.json"),"failure":file(index, "failure.json")})
         })
         .collect();
@@ -97,7 +102,7 @@ pub fn render_places(
     let whole = timeout + SECONDS_A_PLACE * (places.len() as u64 - 1);
     let status = crate::office_worker::run("--internal-excel-render", &request_path, &log, whole)?;
     ensure!(
-        hash(&fs::read(source)?) == hash(&original),
+        crate::data::hash_file(source, false)? == hash(&original),
         "original changed during rendering; output discarded"
     );
     // What failed before any place was drawn fails every place.
@@ -169,11 +174,13 @@ fn failed(failure: Option<Value>, log: &str, sheet: &str, range: Option<&str>) -
     };
     let stage = failure["stage"].as_str().map(str::to_owned);
     let budget = stage.as_deref() == Some("budget");
-    failure["code"] = json!(if budget {
-        "render_budget_exceeded"
+    // Each code is written after its member, where the list of codes in the
+    // reference reads it.
+    if budget {
+        failure["code"] = json!("render_budget_exceeded");
     } else {
-        "office_render_failed"
-    });
+        failure["code"] = json!("office_render_failed");
+    }
     let shown = failure["desktop_shown"] != false;
     failure["recovery"] = json!(recovery(
         stage.as_deref(),
@@ -191,7 +198,7 @@ fn recovery(stage: Option<&str>, hresult: Option<&str>, shown: bool) -> &'static
             "The Windows session is locked, or its screen is not shown (the sign-in screen, a disconnected remote session), and Excel copies a picture of a range only while it is: unlock the session or reconnect, then export or render again. Without images, do not apply: tell the user why there are none."
         }
         (Some("budget"), _) => {
-            "Render each range of `tiles` with its own --range, --id and --image; together they show the whole range at full size. When `tiles` is empty, `tiles_needed` is how many images the range would take (0: one row or column alone is too large): give a narrower range, such as the cells the drawing covers."
+            "Render each range of `tiles` by itself with --range, each to an image of its own; together they show the whole range at full size. When `tiles` is empty, `tiles_needed` is how many images the range would take (0: one row or column alone is too large): give a narrower range, such as the cells the drawing covers."
         }
         (Some("copy_picture" | "paste"), Some("0x800A03EC")) => {
             "Another program kept the clipboard open through every try: close clipboard history, sync or monitoring tools, then retry."
@@ -221,7 +228,7 @@ fn recovery(stage: Option<&str>, hresult: Option<&str>, shown: bool) -> &'static
             "Excel did not write a valid PNG; retry, or render a smaller range."
         }
         (Some("source"), _) => {
-            "The workbook cannot be opened in Excel safely (Excel 4.0 macros or data connections)."
+            "ARP does not open this workbook in Excel, for what `message` says, so it makes no image of it: open the file yourself, or have the user open it, and look at the places there."
         }
         _ => "Retry once; if it fails again, render a smaller range and report the `message`.",
     }
@@ -235,7 +242,7 @@ fn recovery(stage: Option<&str>, hresult: Option<&str>, shown: bool) -> &'static
 pub(super) fn validate_source(source: &Path) -> Result<Vec<u8>> {
     const REFUSED: &str =
         "opening workbooks with Excel 4.0 macros or data connections in Excel is unsupported";
-    let original = fs::read(source)?;
+    let original = crate::data::read_original(source)?;
     let mut archive = crate::document_source::office_archive(&original)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -309,6 +316,35 @@ mod tests {
                 .contains("no request")
         );
         assert_eq!(rejection["stage"], Value::Null);
+    }
+
+    /// A workbook ARP does not open in Excel is refused before Excel is
+    /// asked, and the refusal says so and what to do.
+    #[cfg(windows)]
+    #[test]
+    fn a_workbook_not_opened_in_excel_is_refused_with_the_way_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let book = temp.path().join("b.xlsx");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&book).unwrap());
+        zip.start_file(
+            "xl/connections.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        let place = SheetPlace {
+            sheet: "S",
+            range: None,
+            rows: None,
+            heading: &[],
+            widen: false,
+        };
+        let error = render(&book, &place, 1, false).unwrap_err();
+        let payload = crate::data::rejection(&error).unwrap();
+        assert_eq!(payload["code"], "office_render_failed");
+        assert_eq!(payload["stage"], "source");
+        let recovery = payload["recovery"].as_str().unwrap();
+        assert!(recovery.contains("open the file yourself"), "{recovery}");
     }
 
     #[test]

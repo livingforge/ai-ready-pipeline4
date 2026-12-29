@@ -5,6 +5,7 @@
 //! whether the pairs of characters of a query follow one another in it and
 //! whether it holds the query whole, reads its block once.
 
+use anyhow::Context as _;
 use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 
@@ -45,12 +46,15 @@ impl Bodies {
             Some(bodies) => bodies.clone(),
             None => {
                 let mut json = vec![];
-                flate2::read::DeflateDecoder::new(&stored()?[..]).read_to_end(&mut json)?;
+                flate2::read::DeflateDecoder::new(&stored()?[..])
+                    .read_to_end(&mut json)
+                    .context(INVALID)?;
                 let bodies: Arc<Vec<Body>> = Arc::new(
                     json.split(|byte| *byte == b'\n')
                         .filter(|line| !line.is_empty())
-                        .map(|line| Ok(serde_json::from_slice(line)?))
-                        .collect::<Result<_>>()?,
+                        .map(serde_json::from_slice)
+                        .collect::<Result<_, _>>()
+                        .context(INVALID)?,
                 );
                 if read.len() >= Self::KEPT {
                     read.clear();
@@ -59,10 +63,7 @@ impl Bodies {
                 bodies
             }
         };
-        ensure!(
-            slot < bodies.len(),
-            "invalid search index; run documents search-refresh --rebuild"
-        );
+        ensure!(slot < bodies.len(), "{INVALID}");
         Ok((bodies, slot))
     }
 

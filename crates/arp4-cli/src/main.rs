@@ -4,17 +4,18 @@ mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use arp4_cli::{
-    data::*,
+    data::{transaction, *},
     document_source::SlidePosition,
     documents::{
-        Axis, Batch, CellRequest, CellSetting, Compared, CopyRequest, DrawingAddRequest,
+        Adoptions, Axis, Batch, CellRequest, CellSetting, Compared, CopyRequest, DrawingAddRequest,
         DrawingRequest, EditKind, FormatRequest, ImageRequest, Left, ObjectRequest, PictureRequest,
         Position, RecordsRequest, SettingBatch, ShapeRequest, SheetEdit, SlideEdit, SlideEditKind,
-        Store, TableRequest, Unwritten, changes_counted, command_word, comparison_report,
-        history_report, invalid_rule, list_formula, rule_formula, sides_counted, three_way_report,
+        Store, TableRequest, Unwritten, changes_counted, comparison_report, history_report,
+        invalid_rule, list_formula, record_proposal, rule_formula, sides_counted, three_way_report,
         typed_date,
     },
     project::DEFAULT_SOURCES,
+    suggested::{self, option, suggest, word},
 };
 mod cli;
 mod edit_steps;
@@ -25,18 +26,32 @@ mod spec_command;
 use cli::*;
 use response::{Output, omit_hashes};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::PathBuf,
+};
 
 /// The version of the form of the responses, which `doctor` tells.
 const RESPONSE_VERSION: u32 = 1;
 
+/// Whether this command holds, or held, the lock of the documents: none
+/// other changed them while it did.
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Takes the lock of the commands that change the documents of the project
-/// at `root`, held until the file is closed.
+/// at `root`, held until the file is closed, and puts back what such a
+/// command killed in the midst of its changes left.
 fn documents_lock(root: &std::path::Path) -> Result<fs::File> {
-    arp4_cli::project::lock(
+    let lock = arp4_cli::project::lock(
         &under(root, ".arp/rust-documents.lock")?,
         "another document operation is running in this project; retry after it finishes; do not delete the lock file",
-    )
+    )?;
+    let arp = under(root, ".arp")?;
+    transaction::settle(&arp)?;
+    transaction::sweep(&arp);
+    LOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(lock)
 }
 fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
     let output = cli.output;
@@ -106,7 +121,20 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             output.emit(result, true);
         }
         Command::Upgrade { root, apply } => {
+            // A command in a folder of the project told to run this one.
+            let root = match root {
+                Some(root) => root,
+                None => {
+                    let folder = std::env::current_dir()?;
+                    arp4_cli::project::discover(&folder).unwrap_or(folder)
+                }
+            };
             let synced = arp4_cli::skills::upgrade(&root, apply)?;
+            ensure!(
+                !synced.hosts.is_empty() || root.join(".arp").is_dir(),
+                "neither a project nor installed skills in {}: run upgrade in the folder of the project, or name it with --root",
+                root.display()
+            );
             // How the documents are kept: moved while no command writes them.
             let stored = {
                 let project = arp4_cli::data::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -117,9 +145,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 };
                 arp4_cli::upgrade_documents(&project, apply)?
             };
-            let changes = !synced.written.is_empty()
-                || !synced.removed.is_empty()
-                || stored != arp4_cli::StoredDocuments::default();
+            let changes = synced.changes() || stored != arp4_cli::StoredDocuments::default();
             let mut result = json!({
                 "state": match (changes, apply) {
                     (false, _) => "current",
@@ -136,7 +162,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 });
             }
             if changes && !apply {
-                result["next_actions"] = json!(["arp4 upgrade --apply"]);
+                result["next_actions"] = json!([suggest("upgrade", &[], "--apply")]);
             }
             output.emit(result, true);
         }
@@ -217,15 +243,18 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     root = match arp4_cli::project::discover(&root) {
                         Ok(found) => found,
                         Err(_) if imports_below_default_sources(&command, &root) => root,
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(not_initialized(&command, &root, error)),
                     };
                 }
                 root
             };
-            if matches!(command, DocumentCommand::Init { .. }) {
+            if let DocumentCommand::Init { sources } = &command {
+                // Refused before anything is made.
+                let known = arp4_cli::data::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                arp4_cli::project::sources_folder(&known, sources)?;
                 fs::create_dir_all(&root)?;
             }
-            let root = arp4_cli::data::canonicalize(&root)?;
+            let root = arp4_cli::data::project_folder(&root)?;
             // The first import of an original below docs/ initializes the
             // project, as init does with its default sources folder: agents
             // imported first, met the refusal and ran init, which the skill
@@ -238,10 +267,11 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 && !matches!(command, DocumentCommand::Init { .. })
                 && !under(&root, ".arp/config.yml")?.is_file()
             {
-                anyhow::bail!(
+                let error = anyhow::anyhow!(
                     "no .arp/config.yml found in {}; run documents init",
                     root.display()
                 );
+                return Err(not_initialized(&command, &root, error));
             }
             // Rebuilding the search index writes only a cache, and is not
             // recorded, but two must not run together.
@@ -257,19 +287,34 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
             let _swept = mutate.then(|| UnnamedExtractions(root.clone()));
             if let DocumentCommand::Init { sources } = command {
                 Store::init(&root, &sources)?;
+                operation_log::project_made(&root);
                 response::set_skills_outdated(arp4_cli::skills::outdated(&root));
                 output.emit(json!({"state":"initialized","root":root}), true);
                 return Ok(true);
             }
             if initialized {
                 Store::init(&root, DEFAULT_SOURCES)?;
+                operation_log::project_made(&root);
                 // No project was there to look in before the command ran:
                 // skills left by an earlier build are told now, not by the
                 // command after this one.
                 response::set_skills_outdated(arp4_cli::skills::outdated(&root));
             }
-            let store = Store::open(&root)?;
+            let store = match Store::open(&root) {
+                // The log tells of the changes made; it needs no document.
+                Err(_) if matches!(command, DocumentCommand::Log { .. }) => Store::as_left(&root)?,
+                opened => opened?,
+            };
             exportable_after(&store, &export)?;
+            // These take the adopted document by its ID alone, which the
+            // commands they suggest are refused by where it has a proposal.
+            if let DocumentCommand::Export { document, .. }
+            | DocumentCommand::Apply { document, .. }
+            | DocumentCommand::Approve { document, .. } = &command
+                && store.holds_both(document)
+            {
+                suggested::choose(document, "--adopted", cli::takers);
+            }
             let result = match command {
                 DocumentCommand::Search {
                     query,
@@ -282,6 +327,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     strike,
                     highlight,
                     fill,
+                    places,
                     document,
                     synonyms,
                     profile,
@@ -321,7 +367,12 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             limit: if output.full {
                                 None
                             } else {
-                                Some(output.limit.unwrap_or(20) as usize)
+                                let limit = if places {
+                                    response::MOST_ITEMS
+                                } else {
+                                    response::DEFAULT_ITEMS
+                                };
+                                Some(output.limit.unwrap_or(limit) as usize)
                             },
                             revision: revision.as_deref(),
                             format,
@@ -342,106 +393,200 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         first.index_refreshed.then_some(first.refreshed_documents),
                     );
                     let failed = first.failed.clone();
-                    let mut responses = Vec::with_capacity(query.len());
-                    let mut tables = response::SearchTables::default();
-                    let mut ok = true;
-                    let shown = |items: &mut Vec<Value>| {
-                        for item in items {
-                            strip_search_hashes(item);
-                            if output.full {
-                                round_search_score(item);
-                                lift_search_document(item);
-                            } else {
-                                compact_search_item(item);
-                                lift_search_document(item);
-                                compact_search_state(item);
-                                *item = response::fit_search_item(item.take());
+                    let mut room = response::PAGE_BYTES;
+                    let (result, mut ok) = loop {
+                        let mut responses = Vec::with_capacity(query.len());
+                        let mut tables = response::SearchTables::default();
+                        let mut ok = true;
+                        let shown = |items: &mut Vec<Value>| {
+                            for item in items {
+                                strip_search_hashes(item);
+                                if output.full {
+                                    round_search_score(item);
+                                    lift_search_document(item);
+                                } else {
+                                    compact_search_item(item);
+                                    lift_search_document(item);
+                                    compact_search_state(item);
+                                    *item = response::fit_search_item(item.take());
+                                }
+                                compact_table_columns(item);
                             }
-                            compact_table_columns(item);
-                        }
-                    };
-                    for (text, found) in query.iter().zip(batch.results) {
-                        let mut items = found.items;
-                        shown(&mut items);
-                        let mut result = pager.page_search(items, &mut tables);
-                        let returned = result["page"]["returned"].as_u64().unwrap() as usize;
-                        result["page"]["total"] = json!(found.total);
-                        result["page"]["offset"] = json!(offset);
-                        result["page"]["next_offset"] =
-                            if offset.saturating_add(returned) < found.total {
-                                json!(offset + returned)
-                            } else {
-                                Value::Null
+                        };
+                        // What the queries before left of the room.
+                        let mut left = room;
+                        let mut altered = serde_json::Map::new();
+                        let hits = if places { "places" } else { "items" };
+                        for (n, (text, found)) in query.iter().zip(&mut batch.results).enumerate() {
+                            let mut listed = |items: &[Value], terms: &[Vec<String>]| {
+                                let page = arp4_cli::documents::search::places(
+                                    items,
+                                    terms,
+                                    left / (query.len() - n),
+                                    |item| altered_bytes(item, &altered),
+                                );
+                                left = left.saturating_sub(page.bytes);
+                                list_altered_documents(&items[..page.returned], &mut altered);
+                                page
                             };
-                        result["revision"] = json!(found.revision);
-                        if let Some(mut near) = found.near {
-                            shown(&mut near.items);
-                            let parts: Vec<Value> = near
-                                .parts
-                                .iter()
-                                .map(|(text, hits)| json!({"text":text,"hits":hits}))
-                                .collect();
-                            result["near"] = json!({
-                                "detail": "No passage holds the whole query. parts: each part of it searched alone. items: the first passages holding some part, not hits; near.parts names the parts each holds.",
-                                "parts": parts,
-                                "items": pager.page_search(near.items, &mut tables)["items"].take(),
-                            });
-                        }
-                        if let Some(mut similar) = found.similar {
-                            shown(&mut similar.items);
-                            result["similar"] = json!({
-                                "detail": "No passage holds the query. items: the passages nearest it in meaning, not hits; similarity tells how near (1 at most). There are some for any query, also when the documents say nothing of it: read them before taking one as the answer.",
-                                "items": pager.page_search(similar.items, &mut tables)["items"].take(),
-                            });
-                        }
-                        if output.full {
-                            result["query_terms"] = json!(found.query_terms);
-                        }
-                        let query_ok = found.failed.is_empty();
-                        ok &= query_ok;
-                        if query.len() > 1 {
-                            result["query"] = json!(text);
-                            result["ok"] = json!(query_ok);
-                        } else {
-                            result["summary"] = summary.clone();
-                            result["failed"] = json!(failed);
-                            result["scope"] = json!("adopted_extraction");
-                            if !query_ok {
-                                result["error"] = json!({"code":"partial_search","message":"Invalid documents were excluded; see failed."});
+                            let mut result = if places {
+                                let page = listed(&found.items, &found.query_terms);
+                                json!({"places":page.places,"page":{"returned":page.returned}})
+                            } else {
+                                let mut items = std::mem::take(&mut found.items);
+                                shown(&mut items);
+                                pager.page_search(items, &mut tables)
+                            };
+                            let returned = result["page"]["returned"].as_u64().unwrap() as usize;
+                            result["page"]["total"] = json!(found.total);
+                            result["page"]["offset"] = json!(offset);
+                            result["page"]["next_offset"] =
+                                if offset.saturating_add(returned) < found.total {
+                                    json!(offset + returned)
+                                } else {
+                                    Value::Null
+                                };
+                            result["revision"] = json!(found.revision);
+                            if let Some(near) = &mut found.near {
+                                let held = if places {
+                                    // What holds a part is shown at the part.
+                                    let parts: Vec<Vec<String>> = near
+                                        .parts
+                                        .iter()
+                                        .map(|(part, _)| vec![part.clone()])
+                                        .collect();
+                                    listed(&near.items, &parts).places
+                                } else {
+                                    shown(&mut near.items);
+                                    pager.page_search(std::mem::take(&mut near.items), &mut tables)
+                                        ["items"]
+                                        .take()
+                                };
+                                let parts: Vec<Value> = near
+                                    .parts
+                                    .iter()
+                                    .map(|(text, hits)| json!({"text":text,"hits":hits}))
+                                    .collect();
+                                result["near"] = json!({
+                                    "detail": if places {
+                                        "No passage holds the whole query. parts: each part of it searched alone. places: the first passages holding some part, not hits."
+                                    } else {
+                                        "No passage holds the whole query. parts: each part of it searched alone. items: the first passages holding some part, not hits; near.parts names the parts each holds."
+                                    },
+                                    "parts": parts,
+                                });
+                                result["near"][hits] = held;
                             }
+                            if let Some(similar) = &mut found.similar {
+                                let held = if places {
+                                    listed(&similar.items, &[]).places
+                                } else {
+                                    shown(&mut similar.items);
+                                    pager.page_search(
+                                        std::mem::take(&mut similar.items),
+                                        &mut tables,
+                                    )["items"]
+                                        .take()
+                                };
+                                result["similar"] = json!({
+                                    "detail": if places {
+                                        "No passage holds the query. places: the passages nearest it in meaning, not hits. There are some for any query, also when the documents say nothing of it: read them before taking one as the answer."
+                                    } else {
+                                        "No passage holds the query. items: the passages nearest it in meaning, not hits; similarity tells how near (1 at most). There are some for any query, also when the documents say nothing of it: read them before taking one as the answer."
+                                    },
+                                });
+                                result["similar"][hits] = held;
+                            }
+                            if output.full {
+                                result["query_terms"] = json!(found.query_terms);
+                            }
+                            let query_ok = found.failed.is_empty();
+                            ok &= query_ok;
+                            if query.len() > 1 {
+                                result["query"] = json!(text);
+                                result["ok"] = json!(query_ok);
+                            } else {
+                                result["summary"] = summary.clone();
+                                result["failed"] = json!(failed);
+                                result["scope"] = json!("adopted_extraction");
+                                if !query_ok {
+                                    result["error"] = json!({"code":"partial_search","message":"Invalid documents were excluded; see failed."});
+                                }
+                            }
+                            responses.push(result);
                         }
-                        responses.push(result);
-                    }
-                    let (documents, tables) = tables.into_values();
-                    // Hits in several versions of a document do not tell which
-                    // came first.
-                    let named: Vec<String> = documents
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|documents| documents.values())
-                        .filter_map(|document| document["document_id"].as_str())
-                        .map(str::to_owned)
-                        .collect();
-                    let history = store.version_histories(&named, 2)?;
-                    let mut result = if query.len() == 1 {
-                        let mut result = responses.pop().unwrap();
-                        result["documents"] = documents;
-                        result["tables"] = tables;
-                        result
-                    } else {
-                        let mut result = json!({"queries": responses, "documents": documents,
+                        let (mut documents, tables) = tables.into_values();
+                        // Hits in several versions of a document do not tell which
+                        // came first.
+                        let named: Vec<String> = if places {
+                            altered.keys().cloned().collect()
+                        } else {
+                            documents
+                                .as_object()
+                                .into_iter()
+                                .flat_map(|documents| documents.values())
+                                .filter_map(|document| document["document_id"].as_str())
+                                .map(str::to_owned)
+                                .collect()
+                        };
+                        if places {
+                            // The places name their documents; what is told apart
+                            // is what is not as it is for a document in order.
+                            altered.retain(|_, state| !state.is_null());
+                            documents = Value::Object(altered);
+                        }
+                        let history = store.version_histories(&named, 2)?;
+                        let mut result = if query.len() == 1 {
+                            let mut result = responses.pop().unwrap();
+                            result["documents"] = documents;
+                            result["tables"] = tables;
+                            result
+                        } else {
+                            let mut result = json!({"queries": responses, "documents": documents,
                             "tables": tables,
                             "revision": batch.revision, "scope": "adopted_extraction",
                             "summary":summary, "failed":failed});
-                        if !ok {
-                            result["error"] = json!({"code":"partial_search","message":"Invalid documents were excluded; see failed."});
+                            if !ok {
+                                result["error"] = json!({"code":"partial_search","message":"Invalid documents were excluded; see failed."});
+                            }
+                            result
+                        };
+                        if let Some(history) = history {
+                            result["version_history"] = history;
                         }
-                        result
+                        if places {
+                            let object = result.as_object_mut().expect("search result");
+                            object.remove("tables");
+                            if object["documents"]
+                                .as_object()
+                                .is_some_and(|d| d.is_empty())
+                            {
+                                object.remove("documents");
+                            } else if object["documents"]
+                                .as_object()
+                                .into_iter()
+                                .flat_map(|documents| documents.values())
+                                .any(|state| state[DIFFERS] == json!(true))
+                            {
+                                object.insert("detail".into(), json!(DIFFERS_DETAIL));
+                            }
+                        }
+                        if !places {
+                            break (result, ok);
+                        }
+                        // Places shown again in less room until the reply fits,
+                        // so that each page tells the hits it holds; one hit of
+                        // each query is the least.
+                        let over = output.over(&result);
+                        if over == 0 || (room == 0 && query.len() == 1) {
+                            break (result, ok);
+                        }
+                        if room == 0 {
+                            break (response::search_too_large(), false);
+                        }
+                        room = room.saturating_sub(over.max(room / 4));
                     };
-                    if let Some(history) = history {
-                        result["version_history"] = history;
-                    }
-                    if query.len() > 1 {
+                    if query.len() > 1 && !places {
                         match output.fit_search_batch(result) {
                             Ok(result) => output.emit(result, ok),
                             Err(error) => {
@@ -512,6 +657,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         Some(reviewer) => reviewer,
                         None => store.reviewer(&document)?.unwrap_or_default(),
                     };
+                    operation_log::run_for(Some(&reviewer));
                     let mut result = store.apply(
                         &document,
                         &reviewer,
@@ -533,7 +679,8 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             }
                             Err(error) => {
                                 result["adoption"] = json!(format!(
-                                    "the original was written and extracted again, but the extraction was not adopted: {error:#}; adopt it with documents adopt once that is resolved"
+                                    "the original was written and extracted again, but the extraction was not adopted: {}; adopt it with documents adopt once that is resolved",
+                                    arp4_cli::data::reason(&error)
                                 ));
                             }
                         }
@@ -544,9 +691,6 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         result["proposal"] = relative(&root, &result["proposal"])?;
                     }
                     if !output.full {
-                        if let Some(written) = written_changes(&result["report"]) {
-                            result["written"] = written;
-                        }
                         summarize_carried(&mut result["structure"]);
                         summarize_export(&mut result["report"], include_hashes)?;
                         for key in ["written", "document_id", "schema_version"] {
@@ -567,6 +711,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         store.names_proposal(&document, proposal, adopted)?,
                     );
                     let request = request_file(&input)?;
+                    operation_log::run_for(request["actor"].as_str());
                     let mut result = store.edit_values(id, proposal, &request, dry_run)?;
                     // The request gave each edit's before, and it was checked.
                     if !output.full
@@ -587,7 +732,8 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     since,
                     summary,
                 } => {
-                    let records = operation_log::records(
+                    let document = document.map(|document| store.id_named(&document));
+                    let (records, failed) = operation_log::records(
                         &store.root,
                         &operation_log::Filter {
                             document: document.as_deref(),
@@ -603,6 +749,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     };
                     if let Some(document) = document {
                         result["document_id"] = json!(document);
+                    }
+                    if !failed.is_empty() {
+                        result["failed"] = json!(failed);
                     }
                     result
                 }
@@ -683,7 +832,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         !password_stdin
                             || store.protected_originals()?
                                 == arp4_cli::project::ProtectedOriginals::Unprotect,
-                        "import does not remove the protection of originals unless protected_originals of .arp/config.yml is unprotect; with the user's approval, remove it with documents unprotect --password-stdin, then import"
+                        "import does not remove the protection of originals unless protected_originals of .arp/config.yml is unprotect; with the user's approval, remove it with documents unprotect <original> --approved-by <user> --password-stdin, then import"
                     );
                     let unprotection = arp4_cli::documents::Unprotection::new(if password_stdin {
                         passwords(std::io::stdin().lock())?
@@ -694,64 +843,118 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     if path.is_dir() {
                         let mut result = store.import_folder(&source, force, &unprotection)?;
                         let mut proposals = !array(&result["imported"])?.is_empty();
+                        let mut state = "unchanged";
+                        let ids = |list: &Value| -> Result<Vec<String>> {
+                            Ok(serde_json::from_value(list.clone())?)
+                        };
+                        // The proposals of this import and those an earlier
+                        // one left.
+                        let imported = ids(&result["imported"])?;
+                        let pending = ids(&result["pending_proposals"])?;
+                        let mut next: Vec<String> = vec![];
+                        for moved in array(&result["moved"]).into_iter().flatten() {
+                            let (from, to) = (string(&moved["from"])?, string(&moved["to"])?);
+                            let command = Store::move_records(from, to);
+                            if next.len() < MOVES_SUGGESTED && !next.contains(&command) {
+                                next.push(command);
+                            }
+                        }
                         // The proposals nobody forms are adopted as extracted,
                         // to read, edit and write back.
                         // Those whose adopted document keeps work are not
                         // taken by it: what changes is shown first.
-                        let adopt_next = if !adopt && proposals {
-                            let imported = array(&result["imported"])?;
+                        if !adopt {
                             let mut kept = vec![];
-                            for id in imported {
-                                let id = string(id)?;
+                            let mut lost = vec![];
+                            for id in &imported {
                                 if store.kept_from_proposal(id)?.is_some() {
-                                    kept.push(format!(
-                                        "arp4 documents diff {} --proposal",
-                                        command_word(id)
-                                    ));
+                                    let (commands, why) = store.seen_first(id)?;
+                                    kept.push(commands);
+                                    lost.extend(why);
                                 }
                             }
-                            let mut next = vec![];
-                            if kept.len() < imported.len() {
-                                let target = if scope.is_empty() { "--all" } else { &scope };
-                                next.push(format!("arp4 documents adopt {target}"));
+                            for id in &pending {
+                                if store.pending_step(id)?.0.is_some() {
+                                    let (commands, why) = store.seen_first(id)?;
+                                    kept.push(commands);
+                                    lost.extend(why);
+                                }
                             }
-                            next.extend(kept);
-                            Some(json!(next))
+                            // Commands that lose work are not given bare.
+                            if let Some(first) = lost.first() {
+                                let detail = match lost.len() {
+                                    1 => first.clone(),
+                                    all => format!(
+                                        "{first} So it is with {} more of the documents next_actions names.",
+                                        all - 1
+                                    ),
+                                };
+                                add_detail(&mut result, &detail);
+                            }
+                            if kept.len() < imported.len() + pending.len() {
+                                next.push(if scope.is_empty() {
+                                    suggest("documents adopt", &[], "--all")
+                                } else {
+                                    suggest("documents adopt", &[&scope], "")
+                                });
+                            }
+                            next.extend(kept.into_iter().flatten());
                         } else {
-                            None
-                        };
-                        if adopt {
-                            let mut adopted = vec![];
-                            let mut reviews_kept = vec![];
+                            let mut adopted = Adoptions::default();
                             let mut not_adopted = vec![];
                             let mut failed = array(&result["failed"])?.clone();
-                            let imported = array(&result["imported"])?
+                            let mut taken: Vec<_> = imported
                                 .iter()
-                                .map(|id| Ok(string(id)?.to_owned()))
-                                .collect::<Result<Vec<_>>>()?;
-                            for (id, taken) in imported.iter().zip(store.adopt_imports(&imported)?)
+                                .cloned()
+                                .zip(store.adopt_imports(&imported)?)
+                                .collect();
+                            let mut waiting = vec![];
+                            for (id, adoption) in
+                                pending.iter().zip(store.adopt_pendings(&pending)?)
                             {
+                                let adoption = adoption.and_then(|adoption| {
+                                    Ok(match adoption {
+                                        Some(adopted) => adopted,
+                                        None => json!({"state":"needs_record",
+                                            "not_adopted":store.pending_step(id)?.0}),
+                                    })
+                                });
+                                if !matches!(&adoption, Ok(a) if a["state"] != "needs_record") {
+                                    waiting.push(id);
+                                }
+                                taken.push((id.clone(), adoption));
+                            }
+                            result["pending_proposals"] = json!(waiting);
+                            for (id, taken) in &taken {
                                 match taken {
-                                    Ok(taken) if taken["state"] == "adopted_as_extracted" => {
-                                        adopted.push(json!(id))
-                                    }
-                                    // Read as the content its review confirmed, which it keeps.
-                                    Ok(taken) if taken["state"] == "reviewed" => {
-                                        adopted.push(json!(id));
-                                        reviews_kept.push(json!(id));
-                                    }
                                     Ok(taken) if taken["state"] == "needs_record" => {
-                                        not_adopted.push(json!({"document_id":id,"reason":taken["not_adopted"]}));
+                                        let (commands, lost) = store.seen_first(id)?;
+                                        next.extend(commands);
+                                        let mut kept =
+                                            json!({"document_id":id,"reason":taken["not_adopted"]});
+                                        if let Some(lost) = lost {
+                                            kept["detail"] = json!(lost);
+                                        }
+                                        not_adopted.push(kept);
                                     }
                                     // The proposal held what the document holds and is gone.
-                                    Ok(_) => {}
-                                    Err(error) => failed.push(json!({"document_id":id,"reason":format!("imported; its adoption did not complete: {error:#}")})),
+                                    Ok(taken) if taken["state"] == "skipped" => {}
+                                    Ok(taken) => adopted.add(id, taken),
+                                    Err(error) => {
+                                        let reason = arp4_cli::data::reason(error);
+                                        failed.push(json!({"document_id":id,"reason":format!("imported; its adoption did not complete: {reason}")}));
+                                    }
                                 }
                             }
                             proposals = !not_adopted.is_empty();
-                            result["adopted"] = json!(adopted);
-                            if !reviews_kept.is_empty() {
-                                result["reviews_kept"] = json!(reviews_kept);
+                            state = adopted.state();
+                            let (told, detail) = adopted.tell();
+                            result
+                                .as_object_mut()
+                                .unwrap()
+                                .extend(told.as_object().unwrap().clone());
+                            if let Some(detail) = detail {
+                                add_detail(&mut result, &detail);
                             }
                             result["not_adopted"] = json!(not_adopted);
                             result["failed"] = json!(failed);
@@ -767,10 +970,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             })
                             .collect();
                         result["summary"] = Value::Object(summary);
-                        if let Some(next) = adopt_next {
-                            result["next_actions"] = next;
+                        if !next.is_empty() {
+                            result["next_actions"] = json!(next);
                         }
-                        let adopted_any = adopt && !array(&result["adopted"])?.is_empty();
                         let failed_any = !array(&result["failed"])?.is_empty();
                         if !output.full {
                             // The summary counts every list: the originals
@@ -780,13 +982,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             lists.remove("unchanged");
                             lists.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
                         }
-                        result["state"] = json!(if proposals {
-                            "needs_record"
-                        } else if adopted_any {
-                            "adopted_as_extracted"
-                        } else {
-                            "unchanged"
-                        });
+                        result["state"] = json!(if proposals { "needs_record" } else { state });
                         if initialized {
                             result["initialized"] = json!(".arp/config.yml");
                         }
@@ -798,12 +994,38 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         result
                     } else {
                         let mut result = store.import_with(&source, force, &unprotection)?;
-                        if result["state"] != "unchanged" {
+                        // Converted first, its ID follows the new extension.
+                        operation_log::also_of(string(&result["document_id"])?);
+                        if result["pending_proposal"] == true {
+                            // A proposal an earlier import left is taken as
+                            // one made now is.
+                            let id = string(&result["document_id"])?.to_owned();
+                            let taken = match adopt {
+                                true => store.adopt_pending(&id)?,
+                                false => None,
+                            };
+                            if let Some(taken) = taken {
+                                result["pending_proposal"] = json!(false);
+                                if taken["state"] != "skipped" {
+                                    result["document"] = relative(&root, &taken["document"])?;
+                                    result["state"] = taken["state"].clone();
+                                    tell_registry(&mut result, &taken);
+                                }
+                            } else {
+                                let (reason, detail, next) = store.pending_step(&id)?;
+                                if adopt {
+                                    result["not_adopted"] = json!(reason);
+                                }
+                                add_detail(&mut result, &detail);
+                                result["next_actions"] = json!(next);
+                            }
+                        } else if result["state"] != "unchanged" {
                             result["state"] = json!("needs_record");
                             if adopt {
                                 let id = string(&result["document_id"])?.to_owned();
-                                let taken = store.adopt_import(&id).with_context(|| {
-                                    format!("{id} was imported; its adoption did not complete")
+                                let taken = store.adopt_import(&id).map_err(|error| {
+                                    let told = "imported; its adoption did not complete";
+                                    arp4_cli::data::told_first(error, &format!("{id} was {told}"))
                                 })?;
                                 match taken["state"].as_str() {
                                     Some("needs_record") => {
@@ -813,6 +1035,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                                         result.as_object_mut().unwrap().remove("proposal");
                                         result["document"] = relative(&root, &taken["document"])?;
                                         result["state"] = json!(state);
+                                        tell_registry(&mut result, &taken);
                                     }
                                 }
                             }
@@ -829,7 +1052,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                                 None
                             };
                             if let Some(reason) = kept {
-                                let (detail, next) = Store::adoption_over_work(&id, reason);
+                                let (detail, next) = store.adoption_over_work(&id, reason)?;
                                 // What import says of versions comes first.
                                 result["detail"] = json!(match result["detail"].as_str() {
                                     Some(earlier) => format!("{earlier} {detail}"),
@@ -838,7 +1061,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                                 result["next_actions"] = json!(next);
                             } else if !adopt {
                                 result["next_actions"] =
-                                    json!([format!("arp4 documents adopt {id}")]);
+                                    json!([suggest("documents adopt", &[&id], "")]);
                             }
                             if !output.full && result.get("structure").is_some() {
                                 summarize_carried(&mut result["structure"]);
@@ -848,7 +1071,17 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         // which agents otherwise ran check for; an original
                         // imported already gives it too, as agents start a
                         // change with import --adopt whether or not it was.
-                        if let Ok(rows) = store.status(result["document_id"].as_str(), None, false)
+                        // A reply telling of a proposal gives those of the
+                        // proposal: the document beside it is of the original
+                        // as it was.
+                        let id = string(&result["document_id"])?.to_owned();
+                        let proposal =
+                            result.get("proposal").is_some() || result["pending_proposal"] == true;
+                        let (document, proposed) = match proposal {
+                            true => (None, Some(id.as_str())),
+                            false => (Some(id.as_str()), None),
+                        };
+                        if let Ok(rows) = store.status(document, proposed, false)
                             && let Some([row]) = rows.as_array().map(Vec::as_slice)
                         {
                             result["base"] = row["content"].clone();
@@ -856,9 +1089,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         }
                         // The names --sheet takes, which agents otherwise
                         // guessed from the file's name or the request.
-                        if let Some(id) = result["document_id"].as_str()
-                            && let Ok(names) = store.page_names(id)
-                        {
+                        if let Ok(names) = store.page_names(&id, proposal) {
                             result["sheets"] = json!(names);
                         }
                         if initialized {
@@ -906,10 +1137,6 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     approved_by,
                     password_stdin,
                 } => {
-                    ensure!(
-                        !approved_by.trim().is_empty(),
-                        "--approved-by names the user who approved removing the protection"
-                    );
                     let unprotection = arp4_cli::documents::Unprotection::new(if password_stdin {
                         passwords(std::io::stdin().lock())?
                     } else {
@@ -935,10 +1162,6 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     unprotect,
                     encoding,
                 } => {
-                    ensure!(
-                        !approved_by.trim().is_empty(),
-                        "--approved-by names the user who approved converting the originals"
-                    );
                     let encoding = encoding
                         .as_deref()
                         .map(arp4_cli::text_conversion::encoding)
@@ -947,7 +1170,12 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         || store.protected_originals()?
                             == arp4_cli::project::ProtectedOriginals::Unprotect)
                         .then(arp4_cli::documents::Unprotection::default);
+                    let one = store.resolve(&source)?.0.is_file();
                     let mut result = store.convert(&source, encoding, unprotection.as_ref())?;
+                    // Its ID follows the new extension.
+                    if one && let Some(id) = result["converted"][0]["document_id"].as_str() {
+                        operation_log::also_of(id);
+                    }
                     result["approved_by"] = json!(approved_by);
                     result["state"] = json!(if array(&result["converted"])?.is_empty() {
                         "unchanged"
@@ -1015,15 +1243,21 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     actor,
                     reason,
                 } => match by {
-                    Some(by) if !restore => store.supersede(
-                        std::path::Path::new(&document),
-                        std::path::Path::new(&by),
-                        &arp4_cli::documents::Supersession {
-                            discard,
-                            actor: actor.as_deref().unwrap_or(""),
-                            reason: reason.as_deref().unwrap_or(""),
-                        },
-                    )?,
+                    Some(by) if !restore => {
+                        let mut result = store.supersede(
+                            std::path::Path::new(&document),
+                            std::path::Path::new(&by),
+                            &arp4_cli::documents::Supersession {
+                                discard,
+                                actor: actor.as_deref().unwrap_or(""),
+                                reason: reason.as_deref().unwrap_or(""),
+                            },
+                        )?;
+                        if !output.full && result.get("structure").is_some() {
+                            summarize_carried(&mut result["structure"]);
+                        }
+                        result
+                    }
                     _ => store.restore_version(&document)?,
                 },
                 DocumentCommand::Discard { document } => store.discard(&document)?,
@@ -1035,18 +1269,27 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                 } => {
                     // Without --out, the place structure-save removes the
                     // view from, told from the project root.
-                    let managed = format!(".arp/work/structure/{document}.yml");
+                    let place = Store::structure_view_place(&document);
+                    let managed = under(&root, &place)?;
                     let (out, told) = match out {
                         Some(out) => (out.clone(), json!(out)),
-                        None => (under(&root, &managed)?, json!(managed)),
+                        None => (managed.clone(), json!(place)),
                     };
-                    ensure!(
-                        !out.exists(),
-                        "a structure view is already at {}: go on with it, or delete it to take a new one",
-                        out.display()
-                    );
                     let proposal = store.names_proposal(&document, proposal, adopted)?;
+                    // First: a view of an original since changed is no use.
                     let (structure, mut report) = store.structure(&document, proposal)?;
+                    // A view of the original without them is not saved.
+                    let pending = store.pending_before_structure(&document, proposal)?;
+                    let outdated = if out == managed || same_file(&out, &managed) {
+                        store.clear_structure_view(&document, proposal, &managed)?
+                    } else {
+                        ensure!(
+                            !out.exists(),
+                            "a file is already at {}: name another --out",
+                            out.display()
+                        );
+                        None
+                    };
                     if let Some(parent) = out.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -1055,7 +1298,17 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         count_carried_cells(&mut report["carried"]);
                     }
                     let extraction = store.extraction_file(&document, proposal)?;
-                    json!({"state":"saved","structure":told,"document_id":document,"interpretation":report,"delegate":structure_delegation(&root, &extraction)})
+                    let mut result = json!({"state":"saved","structure":told,"document_id":document,"interpretation":report,"delegate":structure_delegation(&root, &extraction)});
+                    // The view left there, of an earlier version of the
+                    // document, could no longer be saved.
+                    if let Some(outdated) = outdated {
+                        result["outdated_view"] = json!(outdated);
+                    }
+                    if let Some((detail, next)) = pending {
+                        result["detail"] = json!(detail);
+                        result["next_actions"] = json!(next);
+                    }
+                    result
                 }
                 DocumentCommand::ElementsRead {
                     document,
@@ -1070,7 +1323,10 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                         let parts = ("pages", "element_metadata");
                         let (top, items) = paged_members(read, parts.0, parts.1)?;
                         let target = (document.as_str(), proposal, ReadTarget::Element);
-                        return emit_reading(&store, &output, top, parts, items, base, target);
+                        let elsewhere =
+                            left_out_elsewhere("elements-read", &document, proposal, false);
+                        let read = (top, items, elsewhere);
+                        return emit_reading(&store, &output, read, parts, base, target);
                     };
                     ensure!(!out.exists(), "elements output already exists");
                     let (pages, base) = store.write_elements(&document, proposal, &out, &pages)?;
@@ -1162,6 +1418,9 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             let told;
                             (items, told) = cells_at(&document, items, &cells)?;
                             held_parts(&mut top, parts.0, &mut items);
+                            if !output.full {
+                                about_cells(&mut top, parts.0, &items);
+                            }
                             if let (Value::Object(top), Value::Object(told)) = (&mut top, told) {
                                 top.extend(told);
                             }
@@ -1172,7 +1431,14 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                             }
                         }
                         let target = (document.as_str(), proposal, ReadTarget::Cell);
-                        return emit_reading(&store, &output, top, parts, items, base, target);
+                        let elsewhere = left_out_elsewhere(
+                            "extraction-read",
+                            &document,
+                            proposal,
+                            !cells.is_empty(),
+                        );
+                        let read = (top, items, elsewhere);
+                        return emit_reading(&store, &output, read, parts, base, target);
                     };
                     ensure!(!out.exists(), "extraction output already exists");
                     let base = store.write_extraction_view(&document, proposal, &out, &pages)?;
@@ -1191,23 +1457,21 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     proposal,
                     adopted,
                 } => {
-                    let managed = under(&root, &format!(".arp/work/structure/{document}.yml"))?;
+                    let managed = under(&root, &Store::structure_view_place(&document))?;
                     // Without --input, the view structure-read wrote.
-                    let input = input.unwrap_or_else(|| managed.clone());
-                    ensure!(
-                        input.is_file(),
-                        "no structure view is at {}: take one with documents structure-read {document}, have it checked, then save",
-                        input.display()
-                    );
+                    let input = match input {
+                        Some(input) => input,
+                        None => store.structure_view(&document, proposal, adopted)?,
+                    };
+                    let proposal =
+                        match store.structure_proposal(&document, proposal, adopted, &input)? {
+                            Some(proposal) => proposal,
+                            None => store.names_proposal(&document, proposal, adopted)?,
+                        };
                     let structure = read(&input, None)?;
-                    let proposal = store.names_proposal(&document, proposal, adopted)?;
                     let report = store.save_structure(&document, &structure, proposal)?;
-                    if managed.is_file()
-                        && arp4_cli::data::canonicalize(&input)?
-                            == arp4_cli::data::canonicalize(&managed)?
-                    {
-                        fs::remove_file(&managed)?;
-                        remove_empty_directories(managed.parent().unwrap(), &store.arp);
+                    if same_file(&input, &managed) {
+                        store.remove_structure_view(&document)?;
                     }
                     json!({"state":"saved","document_id":document,"interpretation":report})
                 }
@@ -1252,6 +1516,7 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     document,
                     approved_by,
                 } => {
+                    store.ensure_exportable(&document)?;
                     confirm_at_terminal(&document)?;
                     store.approve(&document, &approved_by)?
                 }
@@ -1284,6 +1549,11 @@ fn run(cli: Cli, export: ExportRequest) -> Result<bool> {
                     no_render,
                     calculate,
                 } => {
+                    // An export refused leaves no review behind it.
+                    match &out {
+                        Some(path) => store.check_export_output(&document, path, "--out")?,
+                        None => store.ensure_exportable(&document)?,
+                    }
                     if let Some(reviewer) = &reviewer {
                         store.review(&document, reviewer)?;
                     }
@@ -1634,6 +1904,84 @@ fn imports_below_default_sources(command: &DocumentCommand, root: &std::path::Pa
     }
 }
 
+/// The refusal `error` of a command in `root`, which holds no project; for an
+/// import, of an original outside the default sources folder, and for a
+/// command that reads versions as files, with how to make the project that
+/// takes them.
+fn not_initialized(
+    command: &DocumentCommand,
+    root: &std::path::Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let refusal = || -> Result<Option<Value>> {
+        let (source, adopt) = match command {
+            DocumentCommand::Import { source, adopt, .. } => (source, adopt),
+            // These import nothing: the project is all they lack.
+            DocumentCommand::Compare { before: source, .. } => {
+                return Ok(Some(project_first(&error, sources_of(root, source))));
+            }
+            DocumentCommand::History { originals, .. } => {
+                let sources = originals.first().and_then(|one| sources_of(root, one));
+                return Ok(Some(project_first(&error, sources)));
+            }
+            DocumentCommand::Versions { source, order, .. } => {
+                let one = source.clone().or_else(|| order.first().map(Into::into));
+                let sources = one.and_then(|one| sources_of(root, &one));
+                return Ok(Some(project_first(&error, sources)));
+            }
+            _ => return Ok(None),
+        };
+        let root = arp4_cli::data::canonicalize(root)?;
+        let path = arp4_cli::data::canonicalize(root.join(source))?;
+        let Some(below) = arp4_cli::data::below(&path, &root)? else {
+            return Ok(None);
+        };
+        let folder = match path.is_dir() {
+            true => below.as_path(),
+            false => below.parent().unwrap_or(std::path::Path::new("")),
+        };
+        let folder = folder.to_string_lossy().replace('\\', "/");
+        let source = source.to_string_lossy().replace('\\', "/");
+        if folder.is_empty() {
+            let what = match path.is_dir() {
+                true => "that is the root itself. Have the user move the originals to",
+                false => "it lies in the root itself. Have the user move it to",
+            };
+            return Ok(Some(json!({"code":"not_initialized","message":format!(
+                "no .arp/config.yml found, and no project can be made for {source}: originals lie in a folder below the project root, and {what} {DEFAULT_SOURCES}/, then import from there, which makes the project"
+            )})));
+        }
+        Ok(Some(json!({"code":"not_initialized","message":format!(
+        "{error:#} for the folder that holds the original, then import it"),
+        "next_actions":[
+            suggest("documents init", &[], &option("--sources", &folder)),
+            suggest("documents import", &[&source], if *adopt { "--adopt" } else { "" }),
+        ]})))
+    };
+    match refusal() {
+        Ok(Some(refusal)) => Rejection(refusal).into(),
+        _ => error,
+    }
+}
+
+/// The first folder below `root` that `original` lies in or is, unless it is
+/// the default sources folder: several versions lie in folders of it.
+fn sources_of(root: &std::path::Path, original: &std::path::Path) -> Option<String> {
+    let root = arp4_cli::data::canonicalize(root).ok()?;
+    let path = arp4_cli::data::canonicalize(root.join(original)).ok()?;
+    let below = arp4_cli::data::below(&path, &root).ok()??;
+    let first = below.components().next()?.as_os_str().to_str()?;
+    (first != DEFAULT_SOURCES && root.join(first).is_dir()).then(|| first.to_owned())
+}
+
+/// The refusal `error` of a command that needs a project and imports nothing,
+/// with the command that makes one of the originals in the folder `sources`.
+fn project_first(error: &anyhow::Error, sources: Option<String>) -> Value {
+    let folder = sources.map_or(String::new(), |folder| option("--sources", &folder));
+    json!({"code":"not_initialized","message":format!("{error:#}, then run the command again; no import is needed"),
+        "next_actions":[suggest("documents init", &[], &folder)]})
+}
+
 /// What a hit tells of its document goes under `document`, which the page
 /// lists once per document; a table row names its document in its table.
 fn lift_search_document(item: &mut Value) {
@@ -1665,29 +2013,77 @@ fn lift_search_document(item: &mut Value) {
 /// it is reviewed, and what is not as it is for a document in order (its
 /// original changed or missing, its content edited since the extraction).
 fn compact_search_state(item: &mut Value) {
-    let document = match item.get_mut("table") {
-        Some(table) => &mut table["document"],
-        None => &mut item["document"],
-    };
-    let Some(state) = document.get_mut("state").and_then(Value::as_object_mut) else {
+    let Some(state) = tell_unusual_state(item) else {
         return;
     };
+    if state.get(DIFFERS) == Some(&json!(true)) {
+        state.insert("detail".into(), json!(DIFFERS_DETAIL));
+    }
+}
+
+/// The member of a document's state that tells it was edited.
+const DIFFERS: &str = "content_differs_from_extraction";
+/// What it means for the hits: search reads the original as extracted, while
+/// every other command names rows and cells as the document shows them now.
+const DIFFERS_DETAIL: &str = "hits read the original as extracted: their rows, addresses and values are those before the edits recorded since, and a hit's address may be another row now. To edit, read the sheet with documents extraction-read --sheet <sheet>, not the hit's address with --cell, and find the row there by its name";
+
+/// The state of the document of `item`, without what is as usual.
+fn tell_unusual_state(item: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    let document = if item.get("table").is_some() {
+        &mut item["table"]["document"]
+    } else {
+        &mut item["document"]
+    };
+    let state = document.get_mut("state").and_then(Value::as_object_mut)?;
     for (key, usual) in [
         ("source_current", true),
         ("source_missing", false),
-        ("content_differs_from_extraction", false),
+        (DIFFERS, false),
     ] {
         if state.get(key) == Some(&json!(usual)) {
             state.remove(key);
         }
     }
-    // Search reads the original as extracted, while every other command
-    // names rows and cells as the document shows them now.
-    if state.get("content_differs_from_extraction") == Some(&json!(true)) {
-        state.insert(
-            "detail".into(),
-            json!("hits read the original as extracted: their rows, addresses and values are those before the edits recorded since, and a hit's address may be another row now. To edit, read the sheet with documents extraction-read --sheet <sheet>, not the hit's address with --cell, and find the row there by its name"),
-        );
+    Some(state)
+}
+
+/// What is not as usual in the state of the document of `item`, a hit as the
+/// search found it, or null.
+fn altered_state(item: &Value) -> Value {
+    let mut document = json!({"document":{"state":item["state"]}});
+    match tell_unusual_state(&mut document) {
+        Some(state) => {
+            for key in ["reviewed", "source_sha256", "content_sha256"] {
+                state.remove(key);
+            }
+            if state.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(std::mem::take(state))
+            }
+        }
+        None => Value::Null,
+    }
+}
+
+/// The bytes [`list_altered_documents`] adds to a reply for the document of
+/// `item`.
+fn altered_bytes(item: &Value, listed: &serde_json::Map<String, Value>) -> usize {
+    let id = item["document_id"].as_str().unwrap_or_default();
+    match altered_state(item) {
+        state if state.is_null() || listed.contains_key(id) => 0,
+        state => id.len() + 4 + response::bytes(&state),
+    }
+}
+
+/// Adds the documents of `items`, hits as the search found them, to `listed`
+/// by ID: what is not as it is for a document in order, or null.
+fn list_altered_documents(items: &[Value], listed: &mut serde_json::Map<String, Value>) {
+    for item in items {
+        let id = item["document_id"].as_str().unwrap_or_default();
+        if !listed.contains_key(id) {
+            listed.insert(id.to_owned(), altered_state(item));
+        }
     }
 }
 
@@ -2060,7 +2456,7 @@ fn edit_slides(store: &Store, command: SlideCommand, include_hashes: bool) -> Re
 
 /// Runs a shape edit and reports it with the check state it leaves.
 fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Result<Value> {
-    let properties = |place: Option<&ShapePlace>,
+    let properties = |place: Option<ShapePlace>,
                       fill: Option<&String>,
                       line: Option<&ShapeLine>,
                       name: Option<&String>| {
@@ -2094,6 +2490,13 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
         }
         Value::Object(properties)
     };
+    let framed = |frame: ShapeFrame| ShapePlace {
+        left: Some(frame.left),
+        top: Some(frame.top),
+        width: Some(frame.width),
+        height: Some(frame.height),
+        rotation: frame.rotation,
+    };
     let (target, operation) = match command {
         ShapeCommand::Update {
             target,
@@ -2103,7 +2506,7 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             name,
         } => {
             let properties = properties(
-                Some(&place),
+                Some(place),
                 look.fill.as_ref(),
                 Some(&look.line),
                 name.as_ref(),
@@ -2121,7 +2524,7 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             look,
             text,
         } => {
-            let mut operation = json!({"kind":"add_shape","shape_type":shape_type,"name":name,"properties":properties(Some(&place), look.fill.as_ref(), Some(&look.line), None)});
+            let mut operation = json!({"kind":"add_shape","shape_type":shape_type,"name":name,"properties":properties(Some(framed(place)), look.fill.as_ref(), Some(&look.line), None)});
             if let Some(text) = text {
                 operation["text"] = json!(text);
             }
@@ -2137,7 +2540,7 @@ fn edit_shapes(store: &Store, command: ShapeCommand, include_hashes: bool) -> Re
             description,
             place,
         } => {
-            let mut operation = json!({"kind":"add_picture","asset":asset,"name":name,"properties":properties(Some(&place), None, None, None)});
+            let mut operation = json!({"kind":"add_picture","asset":asset,"name":name,"properties":properties(Some(framed(place)), None, None, None)});
             if let Some(description) = description {
                 operation["description"] = json!(description);
             }
@@ -2296,11 +2699,6 @@ fn cell_setting(command: DocumentCommand) -> Result<(SettingTarget, CellSetting)
                     values_only,
                 },
         } => {
-            if cells.vba_unchanged {
-                return Err(arp4_cli::documents::invalid_rule(
-                    "--vba-unchanged applies to row, column and cell shifts; a copy moves no cell",
-                ));
-            }
             let target = SettingTarget {
                 document: cells.document,
                 proposal: cells.proposal,
@@ -2312,6 +2710,7 @@ fn cell_setting(command: DocumentCommand) -> Result<(SettingTarget, CellSetting)
                 to,
                 formats: !values_only,
                 values: !formats_only,
+                objects: !formats_only,
                 id: cells.id,
                 reason: cells.reason,
                 base: cells.base,
@@ -2575,21 +2974,9 @@ fn conditional_format_settings(
         };
         return Ok((cells, "clear_conditional_formats", json!({})));
     };
-    let color = |text: Option<String>, option: &str| -> Result<Option<Value>> {
-        text.map(|text| {
-            let upper = text.trim_start_matches('#').to_ascii_uppercase();
-            if upper.len() != 6 || !upper.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid_rule(format!(
-                    "{option} takes a color as RRGGBB, such as FFC7CE"
-                )));
-            }
-            Ok(Value::from(upper))
-        })
-        .transpose()
-    };
     let format = given(&[
-        ("fill", color(fill, "--fill")?),
-        ("font_color", color(font_color, "--font-color")?),
+        ("fill", fill.map(Value::from)),
+        ("font_color", font_color.map(Value::from)),
         ("bold", bold.then_some(Value::from(true))),
         ("italic", italic.then_some(Value::from(true))),
         ("strike", strike.then_some(Value::from(true))),
@@ -2758,12 +3145,19 @@ fn edit_command(
     named: &[String],
     results: Option<&[Value]>,
 ) -> Result<DocumentCommand> {
-    let (_, arguments) = edit_steps::command_line(step, named, results)?;
-    let cli = <Cli as clap::Parser>::try_parse_from(&arguments).map_err(|error| {
-        let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+    let (name, arguments) = edit_steps::command_line(step, named, results)?;
+    let given: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+    arguments::ensure_no_control(&given).map_err(|message| {
+        anyhow::Error::new(Rejection(
+            json!({"code":"invalid_arguments","message":message}),
+        ))
+    })?;
+    let cli = <Cli as clap::Parser>::try_parse_from(&given).map_err(|error| {
         let (message, mut details) = arguments::invalid(&error, &given);
         details["code"] = json!("invalid_arguments");
         details["message"] = json!(message);
+        // The options as the step gives them, not those of the command line.
+        details["accepted"] = json!(edit_steps::accepted(&name, results.is_none()));
         anyhow::Error::new(Rejection(details))
     })?;
     let Command::Documents { command, .. } = cli.command else {
@@ -2789,7 +3183,7 @@ fn run_steps(
     dry_run: bool,
     include_hashes: bool,
 ) -> Result<Value> {
-    let plan = request_file(path)?;
+    let plan = steps_file(path)?;
     let invalid = |message: &str| {
         anyhow::Error::new(Rejection(json!({"code":"invalid_steps","message":message})))
     };
@@ -2799,6 +3193,7 @@ fn run_steps(
         ))
     })?;
     let steps = array(&plan["steps"])?;
+    operation_log::run_for(steps.iter().find_map(|step| step["actor"].as_str()));
     if steps.len() > MOST_STEPS {
         return Err(invalid(&format!(
             "a plan runs at most {MOST_STEPS} steps; give the rest in another"
@@ -2811,126 +3206,129 @@ fn run_steps(
     } else {
         vec![id.to_owned(), "--adopted".into()]
     };
-    let before = store.snapshot_files(id, is_proposal)?;
-    let mut results: Vec<Value> = vec![];
-    // The edits of the steps waiting to be recorded together, and the step
-    // each is of.
-    let mut batch: Option<SettingBatch> = None;
-    let mut waiting: Vec<usize> = vec![];
-    let record = |batch: &mut Option<SettingBatch>,
-                  waiting: &mut Vec<usize>,
-                  results: &mut Vec<Value>,
-                  now: usize| {
-        let steps = std::mem::take(waiting);
-        match batch.take().map(|batch| store.record_batch(&batch)) {
-            None => Ok(()),
-            Some(Ok(told)) => {
-                for (edit, notices) in told {
-                    add_notices(&mut results[steps[edit]], notices);
+    let run = |tried: &dyn Fn() -> Result<()>| {
+        let mut results: Vec<Value> = vec![];
+        // The edits of the steps waiting to be recorded together, and the step
+        // each is of.
+        let mut batch: Option<SettingBatch> = None;
+        let mut waiting: Vec<usize> = vec![];
+        let record = |batch: &mut Option<SettingBatch>,
+                      waiting: &mut Vec<usize>,
+                      results: &mut Vec<Value>,
+                      now: usize| {
+            let steps = std::mem::take(waiting);
+            match batch.take().map(|batch| store.record_batch(&batch)) {
+                None => Ok(()),
+                Some(Ok(told)) => {
+                    for (edit, notices) in told {
+                        add_notices(&mut results[steps[edit]], notices);
+                    }
+                    Ok(())
                 }
-                Ok(())
+                Some(Err(refusal)) => {
+                    Err((refusal.edit.map_or(now, |edit| steps[edit]), refusal.error))
+                }
             }
-            Some(Err(refusal)) => {
-                Err((refusal.edit.map_or(now, |edit| steps[edit]), refusal.error))
+        };
+        let mut refused: Option<(usize, anyhow::Error)> = None;
+        for (index, step) in steps.iter().enumerate() {
+            let name = step["command"].as_str().unwrap_or_default().to_owned();
+            let outcome = (|| -> Result<Value, (usize, anyhow::Error)> {
+                let of_this = |error: anyhow::Error| (index, error);
+                // Values take their edits here, based on the document as the
+                // steps before leave it.
+                if let Some(request) = edit_steps::values_request(step, &results) {
+                    let mut request = request.map_err(of_this)?;
+                    record(&mut batch, &mut waiting, &mut results, index)?;
+                    let (base, source) = store.edit_bases(id, is_proposal).map_err(of_this)?;
+                    request["base"] = json!(base);
+                    request["source_sha256"] = json!(source);
+                    return store
+                        .edit_values(id, is_proposal, &request, false)
+                        .map_err(of_this);
+                }
+                let command = edit_command(step, &named, Some(&results)).map_err(of_this)?;
+                if is_cell_setting(&command) {
+                    let (target, edit) = cell_setting(command).map_err(of_this)?;
+                    if edit.waits() {
+                        loop {
+                            if batch.is_none() {
+                                let new = store.setting_batch(id, is_proposal, &edit);
+                                batch = Some(new.map_err(of_this)?);
+                            }
+                            let gathered = batch.as_mut().expect("made above");
+                            let added = gathered.add(store, &edit, &Unwritten::new());
+                            let Some(result) = added.map_err(of_this)? else {
+                                record(&mut batch, &mut waiting, &mut results, index)?;
+                                continue;
+                            };
+                            if result["state"] == "written" {
+                                waiting.push(index);
+                            }
+                            return Ok(result);
+                        }
+                    }
+                    record(&mut batch, &mut waiting, &mut results, index)?;
+                    return record_cell_setting(store, &target, &edit, false).map_err(of_this);
+                }
+                record(&mut batch, &mut waiting, &mut results, index)?;
+                edit_result(store, command, false).map_err(of_this)
+            })();
+            // An edit that waits is tried with those recorded with it.
+            let outcome = match outcome {
+                Ok(_) if waiting.last() != Some(&index) => {
+                    tried().map_err(|error| (index, error)).and(outcome)
+                }
+                outcome => outcome,
+            };
+            match outcome {
+                Ok(mut result) => {
+                    without_reply(&mut result);
+                    result["step"] = json!(index + 1);
+                    result["command"] = json!(name);
+                    results.push(result);
+                }
+                Err(refusal) => {
+                    // An edit of a step before that still waits may be refused
+                    // too: the first refusal is the one told.
+                    let earlier = record(&mut batch, &mut waiting, &mut results, index).err();
+                    refused = Some(earlier.unwrap_or(refusal));
+                    break;
+                }
             }
         }
+        if refused.is_none() {
+            let last = steps.len().saturating_sub(1);
+            refused = record(&mut batch, &mut waiting, &mut results, last)
+                .and_then(|()| tried().map_err(|error| (last, error)))
+                .err();
+        }
+        if let Some((index, error)) = refused {
+            let name = steps[index]["command"].as_str().unwrap_or_default();
+            let mut payload = rejection(&error).cloned().unwrap_or_else(
+                || json!({"code":"operation_failed","message":format!("{error:#}")}),
+            );
+            // A file a step names by a relative path is read from the
+            // folder arp4 runs in, not from the folder of the steps file.
+            let missing = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            });
+            if missing && let Ok(folder) = std::env::current_dir() {
+                payload["paths"] = json!(format!(
+                    "a relative path in a step is read from the folder arp4 runs in, {}, not from the folder of the steps file: give the path from there, or an absolute path",
+                    folder.display()
+                ));
+            }
+            return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":payload,"completed":index})).into());
+        }
+        Ok(results)
     };
-    let mut refused: Option<(usize, anyhow::Error)> = None;
-    for (index, step) in steps.iter().enumerate() {
-        let name = step["command"].as_str().unwrap_or_default().to_owned();
-        let outcome = (|| -> Result<Value, (usize, anyhow::Error)> {
-            let of_this = |error: anyhow::Error| (index, error);
-            // Values take their edits here, based on the document as the
-            // steps before leave it.
-            if name.split_whitespace().next_back() == Some("values") {
-                record(&mut batch, &mut waiting, &mut results, index)?;
-                let (base, source) = store.edit_bases(id, is_proposal).map_err(of_this)?;
-                let request = json!({"base":base,"source_sha256":source,
-                    "actor":step["actor"].as_str().unwrap_or("documents edit"),
-                    "reason":step["reason"],"edits":step["edits"]});
-                return store
-                    .edit_values(id, is_proposal, &request, false)
-                    .map_err(of_this);
-            }
-            let command = edit_command(step, &named, Some(&results)).map_err(of_this)?;
-            if is_cell_setting(&command) {
-                let (target, edit) = cell_setting(command).map_err(of_this)?;
-                if edit.waits() {
-                    loop {
-                        if batch.is_none() {
-                            let new = store.setting_batch(id, is_proposal, &edit);
-                            batch = Some(new.map_err(of_this)?);
-                        }
-                        let gathered = batch.as_mut().expect("made above");
-                        let added = gathered.add(store, &edit, &Unwritten::new());
-                        let Some(result) = added.map_err(of_this)? else {
-                            record(&mut batch, &mut waiting, &mut results, index)?;
-                            continue;
-                        };
-                        if result["state"] == "written" {
-                            waiting.push(index);
-                        }
-                        return Ok(result);
-                    }
-                }
-                record(&mut batch, &mut waiting, &mut results, index)?;
-                return record_cell_setting(store, &target, &edit, false).map_err(of_this);
-            }
-            record(&mut batch, &mut waiting, &mut results, index)?;
-            edit_result(store, command, false).map_err(of_this)
-        })();
-        match outcome {
-            Ok(mut result) => {
-                if let Some(members) = result.as_object_mut() {
-                    for key in ["check", "next_actions", "content", "document_id", "ok"] {
-                        members.remove(key);
-                    }
-                }
-                result["step"] = json!(index + 1);
-                result["command"] = json!(name);
-                results.push(result);
-            }
-            Err(refusal) => {
-                // An edit of a step before that still waits may be refused
-                // too: the first refusal is the one told.
-                let earlier = record(&mut batch, &mut waiting, &mut results, index).err();
-                refused = Some(earlier.unwrap_or(refusal));
-                break;
-            }
-        }
-    }
-    if refused.is_none() {
-        refused = record(
-            &mut batch,
-            &mut waiting,
-            &mut results,
-            steps.len().saturating_sub(1),
-        )
-        .err();
-    }
-    if let Some((index, error)) = refused {
-        store.restore_files(id, is_proposal, &before)?;
-        let name = steps[index]["command"].as_str().unwrap_or_default();
-        let mut payload = rejection(&error)
-            .cloned()
-            .unwrap_or_else(|| json!({"code":"operation_failed","message":format!("{error:#}")}));
-        // A file a step names by a relative path is read from the
-        // folder arp4 runs in, not from the folder of the steps file.
-        let missing = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-        });
-        if missing && let Ok(folder) = std::env::current_dir() {
-            payload["paths"] = json!(format!(
-                "a relative path in a step is read from the folder arp4 runs in, {}, not from the folder of the steps file: give the path from there, or an absolute path",
-                folder.display()
-            ));
-        }
-        return Err(Rejection(json!({"code":"step_failed","message":format!("step {} ({name}) was refused, so no step of the plan is recorded; correct it by error and run the plan again", index + 1),"step":index + 1,"command":name,"error":payload,"completed":index})).into());
-    }
+    // The values a step reads from the standard input are read once.
+    let again = steps.iter().all(|step| step["values"] != "-");
+    let mut results = store.steps_as_one(id, is_proposal, dry_run, again, run)?;
     if dry_run {
-        store.restore_files(id, is_proposal, &before)?;
         // The steps ran and were taken back: none is written.
         for result in &mut results {
             if result["state"] == "written" {
@@ -2938,8 +3336,33 @@ fn run_steps(
             }
         }
     }
-    let result = json!({"state":if dry_run {"planned"} else {"written"},"steps":results});
+    let state = if results.iter().all(|result| result["state"] == "unchanged") {
+        "unchanged"
+    } else if dry_run {
+        "planned"
+    } else {
+        "written"
+    };
+    let result = json!({"state":state,"steps":results});
     edit_report(store, id, is_proposal, result, include_hashes)
+}
+
+/// Takes from the `result` of one of several edits what is of the document
+/// as that edit alone left it: the reply tells it once, for all of them.
+fn without_reply(result: &mut Value) {
+    if let Some(members) = result.as_object_mut() {
+        for key in [
+            "check",
+            "next_actions",
+            "content",
+            "base",
+            "document_id",
+            "ok",
+            "detail",
+        ] {
+            members.remove(key);
+        }
+    }
 }
 
 /// Adds to the `result` of an edit what the trial write told of it.
@@ -2972,13 +3395,20 @@ struct ScriptHost<'a> {
     proposal: bool,
     reason: &'a str,
     actor: &'a str,
-    /// The worksheets as they stand, read again after each write.
+    /// The worksheets as they stand, read again after each write, and where
+    /// each cell of a sheet written to is by its address.
     sheets: Option<Vec<Value>>,
-    /// The value edits not written yet, and where each cell's edit is.
+    places: BTreeMap<String, HashMap<String, usize>>,
+    /// The value edits not written yet, null for one a later write of its
+    /// cell took back, and where each cell's edit is.
     pending: Vec<Value>,
     placed: Unwritten,
-    /// What was written: the value edits, and the results of the commands.
+    /// Whether the workbook counts its dates from 1904, once it is read.
+    date1904: Option<bool>,
+    /// What was written: the number of cells given other values, each with
+    /// what it held before the script, and the results of the commands.
     values: usize,
+    given: BTreeMap<(String, (u32, u32)), Value>,
     written: Vec<Value>,
     /// The edits written that `written` does not list: the reply to each
     /// request lists the first ones alone.
@@ -2994,6 +3424,11 @@ struct ScriptHost<'a> {
     /// The call whose edit the trial write refused, after the script went
     /// on: the script is run again to refuse it there.
     refused: Option<(usize, Value)>,
+    /// The headings of the tables read whose value a record is without, each
+    /// with why.
+    missing: BTreeMap<String, String>,
+    /// The formulas the script was given without their results.
+    uncalculated: BTreeSet<String>,
 }
 
 /// How a run of a script records the edits that can wait for others.
@@ -3015,16 +3450,21 @@ impl ScriptHost<'_> {
     fn sheets(&mut self) -> Result<&Vec<Value>> {
         if self.sheets.is_none() {
             self.sheets = Some(self.store.shown_sheets(self.id, self.proposal)?);
+            self.places.clear();
         }
         Ok(self.sheets.as_ref().expect("read above"))
     }
 
     fn sheet(&mut self, name: &str) -> Result<&Value> {
+        let (store, id, proposal) = (self.store, self.id, self.proposal);
         let sheets = self.sheets()?;
-        sheets.iter().find(|sheet| sheet["name"] == name).ok_or_else(|| {
-            let names: Vec<&Value> = sheets.iter().map(|sheet| &sheet["name"]).collect();
-            Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {name} in this workbook; sheets() lists them"),"sheets":names})).into()
-        })
+        sheets
+            .iter()
+            .find(|sheet| sheet["name"] == name)
+            .ok_or_else(|| {
+                let names = sheets.iter().map(|sheet| sheet["name"].clone()).collect();
+                store.unknown_sheet(id, proposal, name, names)
+            })
     }
 
     /// Whether the values waiting are of after the edits waiting: one of
@@ -3083,7 +3523,7 @@ impl ScriptHost<'_> {
     fn flush_given(&mut self) -> Result<()> {
         let dates = |edit: &Value| edit["after"].as_str().is_some_and(typed_date);
         if self.batch.is_some()
-            && !self.pending.is_empty()
+            && !self.placed.is_empty()
             && (self.values_after() || self.pending.iter().any(dates))
         {
             return self.flush();
@@ -3131,24 +3571,48 @@ impl ScriptHost<'_> {
 
     /// Writes the value edits waiting, as one request.
     fn flush_values(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.placed.is_empty() {
+            self.pending.clear();
             return Ok(());
         }
+        let edits: Vec<&Value> = self.pending.iter().filter(|edit| !edit.is_null()).collect();
         let (base, source) = self.store.edit_bases(self.id, self.proposal)?;
         let request = json!({"base":base,"source_sha256":source,"actor":self.actor,
-            "reason":self.reason,"edits":self.pending});
+            "reason":self.reason,"edits":edits});
         let result = self
             .store
             .edit_values(self.id, self.proposal, &request, false)?;
-        self.values += self.pending.len();
+        // An edit giving a cell what it holds already is none of these.
+        let more = result["written"]["more"].as_u64().unwrap_or(0) as usize;
         if let Some(edits) = result["written"]["edits"].as_array() {
+            self.values += edits.len() + more;
+            for (cell, index) in std::mem::take(&mut self.placed) {
+                let edit = &self.pending[index];
+                // A cell written again after the script read it is one cell,
+                // and none when it is given back what it held.
+                let Some(held) = self.given.get(&cell) else {
+                    self.given.insert(cell, edit["before"].clone());
+                    continue;
+                };
+                let formula = held.as_str().is_some_and(|text| text.starts_with('='));
+                let back = edit["after"] == *held && (edit["formula"] == true) == formula;
+                self.values = self.values.saturating_sub(1 + usize::from(back));
+                if back {
+                    self.given.remove(&cell);
+                }
+            }
             self.written.extend(edits.iter().cloned());
         }
-        self.unlisted += result["written"]["more"].as_u64().unwrap_or(0) as usize;
+        self.unlisted += more;
         self.pending.clear();
         self.placed.clear();
         self.sheets = None;
         Ok(())
+    }
+
+    /// Whether `cell` holds a value, a formula or a result of one.
+    fn filled(cell: &Value) -> bool {
+        !(cell["value"].is_null() && cell["formula"].is_null()) || cell["uncalculated"] == true
     }
 
     /// The formula of `cell` as a person writes it, with its equals sign.
@@ -3160,24 +3624,35 @@ impl ScriptHost<'_> {
         }
     }
 
-    /// What the cell `address` of `sheet` holds now: its formula, or else
-    /// its value.
-    fn held(&mut self, sheet: &str, address: &str) -> Result<Value> {
+    /// What the cell `address` of `sheet` holds now, its formula or else its
+    /// value, and whether it is a formula.
+    fn held(&mut self, sheet: &str, address: &str) -> Result<(Value, bool)> {
         // What a copy waiting left in the cell is not in the document yet.
         if let Some(batch) = &self.batch {
             match batch.left_at(sheet, arp4_cli::excel::coordinate(address)?) {
-                Left::Holds(value) => return Ok(value.clone()),
+                Left::Holds(value) => return Ok((value.clone(), false)),
                 Left::Unsettled => self.flush()?,
                 Left::Nothing => {}
             }
         }
-        let found = array(&self.sheet(sheet)?["cells"])?
-            .iter()
-            .find(|cell| cell["address"] == address);
+        // A write since the cells were read leaves them to be read again.
+        self.sheet(sheet)?;
+        if !self.places.contains_key(sheet) {
+            let cells = array(&self.sheet(sheet)?["cells"])?.iter().enumerate();
+            let places = cells
+                .filter_map(|(index, cell)| Some((cell["address"].as_str()?.to_owned(), index)))
+                .collect();
+            self.places.insert(sheet.to_owned(), places);
+        }
+        let place = self.places[sheet].get(address).copied();
+        let found = match place {
+            Some(index) => Some(&self.sheet(sheet)?["cells"][index]),
+            None => None,
+        };
         Ok(match found {
-            Some(cell) if cell["formula"].is_string() => Self::formula(cell),
-            Some(cell) => cell["value"].clone(),
-            None => Value::Null,
+            Some(cell) if cell["formula"].is_string() => (Self::formula(cell), true),
+            Some(cell) => (cell["value"].clone(), false),
+            None => (Value::Null, false),
         })
     }
 
@@ -3197,15 +3672,25 @@ impl ScriptHost<'_> {
         }
         let (column, row) = arp4_cli::excel::coordinate(&address)?;
         let key = (sheet.to_owned(), (row, column));
+        let (before, holds_formula) = self.held(sheet, &address)?;
+        // Writing what the cell holds is no edit, and takes back the one of
+        // a write before: the last write of a cell is what it holds.
+        let same = before == *value && (!formula || holds_formula);
         if let Some(&index) = self.placed.get(&key) {
-            self.pending[index]["after"] = value.clone();
+            if same {
+                self.placed.remove(&key);
+                self.pending[index] = Value::Null;
+                return Ok(());
+            }
+            let edit = &mut self.pending[index];
+            edit["after"] = value.clone();
+            edit.as_object_mut().map(|edit| edit.remove("formula"));
             if formula {
-                self.pending[index]["formula"] = json!(true);
+                edit["formula"] = json!(true);
             }
             return Ok(());
         }
-        let before = self.held(sheet, &address)?;
-        if before == *value && !formula {
+        if same {
             return Ok(());
         }
         let mut edit = json!({"sheet":sheet,"cell":address,"before":before,"after":value});
@@ -3223,7 +3708,7 @@ impl ScriptHost<'_> {
         let cells = array(&self.sheet(sheet)?["cells"])?.clone();
         let mut held: std::collections::BTreeMap<(u32, u32), &Value> = Default::default();
         for cell in &cells {
-            if cell["value"].is_null() && cell["formula"].is_null() {
+            if !Self::filled(cell) {
                 continue;
             }
             let (column, row) = arp4_cli::excel::coordinate(string(&cell["address"])?)?;
@@ -3258,20 +3743,32 @@ impl ScriptHost<'_> {
         // first value to the first empty cell after it.
         let mut headings: Vec<(u32, String, String)> = vec![];
         let mut last = None;
+        let mut past = vec![];
+        let mut uncalculated = vec![];
+        let mut known = BTreeSet::new();
         for ((_, column), cell) in held.range((top, 0)..(top + 1, 0)) {
-            if let Some((left, right)) = bounds {
-                if !(left..=right).contains(column) {
-                    continue;
-                }
-            } else if last.is_some_and(|last| *column != last + 1) {
-                break;
+            if bounds.is_some_and(|(left, right)| !(left..=right).contains(column)) {
+                continue;
             }
-            last = Some(*column);
             let heading = match &cell["value"] {
                 Value::String(text) => text.trim().to_owned(),
+                // A formula without its result is told apart by its text.
+                Value::Null => {
+                    uncalculated.push(format!("{sheet}!{}", string(&cell["address"])?));
+                    Self::formula(cell).as_str().unwrap_or_default().to_owned()
+                }
                 other => other.to_string(),
             };
-            if headings.iter().any(|(_, _, known)| *known == heading) {
+            // A formula that shows nothing heads nothing, as an empty cell.
+            if heading.is_empty() {
+                continue;
+            }
+            if bounds.is_none() && last.is_some_and(|last| *column != last + 1) {
+                past.push((heading, string(&cell["address"])?));
+                continue;
+            }
+            last = Some(*column);
+            if !known.insert(heading.clone()) {
                 return Err(Self::refusal(
                     "invalid_header",
                     format!(
@@ -3285,6 +3782,15 @@ impl ScriptHost<'_> {
                 .collect();
             headings.push((*column, letters, heading));
         }
+        // Why a record is without the value of a heading: that of the first.
+        let mut without: BTreeMap<String, String> = BTreeMap::new();
+        past.retain(|(heading, _)| !known.contains(heading));
+        if let (Some((first, _, _)), Some((_, end))) = (headings.first(), past.last()) {
+            let whole = format!("{}{top}:{end}", arp4_cli::excel::column_name(*first)?);
+            for (heading, _) in &past {
+                without.entry(heading.clone()).or_insert_with(|| format!("it is past an empty cell of row {top} of {sheet}, where the headings end: read the table with table({sheet:?}, header=\"{whole}\")"));
+            }
+        }
         let mut records = vec![];
         let mut row = top + 1;
         loop {
@@ -3294,19 +3800,18 @@ impl ScriptHost<'_> {
             for (column, letters, heading) in &headings {
                 let cell = held.get(&(row, *column));
                 any |= cell.is_some();
-                record.insert(
-                    heading.clone(),
-                    // A formula Excel has not calculated yet is read as its
-                    // text.
-                    cell.map_or(Value::Null, |cell| {
-                        if cell["value"].is_null() {
-                            Self::formula(cell)
-                        } else {
-                            cell["value"].clone()
-                        }
-                    }),
-                );
                 places.insert(heading.clone(), json!(format!("{letters}{row}")));
+                // A record is without a result it cannot tell, so that a
+                // condition on it fails rather than chooses no cell.
+                if cell.is_some_and(|cell| cell["uncalculated"] == true) {
+                    without.entry(heading.clone()).or_insert_with(|| {
+                        format!("the result of the formula in {letters}{row} of {sheet} is known once Excel calculates it: {WITHOUT_RESULTS}")
+                    });
+                    self.uncalculated.insert(format!("{sheet}!{letters}{row}"));
+                    continue;
+                }
+                let value = cell.map_or(Value::Null, |cell| cell["value"].clone());
+                record.insert(heading.clone(), value);
             }
             if !any {
                 break;
@@ -3317,6 +3822,8 @@ impl ScriptHost<'_> {
             records.push(Value::Object(record));
             row += 1;
         }
+        self.uncalculated.extend(uncalculated);
+        self.missing.extend(without);
         Ok(Value::Array(records))
     }
 
@@ -3334,7 +3841,9 @@ impl ScriptHost<'_> {
         for (heading, value) in values {
             let Some(address) = places.get(heading).and_then(Value::as_str) else {
                 let known: Vec<&String> = places.keys().collect();
-                return Err(Rejection(json!({"code":"heading_not_found","message":format!("the table has no heading {heading}"),"headings":known})).into());
+                let why = self.missing.get(heading);
+                let why = why.map_or(String::new(), |why| format!(": {why}"));
+                return Err(Rejection(json!({"code":"heading_not_found","message":format!("the table has no heading {heading}{why}"),"headings":known})).into());
             };
             self.set(sheet, address, value, formula)?;
         }
@@ -3348,16 +3857,15 @@ impl ScriptHost<'_> {
             .skip_while(|word| matches!(*word, "arp4" | "documents"))
             .collect::<Vec<_>>()
             .join(" ");
-        if matches!(
-            name.split_whitespace().next(),
-            Some("values" | "edit" | "script") | None
-        ) {
-            return Err(Self::refusal(
-                "invalid_command",
-                format!(
-                    "run takes an edit command of documents, such as run(\"rows insert\", sheet=.., after=..) or run(\"format\", sheet=.., range=.., bold=True); values are written with write() and update(), not {command}"
-                ),
-            ));
+        let first = name.split_whitespace().next().unwrap_or_default();
+        if first == "values" || !edit_steps::COMMANDS.contains(&first) {
+            let known: Vec<&str> = edit_steps::COMMANDS
+                .into_iter()
+                .filter(|command| *command != "values")
+                .collect();
+            return Err(Rejection(json!({"code":"invalid_command","message":format!(
+                "run takes an edit command of documents, such as run(\"rows insert\", sheet=.., after=..) or run(\"format\", sheet=.., range=.., bold=True); values are written with write() and update(), not {command}"
+            ),"accepted":known})).into());
         }
         let mut step = options.clone();
         step["command"] = json!(name);
@@ -3382,20 +3890,11 @@ impl ScriptHost<'_> {
         } else {
             self.flush()?;
             self.sheets = None;
+            // The cells may be at other addresses after it.
+            self.given.clear();
             edit_result(self.store, command, false)?
         };
-        if let Some(members) = result.as_object_mut() {
-            for key in [
-                "check",
-                "next_actions",
-                "content",
-                "document_id",
-                "ok",
-                "detail",
-            ] {
-                members.remove(key);
-            }
-        }
+        without_reply(&mut result);
         result["command"] = json!(name);
         self.commands.push(result.clone());
         Ok(result)
@@ -3413,11 +3912,16 @@ impl ScriptHost<'_> {
                 .collect(),
             "cells" => {
                 self.flush_cells()?;
-                let cells = array(&self.sheet(string(&given["sheet"])?)?["cells"])?;
+                let sheet = string(&given["sheet"])?;
+                let cells = array(&self.sheet(sheet)?["cells"])?;
                 let mut shown = vec![];
+                let mut uncalculated = vec![];
                 for cell in cells {
-                    if cell["value"].is_null() && cell["formula"].is_null() {
+                    if !Self::filled(cell) {
                         continue;
+                    }
+                    if cell["uncalculated"] == true {
+                        uncalculated.push(format!("{sheet}!{}", string(&cell["address"])?));
                     }
                     let (_, row) = arp4_cli::excel::coordinate(string(&cell["address"])?)?;
                     let letters: String = string(&cell["address"])?
@@ -3425,13 +3929,33 @@ impl ScriptHost<'_> {
                         .take_while(char::is_ascii_alphabetic)
                         .collect();
                     shown.push(json!({"address":cell["address"],"row":row,"column":letters,
-                        "value":cell["value"],"formula":Self::formula(cell)}));
+                        "value":cell["value"],"formula":Self::formula(cell),
+                        "number_format":cell["number_format"]}));
                 }
+                self.uncalculated.extend(uncalculated);
                 Value::Array(shown)
             }
             "table" => {
                 self.flush_cells()?;
                 self.table(string(&given["sheet"])?, &given["header"])?
+            }
+            "date" => {
+                let date1904 = match self.date1904 {
+                    Some(date1904) => date1904,
+                    None => {
+                        let sheets = self.sheets()?;
+                        let date1904 = sheets.iter().any(|sheet| sheet["date1904"] == true);
+                        *self.date1904.insert(date1904)
+                    }
+                };
+                match &given["value"] {
+                    value @ Value::Number(_) => json!(arp4_cli::excel::number_format::display(
+                        value,
+                        "yyyy/mm/dd",
+                        date1904
+                    )),
+                    other => other.clone(),
+                }
             }
             "write" => {
                 self.set(
@@ -3451,6 +3975,10 @@ impl ScriptHost<'_> {
         })
     }
 }
+
+/// What a script chooses by in place of the result of a formula Excel has
+/// not calculated since what it is calculated from changed.
+const WITHOUT_RESULTS: &str = "choose by the columns it is calculated from, read the table before the script writes to them, or have Excel calculate the workbook as it is edited (documents export --calculate, then documents apply)";
 
 /// Runs the script of `request` on one workbook and writes what it does
 /// together: a script that fails, or an edit refused, brings the document
@@ -3472,11 +4000,12 @@ fn run_script(
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
         text
     } else {
-        fs::read_to_string(request.file)
-            .map_err(|error| invalid(format!("read {}: {error}", request.file.display())))?
+        fs::read_to_string(request.file).map_err(|error| {
+            invalid(format!("{:#}", arp4_cli::data::unread(error, request.file)))
+        })?
     };
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
-    if request.reason.trim().is_empty() {
+    if arp4_cli::data::blank(request.reason) {
         return Err(Rejection(
             json!({"code":"invalid_reason","message":"--reason must not be empty"}),
         )
@@ -3495,8 +4024,8 @@ fn run_script(
         || "stdin".into(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let before = store.snapshot_files(id, is_proposal)?;
-    let before_content = store.content_of(id, is_proposal)?;
+    let before_content = store.content_for_script(id, is_proposal)?;
+    let before = store.document_files(id, is_proposal)?;
     let arguments = Value::Object(arguments);
     let host_for = |gathering: Gathering| ScriptHost {
         store,
@@ -3505,9 +4034,12 @@ fn run_script(
         reason: request.reason,
         actor: request.actor,
         sheets: None,
+        places: Default::default(),
         pending: vec![],
         placed: Default::default(),
+        date1904: None,
         values: 0,
+        given: Default::default(),
         written: vec![],
         unlisted: 0,
         commands: vec![],
@@ -3516,53 +4048,97 @@ fn run_script(
         asked: 0,
         gathering,
         refused: None,
+        missing: Default::default(),
+        uncalculated: Default::default(),
     };
-    let mut host = host_for(Gathering::Together);
-    let outcome = loop {
-        let outcome = {
-            let mut serve = |function: &str, given: Value| host.serve(function, &given);
-            script::evaluate(&name, source, &arguments, &mut serve)
-        }
-        .and_then(|printed| {
-            // The edits waiting when the script ends are written last.
-            host.flush().map_err(|error| {
-                let refused = rejection(&error).cloned().unwrap_or_else(
-                    || json!({"code":"operation_failed","message":format!("{error:#}")}),
-                );
-                anyhow::Error::new(Rejection(json!({"code":"script_failed","message":format!("the values the script set were refused, so nothing is recorded: {}", refused["message"].as_str().unwrap_or_default()),"error":refused})))
-            })?;
-            Ok(printed)
+    let mut gathering = Gathering::Together;
+    let result = loop {
+        let mut host = host_for(gathering);
+        let ran = store.edits_as_one(id, is_proposal, request.dry_run, |edits| {
+            let evaluated = {
+                let mut serve = |function: &str, given: Value| host.serve(function, &given);
+                script::evaluate(&name, source, &arguments, &mut serve)
+            }
+            .and_then(|printed| {
+                // The edits waiting when the script ends are written last.
+                host.flush().map_err(|error| {
+                    let refused = rejection(&error).cloned().unwrap_or_else(
+                        || json!({"code":"operation_failed","message":format!("{error:#}")}),
+                    );
+                    anyhow::Error::new(Rejection(json!({"code":"script_failed","message":format!("the values the script set were refused, so nothing is recorded: {}", refused["message"].as_str().unwrap_or_default()),"error":refused})))
+                })?;
+                Ok(printed)
+            });
+            // Where the script failed with edits waiting, one of them may be
+            // refused: that comes before what failed later.
+            if evaluated.is_err() && host.refused.is_none() {
+                host.flush().ok();
+            }
+            ensure!(host.refused.is_none(), "an edit recorded with others was refused");
+            let mut result = script_result(&mut host, request, &evaluated?)?;
+            let changes = script_changes(&host);
+            if changes == 0 {
+                // What the script wrote it took back.
+                edits.take_back();
+            } else if !request.dry_run {
+                let run = store.keep_script_run(
+                    edits,
+                    id,
+                    is_proposal,
+                    &before,
+                    &before_content,
+                    &arp4_cli::documents::ScriptRun {
+                        source,
+                        name: &name,
+                        reason: request.reason,
+                        changes,
+                    },
+                )?;
+                result["run"] = json!(run);
+                result["undo"] = json!(suggest(
+                    "documents script undo",
+                    &[id],
+                    if is_proposal { "--proposal" } else { "" }
+                ));
+            }
+            Ok(result)
         });
-        // Where the script failed with edits waiting, one of them may be
-        // refused: that comes before what failed later.
-        if outcome.is_err() && host.refused.is_none() {
-            host.flush().ok();
-        }
         // An edit recorded with others was refused once the script had gone
         // on. Run again, the script is refused it where it gave it, as it is
         // when each edit is recorded at once.
         let Some((call, payload)) = host.refused.take() else {
-            break outcome;
+            break ran.map_err(|error| match rejection(&error) {
+                Some(payload) => Rejection(told_why(payload.clone(), &host.missing)).into(),
+                None => error,
+            })?;
         };
-        store.restore_files(id, is_proposal, &before)?;
-        host = host_for(match host.gathering {
+        gathering = match host.gathering {
             Gathering::Together => Gathering::Refusing(call, payload),
             _ => Gathering::OneByOne,
-        });
+        };
     };
-    let printed = match outcome {
-        Ok(printed) => printed,
-        Err(error) => {
-            store.restore_files(id, is_proposal, &before)?;
-            return Err(error);
-        }
-    };
+    edit_report(store, id, is_proposal, result, include_hashes)
+}
+
+/// How many changes the script `host` served leaves: the values it gave cells
+/// and the commands that changed something.
+fn script_changes(host: &ScriptHost<'_>) -> usize {
+    let recorded = |result: &&Value| result["state"] != "unchanged";
+    host.values + host.commands.iter().filter(recorded).count()
+}
+
+/// What the script `host` served did, for the reply, with what it `printed`;
+/// refused where it wrote another number of values than it was to.
+fn script_result(
+    host: &mut ScriptHost<'_>,
+    request: &ScriptRequest<'_>,
+    printed: &str,
+) -> Result<Value> {
     if let Some(expected) = request.expect_values
         && host.values != expected
     {
         // A condition that chose too many cells or too few: nothing is
         // recorded, and the first values written tell which were chosen.
-        store.restore_files(id, is_proposal, &before)?;
         host.written.truncate(WRITTEN_LISTED);
         return Err(Rejection(json!({
             "code":"values_differ",
@@ -3573,7 +4149,11 @@ fn run_script(
         }))
         .into());
     }
-    let changes = host.values + host.commands.len();
+    let changes = script_changes(host);
+    if changes == 0 {
+        host.written.clear();
+        host.unlisted = 0;
+    }
     let mut result = json!({
         "state":if changes == 0 {"unchanged"} else if request.dry_run {"planned"} else {"written"},
         "values":host.values,
@@ -3587,6 +4167,14 @@ fn run_script(
             result["written"]["more"] = json!(more);
         }
     }
+    if !host.uncalculated.is_empty() {
+        // A condition on them may have chosen none of these cells.
+        let listed: Vec<&String> = host.uncalculated.iter().take(WRITTEN_LISTED).collect();
+        result["not_calculated"] = json!({"cells":listed,"detail":format!("The result of each of these formulas is known once Excel calculates it: cells() gave None as its value, and table() left it out of its record. Where the script is to choose or calculate by one, {WITHOUT_RESULTS}.")});
+        if host.uncalculated.len() > WRITTEN_LISTED {
+            result["not_calculated"]["more"] = json!(host.uncalculated.len() - WRITTEN_LISTED);
+        }
+    }
     if !printed.is_empty() {
         // What print wrote, to the characters a response has room for; the
         // rest is left out and told.
@@ -3596,28 +4184,20 @@ fn run_script(
             result["output_omitted_chars"] = json!(printed.chars().count() - MOST_PRINTED);
         }
     }
-    if request.dry_run {
-        store.restore_files(id, is_proposal, &before)?;
-    } else if changes > 0 {
-        let run = store.keep_script_run(
-            id,
-            is_proposal,
-            &before,
-            &before_content,
-            &arp4_cli::documents::ScriptRun {
-                source,
-                name: &name,
-                reason: request.reason,
-                changes,
-            },
-        )?;
-        result["run"] = json!(run);
-        result["undo"] = json!(format!(
-            "arp4 documents script undo {id}{}",
-            if is_proposal { " --proposal" } else { "" }
-        ));
+    Ok(result)
+}
+
+/// The refusal `payload` of a script that failed for a heading a record is
+/// without, with why it is, as `missing` tells it.
+fn told_why(mut payload: Value, missing: &BTreeMap<String, String>) -> Value {
+    let message = payload["message"].as_str().unwrap_or_default();
+    let why = message
+        .rsplit_once("KeyError: ")
+        .and_then(|(_, key)| missing.get(key.trim_matches(['\'', '"'])));
+    if let Some(why) = why {
+        payload["message"] = json!(format!("{message}: {why}"));
     }
-    edit_report(store, id, is_proposal, result, include_hashes)
+    payload
 }
 
 /// Refuses, before an edit given --export records anything, the export it
@@ -3634,7 +4214,7 @@ fn exportable_after(store: &Store, request: &ExportRequest) -> Result<()> {
         }))
         .into());
     }
-    store.check_export_output(id, path)
+    store.check_export_output(id, path, "--export")
 }
 
 /// Where the command was given --export and its edit is recorded (`result`
@@ -3698,10 +4278,10 @@ fn export_after(
             );
             members.insert(
                 "next_actions".into(),
-                json!([format!(
-                    "arp4 documents export {} --reviewer {} --out .arp/cache/export/<new file>",
-                    command_word(id),
-                    command_word(reviewer)
+                json!([suggest(
+                    "documents export",
+                    &[id],
+                    &format!("{} --out <new file>", option("--reviewer", reviewer))
                 )]),
             );
             members.insert("export".into(), json!({"state":"refused","error":refused}));
@@ -4045,6 +4625,10 @@ fn edit_report(
     if proposal {
         result["proposal"] = json!(true);
     }
+    // The reply to one of several edits tells the document once, after them.
+    if store.edits_joined() {
+        return Ok(result);
+    }
     if result["state"] != "planned" {
         let (document, proposal_id) = if proposal {
             (None, Some(id))
@@ -4081,16 +4665,24 @@ fn edit_report(
         // the next step, as agents otherwise ran diff or status first.
         result["next_actions"] = json!(if proposal {
             vec![
-                format!("arp4 documents diff {id} --proposal"),
-                format!(
-                    "arp4 documents record {id} --model <model> --actor <actor> --prompt <file>"
-                ),
+                suggest("documents diff", &[id], "--proposal"),
+                record_proposal(id),
             ]
         } else {
-            vec![format!(
-                "arp4 documents export {id} --reviewer <your-own-name> --out"
+            vec![suggest(
+                "documents export",
+                &[id],
+                "--reviewer <your-own-name> --out",
             )]
         });
+    }
+    // An operation is taken back though another one has lost its image: the
+    // error of check tells what mends the document.
+    if result["state"] == "written" && result["check"]["state"] == "invalid" {
+        result["detail"] = json!(
+            "Written as shown. The document still fails check: do as check.error says before another edit or an export."
+        );
+        result.as_object_mut().unwrap().remove("next_actions");
     }
     // An operation is taken back though the original changed: the export is
     // refused until that original is imported, once no operation is pending.
@@ -4101,12 +4693,11 @@ fn edit_report(
                 .find(|blocker| blockers.contains(&json!(blocker)))
         })
     {
-        let word = command_word(id);
-        let flag = if proposal { " --proposal" } else { "" };
+        let flag = if proposal { "--proposal " } else { "" };
         let last = store
             .operations(id, proposal)?
             .last()
-            .and_then(|operation| operation["id"].as_str().map(command_word));
+            .and_then(|operation| operation["id"].as_str().map(word));
         if changed == "source_missing" {
             result["detail"] = json!(
                 "Written as shown. The original is missing: put it back before exporting or editing."
@@ -4116,16 +4707,19 @@ fn edit_report(
             result["detail"] = json!(
                 "Written as shown. The original changed since it was imported: take back the operations still recorded, the last first, then import it."
             );
-            result["next_actions"] = json!([format!(
-                "arp4 documents operations remove {word}{flag} --id {last}"
+            result["next_actions"] = json!([suggest(
+                "documents operations remove",
+                &[id],
+                &format!("{flag}--id {last}")
             )]);
         } else {
             result["detail"] = json!(
                 "Written as shown. The original changed since it was imported: import it, then record again the operations still wanted."
             );
-            result["next_actions"] = json!([format!(
-                "arp4 documents import {} --adopt",
-                command_word(&store.source_path(id)?)
+            result["next_actions"] = json!([suggest(
+                "documents import",
+                &[&store.source_path(id)?],
+                "--adopt"
             )]);
         }
     }
@@ -4184,45 +4778,12 @@ fn count_carried_cells(carried: &mut Value) {
 /// of rows and columns.
 const INTERNAL_RECORDS: [&str; 2] = ["document.yml", "layout.yml"];
 
+/// The most changes a reply of `script` lists of those it wrote.
+const WRITTEN_LISTED: usize = 10;
+
 /// Replace an export report's detail arrays with counts under `summary` and drop
 /// verification hashes unless requested; the full report stays in `.report.json`.
 /// Returns the detail entries so a planning export can page through them.
-/// The most changes a reply of `apply` or `script` lists of those it wrote.
-const WRITTEN_LISTED: usize = 10;
-
-/// The first changes of values and formulas an apply wrote to its original,
-/// as its report lists them, and how many more there are: agents read the
-/// original again to see what was written.
-fn written_changes(report: &Value) -> Option<Value> {
-    let mut listed = vec![];
-    let mut total = 0;
-    for category in ["changes", "formula_changes"] {
-        for change in report[category].as_array().into_iter().flatten() {
-            total += 1;
-            if listed.len() == WRITTEN_LISTED {
-                continue;
-            }
-            let mut item = serde_json::Map::new();
-            for key in ["sheet", "cell", "shape", "before", "after"] {
-                if let Some(value) = change.get(key) {
-                    item.insert(key.into(), value.clone());
-                }
-            }
-            if category == "formula_changes" {
-                item.insert("formula".into(), json!(true));
-            }
-            listed.push(Value::Object(item));
-        }
-    }
-    (total > 0).then(|| {
-        let mut written = json!({"changes": listed});
-        if total > WRITTEN_LISTED {
-            written["more"] = json!(total - WRITTEN_LISTED);
-        }
-        written
-    })
-}
-
 fn summarize_export(report: &mut Value, include_hashes: bool) -> Result<Vec<Value>> {
     omit_hashes(
         report,
@@ -4337,7 +4898,12 @@ fn confirm_at_terminal(document: &str) -> Result<()> {
         return Err(refuse(
             "approval_needs_a_person",
             format!(
-                "documents approve is run by the user at a terminal, where it asks them to confirm; ask the user to run `arp4 documents approve {document} --approved-by <their name>` themselves, and wait"
+                "documents approve is run by the user at a terminal, where it asks them to confirm; ask the user to run `{}` themselves, and wait",
+                suggest(
+                    "documents approve",
+                    &[document],
+                    "--approved-by <their name>"
+                )
             ),
         ));
     }
@@ -4345,8 +4911,9 @@ fn confirm_at_terminal(document: &str) -> Result<()> {
     writeln!(
         prompt,
         "Approving lets `arp4 documents apply` write the reviewed edits of {document} to its original.
-See them first with `arp4 documents diff {document}`.
-Type the document ID to approve, or press Enter to cancel:"
+See them first with `{}`.
+Type the document ID to approve, or press Enter to cancel:",
+        suggest("documents diff", &[document], "")
     )?;
     prompt.flush()?;
     let mut typed = String::new();
@@ -4422,7 +4989,6 @@ fn run_batch(
     let mut summary = json!({"skipped":count(&result, "skipped")?,"failed":failed});
     summary[batch.done()] = json!(done);
     result["summary"] = summary;
-    result["state"] = json!(if done > 0 { batch.state() } else { "unchanged" });
     if failed > 0 {
         result["error"] = json!({"code":"operation_failed","message":format!("Some documents could not be {}; see failed. The others were.", batch.done())});
         output.emit(result, false);
@@ -4478,27 +5044,111 @@ fn held_parts(reading: &mut Value, parts: &str, items: &mut [Member]) {
     }
 }
 
-/// A page of the members `items` of a reading, each in its part of
-/// `reading` (the rest of it) as its member `list`: a part is listed when
-/// the page holds a member of it, or it has none, and by its name alone on
-/// the pages after the one holding its first member. Without --limit, a
-/// page takes the members that fit in a reply with the rest of the reading
-/// and the parts it lists, each part counted once.
+/// Keeps of `reading`, whose parts `parts` hold the cells `items` --cell
+/// asks for, what tells of those cells: the merges, comments, links and
+/// other ranges over them, and nothing of the rest of the document.
+fn about_cells(reading: &mut Value, parts: &str, items: &[Member]) {
+    let Some(members) = reading.as_object_mut() else {
+        return;
+    };
+    members.retain(|key, member| key == parts || !(member.is_array() || member.is_object()));
+    let Some(Value::Array(listed)) = members.get_mut(parts) else {
+        return;
+    };
+    let mut asked: Vec<Vec<(u32, u32)>> = vec![vec![]; listed.len()];
+    for (owner, cell) in items {
+        let place = cell["address"]
+            .as_str()
+            .and_then(|address| arp4_cli::excel::coordinate(address).ok());
+        asked[*owner].extend(place);
+    }
+    for (part, asked) in listed.iter_mut().zip(asked) {
+        let over = |ranges: &str| {
+            ranges.split(' ').any(|range| {
+                let (first, last) = range.split_once(':').unwrap_or((range, range));
+                let corner = |cell: &str| arp4_cli::excel::coordinate(&cell.replace('$', "")).ok();
+                let (Some(first), Some(last)) = (corner(first), corner(last)) else {
+                    return false;
+                };
+                asked.iter().any(|(column, row)| {
+                    (first.0..=last.0).contains(column) && (first.1..=last.1).contains(row)
+                })
+            })
+        };
+        let Some(part) = part.as_object_mut() else {
+            continue;
+        };
+        part.remove("grid");
+        part.retain(|_, member| {
+            let Value::Array(entries) = member else {
+                return true;
+            };
+            entries.retain(|entry| {
+                [entry, &entry["range"], &entry["address"], &entry["at"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .any(over)
+            });
+            !entries.is_empty()
+        });
+    }
+}
+
+/// Where what a page of the reading `command` leaves out for its size is
+/// read: of cells asked for, with --full; else in a file.
+fn left_out_elsewhere(command: &str, document: &str, proposal: bool, cells: bool) -> String {
+    let how = if cells {
+        "the same command with --full".to_owned()
+    } else {
+        let flag = if proposal { "--proposal " } else { "" };
+        let folder = command.trim_end_matches("-read");
+        let read = suggest(
+            &format!("documents {command}"),
+            &[document],
+            &format!("{flag}--out <new file in .arp/cache/{folder}>.json"),
+        );
+        format!("`{read}` (--sheet for one page)")
+    };
+    format!(
+        "What omitted_fields names was too long for this reply, which is not all of it: {how} gives it."
+    )
+}
+
+/// The members of a reading that are of the whole document, not of a sheet
+/// or a page of it.
+const WHOLE: [&str; 8] = [
+    "assets",
+    "chart_parts",
+    "field_codes",
+    "findings",
+    "opaque_parts",
+    "print_settings",
+    "slide_layouts",
+    "source",
+];
+
+/// Emits a page of a reading ([`Output::page_reading`]): of the members its
+/// `parts` list as `list`, given apart from the rest of it, and of where
+/// what a page leaves out is read.
 fn emit_reading(
     store: &Store,
     output: &Output,
-    reading: Value,
-    (parts, list): (&str, &str),
-    items: Vec<Member>,
+    (reading, members, elsewhere): (Value, Vec<Member>, String),
+    (parts, list): (&'static str, &'static str),
     base: Value,
     (document, proposal, target): (&str, bool, ReadTarget),
 ) -> Result<bool> {
-    let mut result = reading;
-    result["state"] = json!("read");
-    let mut result = with_base(store, result, base, document, proposal, target);
-    let removed = result.as_object_mut().and_then(|m| m.remove(parts));
+    let mut told = reading;
+    told["state"] = json!("read");
+    let mut told = with_base(store, told, base, document, proposal, target);
+    let mut take = |key: &str| told.as_object_mut().and_then(|members| members.remove(key));
+    let whole = WHOLE
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), take(key)?)))
+        .collect();
+    let removed = take(parts);
     let by_id = matches!(removed, Some(Value::Object(_)));
-    let mut held: Vec<(Option<String>, Value)> = match removed {
+    let held = match removed {
         Some(Value::Array(listed)) => listed.into_iter().map(|part| (None, part)).collect(),
         Some(Value::Object(by_id)) => by_id
             .into_iter()
@@ -4506,83 +5156,16 @@ fn emit_reading(
             .collect(),
         _ => vec![],
     };
-    let mut counts = vec![0; held.len()];
-    let (owners, items): (Vec<usize>, Vec<Value>) = items.into_iter().unzip();
-    let offset = output.full.then_some(0).or(output.offset).unwrap_or(0);
-    for (index, &owner) in owners.iter().enumerate() {
-        // A part an earlier page began is listed by its name: that page
-        // listed the rest of it.
-        if counts[owner] == 0 && index < offset && !output.full {
-            held[owner].1 = json!({"name":held[owner].1["name"]});
-        }
-        counts[owner] += 1;
-    }
-    // A part is counted with its member list, and a comma before it.
-    let sizes: Vec<usize> = held
-        .iter()
-        .map(|(id, part)| {
-            response::bytes(part) + list.len() + 7 + id.as_ref().map_or(0, |id| id.len() + 3)
-        })
-        .collect();
-    // The reply besides the members and the parts holding them: the parts
-    // holding none, the page and what the reply tells besides.
-    let mut told = json!({});
-    output.note_ignored(&mut told);
-    let next: usize = std::env::args().map(|word| word.len() + 3).sum();
-    let fixed = response::bytes(&result)
-        + parts.len()
-        + 6
-        + (0..held.len())
-            .filter(|&part| counts[part] == 0)
-            .map(|part| sizes[part])
-            .sum::<usize>()
-        + response::bytes(&told)
-        + 160
-        + next;
-    let mut listed = vec![false; held.len()];
-    let mut extra = |index: usize| {
-        let owner = owners[index];
-        if listed[owner] {
-            0
-        } else {
-            listed[owner] = true;
-            sizes[owner]
-        }
-    };
-    let pager = Output {
-        limit: output.limit,
-        offset: output.offset,
-        full: output.full,
-        ..Output::default()
-    };
-    let budget = response::MAX_RESPONSE_BYTES.saturating_sub(fixed);
-    let mut page = pager.page_reading(items, budget, &mut extra);
-    let offset = page["page"]["offset"].as_u64().unwrap_or(0) as usize;
-    let mut members: Vec<Vec<Value>> = vec![vec![]; held.len()];
-    if let Value::Array(selected) = page["items"].take() {
-        for (index, member) in selected.into_iter().enumerate() {
-            members[owners[offset + index]].push(member);
-        }
-    }
-    let kept = held
-        .into_iter()
-        .zip(members)
-        .zip(counts)
-        .filter(|((_, members), count)| !members.is_empty() || *count == 0)
-        .map(|(((id, mut part), members), _)| {
-            part[list] = Value::Array(members);
-            (id, part)
-        });
-    result[parts] = if by_id {
-        Value::Object(
-            kept.map(|(id, part)| (id.unwrap_or_default(), part))
-                .collect(),
-        )
-    } else {
-        Value::Array(kept.map(|(_, part)| part).collect())
-    };
-    result["page"] = page["page"].take();
-    output.emit(result, true);
+    let page = output.page_reading(response::Reading {
+        told,
+        whole,
+        parts: (parts, by_id),
+        list,
+        held,
+        members,
+        elsewhere,
+    });
+    output.emit(page, true);
     Ok(true)
 }
 
@@ -4591,7 +5174,9 @@ fn emit_reading(
 /// --out keep: the parser, the schema version, the source (the reply gives
 /// source_sha256), the note of what the format's extraction leaves out, and
 /// members holding nothing, the print settings (the original's XML) and
-/// the part each sheet is stored in: a reading is for values and fonts.
+/// the part each sheet is stored in: a reading is for values and fonts. The
+/// XML of a chart, the empty text of a slide layout and a picture's data in
+/// its URL are left to them too.
 fn brief_reading(top: &mut Value) {
     let Some(members) = top.as_object_mut() else {
         return;
@@ -4603,6 +5188,21 @@ fn brief_reading(top: &mut Value) {
         findings.retain(|finding| finding["code"] != "R001");
     }
     members.remove("print_settings");
+    // A layout is named to add a slide from it; a chart by its part.
+    for (key, kept) in [
+        ("slide_layouts", &["name", "part"][..]),
+        ("chart_parts", &["part", "formulas"][..]),
+    ] {
+        for entry in members
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            entry.retain(|key, _| kept.contains(&key.as_str()));
+        }
+    }
     let sheets: Vec<&mut Value> = match members.get_mut("sheets") {
         Some(Value::Array(sheets)) => sheets.iter_mut().collect(),
         Some(Value::Object(sheets)) => sheets.values_mut().collect(),
@@ -4620,6 +5220,22 @@ fn brief_reading(top: &mut Value) {
             }
             if let Some(Value::Array(drawings)) = sheet.get_mut("drawings") {
                 drawings.iter_mut().for_each(brief_drawing);
+            }
+            // A picture written in the page itself, which `asset` names as
+            // import kept it.
+            for image in sheet
+                .get_mut("images")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let written = image["src"]
+                    .as_str()
+                    .is_some_and(|src| src.len() > 256 && src.starts_with("data:"));
+                if let Some(image) = image.as_object_mut().filter(|_| written) {
+                    image.remove("src");
+                    image.insert("omitted_fields".into(), json!(["src"]));
+                }
             }
         }
     }
@@ -4742,7 +5358,7 @@ fn search_summary(full: bool, indexed: usize, at: u64, refreshed: Option<usize>)
 /// outweighed its value in a sheet of short values. A cell a reply bounds
 /// for its size is left as it is, for the members it omits to be named.
 fn line_cell(cell: &mut Value) {
-    if response::bytes(cell) > 1024 {
+    if response::bytes(cell) > response::READING_ITEM_BYTES {
         return;
     }
     let Some(members) = cell.as_object_mut() else {
@@ -4787,17 +5403,19 @@ fn cells_at(document: &str, items: Vec<Member>, cells: &[String]) -> Result<(Vec
     for cell in cells {
         let Some(at) = address(cell).or_else(|| element(cell)) else {
             anyhow::bail!(
-                "--cell takes a cell's address, as A1, or the element ID of a cell of the original, as cell_r1_A, and {cell} is neither: the elements of {document} with their values are read with documents elements-read {document}"
+                "--cell takes a cell's address, as A1, or the element ID of a cell of the original, as cell_r1_A, and {cell} is neither: the elements of {document} with their values are read with `{}`",
+                suggest("documents elements-read", &[document], "")
             );
         };
         wanted.push(at);
     }
+    let asked: std::collections::HashSet<&str> = wanted.iter().map(String::as_str).collect();
     let kept: Vec<Member> = items
         .into_iter()
         .filter(|(_, item)| {
             item["address"]
                 .as_str()
-                .is_some_and(|address| wanted.iter().any(|cell| cell == address))
+                .is_some_and(|address| asked.contains(address))
         })
         .collect();
     // An address no page holds a value at is listed rather than refused: the
@@ -4840,6 +5458,9 @@ fn with_base(
     target: ReadTarget,
 ) -> Value {
     let mut base = base;
+    let since = base
+        .as_object_mut()
+        .and_then(|members| members.remove("since"));
     let editable = base.as_object_mut().and_then(|members| {
         members.remove("edited");
         members.remove("values")
@@ -4862,27 +5483,64 @@ fn with_base(
     if !editable {
         return result;
     }
+    // An edit of a document whose original changed since is refused.
+    if let Some(since) = since {
+        let message = format!(
+            "What the document holds is read, but no edit takes it: {}.",
+            since["message"].as_str().unwrap_or_default()
+        );
+        add_detail(&mut result, &message);
+        if since["next_actions"]
+            .as_array()
+            .is_some_and(|next| !next.is_empty())
+        {
+            result["next_actions"] = since["next_actions"].clone();
+        }
+        return result;
+    }
     // The request holds them: a reply gave each hash twice.
     if let Some(members) = result.as_object_mut() {
         members.remove("base");
         members.remove("source_sha256");
     }
     result["value_edit"] = request;
-    let flag = if proposal { " --proposal" } else { "" };
-    let values = format!(
-        "arp4 documents values {document}{flag} --input <a file holding value_edit with its edits>"
-    );
     // A proposal nobody formed is adopted first: an edit of it is formed
     // and recorded before adoption and writeback.
     if proposal && store.proposal_as_extracted(document).unwrap_or(false) {
-        result["detail"] = json!(format!(
-            "The proposal of {document} holds what import extracted. To edit and write back, adopt it first with documents adopt {document} (no record), then edit the adopted document without --proposal; an edit of the proposal is formed, and is recorded before it is adopted."
-        ));
-        result["next_actions"] = json!([format!("arp4 documents adopt {document}")]);
+        let adopt = suggest("documents adopt", &[document], "");
+        let detail = format!(
+            "The proposal of {document} holds what import extracted. To edit and write back, adopt it first with `{adopt}` (no record), then edit the adopted document without --proposal; an edit of the proposal is formed, and is recorded before it is adopted."
+        );
+        add_detail(&mut result, &detail);
+        result["next_actions"] = json!([adopt]);
         return result;
     }
-    result["next_actions"] = json!([values]);
+    let flag = if proposal { "--proposal " } else { "" };
+    result["next_actions"] = json!([suggest(
+        "documents values",
+        &[document],
+        &format!("{flag}--input <a file holding value_edit with its edits>")
+    )]);
     result
+}
+
+/// Adds `more` to the `detail` of `result`, after what it tells already.
+fn add_detail(result: &mut Value, more: &str) {
+    result["detail"] = match result["detail"].as_str() {
+        Some(told) => json!(format!("{told} {more}")),
+        None => json!(more),
+    };
+}
+
+/// Adds to the reply `result` of an import what the adoption it made replied
+/// of the registry records it leaves to be checked again.
+fn tell_registry(result: &mut Value, adopted: &Value) {
+    if let (Some(entries), Some(detail)) =
+        (adopted.get("registry_entries"), adopted["detail"].as_str())
+    {
+        result["registry_entries"] = entries.clone();
+        add_detail(result, detail);
+    }
 }
 
 /// The import that starts a project of which the whole status, asked with
@@ -4894,9 +5552,9 @@ fn first_import(store: &Store, document: Option<&str>, rows: &Value) -> Result<O
     store.first_import()
 }
 
-/// The documents and proposals a page of check and status takes unless
-/// --limit gives another number: a row is short.
-const STATUS_ITEMS: u32 = 100;
+/// The most originals moved by hand whose `documents move` the reply of a
+/// folder import gives among its next actions; `moved` lists every one.
+const MOVES_SUGGESTED: usize = 10;
 
 fn emit_status(
     output: &Output,
@@ -4908,14 +5566,15 @@ fn emit_status(
     let mut summary = json!({});
     let mut rows = array(&result)?.clone();
     let mut ok = true;
-    // An original not imported yet is imported, and adopted as extracted
-    // unless it is to be formed first.
-    let imports: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row["original"].as_str())
-        .map(|original| format!("arp4 documents import {original} --adopt"))
-        .chain(first_import)
-        .collect();
+    // What an original not imported yet waits for: an import, adopting it as
+    // extracted unless it is to be formed first, or what has to be done
+    // before one.
+    let mut imports: Vec<String> = first_import.into_iter().collect();
+    for row in &mut rows {
+        if let Some(next) = row.as_object_mut().and_then(|row| row.remove("next")) {
+            imports.extend(serde_json::from_value::<Vec<String>>(next)?);
+        }
+    }
     for row in &mut rows {
         let state = string(&row["state"])?;
         summary[state] = json!(summary[state].as_u64().unwrap_or(0) + 1);
@@ -4953,7 +5612,7 @@ fn emit_status(
         // A row is short: a page takes up to a hundred of them, within the
         // size of a response.
         let pager = Output {
-            limit: output.limit.or(Some(STATUS_ITEMS)),
+            limit: output.limit.or(Some(response::STATUS_ITEMS)),
             offset: output.offset,
             ..Output::default()
         };
@@ -5017,9 +5676,25 @@ fn list_by_state(page: &mut Value) {
 /// for `-`: JSON for a .json file, otherwise YAML (of which JSON is a part).
 fn request_file(path: &std::path::Path) -> Result<Value> {
     let (text, json) = given_text(path)?;
-    parse(&text, json).map_err(|error| {
-        anyhow::Error::new(Rejection(json!({"code":"invalid_request","message":format!("{} is not valid YAML or JSON: {error:#}", path.display())})))
+    given_value(path, json, parse(&text, json))
+}
+
+/// What the request file `path` was read as, as JSON alone when `json`.
+fn given_value(path: &std::path::Path, json: bool, read: Result<Value>) -> Result<Value> {
+    read.map_err(|error| {
+        let what = arp4_cli::data::not_parsed(&path.display().to_string(), json);
+        anyhow::Error::new(Rejection(
+            json!({"code":"invalid_request","message":format!("{what}: {error:#}")}),
+        ))
     })
+}
+
+/// The plan --steps gives: a number an option of a step is given is the text
+/// it is written as, as on the command line (`name: 2026.10`), and one in the
+/// edits of a values step a number.
+fn steps_file(path: &std::path::Path) -> Result<Value> {
+    let (text, json) = given_text(path)?;
+    given_value(path, json, parse_written(&text, json, "edits"))
 }
 
 /// The values --values gives, by the numbers of rows, the letters of columns
@@ -5027,7 +5702,11 @@ fn request_file(path: &std::path::Path) -> Result<Value> {
 fn values_file(path: &std::path::Path) -> Result<Value> {
     let (text, json) = given_text(path)?;
     parse_keyed(&text, json).map_err(|error| {
-        anyhow::Error::new(Rejection(json!({"code":"invalid_values","message":format!("--values is not valid YAML or JSON: {error:#}")})))
+        let what =
+            arp4_cli::data::not_parsed(&format!("the file of --values, {},", path.display()), json);
+        anyhow::Error::new(Rejection(
+            json!({"code":"invalid_values","message":format!("{what}: {error:#}")}),
+        ))
     })
 }
 
@@ -5039,7 +5718,7 @@ fn given_text(path: &std::path::Path) -> Result<(String, bool)> {
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
         (text, false)
     } else {
-        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text = fs::read_to_string(path).map_err(|error| arp4_cli::data::unread(error, path))?;
         (text, path.extension().is_some_and(|e| e == "json"))
     };
     // Windows PowerShell 5.1 writes UTF-8 files with a byte order mark.
@@ -5173,12 +5852,26 @@ fn main() -> std::process::ExitCode {
         .stack_size(64 * 1024 * 1024)
         .spawn(command_line)
     {
-        Ok(thread) => thread.join().unwrap_or(std::process::ExitCode::from(2)),
+        Ok(thread) => thread.join().unwrap_or_else(|panic| {
+            // A command always answers on standard output, as JSON, once.
+            response::discard();
+            response::error("internal_error", &internal_error(&*panic), Value::Null, &[]);
+            response::flush();
+            std::process::ExitCode::from(2)
+        }),
         Err(error) => {
             eprintln!("{error:#}");
             std::process::ExitCode::from(2)
         }
     }
+}
+
+/// What the reply tells of a command that ended in a panic.
+fn internal_error(panic: &(dyn std::any::Any + Send)) -> String {
+    format!(
+        "ARP failed while running the command: {}. This is a defect of ARP, not of the command line or the files; report it with the place in ARP's source that standard error names, and see with documents status or spec workflow status what the command had done",
+        arp4_cli::data::panic_message(panic)
+    )
 }
 
 /// `args` with the document a documents command names by the path of its
@@ -5200,28 +5893,41 @@ fn with_document_id(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString
     args
 }
 
-/// `args` with the document a `spec structure` command names by its ID
-/// named by --extraction and --structure instead: the document's extraction
-/// and the view `documents structure-read` wrote for it.
-fn with_structure_paths(mut args: Vec<std::ffi::OsString>) -> Result<Vec<std::ffi::OsString>> {
-    let Some(named) = arguments::structure_document(&args) else {
-        return Ok(args);
-    };
+/// The document a `spec structure` command names by its ID, or by the path of
+/// its original, if it names one so.
+fn structure_document(args: &[std::ffi::OsString]) -> Option<arguments::StructureDocument> {
+    let mut named = arguments::structure_document(args)?;
+    let store = arp4_cli::data::canonicalize(&named.root)
+        .ok()
+        .and_then(|root| Store::open(&root).ok());
+    if let Some(id) = store.and_then(|store| store.id_of_original(&named.id)) {
+        named.id = id;
+    }
+    Some(named)
+}
+
+/// The files a `spec structure` command reads of the document `named`: its
+/// extraction, and the view `documents structure-read` wrote for it.
+fn structure_paths(named: &arguments::StructureDocument) -> Result<[PathBuf; 2]> {
     let root = arp4_cli::data::canonicalize(&named.root)?;
     let store = Store::open(&root)?;
-    let id = store.id_of_original(&named.id).unwrap_or(named.id);
-    let proposal = store.names_proposal(&id, named.proposal, named.adopted)?;
-    let extraction = root.join(store.extraction_file(&id, proposal)?);
-    let managed = format!(".arp/work/structure/{id}.yml");
-    let structure = under(&root, &managed)?;
-    if !structure.is_file() {
-        let take = format!("arp4 documents structure-read {}", command_word(&id));
-        return Err(Rejection(json!({"code":"structure_view_missing",
-            "message":format!("no structure view of {id} is at {managed}: take one first with `{take}`, or name another with --extraction and --structure"),
-            "next_actions":[take]}))
-        .into());
-    }
-    let mut places = named.places;
+    let structure = store.structure_view(&named.id, named.proposal, named.adopted)?;
+    // A view of what both hold is read with the extraction of either.
+    let proposal = store
+        .structure_proposal(&named.id, named.proposal, named.adopted, &structure)?
+        .unwrap_or(false);
+    let extraction = root.join(store.extraction_file(&named.id, proposal)?);
+    Ok([extraction, structure])
+}
+
+/// `args` with the document `named` in them named by --extraction and
+/// --structure instead.
+fn with_structure_paths(
+    mut args: Vec<std::ffi::OsString>,
+    named: &arguments::StructureDocument,
+    [extraction, structure]: [PathBuf; 2],
+) -> Vec<std::ffi::OsString> {
+    let mut places = named.places.clone();
     places.sort_unstable();
     for at in places.iter().skip(1).rev() {
         args.remove(*at);
@@ -5235,11 +5941,15 @@ fn with_structure_paths(mut args: Vec<std::ffi::OsString>) -> Result<Vec<std::ff
             structure.into_os_string(),
         ],
     );
-    Ok(args)
+    args
 }
 
-/// Whether the skills of the project the command line names by --root, or
-/// that the working folder is in, are not this build's.
+/// Whether `path` and `other` are one file that exists.
+fn same_file(path: &std::path::Path, other: &std::path::Path) -> bool {
+    let place = |path| arp4_cli::data::canonicalize(path).ok();
+    place(path).is_some_and(|path: PathBuf| Some(path) == place(other))
+}
+
 /// Who checks a structure view against the original, told with the view:
 /// the agent that took the view hands it over and judges nothing of it
 /// itself, so that the one who records a review took no part in the work.
@@ -5252,24 +5962,24 @@ fn structure_delegation(root: &std::path::Path, extraction: &str) -> Value {
         "instructions": "Do not read, check or judge this view yourself, and do not answer the user from it or from the extraction: comparing the two is not a check against the original. Start the custom agent named in worker and give it the executable, the project root, the document ID and an actor of its own (its commands name the view by the ID: arp4 spec structure read <ID>; a view written elsewhere with --out is named by --extraction and --structure instead). When it has ended, start the one named in reviewer, which took no part, with the same and another actor. Then tell the user what they found and left unchecked.",
     });
     if hosts.is_empty() {
-        delegate["missing"] = json!(
-            "No host of this project has these custom agents. Stop here: tell the user the reading is not checked yet, and ask whether to install them with: arp4 skills install --agent <claude|github|codex> --custom-agents structure. Do not install them unasked, and do not do their work yourself."
-        );
+        delegate["missing"] = json!(format!(
+            "No host of this project has these custom agents. Stop here: tell the user the reading is not checked yet, and ask whether to install them with: {}. Do not install them unasked, and do not do their work yourself.",
+            suggest(
+                "skills install",
+                &[],
+                "--agent <claude|github|codex> --custom-agents structure"
+            )
+        ));
     } else {
         delegate["installed"] = json!(hosts.iter().map(|host| host.name()).collect::<Vec<_>>());
     }
     delegate
 }
 
+/// Whether the skills of the project the command line names by --root, or
+/// that the working folder is in, are not this build's.
 fn skills_outdated(args: &[std::ffi::OsString]) -> bool {
-    let given = args.iter().enumerate().find_map(|(at, arg)| {
-        let arg = arg.to_str()?;
-        if arg == "--root" {
-            args.get(at + 1).map(PathBuf::from)
-        } else {
-            arg.strip_prefix("--root=").map(PathBuf::from)
-        }
-    });
+    let given = arguments::root_argument(args).map(PathBuf::from);
     let Some(start) = given.or_else(|| std::env::current_dir().ok()) else {
         return false;
     };
@@ -5283,21 +5993,106 @@ fn skills_outdated(args: &[std::ffi::OsString]) -> bool {
 /// log could not take: its change is made and must not be repeated.
 const LOG_NOT_WRITTEN: u8 = 3;
 
-fn command_line() -> std::process::ExitCode {
-    let given = with_document_id(std::env::args_os().collect());
-    let args = match with_structure_paths(given.clone()) {
-        Ok(args) => args,
-        Err(error) => {
-            match rejection(&error) {
-                Some(payload) => response::reject(payload, &[]),
-                None => {
-                    response::error("operation_failed", &format!("{error:#}"), Value::Null, &[])
-                }
+/// Refuses a path `--out` gives in `args`, of whatever command, among the
+/// records ARP keeps: a file written there makes the document it stands in
+/// invalid ([`arp4_cli::project::ensure_outside_records`]).
+fn outs_outside_records(args: &[std::ffi::OsString]) -> Result<()> {
+    let options = args.iter().take_while(|argument| *argument != "--");
+    for (at, argument) in options.enumerate() {
+        if argument == "--out" {
+            if let Some(path) = args.get(at + 1) {
+                arp4_cli::project::ensure_outside_records(std::path::Path::new(path))?;
             }
-            return std::process::ExitCode::from(2);
+        } else if let Some(path) = argument.to_str().and_then(|a| a.strip_prefix("--out=")) {
+            arp4_cli::project::ensure_outside_records(std::path::Path::new(path))?;
+        }
+    }
+    Ok(())
+}
+
+fn command_line() -> std::process::ExitCode {
+    let typed: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let given = arguments::with_hyphenated_values(typed.clone());
+    // The answer of a command that only reads is held until it is known that
+    // no other command changed the documents meanwhile: what it read may be of
+    // a document half put in place, or not there for that moment. It reads
+    // again then.
+    let mut tries = 3;
+    let code = loop {
+        tries -= 1;
+        let (before, started) = (documents_changed(&given), std::time::Instant::now());
+        let (code, only_reads) = answer(&typed, &given);
+        let refused = code != 0;
+        let again = only_reads
+            && !LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+            && tries > 0
+            && (refused || started.elapsed() < READ_AGAIN && !gives_out(&given))
+            && !reads_input(&given)
+            && documents_changed(&given) != before;
+        if !again {
+            break code;
+        }
+        response::discard();
+    };
+    response::flush();
+    std::process::ExitCode::from(code)
+}
+
+/// Whether the command line `args` names a file to write, which a command run
+/// again finds there.
+fn gives_out(args: &[std::ffi::OsString]) -> bool {
+    let mut names = args.iter().filter_map(|argument| argument.to_str());
+    names.any(|argument| argument == "--out" || argument.starts_with("--out="))
+}
+
+/// Whether the command line `args` has the command read standard input, which
+/// is read once.
+fn reads_input(args: &[std::ffi::OsString]) -> bool {
+    let mut given = args.iter().filter_map(|argument| argument.to_str());
+    given.any(|argument| argument == "-" || argument.starts_with("--") && argument.ends_with("=-"))
+}
+
+/// A reading that took longer is not repeated for a change of the documents
+/// that came within it, unless it failed.
+const READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When the documents of the project the command line `args` names last
+/// changed ([`transaction::changed`]); `None` where there is no project.
+fn documents_changed(args: &[std::ffi::OsString]) -> Option<[Option<std::time::SystemTime>; 2]> {
+    let start = match arguments::root_argument(args) {
+        Some(root) => PathBuf::from(root),
+        None => std::env::current_dir().ok()?,
+    };
+    let root = arp4_cli::project::discover(&start).ok()?;
+    Some(transaction::changed(&root.join(".arp")))
+}
+
+/// Runs the command line `given`, which the operation log records as it was
+/// `typed`. Returns its exit code, and whether the command only reads.
+fn answer(typed: &[std::ffi::OsString], given: &[std::ffi::OsString]) -> (u8, bool) {
+    let given = given.to_vec();
+    if let Err(message) = arguments::ensure_no_control(&given) {
+        response::error("invalid_arguments", &message, Value::Null, &[]);
+        return (2, false);
+    }
+    if let Some(root) = arguments::root_argument(&given) {
+        suggested::set_root(&root);
+    }
+    let given = with_document_id(given);
+    // A document whose files are not found refuses the command where it would
+    // run, so that the operation log holds the attempt.
+    let structure = structure_document(&given);
+    let (args, unfound) = match &structure {
+        None => (given.clone(), None),
+        Some(named) => {
+            let (paths, unfound) = match structure_paths(named) {
+                Ok(paths) => (paths, None),
+                Err(error) => ([".".into(), ".".into()], Some(error)),
+            };
+            (with_structure_paths(given.clone(), named, paths), unfound)
         }
     };
-    let (mut cli, export, ignored) = match arguments::parse(&args) {
+    let (mut cli, export, named, ignored) = match arguments::parse(&args) {
         Ok(parsed) => parsed,
         Err(error) => {
             if matches!(
@@ -5308,18 +6103,45 @@ fn command_line() -> std::process::ExitCode {
             }
             let (message, details) = arguments::invalid(&error, &args);
             response::error("invalid_arguments", &message, details, &[]);
-            return std::process::ExitCode::from(2);
+            return (2, false);
         }
     };
     cli.output.ignored = ignored.clone();
+    let of_structure = structure
+        .as_ref()
+        .map(|named| (&named.id, named.proposal, named.adopted));
+    let of_document = named
+        .document
+        .as_ref()
+        .map(|id| (id, named.proposal, named.adopted));
+    if let Some((id, proposal @ true, _) | (id, proposal, true)) = of_structure.or(of_document) {
+        let which = if proposal { "--proposal" } else { "--adopted" };
+        suggested::choose(id, which, cli::takers);
+    }
+    let full = cli.output.full;
+    if let Err(error) = outs_outside_records(&args) {
+        response::error(
+            "invalid_arguments",
+            &format!("{error:#}"),
+            Value::Null,
+            &ignored,
+        );
+        return (2, false);
+    }
     if !matches!(
         cli.command,
         Command::Upgrade { .. } | Command::Skills { .. }
     ) {
         response::set_skills_outdated(skills_outdated(&args));
     }
-    let operation = operation_log::begin(&cli.command, &args);
-    let outcome = run(cli, export);
+    let structure_of = structure.as_ref().map(|named| named.id.as_str());
+    let operation = operation_log::begin(&cli.command, typed, &named, structure_of);
+    let only_reads = operation.is_none();
+    let (outcome, operation) =
+        operation_log::recorded_if_it_panics(operation, internal_error, || match unfound {
+            Some(error) => Err(error),
+            None => run(cli, export),
+        });
     let logged = operation.is_none_or(|operation| {
         operation.end(match &outcome {
             Ok(true) => operation_log::Outcome::Done,
@@ -5330,31 +6152,36 @@ fn command_line() -> std::process::ExitCode {
             },
         })
     });
-    match outcome {
-        Ok(true) if logged => std::process::ExitCode::SUCCESS,
+    let code = match outcome {
+        Ok(true) if logged => 0,
         // The command did what it answered, and the log has no record of it.
-        Ok(true) => std::process::ExitCode::from(LOG_NOT_WRITTEN),
-        Ok(false) => std::process::ExitCode::from(2),
+        Ok(true) => LOG_NOT_WRITTEN,
+        Ok(false) => 2,
         Err(e) => {
             // The commands a refusal calls for are written out with the
             // arguments of this one.
-            let given: Vec<String> = args
-                .iter()
-                .skip(1)
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect();
             match rejection(&e) {
                 Some(payload) => response::reject(
-                    &next_steps::after_refusal(payload.clone(), &given),
+                    &next_steps::after_refusal(payload.clone(), &after_program(&given), &named),
                     &ignored,
+                    full,
                 ),
                 None => {
                     response::error("operation_failed", &format!("{e:#}"), Value::Null, &ignored)
                 }
             }
-            std::process::ExitCode::from(2)
+            2
         }
-    }
+    };
+    (code, only_reads)
+}
+
+/// The arguments of a command line, without the program.
+fn after_program(args: &[std::ffi::OsString]) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Where and how `documents export --out`, or `script run --export`, writes
@@ -5411,7 +6238,7 @@ fn export_to_file(
     }
     // Open the images, or the output when none was rendered, then apply what
     // they show.
-    export_next_steps(&mut result, &command_word(document));
+    export_next_steps(&mut result, document);
     Ok(result)
 }
 
@@ -5426,51 +6253,12 @@ fn export_next_steps(result: &mut Value, id: &str) {
         .as_array()
         .filter(|differences| !differences.is_empty())
     {
-        // How each kind listed is put right: the kinds not listed are not
-        // told, as the reply of one difference told of all five.
-        const REMEDIES: [(&str, &str); 5] = [
-            (
-                "inserted_row_unlike",
-                "the inserted row `row` differs from `like_row` in the columns of `differs`; take back the format laid over it (documents operations list, then operations remove), or lay the look of like_row over it with documents cells copy --formats-only.",
-            ),
-            (
-                "values_shifted_down",
-                "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
-            ),
-            (
-                "values_shifted_up",
-                "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
-            ),
-            (
-                "bottom_line_above_inserted_rows",
-                "the rows `rows` went in under the last record of a table, `line_under_row`, with the format of another record, so the table's bottom line stays above them in `columns`; take the insertion back (documents operations remove) and insert again with --style-from line_under_row, which moves the line under the new rows.",
-            ),
-            (
-                "font_unlike_column",
-                "the text written into `cell`, empty in the original, is in `font`, while the values of its column around it, `like_cell` the nearest, are in `like_font` (a mark beside a table written in the font of the empty cell); give it their look with documents format <document> --sheet <sheet> --range <cell> --from <like_cell> --reason <why>, or documents cells copy <document> --sheet <sheet> --range <like_cell> --to <cell> --formats-only --reason <why> to take its merge too.",
-            ),
-        ];
         let count = differences.len();
-        let mut detail = format!(
-            "form_differences lists {count} place{} where the export no longer keeps the form of the original, and apply refuses it as it is. Put them right, then export again.",
-            if count == 1 { "" } else { "s" }
-        );
-        let listed = |kind: &str| differences.iter().any(|d| d["kind"] == kind);
-        let mut told: Vec<&str> = vec![];
-        for (kind, remedy) in REMEDIES {
-            if !listed(kind) {
-                continue;
-            }
-            // The two shifts are put right alike, and told once.
-            if told.contains(&remedy) {
-                let at = detail.rfind(": the cells took").expect("the remedy told");
-                detail.insert_str(at, &format!(", {kind}"));
-                continue;
-            }
-            told.push(remedy);
-            detail.push_str(&format!(" {kind}: {remedy}"));
-        }
-        result["detail"] = json!(detail);
+        result["detail"] = json!(format!(
+            "form_differences lists {count} place{} where the export no longer keeps the form of the original, and apply refuses it as it is. Put them right, then export again. {}",
+            if count == 1 { "" } else { "s" },
+            arp4_cli::documents::form_remedies(differences)
+        ));
         return;
     }
     let rendered = |key: &str| {
@@ -5481,8 +6269,19 @@ fn export_next_steps(result: &mut Value, id: &str) {
     let (images, failures) = (rendered("images"), rendered("failures"));
     if images {
         // Each image shows other changes: one looked at is not the others.
+        // Those of a document drawn by its pages are its first pages.
         let count = result["render"]["images"].as_array().map_or(0, Vec::len);
-        let mut detail = if count == 1 {
+        let pages = result["render"]["pages"].as_u64().unwrap_or(0);
+        let mut detail = if pages > 1 {
+            format!(
+                "Open {} of render.images before apply, and look for each change there: the images are the pages of the document from the first, whether or not they show a change.",
+                if count == 1 {
+                    "the image".to_owned()
+                } else {
+                    format!("all {count} images")
+                }
+            )
+        } else if count == 1 {
             "Open the image of render.images and check the change there before apply.".to_owned()
         } else {
             format!(
@@ -5502,6 +6301,11 @@ fn export_next_steps(result: &mut Value, id: &str) {
                 }
             ));
         }
+        if result["render"]["unrendered_pages"].is_string() {
+            detail.push_str(&format!(
+                " The pages after {count} are not rendered, and a change there is in no image: render its page as render.unrendered_pages tells, or say in --reason which changes no image showed."
+            ));
+        }
         result["detail"] = json!(detail);
     }
     if failures {
@@ -5511,7 +6315,7 @@ fn export_next_steps(result: &mut Value, id: &str) {
             .map(|detail| format!(" {detail}"))
             .unwrap_or_default();
         result["detail"] = json!(format!(
-            "{} (render.failures says why, and how to recover). Apply only once you have opened {output} yourself and seen the change there; when you cannot, do not apply: tell the user that the edit is exported to {output} but not rendered, and why, and leave the original as it is.{opened}",
+            "{} (render.failures says why, and error.recovery there how to recover: do that first). Where no image shows a change, apply only once you have opened {output} yourself and seen it there; when you cannot, do not apply: tell the user that the edit is exported to {output} but not rendered, and why, and leave the original as it is.{opened}",
             if images {
                 "Some places were not rendered"
             } else {
@@ -5520,8 +6324,10 @@ fn export_next_steps(result: &mut Value, id: &str) {
         ));
     }
     if images || !failures {
-        result["next_actions"] = json!([format!(
-            "arp4 documents apply {id} --reason \"<what the images show>\" --layout-reviewed"
+        result["next_actions"] = json!([suggest(
+            "documents apply",
+            &[id],
+            "--reason \"<what the images show>\" --layout-reviewed"
         )]);
     }
 }
@@ -5554,27 +6360,6 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_reply_lists_the_first_changes_it_wrote() {
-        let change = |n: usize| json!({"sheet":"S","cell":format!("A{n}"),"field":"f","source_cell":"A1","before":n,"after":n + 1});
-        let report = json!({"changes":(1..=12).map(change).collect::<Vec<_>>(),
-            "formula_changes":[{"sheet":"S","cell":"E2","before":"=A1","after":"=A2"}]});
-        let written = written_changes(&report).unwrap();
-        let listed = written["changes"].as_array().unwrap();
-        assert_eq!(listed.len(), WRITTEN_LISTED);
-        assert_eq!(
-            listed[0],
-            json!({"sheet":"S","cell":"A1","before":1,"after":2})
-        );
-        assert_eq!(written["more"], 3);
-        let formula = json!({"changes":[],"formula_changes":[{"sheet":"S","cell":"E2","before":"=A1","after":"=A2"}]});
-        assert_eq!(
-            written_changes(&formula).unwrap()["changes"][0]["formula"],
-            true
-        );
-        assert!(written_changes(&json!({"changes":[]})).is_none());
-    }
-
-    #[test]
     fn an_unreviewed_interpretation_carried_tells_no_check() {
         let carried = |review: &str| {
             let mut carried = json!({"by":"apply","review":review,"moved":0,
@@ -5590,6 +6375,48 @@ mod tests {
         let lapsed = carried("pending");
         assert_eq!(lapsed["affected"][0]["cells"], 3, "{lapsed}");
         assert!(lapsed["reasons"].is_array(), "{lapsed}");
+    }
+
+    /// The images of a document drawn by its pages are its first pages, not
+    /// its changes, and a change past them is in none.
+    #[test]
+    fn an_export_drawn_by_its_pages_tells_that_a_change_may_be_in_no_image() {
+        let detail = |render: Value| {
+            let mut result = json!({"output":".arp/cache/export/o.docx","render":render});
+            export_next_steps(&mut result, "o.docx");
+            result["detail"].as_str().unwrap().to_owned()
+        };
+        let whole = detail(json!({"pages":2,"failures":[],
+            "images":[{"image":"1.png"},{"image":"2.png"}]}));
+        assert!(
+            whole.starts_with("Open all 2 images of render.images")
+                && whole.contains("the pages of the document from the first")
+                && !whole.contains("are not rendered"),
+            "{whole}"
+        );
+        let cut = detail(
+            json!({"pages":12,"failures":[],"unrendered_pages":"3-12: a command",
+            "images":[{"image":"1.png"},{"image":"2.png"}]}),
+        );
+        assert!(
+            cut.contains("The pages after 2 are not rendered")
+                && cut.contains("render.unrendered_pages"),
+            "{cut}"
+        );
+    }
+
+    #[test]
+    fn a_panic_is_told_as_a_defect_with_what_it_said() {
+        for panic in [
+            std::panic::catch_unwind(|| panic!("no such row")).unwrap_err(),
+            std::panic::catch_unwind(|| panic!("no such {}", "row")).unwrap_err(),
+        ] {
+            let told = internal_error(&*panic);
+            assert!(
+                told.contains("no such row") && told.contains("a defect of ARP"),
+                "{told}"
+            );
+        }
     }
 
     #[test]
@@ -5659,6 +6486,22 @@ mod tests {
         );
     }
 
+    /// A command that wrote its file, or read its input, is not run again.
+    #[test]
+    fn options_are_found_with_their_value_beside_them_or_joined() {
+        let of = |line: &str| -> Vec<std::ffi::OsString> {
+            line.split(' ').map(std::ffi::OsString::from).collect()
+        };
+        for line in ["x diff a --out b.json", "x diff a --out=b.json"] {
+            assert!(gives_out(&of(line)) && !reads_input(&of(line)), "{line}");
+        }
+        for line in ["x reply --input -", "x reply --input=-"] {
+            assert!(reads_input(&of(line)) && !gives_out(&of(line)), "{line}");
+        }
+        let neither = of("x search a- --limit=2 --output");
+        assert!(!gives_out(&neither) && !reads_input(&neither));
+    }
+
     /// A cell read on stdout is its address and value, with what else it
     /// holds as a third member; one too large for a line stays an object.
     #[test]
@@ -5676,7 +6519,7 @@ mod tests {
         let mut empty = json!({"address":"D4","formula":"A4"});
         line_cell(&mut empty);
         assert_eq!(empty, json!(["D4", null, {"formula":"A4"}]));
-        let mut long = json!({"address":"A1","value":"字".repeat(600)});
+        let mut long = json!({"address":"A1","value":"字".repeat(3000)});
         line_cell(&mut long);
         assert_eq!(long["address"], "A1", "{long}");
     }
@@ -5726,7 +6569,7 @@ mod tests {
         let one = detail(&["inserted_row_unlike"]);
         assert!(
             one.starts_with("form_differences lists 1 place where")
-                && one.contains("inserted_row_unlike: the inserted row")
+                && one.contains("inserted_row_unlike: a format laid over")
                 && !one.contains("values_shifted")
                 && !one.contains("font_unlike_column")
                 && !one.contains("bottom_line_above_inserted_rows"),

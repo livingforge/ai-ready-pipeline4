@@ -29,7 +29,7 @@ mod store;
 mod transport;
 use crate::data::hash;
 use anyhow::{Context, Result, ensure};
-pub use publication::publish;
+pub use publication::{publish, published};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,10 +38,11 @@ use std::{
 };
 use store::{Store, encode};
 /// The workflow runs of the project at `root` whose input holds one of
-/// `documents`: each with its ID, status and the documents it holds. A run
+/// `documents`: each with its ID, status, program, the documents it holds and
+/// whether it keeps their extractions in `replies/`. A run
 /// keeps its input as it was captured, so what it finalizes cites the
 /// documents by the IDs they had then.
-pub fn runs_holding(root: &Path, documents: &BTreeSet<String>) -> Result<Vec<Value>> {
+fn runs_holding(root: &Path, documents: &BTreeSet<String>) -> Result<Vec<Value>> {
     let base = crate::data::under(root, ".arp/work/workflow")?;
     if !base.is_dir() {
         return Ok(vec![]);
@@ -61,36 +62,61 @@ pub fn runs_holding(root: &Path, documents: &BTreeSet<String>) -> Result<Vec<Val
             .collect();
         if !held.is_empty() {
             runs.push(json!({"run_id":dir.file_name().unwrap().to_string_lossy(),
-                "status":state["status"],"documents":held}));
+                "status":state["status"],"documents":held,"binary_hash":state["binary_hash"],
+                "replies":dir.join("replies").is_dir()}));
         }
     }
     runs.sort_by(|a, b| a["run_id"].as_str().cmp(&b["run_id"].as_str()));
     Ok(runs)
 }
 
-/// Fails when a workflow run not complete holds one of `documents`, which
-/// `action` would leave it citing by IDs they no longer have.
+/// Fails when a workflow run that can still go on holds one of `documents`,
+/// which `action` would leave it citing by IDs they no longer have. A run
+/// that ended, complete or waiting for a decision, is no obstacle, nor is
+/// one of another program, which this one cannot continue: they are among
+/// the runs returned.
 pub fn ensure_no_open_run(
     root: &Path,
     documents: &BTreeSet<String>,
     action: &str,
 ) -> Result<Vec<Value>> {
-    let runs = runs_holding(root, documents)?;
-    let open: Vec<&Value> = runs
-        .iter()
-        .filter(|run| run["status"] != "complete")
-        .collect();
+    let mut runs = runs_holding(root, documents)?;
+    let mut open = vec![];
+    let mut program = None;
+    for run in &mut runs {
+        let id = run["run_id"].as_str().unwrap_or("").to_owned();
+        let binary = run.as_object_mut().unwrap().remove("binary_hash");
+        let replies = run.as_object_mut().unwrap().remove("replies") == Some(json!(true));
+        if run["status"] == "complete" {
+            continue;
+        }
+        if run["status"] != "needs_decision" {
+            if program.is_none() {
+                program = Some(command::program_hash()?);
+            }
+            if binary == program.as_ref().map(|hash| json!(hash)) {
+                open.push(format!("{id} ({})", run["documents"]));
+                continue;
+            }
+        }
+        run["note"] = json!(format!(
+            "{}, and it cites the documents by the IDs they had. To go on with documents still there, capture them again and init another --run-id{}.",
+            if run["status"] == "needs_decision" {
+                "This run waits for a decision"
+            } else {
+                "This run is of another arp4, which alone can continue it"
+            },
+            if replies {
+                " (init --reply takes a copy of its replies/<document>.json with the new document and without packet)"
+            } else {
+                ""
+            }
+        ));
+    }
     ensure!(
         open.is_empty(),
-        "workflow runs not complete hold the documents to {action}; complete them first: {}",
-        open.iter()
-            .map(|run| format!(
-                "{} ({})",
-                run["run_id"].as_str().unwrap_or(""),
-                run["documents"]
-            ))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "workflow runs in progress hold the documents to {action}: {}. Finish each first (spec workflow --run-id <ID> status --summary). A run the user gives up holds only local progress: the user can delete its folder .arp/work/workflow/<ID>",
+        open.join(", ")
     );
     Ok(runs)
 }
@@ -108,7 +134,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {
     crate::data::parse(std::str::from_utf8(bytes)?, true)
 }
 pub(crate) fn read(path: &Path) -> Result<Value> {
-    parse(&fs::read(path)?)
+    let bytes = fs::read(path).map_err(|error| crate::data::unread(error, path))?;
+    parse(&bytes).with_context(|| format!("{} is not valid JSON", path.display()))
 }
 const MAX_ADAPTIVE_DOCUMENT_REVIEW_BYTES: usize = 96 * 1024;
 const MAX_ADAPTIVE_DOCUMENT_REVIEW_SOURCES: usize = 512;
@@ -210,19 +237,56 @@ impl Workflow {
     fn advance(&mut self) -> Result<Value> {
         if self.state.status == WorkflowStatus::Complete {
             self.export()?;
-            return self.status();
+            let result = self.status()?;
+            return Ok(self.with_files(result));
         }
         if self.state.status == WorkflowStatus::NeedsDecision {
-            return self.status();
+            let result = self.status()?;
+            return Ok(self.with_files(result));
         }
         let result = match self.advance_inner() {
             Ok(v) => Ok(v),
             Err(error) => {
                 self.block(json!([{"code":"validation_failed","message":format!("{error:#}")}]))
             }
-        };
-        self.write_unresolved()?;
+        }?;
+        Ok(self.with_files(result))
+    }
+    /// Writes the files of the run that show its state to a reader. The state
+    /// is saved by then, so that one that cannot be written, as one another
+    /// program holds, is told in `result` and does not make it a refusal.
+    fn with_files(&self, mut result: Value) -> Value {
+        if let Err(error) = self.write_unresolved().and_then(|()| self.write_replies()) {
+            result["files"] = json!({"state":"not_written","message":crate::data::reason(&error),
+                "next_action":"What the command did is saved; only unresolved.json or replies/ in the workflow root is behind. Close what holds the file, then advance."});
+        }
         result
+    }
+    /// Ends a block that what was just saved has settled: only the failures
+    /// of tasks still failed keep the run blocked. A budget or a validation
+    /// that stopped it is checked again when the run goes on.
+    fn unblock(&mut self) {
+        if self.state.status != WorkflowStatus::Blocked {
+            return;
+        }
+        let failed: BTreeSet<&str> = self
+            .state
+            .tasks
+            .iter()
+            .filter(|task| task.state == TaskState::Failed)
+            .map(|task| task.id.as_str())
+            .collect();
+        if let Some(blocked) = self.state.blocked.as_array_mut() {
+            blocked.retain(|reason| {
+                reason["code"] == "run_failed"
+                    && reason["task"]
+                        .as_str()
+                        .is_some_and(|id| failed.contains(id))
+            });
+            if blocked.is_empty() {
+                self.state.status = WorkflowStatus::AwaitingReplies;
+            }
+        }
     }
     fn advance_inner(&mut self) -> Result<Value> {
         if !self.consume()? {
@@ -238,15 +302,16 @@ impl Workflow {
             return self.queue(vec![task]);
         }
         let report = self.assemble_bundle(root, &context)?;
-        let stalled = self.quality_progress(&report["issues"])?;
-        self.prune_unresolved(&context.bases)?;
-        let findings = json!(self.findings());
-        self.state.deferred = json!([]);
+        // The model was not reviewed yet when it was assembled.
         let open: Vec<Value> = arr(&report["issues"])?
             .iter()
             .filter(|issue| issue["code"] != "missing_semantic_audit")
             .cloned()
             .collect();
+        let stalled = self.quality_progress(&open)?;
+        self.prune_unresolved(&context.bases)?;
+        let findings = json!(self.findings());
+        self.state.deferred = json!([]);
         let unresolved = arr(&findings)?.iter().any(|f| f["action"] != "improvement")
             || !open.is_empty()
             || !self.unresolved()?.is_empty();
@@ -263,15 +328,12 @@ impl Workflow {
         if !reviews.tasks.is_empty() {
             return self.queue(reviews.tasks);
         }
-        if reviews.unreviewed {
-            return self.needs_decision(
-                root,
-                &context.input_path,
-                &root.join("assembled/model.json"),
-                false,
-            );
-        }
-        self.publish_reviewed(root, &context.input_path, &reviews.accepted, unresolved)
+        self.publish_reviewed(
+            root,
+            &context.input_path,
+            &reviews.accepted,
+            unresolved || reviews.unreviewed,
+        )
     }
 }
 /// Identity of a review finding across rounds: the same action on the same

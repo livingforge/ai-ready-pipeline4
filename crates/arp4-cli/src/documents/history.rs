@@ -174,7 +174,13 @@ fn spot_of(change: &Value) -> Result<Spot> {
         columns,
     };
     let own = change["cell"].as_str().or(change["cell_before"].as_str());
-    let first = [&change["changes"][0]["cell"], &change["cells"][0][0]];
+    // A cell cleared may be told by where it was alone.
+    let cleared = &change["changes"][0];
+    let first = [
+        &cleared["cell"],
+        &cleared["cell_before"],
+        &change["cells"][0][0],
+    ];
     let address = own.or_else(|| first.iter().find_map(|address| address.as_str()));
     let (column, row) = match address {
         Some(address) => excel::coordinate(address)?,
@@ -445,9 +451,10 @@ impl Store {
             let (descent, known) = self.version_descent(&one.to_string_lossy())?;
             for version in &descent {
                 let id = &version.id;
-                paths.push(self.original(&self.source_path(id)?)?.with_context(|| {
-                    format!("{id}, a version recorded as one others were made from, is missing: put it back, or record what those were made from without it with documents versions --made <version> --from <base>...")
-                })?);
+                match self.original(&self.source_path(id)?)? {
+                    Some(path) => paths.push(path),
+                    None => bail!(self.version_missing(id)?),
+                }
             }
             others = known;
             descent
@@ -784,6 +791,15 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_row_with_a_cell_cleared_is_of_the_table_the_cell_was_in() {
+        let row = json!({"kind":"row_changed","sheet":"S","row":4,"row_before":3,
+            "columns":"H:L","changes":[{"cell_before":"I3","before":"済","after":null}]});
+        let place = spot_of(&row).unwrap().unwrap();
+        assert_eq!((place.row, place.column), (4, 9));
+        assert!(!of_earlier(&row));
     }
 
     fn sheet(tables: &[(u32, &[&[&str]])]) -> String {
@@ -1229,6 +1245,69 @@ mod tests {
         assert_eq!(
             read(&descended(&versions, By::Row)),
             ["S!2 3:row_moved", "S!4 2:row_added@3 3:row_added@7"]
+        );
+    }
+
+    /// Rows numbered anew around it, a row written in the place of another
+    /// reads as that one removed and a new one added in one version, and as
+    /// one changed in another: what the merge holds is the same.
+    #[test]
+    fn a_row_written_anew_in_a_branch_is_held_however_the_merge_tells_it() {
+        const HEAD: &[&str] = &["No", "項目名", "型", "説明"];
+        const ROWS: [[&str; 3]; 8] = [
+            ["受注番号", "文字", "自動で採番する"],
+            ["受注日", "日付", "当日を初期値とする"],
+            ["得意先", "コード", "マスタから選ぶ"],
+            ["金額", "数値", "税抜で表示する"],
+            ["納期", "日付", "翌営業日とする"],
+            ["担当者", "コード", "ログイン者とする"],
+            ["備考", "文字", "改行できる"],
+            ["倉庫", "コード", "既定の倉庫とする"],
+        ];
+        let numbers: Vec<String> = (1..=8).map(|n: u32| n.to_string()).collect();
+        // Without the first row, and with the third written anew.
+        let of = |first_gone: bool, third_new: bool| {
+            let mut rows = ROWS.to_vec();
+            if third_new {
+                rows[2] = ["伝票区分", "記号", "新設した"];
+            }
+            rows.drain(..usize::from(first_gone));
+            let rows = rows.iter().zip(&numbers);
+            let rows: Vec<Vec<&str>> = rows
+                .map(|([name, kind, note], number)| vec![number.as_str(), name, kind, note])
+                .collect();
+            let mut all = vec![HEAD];
+            all.extend(rows.iter().map(Vec::as_slice));
+            book(&sheet(&[(1, &all)]))
+        };
+        let merged = |first: Package, second: Package, merge: Package| {
+            let versions: Vec<(&str, &[&str], Package)> = vec![
+                ("元.xlsx", &[], of(false, false)),
+                ("甲.xlsx", &["元.xlsx"], first),
+                ("乙.xlsx", &["元.xlsx"], second),
+                ("統合.xlsx", &["甲.xlsx", "乙.xlsx"], merge),
+            ];
+            descended(&versions, By::Version)
+        };
+        let result = merged(of(true, false), of(false, true), of(true, true));
+        assert_eq!(
+            made(&result),
+            [
+                "2:column_renumbered@null",
+                "2:row_removed@2",
+                "3:row_changed@4 B4=伝票区分 C4=記号 D4=新設した",
+            ],
+            "{result:#}"
+        );
+        assert_eq!(result["versions"][3]["summary"], json!({}));
+        // The other way round, with the first row there again.
+        let result = merged(of(true, true), of(false, false), of(false, true));
+        let merge = &result["versions"][3];
+        assert_eq!(merge["summary"], json!({}), "{result:#}");
+        assert_eq!(
+            merge["merged"]["branches"][0],
+            json!({"version":2,"taken":2,"replaced":0,"lost":1}),
+            "{result:#}"
         );
     }
 

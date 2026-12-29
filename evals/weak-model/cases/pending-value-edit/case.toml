@@ -1,5 +1,5 @@
 description = "Change a value by the name of its row while a row inserted above it waits to be written back: search still gives the address before the insertion, so the edit must go to the cell as the sheet stands now, and the original stays unchanged."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"], ["documents", "import", "docs/order.xlsx", "--adopt"]]
 prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の数量を 5 に変更してください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
 unneeded_references = ["*"]

@@ -273,9 +273,11 @@ impl Workflow {
             }
             return Ok(());
         }
+        let mut named = json!(unresolved);
+        self.name_sources(&mut named)?;
         store::atomic(
             &path,
-            &encode(&json!({"unresolved":unresolved,
+            &encode(&json!({"unresolved":named,
             "meaning":"Repair or restructure deferred these findings or diagnostics with a reason. They remain unresolved and are not reissued while their recorded dependencies stay unchanged. Supply the missing information or correct the extraction with update --reply; deferral is not publication approval."})),
         )
     }

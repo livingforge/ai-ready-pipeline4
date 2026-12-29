@@ -24,7 +24,7 @@ mod course;
 mod naming;
 mod three_way;
 pub(super) use course::{Back, Course, Place};
-use naming::Headings;
+use naming::{Heading, Headings};
 pub use three_way::{sides_counted, three_way_report};
 
 /// The least share of the rows of two sheets of different names that are the
@@ -68,13 +68,22 @@ struct Row<'a> {
     cells: Vec<(u32, Cell<'a>)>,
 }
 
-/// The value a cell is aligned by. A computed cell is aligned by its result.
+/// The value a cell is aligned by. A computed cell is aligned by its result,
+/// where both versions hold their results ([`valued`]).
 fn key(cell: Cell<'_>) -> String {
     cell.value().to_json().to_string()
 }
 
+/// Whether the cell is calculated and its result is not saved, as in a
+/// workbook written with edits and not opened in Excel since.
+fn uncalculated(cell: Cell<'_>) -> bool {
+    cell.kind() == CellKind::Formula && cell.value().is_null()
+}
+
 fn holds(cell: Cell<'_>) -> bool {
-    cell.formula().is_some() || !(cell.value().is_null() || cell.value().as_str() == Some(""))
+    cell.formula().is_some()
+        || uncalculated(cell)
+        || !(cell.value().is_null() || cell.value().as_str() == Some(""))
 }
 
 /// The rows of the sheets `of`, one sheet after another.
@@ -103,21 +112,29 @@ fn rows<'a>(sheets: &'a [Sheet], of: &[usize]) -> Result<Vec<Row<'a>>> {
 impl<'a> Row<'a> {
     /// The cell in the column `at`.
     fn at(&self, at: u32) -> Option<Cell<'a>> {
-        let mut cells = self.cells.iter();
-        cells
-            .find(|(column, _)| *column == at)
-            .map(|(_, cell)| *cell)
+        let found = self.cells.binary_search_by_key(&at, |(column, _)| *column);
+        found.ok().map(|index| self.cells[index].1)
     }
 }
 
-/// The rows as they are aligned: the column and the value of each cell.
-fn valued(rows: &[Row<'_>]) -> Vec<alignment::Cells> {
-    rows.iter()
-        .map(|row| {
-            let cells = row.cells.iter();
-            cells.map(|(at, cell)| (*at, key(*cell))).collect()
-        })
-        .collect()
+/// The rows as they are aligned: the column and the value of each cell. Where
+/// results are not saved in one of the versions, a calculated cell is any
+/// other in both, or a row would be another for the results it lost.
+fn valued(before: &[Row<'_>], after: &[Row<'_>]) -> [Vec<alignment::Cells>; 2] {
+    let mut cells = before.iter().chain(after).flat_map(|row| &row.cells);
+    let unsaved = cells.any(|(_, cell)| uncalculated(*cell));
+    let key = |cell: Cell<'_>| match cell.kind() {
+        CellKind::Formula if unsaved => "=".to_owned(),
+        _ => key(cell),
+    };
+    [before, after].map(|rows| {
+        rows.iter()
+            .map(|row| {
+                let cells = row.cells.iter();
+                cells.map(|(at, cell)| (*at, key(*cell))).collect()
+            })
+            .collect()
+    })
 }
 
 /// The rows with a cell in the columns `of`, with those cells.
@@ -148,7 +165,8 @@ struct Aligned<'a> {
 impl<'a> Aligned<'a> {
     /// The pages of two versions.
     fn pages(before: Vec<Row<'a>>, after: Vec<Row<'a>>) -> Self {
-        let lines = aligned(&valued(&before), &valued(&after), false);
+        let [earlier, later] = valued(&before, &after);
+        let lines = aligned(&earlier, &later, false);
         Self {
             before,
             after,
@@ -160,7 +178,8 @@ impl<'a> Aligned<'a> {
     /// The tables of a sheet whose rows correspond each in their own way:
     /// mostly the sheet as one.
     fn sheet(before: Vec<Row<'a>>, after: Vec<Row<'a>>) -> Vec<Self> {
-        let mut found = parts(&valued(&before), &valued(&after));
+        let [earlier, later] = valued(&before, &after);
+        let mut found = parts(&earlier, &later);
         if found.len() == 1 {
             return found
                 .pop()
@@ -347,10 +366,25 @@ fn sheet_pairs(before: &[Sheet], after: &[Sheet]) -> Result<Vec<(Option<usize>, 
     let mut left: Vec<usize> = (0..before.len())
         .filter(|at| !found.contains(&Some(*at)))
         .collect();
+    let unsaved = {
+        let new = (0..after.len()).filter(|at| found[*at].is_none());
+        let unpaired = left.iter().map(|at| &before[*at]);
+        let mut cells = unpaired
+            .chain(new.map(|at| &after[at]))
+            .flat_map(|sheet| &sheet.cells);
+        cells.any(uncalculated)
+    };
     // The rows of a sheet, and its cells with their columns.
+    // Results not saved in one of the versions tell no sheet from another.
     let read = |sheets: &[Sheet], at: usize| -> Result<(Vec<String>, Vec<String>)> {
         let (mut whole, mut cells) = (vec![], vec![]);
-        for row in rows(sheets, &[at])? {
+        for mut row in rows(sheets, &[at])? {
+            if unsaved {
+                (row.cells).retain(|(_, cell)| cell.kind() != CellKind::Formula);
+                if row.cells.is_empty() {
+                    continue;
+                }
+            }
             let values: Vec<String> = row.cells.iter().map(|(_, cell)| key(*cell)).collect();
             whole.push(values.join("\n"));
             let columns = row.cells.iter().map(|(column, _)| *column);
@@ -444,11 +478,16 @@ struct Comparison<'a> {
     after: &'a Version,
     before_headings: Headings<'a>,
     after_headings: Headings<'a>,
+    /// The rows of the earlier version the later ones are, each by its sheet
+    /// and number.
+    earlier: HashMap<(usize, u32), (usize, u32)>,
+    /// The rows of the earlier version that are still there.
+    kept: HashSet<(usize, u32)>,
     /// How the rows and columns of the earlier sheets went, by their names in
     /// lower case, for the formulas that refer to them.
     followed: HashMap<String, excel::Followed>,
-    /// The sheets renamed, from and to.
-    renamed: Vec<(String, String)>,
+    /// The sheets renamed.
+    renamed: excel::SheetsFollowed,
     items: Vec<Value>,
     course: Course,
 }
@@ -460,8 +499,10 @@ impl<'a> Comparison<'a> {
             after,
             before_headings: Headings::new(before),
             after_headings: Headings::new(after),
+            earlier: HashMap::default(),
+            kept: HashSet::default(),
             followed: HashMap::default(),
-            renamed: vec![],
+            renamed: excel::SheetsFollowed::default(),
             items: vec![],
             course: Course::new(after),
         }
@@ -470,6 +511,7 @@ impl<'a> Comparison<'a> {
     fn workbooks(&mut self) -> Result<()> {
         let (before, after) = (self.before, self.after);
         let mut compared = vec![];
+        let mut renamed = vec![];
         let mut sheets = BTreeMap::new();
         // Every sheet is aligned before one is told: a formula refers to
         // the rows and columns of others.
@@ -484,7 +526,7 @@ impl<'a> Comparison<'a> {
             let (from, to) = (string(before.name(old))?, string(after.name(new))?);
             sheets.insert(from.to_owned(), Some(to.to_owned()));
             if from != to {
-                self.renamed.push((from.to_owned(), to.to_owned()));
+                renamed.push((from, to));
             }
             let tables =
                 Aligned::sheet(rows(&before.sheets, &[old])?, rows(&after.sheets, &[new])?);
@@ -496,6 +538,7 @@ impl<'a> Comparison<'a> {
             compared.push((Some(old), Some(new), Some(tables)));
         }
         self.course.sheets = Some(sheets);
+        self.renamed = excel::SheetsFollowed::renamed(renamed);
         for (old, new, tables) in compared {
             match (old, new, tables) {
                 (Some(old), Some(new), Some(tables)) => {
@@ -544,6 +587,11 @@ impl<'a> Comparison<'a> {
     fn sheets(&mut self, aligned: &Aligned<'_>) -> Result<()> {
         let (before, after) = (self.before, self.after);
         let lines = &aligned.lines;
+        for (old, new) in aligned.pairs() {
+            let old = (old.sheet, old.row);
+            self.earlier.insert((new.sheet, new.row), old);
+            self.kept.insert(old);
+        }
         for column in &lines.removed {
             let cells = aligned.pairs().filter_map(|(row, _)| row.at(*column));
             self.items.push(json!({"kind":"column_removed",
@@ -618,23 +666,31 @@ impl<'a> Comparison<'a> {
                         .cells
                         .iter()
                         .any(|(at, cell)| at == column && cell.address() == b.address());
-                    if own && key(a) != key(b) && a.formula().is_some() == b.formula().is_some() {
-                        cells.push((new.sheet, a, b));
+                    if own
+                        && key(a) != key(b)
+                        && uncalculated(a) == uncalculated(b)
+                        && a.formula().is_some() == b.formula().is_some()
+                    {
+                        cells.push((old, new, a, b));
                     }
                 }
             }
             if cells.len() < NUMBERED_ANEW {
                 continue;
             }
-            let (sheet, _, first) = cells[0];
-            let mut item = json!({"kind":"column_renumbered","sheet":self.after.name(sheet),
+            let (old, new, was, first) = cells[0];
+            let mut item = json!({"kind":"column_renumbered","sheet":self.after.name(new.sheet),
                 "column":excel::column_name(*column)?});
-            if let Some(heading) = self.after_headings.of(sheet, first.address())? {
+            if let Some(heading) =
+                self.heading((old, Some(was)), (new, Some(first)), &aligned.lines)?
+            {
                 item["heading"] = json!(heading);
             }
             item["cells"] = cells
                 .iter()
-                .map(|(_, a, b)| json!([b.address(), self.before.shown(*a), self.after.shown(*b)]))
+                .map(|(_, _, a, b)| {
+                    json!([b.address(), self.before.shown(*a), self.after.shown(*b)])
+                })
                 .collect();
             self.items.push(item);
             anew.insert(*column);
@@ -654,7 +710,7 @@ impl<'a> Comparison<'a> {
     ) -> Result<()> {
         let mut changes = vec![];
         for (a, b) in cell_pairs(old, new, lines) {
-            let Some(change) = self.cell(old.sheet, a, new.sheet, b)? else {
+            let Some(change) = self.cell((old, a), (new, b), lines)? else {
                 continue;
             };
             let numbered = a.is_some()
@@ -703,13 +759,70 @@ impl<'a> Comparison<'a> {
         Ok(())
     }
 
+    /// The headings of a cell that is in both rows, or in one. Below a blank
+    /// row put into a table, the later version reads as another table: one
+    /// without headings, or with a record for them. The cell keeps those it
+    /// had.
+    fn heading(
+        &mut self,
+        (old_row, old): (&Row<'_>, Option<Cell<'_>>),
+        (new_row, new): (&Row<'_>, Option<Cell<'_>>),
+        lines: &Alignment,
+    ) -> Result<Option<String>> {
+        let before = match (old, new) {
+            (Some(cell), _) => {
+                let heading = self.before_headings.of(old_row.sheet, cell.address())?;
+                heading.cloned()
+            }
+            // One blank before, where the columns are the same.
+            (None, Some(cell)) => {
+                let column = excel::coordinate(cell.address())?.0;
+                if lines.later_column(column) == Some(column) {
+                    let row = (old_row.sheet, old_row.row);
+                    self.before_headings.blank(row, column)?
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        };
+        let after = match new {
+            Some(cell) => {
+                let heading = self.after_headings.of(new_row.sheet, cell.address())?;
+                heading.cloned()
+            }
+            None => None,
+        };
+        if let Some(Heading { text, row }) = after {
+            let later = (new_row.sheet, row);
+            let taken = match self.earlier.get(&later) {
+                Some(&earlier) => self.before_headings.record(earlier)?,
+                // A record put in below the blank row, the headings above it
+                // being there yet.
+                None => {
+                    before.as_ref().is_some_and(|own| {
+                        own.row != old_row.row && self.kept.contains(&(old_row.sheet, own.row))
+                    }) && self.after_headings.apart(later)?
+                }
+            };
+            if !taken {
+                return Ok(Some(text));
+            }
+        }
+        Ok(before.map(|own| own.text))
+    }
+
+    /// The change of a cell between two rows that are one, none when it holds
+    /// what it did. `cell` is where it is in the later version, one cleared
+    /// too; where the columns do not tell that, as on a page, only
+    /// `cell_before`, where it was, is told.
     fn cell(
         &mut self,
-        old_sheet: usize,
-        old: Option<Cell<'_>>,
-        new_sheet: usize,
-        new: Option<Cell<'_>>,
+        (old_row, old): (&Row<'_>, Option<Cell<'_>>),
+        (new_row, new): (&Row<'_>, Option<Cell<'_>>),
+        lines: &Alignment,
     ) -> Result<Option<Value>> {
+        let old_sheet = old_row.sheet;
         let formula = |cell: Option<Cell<'_>>| cell.and_then(|c| c.formula().map(str::to_owned));
         let (was, is) = (formula(old), formula(new));
         let moved = match (&was, &is) {
@@ -726,22 +839,31 @@ impl<'a> Comparison<'a> {
         if x == y && moved {
             return Ok(None);
         }
-        let mut change = json!({});
-        if let Some(cell) = new.or(old) {
-            // A cell cleared is named where it was.
-            change["cell"] = json!(cell.address());
+        // A result one of the two does not have tells no change.
+        if moved && old.is_some_and(uncalculated) != new.is_some_and(uncalculated) {
+            return Ok(None);
         }
-        if let (Some(old), Some(new)) = (old, new)
-            && old.address() != new.address()
+        let mut change = json!({});
+        let place = match (old, new) {
+            (_, Some(new)) => Some(new.address().to_owned()),
+            (Some(old), None) => match lines.later_column(excel::coordinate(old.address())?.0) {
+                // What another cell holds is not what was cleared.
+                Some(column) if new_row.at(column).is_none() => {
+                    Some(format!("{}{}", excel::column_name(column)?, new_row.row))
+                }
+                _ => None,
+            },
+            (None, None) => None,
+        };
+        if let Some(place) = &place {
+            change["cell"] = json!(place);
+        }
+        if let Some(old) = old
+            && place.as_deref() != Some(old.address())
         {
             change["cell_before"] = json!(old.address());
         }
-        let heading = match (old, new) {
-            (_, Some(cell)) => self.after_headings.of(new_sheet, cell.address())?,
-            (Some(cell), None) => self.before_headings.of(old_sheet, cell.address())?,
-            (None, None) => None,
-        };
-        if let Some(heading) = heading {
+        if let Some(heading) = self.heading((old_row, old), (new_row, new), lines)? {
             change["heading"] = json!(heading);
         }
         let shown = |version: &Version, cell: Option<Cell<'_>>| {
@@ -1011,7 +1133,7 @@ impl Store {
     /// Reads the bytes of an original to compare, which compare can read.
     pub(super) fn opened(&self, path: &Path, id: &str) -> Result<Opened> {
         self.ensure_comparable(path, id)?;
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         Ok(Opened {
             path: path.to_owned(),
             id: id.to_owned(),
@@ -1109,10 +1231,11 @@ fn read_version(
     raw: Vec<u8>,
     limits: &crate::project::AssetLimits,
 ) -> Result<Version> {
-    let source = Source::from_bytes(path, raw)?;
+    let mut source = Source::from_bytes(path, raw)?;
     let mut pictures = vec![];
     let mut date1904 = false;
-    if let Source::Excel(book) = &source {
+    if let Source::Excel(book) = &mut source {
+        book.hold_filled()?;
         date1904 = book.date1904;
         for sheet in &book.sheets {
             for drawing in array(&sheet["drawings"])? {
@@ -1279,9 +1402,10 @@ pub(super) fn told(item: &Value) -> Result<Vec<Told>> {
                     }
                     None => text(&change[value]),
                 };
-                let place = match change["cell_before"].as_str() {
-                    Some(earlier) => format!("{} (旧 {earlier})", text(&change["cell"])),
-                    None => text(&change["cell"]),
+                let place = match (change["cell"].as_str(), change["cell_before"].as_str()) {
+                    (Some(cell), Some(earlier)) => format!("{} (旧 {earlier})", escaped(cell)),
+                    (None, Some(earlier)) => format!("旧 {}", escaped(earlier)),
+                    _ => text(&change["cell"]),
                 };
                 let mut after = value("after", "formula_after");
                 if change["detail"].is_string() {
@@ -1526,6 +1650,55 @@ mod tests {
         assert_eq!(told(&back), ["column_removed C", "row_added 3"]);
     }
 
+    /// A formula left as it was tells no change where one of the versions
+    /// holds no result for it, as a workbook exported without calculating
+    /// has none, nor does a cell an array formula fills.
+    #[test]
+    fn a_result_not_saved_is_no_change() {
+        use super::super::test_project::*;
+        let limits = crate::project::AssetLimits::of(&json!({})).unwrap();
+        let read = |raw: Vec<u8>| read_version(Path::new(BOOK), raw, &limits).unwrap();
+        let project = Project::workbook(&arrays());
+        let before = read(arrays().bytes());
+        project
+            .values(json!([{"sheet":"S","cell":"A3","before":7,"after":1}]))
+            .unwrap();
+        let after = read(project.written().raw);
+        for (before, after) in [(&before, &after), (&after, &before)] {
+            let mut comparison = Comparison::new(before, after);
+            comparison.workbooks().unwrap();
+            let told = told(&comparison.items);
+            assert_eq!(told, ["row_changed 3"], "{:?}", comparison.items);
+            let changes = comparison.items[0]["changes"].as_array().unwrap();
+            assert_eq!(changes.len(), 1, "{changes:?}");
+        }
+        project.delete_rows("op", "6", 1).unwrap();
+        let after = read(project.written().raw);
+        let mut comparison = Comparison::new(&before, &after);
+        comparison.workbooks().unwrap();
+        assert_eq!(told(&comparison.items), ["row_changed 3", "row_removed 6"]);
+    }
+
+    /// An empty text an array formula fills a cell with is a result saved: it
+    /// becoming another is a change.
+    #[test]
+    fn a_cell_filled_with_an_empty_text_is_calculated() {
+        use super::super::test_project::*;
+        let limits = crate::project::AssetLimits::of(&json!({})).unwrap();
+        let read = |shown: &str| {
+            let content = format!(
+                r#"<sheetData><row r="1"><c r="A1"><v>7</v></c><c r="B1" t="str"><f t="array" ref="B1:B2">IF(A1:A2&gt;Z1,"要","")</f><v>要</v></c></row><row r="2"><c r="A2"><v>5</v></c><c r="B2" t="str"><v>{shown}</v></c></row></sheetData>"#
+            );
+            read_version(Path::new(BOOK), book(&content).bytes(), &limits).unwrap()
+        };
+        let (empty, needed) = (read(""), read("要"));
+        for (before, after) in [(&empty, &needed), (&needed, &empty)] {
+            let mut comparison = Comparison::new(before, after);
+            comparison.workbooks().unwrap();
+            assert_eq!(told(&comparison.items), ["row_changed 2"]);
+        }
+    }
+
     #[test]
     fn a_cell_filled_in_beside_the_table_is_a_cell_changed() {
         let mut later = TABLE.to_vec();
@@ -1534,6 +1707,82 @@ mod tests {
         assert_eq!(told(&items), ["row_changed 2"]);
         assert_eq!(items[0]["changes"][0]["cell"], "E2");
         assert_eq!(items[0]["changes"][0]["before"], Value::Null);
+    }
+
+    #[test]
+    fn a_cell_cleared_is_named_where_it_would_be_now() {
+        let of = |later: &[&[&str]]| workbooks(&[sheet("項目", &TABLE)], &[sheet("項目", later)]);
+        let cleared = |items: &[Value], at: usize| {
+            let change = &items[at]["changes"][0];
+            assert_eq!(change["after"], Value::Null, "{items:?}");
+            (change["cell"].clone(), change["cell_before"].clone())
+        };
+        // Where it was, no cell of the row above that is there now is named.
+        let mut later = TABLE.to_vec();
+        later.insert(2, &["9", "区分", "コード", "新設した"]);
+        later[4] = &["3", "得意先", "文字"];
+        let items = of(&later);
+        assert_eq!(told(&items), ["row_added 3", "row_changed 5"]);
+        assert_eq!(cleared(&items, 1), (json!("D5"), json!("D4")));
+        assert_eq!(super::told(&items[1]).unwrap()[0].place, "D5 (旧 D4)");
+
+        // Nor one of the column put in its place.
+        let mut later: Vec<Vec<&str>> = TABLE
+            .iter()
+            .map(|row| [&row[..2], &row[3..]].concat())
+            .collect();
+        later[4].pop();
+        let later: Vec<&[&str]> = later.iter().map(Vec::as_slice).collect();
+        let items = of(&later);
+        assert_eq!(told(&items), ["column_removed C", "row_changed 5"]);
+        assert_eq!(cleared(&items, 1), (json!("C5"), json!("D5")));
+
+        // One value beside the table is of no column kept or removed.
+        let mut noted = TABLE.to_vec();
+        noted[3] = &["3", "得意先", "文字", "検索できる", "要確認"];
+        let items = workbooks(&[sheet("項目", &noted)], &[sheet("項目", &later)]);
+        let row = items.iter().find(|item| item["row"] == 4).unwrap();
+        assert_eq!(row["changes"][0]["cell"], "D4", "{row}");
+        assert_eq!(row["changes"][0]["cell_before"], "E4", "{row}");
+
+        // Before all the columns kept, it is as far from the first of them.
+        let widened = |left: &[&str], more: usize| -> Vec<Vec<String>> {
+            let rows = TABLE.iter().zip(left);
+            rows.map(|(row, left)| {
+                let blank = (0..more).map(|_| String::new());
+                (blank.chain([(*left).to_owned()]))
+                    .chain(row.iter().map(|text| (*text).to_owned()))
+                    .collect()
+            })
+            .collect()
+        };
+        let of = |rows: &[Vec<String>]| {
+            let rows: Vec<Vec<&str>> = rows
+                .iter()
+                .map(|row| row.iter().map(String::as_str).collect())
+                .collect();
+            let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+            sheet("項目", &rows)
+        };
+        let items = workbooks(
+            &[of(&widened(&["", "", "", "要確認", "", ""], 0))],
+            &[of(&widened(&["", "", "", "", "", ""], 1))],
+        );
+        let row = items.iter().find(|item| item["row"] == 4).unwrap();
+        assert_eq!(row["changes"][0]["cell"], "B4", "{row}");
+        assert_eq!(row["changes"][0]["cell_before"], "A4", "{row}");
+
+        // The columns of a page do not tell where it would be.
+        let page = |last: &[&str]| version(&[sheet("p", &[&["目的", "範囲を示す文"], last])]);
+        let (before, after) = (
+            page(&["対象の部門", "営業部", "済"]),
+            page(&["対象の部門", "営業部"]),
+        );
+        let mut comparison = Comparison::new(&before, &after);
+        comparison.pages().unwrap();
+        let items = comparison.items;
+        assert_eq!(cleared(&items, 0), (Value::Null, json!("C2")));
+        assert_eq!(super::told(&items[0]).unwrap()[0].place, "旧 C2");
     }
 
     #[test]
@@ -1640,6 +1889,62 @@ mod tests {
         assert_eq!(told(&items), ["column_renumbered A", "row_added 4"]);
         assert_eq!(items[0]["cells"].as_array().unwrap().len(), 6);
         assert_eq!(items[0]["cells"][0], json!(["A5", "3", "4"]));
+    }
+
+    /// A blank row put into a table parts it, and the rows below read as a
+    /// table headed by the first of them: their columns are those they were.
+    #[test]
+    fn a_change_below_a_blank_row_put_in_keeps_the_heading_of_its_column() {
+        let mut before = vec![vec!["番号".to_owned(), "品名".into(), "数量".into()]];
+        for at in 1..=5 {
+            before.push(vec![
+                format!("N-{at}"),
+                format!("品{at}"),
+                (at * 5).to_string(),
+            ]);
+        }
+        // Numbers under a text tell a heading.
+        let of = |rows: &[Vec<String>]| {
+            let mut sheet = of("項目", rows);
+            for cell in sheet["cells"].as_array_mut().unwrap() {
+                if let Ok(number) = cell["value"].as_str().unwrap().parse::<i64>() {
+                    cell["value"] = json!(number);
+                }
+            }
+            sheet
+        };
+        for (changed, blank) in [(2, 2), (4, 2), (4, 3)] {
+            let mut later = before.clone();
+            later[changed][1] = "別の品".into();
+            later.insert(blank, vec![String::new(); 3]);
+            let items = workbooks(&[of(&before)], &[of(&later)]);
+            assert_eq!(told(&items), [format!("row_changed {}", changed + 2)]);
+            assert_eq!(items[0]["changes"][0]["heading"], "品名", "{items:?}");
+        }
+        // So does a cell filled in, and one below a record put in there too.
+        let mut held = before.clone();
+        held[4][1].clear();
+        let mut later = before.clone();
+        later.insert(3, vec!["N-9".into(), "新しい品".into(), "7".into()]);
+        later.insert(3, vec![String::new(); 3]);
+        let items = workbooks(&[of(&held)], &[of(&later)]);
+        assert_eq!(told(&items), ["row_added 5", "row_changed 7"]);
+        assert_eq!(items[1]["changes"][0]["heading"], "品名", "{items:?}");
+        // A heading written anew is told as it reads now, also where the
+        // blank row is put between it and a title.
+        let mut later = before.clone();
+        later[0][1] = "商品".into();
+        later[2][1] = "別の品".into();
+        let items = workbooks(&[of(&before)], &[of(&later)]);
+        assert_eq!(items[1]["changes"][0]["heading"], "商品", "{items:?}");
+        let titled = |rows: &[Vec<String>], blank: bool| {
+            let mut titled = vec![vec!["項目の一覧".to_owned()]];
+            titled.extend(blank.then(Vec::new));
+            titled.extend_from_slice(rows);
+            of(&titled)
+        };
+        let items = workbooks(&[titled(&before, false)], &[titled(&later, true)]);
+        assert_eq!(items[1]["changes"][0]["heading"], "商品", "{items:?}");
     }
 
     #[test]

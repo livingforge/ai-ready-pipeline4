@@ -1,5 +1,5 @@
 use super::{Store, obj, read, s};
-use crate::data::{hash, under};
+use crate::data::{hash, move_path, remove_folder, told_first, under};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, OpenOptions},
@@ -9,7 +9,7 @@ use std::{
 /// Publish only a completed run. Stage and verify the entire bundle before replacement.
 /// Kept separate from binary-version checks so historical completed runs can be published.
 pub fn publish(root: &Path, output: &Path) -> Result<bool> {
-    let store = Store::open(root)?;
+    let store = Store::open_run(root, false)?;
     let state = store.load()?;
     if state["status"] != "complete" {
         return Ok(false);
@@ -86,19 +86,31 @@ pub fn publish(root: &Path, output: &Path) -> Result<bool> {
     )?;
     let had_output = output.exists();
     if had_output {
-        fs::rename(&output, &backup)?;
+        move_path(&output, &backup, "set the earlier output aside")?;
     }
-    if let Err(error) = fs::rename(stage.path(), &output) {
-        if had_output {
-            fs::rename(&backup, &output)
-                .context("publication failed; restore previous backup manually")?;
+    if let Err(error) = move_path(stage.path(), &output, "put the output in place") {
+        if had_output
+            && let Err(restore) = move_path(&backup, &output, "put the earlier output back")
+        {
+            return Err(told_first(
+                error,
+                &format!("{restore:#}; the earlier output is in {}", backup.display()),
+            ));
         }
-        return Err(error.into());
+        return Err(error);
     }
     if had_output {
-        fs::remove_dir_all(&backup)?;
+        remove_folder(&backup, "remove the earlier output")?;
     }
     Ok(true)
+}
+
+/// Whether `output` holds what a complete run exports: `exports`, the hash of
+/// each file by its name.
+pub fn published(output: &Path, exports: &serde_json::Value) -> bool {
+    under(output, "manifest.json")
+        .and_then(|path| read(&path))
+        .is_ok_and(|manifest| manifest == *exports)
 }
 
 #[cfg(test)]
@@ -136,5 +148,23 @@ mod tests {
             fs::read_to_string(output.join("design.md")).unwrap(),
             "user edits"
         );
+        // An output another program holds a file of is told so, and stays.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::write(output.join("design.md"), "second").unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(output.join("design.md"))
+                .unwrap();
+            set("complete", "third");
+            let error = publish(&root, &output).unwrap_err();
+            let refusal = crate::data::rejection(&error).unwrap();
+            assert_eq!(refusal["code"], "file_in_use", "{error:#}");
+            assert!(output.join("manifest.json").is_file());
+            drop(held);
+            assert!(publish(&root, &output).unwrap());
+        }
     }
 }

@@ -1,10 +1,10 @@
 use super::*;
 
 pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
-    use arp4_cli::specifications as spec;
+    use arp4_cli::{data::read_as, specifications as spec};
     match command {
         SpecCommand::Structure { root, command } => {
-            let root = arp4_cli::data::canonicalize(root)?;
+            let root = arp4_cli::data::project_folder(&root)?;
             use arp4_cli::document_structure::StructureCommand;
             let _lock = if matches!(
                 &command,
@@ -38,20 +38,12 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
             result["ok"] = json!(true);
             output.note_ignored(&mut result);
             // Read returns complete cell and image context; never truncate this protocol.
-            println!("{}", serde_json::to_string(&result)?);
+            response::print(&serde_json::to_string(&result)?);
         }
         SpecCommand::Workflow { paths, command } => {
             let paths = paths.resolve()?;
             let reading = matches!(command, arp4_cli::workflow::WorkflowCommand::Read { .. });
-            let publish = matches!(
-                command,
-                arp4_cli::workflow::WorkflowCommand::Init { .. }
-                    | arp4_cli::workflow::WorkflowCommand::Advance
-                    | arp4_cli::workflow::WorkflowCommand::Submit { .. }
-                    | arp4_cli::workflow::WorkflowCommand::Update { .. }
-                    | arp4_cli::workflow::WorkflowCommand::Run(_)
-                    | arp4_cli::workflow::WorkflowCommand::Export
-            );
+            let only_reads = command.only_reads();
             let configured_export = matches!(command, arp4_cli::workflow::WorkflowCommand::Export)
                 && paths.output.is_some();
             // Status-shaped results list tasks; the reading protocol returns evidence.
@@ -75,12 +67,33 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
             } else {
                 arp4_cli::workflow::execute(&paths.root, command)?
             };
-            if publish
-                && !configured_export
+            // Every command that leaves the run complete publishes it. What
+            // keeps it from doing so undoes nothing the command did, and must
+            // not be taken for its refusal.
+            if !configured_export
+                && result["status"] == "complete"
                 && let Some(out) = &paths.output
-                && arp4_cli::workflow::publish(&paths.root, out)?
             {
-                result["output"] = json!(out);
+                if only_reads {
+                    if result
+                        .get("exports")
+                        .is_some_and(|exports| !arp4_cli::workflow::published(out, exports))
+                    {
+                        result["publication"] = json!({"state":"not_published","output":out,
+                            "message":"The fixed output does not hold this run.",
+                            "next_action":"export, if it is this run it should hold."});
+                    }
+                } else {
+                    match arp4_cli::workflow::publish(&paths.root, out) {
+                        Ok(true) => result["output"] = json!(out),
+                        Ok(false) => {}
+                        Err(error) => {
+                            result["publication"] = json!({"state":"refused","output":out,
+                                "message":format!("{error:#}"),
+                                "next_action":"The run is complete, and the fixed output was left as it was. Move a file edited there or added to it elsewhere, then export."});
+                        }
+                    }
+                }
             }
             let ok = result["status"] != "blocked";
             if history {
@@ -110,9 +123,9 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                 if reading {
                     let format: arp4_cli::agent_format::AgentFormat =
                         serde_json::from_value(result["format"].clone())?;
-                    println!("{}", format.encode(&result)?);
+                    response::print(&format.encode(&result)?);
                 } else {
-                    println!("{}", serde_json::to_string(&result)?);
+                    response::print(&serde_json::to_string(&result)?);
                 }
             }
             if !ok {
@@ -152,7 +165,8 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                 } => {
                     let report =
                         arp4_cli::semantic_operations::assemble(&input, &reply, &actor, &out)?;
-                    output.emit(json!({"state":"assembled","out":out,"ready":report.ready,"summary":report.summary,"coverage":report.coverage}),true);
+                    output.emit(json!({"state":"assembled","out":out,"ready":report.ready,"summary":report.summary,
+                        "coverage":spec::told_coverage(report.coverage,output.full)}),true);
                 }
                 SemanticCommand::ReviewPacket {
                     source,
@@ -172,7 +186,7 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                     let packet = semantic::review_packet_selected(
                         &spec::load_input(&input)?,
                         &spec::load_model(&model)?,
-                        &serde_json::from_value(read(&catalog, None)?)?,
+                        &read_as(&catalog)?,
                         document.as_deref(),
                         sheet.as_deref(),
                         scope.as_ref(),
@@ -204,13 +218,10 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                         &review,
                         &reviewer,
                         &out,
-                        review_plan
-                            .map(|p| {
-                                Ok::<_, anyhow::Error>(serde_json::from_value(read(&p, None)?)?)
-                            })
-                            .transpose()?,
+                        review_plan.map(|p| read_as(&p)).transpose()?,
                     )?;
-                    output.emit(json!({"state":"saved","ready":report.ready,"model":out,"summary":report.summary,"coverage":report.coverage}),true);
+                    output.emit(json!({"state":"saved","ready":report.ready,"model":out,"summary":report.summary,
+                        "coverage":spec::told_coverage(report.coverage,output.full)}),true);
                     return Ok(true);
                 }
                 SemanticCommand::Finalize {
@@ -223,7 +234,11 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                     project,
                 } => {
                     let registry_out = if registry_out {
-                        let root = arp4_cli::project::discover(&std::env::current_dir()?)?;
+                        // What is wrong with it finalize tells.
+                        if let Ok(catalog) = read(&catalog, None) {
+                            crate::operation_log::run_for(catalog["actor"].as_str());
+                        }
+                        let root = arp4_cli::project::discover(&reading_root)?;
                         Some(under(&root, ".arp/registry")?)
                     } else {
                         None
@@ -258,12 +273,17 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                     catalog,
                     project,
                 } => {
+                    // Before what the files hold, which mended would be refused
+                    // all the same.
+                    registry::absent(&canonical)?;
                     let ledger = PathBuf::from(format!("{}.ids.json", model.display()));
+                    let catalog: registry::Catalog = read_as(&catalog)?;
+                    crate::operation_log::run_for(Some(&catalog.actor));
                     let r = registry::import(
                         spec::load_input(&input)?,
                         spec::load_model(&model)?,
-                        serde_json::from_value(read(&ledger, None)?)?,
-                        serde_json::from_value(read(&catalog, None)?)?,
+                        read_as(&ledger)?,
+                        catalog,
                         project,
                     )?;
                     registry::save(&r, &canonical)?;
@@ -275,23 +295,50 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                     catalog,
                     project,
                 } => {
-                    let input = spec::load_input(&input)?;
-                    let ledger_path = PathBuf::from(format!("{}.ids.json", model.display()));
-                    let model = spec::load_model(&model)?;
-                    let ledger: arp4_cli::specification_ids::Ledger =
-                        serde_json::from_value(read(&ledger_path, None)?)?;
-                    let catalog: registry::Catalog = serde_json::from_value(read(&catalog, None)?)?;
-                    let report = registry::preflight(&input, &model, &ledger, &catalog, &project)?;
+                    let (input_path, model_path) = (input, model);
+                    let input = spec::load_input(&input_path)?;
+                    let ledger_path = PathBuf::from(format!("{}.ids.json", model_path.display()));
+                    let model = spec::load_model(&model_path)?;
+                    let ledger: arp4_cli::specification_ids::Ledger = read_as(&ledger_path)?;
+                    let catalog: registry::Catalog = read_as(&catalog)?;
+                    let mut report = registry::preflight(
+                        &input, &model, &ledger, &catalog, &project, &canonical,
+                    )?;
                     let ready = report["ready"] == true;
+                    if !output.full {
+                        report = registry::told_preflight(report);
+                    }
+                    let failed = |name: &str| {
+                        report["checks"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|check| check["name"] == name && check["ok"] == false)
+                    };
+                    if failed("model_validation") {
+                        // `spec check` takes no --root, which `suggest` would add.
+                        let check = [
+                            "spec",
+                            "check",
+                            "--input",
+                            &input_path.to_string_lossy(),
+                            "--model",
+                            &model_path.to_string_lossy(),
+                        ]
+                        .map(str::to_owned);
+                        report["next_actions"] = json!([arp4_cli::suggested::again(&check, &[])]);
+                    }
                     output.emit(report, ready);
                     if !ready {
                         return Ok(false);
                     }
                 }
                 RegistryCommand::Apply { change, input } => {
+                    let change = registry::Change::read(read(&change, None)?)?;
+                    crate::operation_log::run_for(Some(&change.actor));
                     let r = registry::update(
                         &canonical,
-                        serde_json::from_value(read(&change, None)?)?,
+                        change,
                         input
                             .iter()
                             .map(|p| spec::load_input(p))
@@ -327,17 +374,10 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
             let sidecar = |p: &std::path::Path| PathBuf::from(format!("{}.ids.json", p.display()));
             let previous = previous
                 .map(|path| -> Result<_> {
-                    Ok((
-                        spec::load_model(&path)?,
-                        serde_json::from_value(read(&sidecar(&path), None)?)?,
-                    ))
+                    Ok((spec::load_model(&path)?, read_as(&sidecar(&path))?))
                 })
                 .transpose()?;
-            let (model, ledger) = specification_ids::assign(
-                model,
-                serde_json::from_value(read(&plan, None)?)?,
-                previous,
-            )?;
+            let (model, ledger) = specification_ids::assign(model, read_as(&plan)?, previous)?;
             spec::assess(&input, &model)?;
             let ledger_path = sidecar(&out);
             let model_bytes = encoded(&serde_json::to_value(&model)?);
@@ -374,35 +414,47 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
             root,
             out,
         } => {
+            // Before what the extractions hold: a refusal of them names the
+            // project in the commands that go on.
+            let project = root
+                .as_deref()
+                .map(arp4_cli::data::project_folder)
+                .transpose()?;
             let mut input = spec::capture(&extraction, root.as_deref())?;
             if !document.is_empty() {
-                let root =
-                    arp4_cli::data::canonicalize(root.context("--root required with --document")?)?;
+                let root = project.context("--root required with --document")?;
                 let store = arp4_cli::documents::Store::open(&root)?;
+                // The folder given of each document, which its record names.
+                let mut folders = std::collections::BTreeMap::new();
+                for path in &extraction {
+                    let record = read(&path.join("document.yml"), Some("document"))?;
+                    folders.insert(record["document_id"].as_str().map(str::to_owned), path);
+                }
                 let mut seen = std::collections::BTreeSet::new();
                 for id in document {
-                    ensure!(seen.insert(id.clone()), "duplicate structure document");
-                    let inspected = store.inspect(&store.document(&id)?, true)?;
-                    let (structure, _) = store
-                        .interpretation(&inspected)?
-                        .context("document has no structure interpretation")?;
-                    let mut matching = Vec::new();
-                    for path in &extraction {
-                        let value = arp4_cli::extraction::read(path)?;
-                        if value["document_id"] == id {
-                            matching.push(value);
-                        }
-                    }
+                    ensure!(seen.insert(id.clone()), "--document names {id} twice");
+                    let folder = store.document(&id)?;
+                    let inspected = store.inspect(&folder, false)?;
+                    let given = folders.get(&Some(id.clone())).with_context(|| {
+                        format!("--document names {id}, whose folder --extraction does not give: add .arp/documents/{id} there")
+                    })?;
                     ensure!(
-                        matching.len() == 1 && matching[0] == inspected.extraction,
-                        "capture extraction differs from reviewed document"
+                        arp4_cli::extraction::read(given)? == *inspected.original_extraction(),
+                        "{} does not hold the version of {id} that is adopted, whose structure --document takes: give .arp/documents/{id} with --extraction, once its proposal is adopted",
+                        given.display()
                     );
+                    let (structure, _) = store.current_interpretation(&inspected)?;
+                    // The structure before the review of the document: saving
+                    // an accepted structure calls for that review again.
                     arp4_cli::document_structure::attach(
                         &root,
-                        &inspected.extraction,
+                        inspected.original_extraction(),
                         &structure.to_value(),
                         &mut input,
                     )?;
+                    if !inspected.reviewed {
+                        store.inspect(&folder, true)?;
+                    }
                 }
             }
             spec::validate_structure_requirements(&input)?;
@@ -437,7 +489,7 @@ pub(crate) fn execute(command: SpecCommand, output: Output) -> Result<bool> {
                 json!({"report":out})
             };
             result["summary"] = report["summary"].take();
-            result["coverage"] = report["coverage"].take();
+            result["coverage"] = spec::told_coverage(report["coverage"].take(), output.full);
             result["assurance"] = report["assurance"].take();
             result["state"] = json!(if ready { "ready" } else { "blocked" });
             output.emit(result, ready);

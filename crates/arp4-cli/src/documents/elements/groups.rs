@@ -109,6 +109,22 @@ impl Groups {
         self.cells.insert(key, number);
     }
 
+    /// Takes the cell `id` out of its group.
+    pub(in crate::documents) fn remove(&mut self, id: &str) {
+        match axes(id) {
+            Some((row, column)) => {
+                if let (Some(row), Some(column)) =
+                    (self.rows.find(&row), self.columns.find(&column))
+                {
+                    self.cells.remove(&(row, column));
+                }
+            }
+            None => {
+                self.others.remove(id);
+            }
+        }
+    }
+
     /// Changes the group of the cell of the row `row` and the column `column`,
     /// a group without a table when it has none, as `change` does. The groups
     /// of the other cells sharing it stay as they are.

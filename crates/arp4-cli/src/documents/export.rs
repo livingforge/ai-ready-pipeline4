@@ -13,9 +13,26 @@ pub(super) struct Writeback {
     pub(super) pending: Vec<Value>,
     pub(super) deleted_cells: Vec<Value>,
     pub(super) assets: BTreeMap<String, Vec<u8>>,
+    /// The operations without the renaming of sheets, when some are renamed.
+    unrenamed: Option<Vec<Value>>,
 }
 
 impl Writeback {
+    /// [`Self::edits`] with the sheets by the names the edits call them by,
+    /// those they have in the original or are added by, for a trial write
+    /// read back by them: only the export and an edit of the sheets
+    /// themselves write the sheets renamed.
+    pub(super) fn trial_edits<'a>(
+        &'a self,
+        result: &'a Inspection,
+    ) -> Result<crate::document_source::Edits<'a>> {
+        let mut edits = self.edits(result)?;
+        if let Some(unrenamed) = &self.unrenamed {
+            edits.operations = unrenamed;
+        }
+        Ok(edits)
+    }
+
     /// The edits `patch` writes to the original.
     pub(super) fn edits<'a>(
         &'a self,
@@ -32,13 +49,14 @@ impl Writeback {
 }
 
 impl Store {
-    /// The [`Writeback`] of the inspected document in `dir`, whose original
-    /// `book` holds. Row, column and slide operations its original cannot take
+    /// The [`Writeback`] of the inspected document in `dir`, with the files
+    /// `planned` it was inspected with, whose original `book` holds. Row, column and slide operations its original cannot take
     /// are refused here, before any output is written.
     pub(super) fn writeback(
         &self,
         dir: &Path,
         result: &Inspection,
+        planned: &Planned,
         book: &Source,
     ) -> Result<Writeback> {
         // Inserted slides are written like pages of the original they copy.
@@ -65,29 +83,7 @@ impl Store {
             &InsertedText::new(),
         )?;
         book.ensure_slide_edits_supported(array(&result.mappings["operations"])?)?;
-        let image_operations = excel::parse_image_operations(
-            array(&result.mappings["operations"])?,
-            &operated.sheets,
-        )?;
-        let shape_operations =
-            crate::document_source::parse_shape_operations(array(&result.mappings["operations"])?)?;
-        let assets: Vec<String> = image_operations
-            .iter()
-            .map(|o| o.asset.clone())
-            .chain(
-                shape_operations
-                    .iter()
-                    .filter_map(|o| o.asset().map(str::to_owned)),
-            )
-            .chain(
-                excel::parse_picture_operations(
-                    array(&result.mappings["operations"])?,
-                    &operated.sheets,
-                )?
-                .into_iter()
-                .filter_map(|o| o.asset),
-            )
-            .collect();
+        let assets = operation_assets(array(&result.mappings["operations"])?, &operated.sheets)?;
         let image_assets = self.image_assets(dir, &assets)?;
         let mut changes = vec![];
         let mut formulas = vec![];
@@ -292,7 +288,7 @@ impl Store {
                             None => layout.insert(identity::formula_places(&identity::load(
                                 dir,
                                 &result.extraction,
-                                &Planned::new(),
+                                planned,
                             )?)?),
                         })
                     };
@@ -337,6 +333,14 @@ impl Store {
             pending,
             deleted_cells,
             assets: image_assets,
+            unrenamed: {
+                let recorded = array(&result.mappings["operations"])?;
+                let renames = |operation: &Value| operation["kind"] == "rename_sheet";
+                recorded
+                    .iter()
+                    .any(renames)
+                    .then(|| recorded.iter().filter(|o| !renames(o)).cloned().collect())
+            },
         })
     }
 
@@ -453,12 +457,30 @@ impl Store {
 
     /// Refuses `output` for an export of the document `id` unless it names a
     /// new file in .arp/cache/export with the original's extension, as
-    /// export with that output would: to check it before a change the
-    /// export is to follow.
-    pub fn check_export_output(&self, id: &str, output: &Path) -> Result<()> {
-        self.document(id)?;
+    /// export with that output would, named by `option`: to check it before
+    /// a review or a change the export is to follow.
+    pub fn check_export_output(&self, id: &str, output: &Path, option: &str) -> Result<()> {
+        self.ensure_exportable(id)?;
         let source = under(&self.root, &self.source_path(id)?)?;
-        self.output_of(&source, output, "--export").map(|_| ())
+        self.output_of(&source, output, option).map(|_| ())
+    }
+
+    /// Refuses a document that is never exported: one that is not adopted,
+    /// or a plain text, which is edited in the original itself. Asked before
+    /// a command that ends in an export or apply records anything.
+    pub fn ensure_exportable(&self, id: &str) -> Result<()> {
+        self.structure_dir(id, false)?;
+        let format = Path::new(id)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        ensure!(
+            !crate::document_source::is_native_text(&format),
+            "{}",
+            crate::document_source::NATIVE_UNEXPORTED
+        );
+        Ok(())
     }
 
     /// Plans the export of the document `id`, or with `output` writes it
@@ -467,30 +489,17 @@ impl Store {
     /// review: a plan writes nothing, and tells what an export would write
     /// before the review of what it changes.
     pub fn export(&self, id: &str, output: Option<&Path>, calculate: bool) -> Result<Value> {
+        self.ensure_exportable(id)?;
         let dir = self.document(id)?;
         let result = self.inspect(&dir, output.is_some())?;
-        ensure!(
-            result.source_current,
-            "source changed/missing; re-import before export"
-        );
+        self.ensure_original(&result)?;
         let source = under(&self.root, string(&result.meta["source"]["path"])?)?;
         let book = Source::open(&source)?;
         ensure!(
-            book.parser() != "native-text/1",
-            "text documents use direct editing; edit the original and re-import with the same document ID (export/apply is not supported)"
-        );
-        ensure!(
-            !calculate
-                || crate::document_source::is_excel(
-                    &source
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                ),
+            !calculate || crate::document_source::is_excel(&extension(&source)),
             "--calculate applies to Excel workbooks"
         );
-        let mut plan = self.writeback(&dir, &result, &book)?;
+        let mut plan = self.writeback(&dir, &result, &Planned::new(), &book)?;
         let complete = plan.pending.is_empty();
         let mut report = json!({"schema_version":"1","document_id":id,"content":result.fingerprint,"source_sha256":result.meta["source"]["sha256"],"changes":plan.changes,"formula_changes":plan.formulas,"font_changes":plan.fonts,"omissions":result.mappings["omissions"],"operations":result.mappings["operations"],"value_edits":result.mappings["value_edits"],"engine":book.engine(),"complete":complete,"written":false});
         // What only the report lists is given to it, not copied: a sheet of
@@ -526,7 +535,7 @@ impl Store {
         }
         // Where the candidate no longer keeps the form of the original:
         // apply waits for these to be put right, or accepted.
-        let differences = form_differences(&result, &staged, array(&report["changes"])?)?;
+        let differences = form_differences(&result, &book, &staged, array(&report["changes"])?)?;
         if !differences.is_empty() {
             report["form_differences"] = Value::Array(differences);
         }
@@ -568,34 +577,50 @@ impl Store {
 }
 
 /// Where the candidate written to `candidate` no longer keeps the form of
-/// the original, as far as the files say without a look at them: values
+/// the `original`, as far as the files say without a look at them: values
 /// written over the cells below or above them, in place of a row inserted or
 /// deleted, inserted rows that no longer look like the rows they took their
 /// formats from, and text written into empty cells in another font than the
 /// values of their column around them.
+/// Each kind is put right as [`FORM_REMEDIES`] tells.
 fn form_differences(
     result: &Inspection,
+    original: &Source,
     candidate: &Path,
     changes: &[Value],
 ) -> Result<Vec<Value>> {
-    let mut differences = shifted_values(changes)?;
+    let mut differences = shifted_values(changes, &pasted_cells(result))?;
     let operations = array(&result.mappings["operations"])?;
-    let workbook = candidate
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xlsm")
-        });
+    let workbook = crate::document_source::is_excel(&extension(candidate));
     let written = written_into_empty(changes);
     if workbook && (!operations.is_empty() || !written.is_empty()) {
-        let book = excel::Workbook::open(candidate)?;
-        if !operations.is_empty() {
-            differences
-                .extend(book.inserted_row_differences(operations, &result.extraction.sheets)?);
+        let mut book = excel::Workbook::open(candidate)?;
+        // The operations and changes call a sheet by its name in the original.
+        let called: HashMap<&str, &Value> = operations
+            .iter()
+            .filter(|operation| operation["kind"] == "rename_sheet")
+            .filter_map(|operation| Some((operation["name"].as_str()?, &operation["sheet"])))
+            .collect();
+        for sheet in &mut book.sheets {
+            let name = sheet["name"].as_str().and_then(|name| called.get(name));
+            if let Some(&name) = name {
+                sheet["name"] = name.clone();
+            }
         }
-        if !written.is_empty() {
-            differences.extend(fonts_unlike_column(&book, &written));
+        let beside = values_beside(&book, &written);
+        if let Source::Excel(original) = original
+            && !operations.is_empty()
+        {
+            let sheets = &result.extraction.sheets;
+            let mut models = excel::ColumnModels::new();
+            for text in &beside {
+                let own = models.entry(text.sheet).or_default();
+                own.insert(text.place, text.like);
+            }
+            let unlike = book.inserted_row_differences(original, operations, sheets, &models)?;
+            differences.extend(unlike);
         }
+        differences.extend(fonts_unlike_column(&beside));
     }
     Ok(differences)
 }
@@ -619,22 +644,154 @@ fn written_into_empty(changes: &[Value]) -> BTreeMap<&str, BTreeSet<(u32, u32)>>
     written
 }
 
+/// How the differences [`form_differences`] finds are put right, by kind.
+const FORM_REMEDIES: [(&str, &str); 5] = [
+    (
+        "inserted_row_unlike",
+        "a format laid over the inserted row `row` since makes it differ from `like_row` in the columns of `differs`; take that format back (documents operations list <document>, then documents operations remove <document> <id>), or lay the look of like_row over it with documents cells copy <document> --sheet <sheet> --range <those cells of like_row> --to <the first of them in row> --formats-only --reason <why>.",
+    ),
+    (
+        "values_shifted_down",
+        "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
+    ),
+    (
+        "values_shifted_up",
+        "the cells took the values of the cells next to them; write the values back as they were (documents values) and insert or delete the row with documents rows insert or rows delete.",
+    ),
+    (
+        "bottom_line_above_inserted_rows",
+        "the rows `rows` went in under the last record of a table, `line_under_row`, with the format of another record, so the table's bottom line stays above them in `columns`; take the insertion back (documents operations remove) and insert again with --style-from line_under_row, which moves the line under the new rows.",
+    ),
+    (
+        "font_unlike_column",
+        "the text written into `cell`, empty in the original, is in `font`, while the values of its column around it, `like_cell` the nearest, are in `like_font` (a mark beside a table written in the font of the empty cell); give it their look with documents format <document> --sheet <sheet> --range <cell> --from <like_cell> --reason <why>, or documents cells copy <document> --sheet <sheet> --range <like_cell> --to <cell> --formats-only --reason <why> to take its merge too.",
+    ),
+];
+
+/// How the kinds among `differences` are put right ([`FORM_REMEDIES`]), each
+/// after its name; those not listed are not told.
+pub fn form_remedies(differences: &[Value]) -> String {
+    let mut told: Vec<(String, &str)> = vec![];
+    for (kind, remedy) in FORM_REMEDIES {
+        if !differences.iter().any(|d| d["kind"] == kind) {
+            continue;
+        }
+        // The two shifts are put right alike, and told once.
+        match told.last_mut().filter(|(_, last)| *last == remedy) {
+            Some((kinds, _)) => kinds.push_str(&format!(", {kind}")),
+            None => told.push((kind.to_owned(), remedy)),
+        }
+    }
+    let told: Vec<String> = (told.into_iter())
+        .map(|(kinds, remedy)| format!("{kinds}: {remedy}"))
+        .collect();
+    told.join(" ")
+}
+
+/// The most changes a reply of `apply` lists of those it wrote.
+const WRITTEN_LISTED: usize = 10;
+
+/// The first changes of values and formulas an apply wrote, as the report
+/// `report` of its export lists them, and how many more there are: agents
+/// read the original again to see what was written. A formula is told as the
+/// original written, whose extraction is `written`, holds it, and each sheet
+/// by its name there.
+pub(super) fn written_changes(
+    report: &Value,
+    written: &crate::extraction::Extraction,
+) -> Option<Value> {
+    let renamed: HashMap<&str, &str> = (report["operations"].as_array().into_iter().flatten())
+        .filter(|operation| operation["kind"] == "rename_sheet")
+        .filter_map(|operation| Some((operation["sheet"].as_str()?, operation["name"].as_str()?)))
+        .collect();
+    let mut listed: Vec<serde_json::Map<String, Value>> = vec![];
+    let mut total = 0;
+    for category in ["changes", "formula_changes"] {
+        for change in report[category].as_array().into_iter().flatten() {
+            total += 1;
+            if listed.len() == WRITTEN_LISTED {
+                continue;
+            }
+            let mut item = serde_json::Map::new();
+            for key in ["sheet", "cell", "shape", "before", "after"] {
+                if let Some(value) = change.get(key) {
+                    item.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(name) = change["sheet"].as_str().and_then(|name| renamed.get(name)) {
+                item.insert("sheet".into(), json!(name));
+            }
+            if category == "formula_changes" || change["formula"] == true {
+                item.insert("formula".into(), json!(true));
+            }
+            // `cell` is where the original before it held the formula.
+            if let Some(cell) = change["final_cell"].as_str() {
+                item.insert("cell".into(), json!(cell));
+            }
+            listed.push(item);
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    // The place in the list of each formula, by its sheet and cell.
+    let formulas: HashMap<(String, String), usize> = (listed.iter().enumerate())
+        .filter(|(_, item)| item.contains_key("formula"))
+        .filter_map(|(index, item)| {
+            let (sheet, cell) = (item["sheet"].as_str()?, item["cell"].as_str()?);
+            Some(((sheet.to_owned(), cell.to_owned()), index))
+        })
+        .collect();
+    for sheet in &written.sheets {
+        let name = sheet["name"].as_str().unwrap_or_default();
+        if !formulas.keys().any(|(sheet, _)| sheet == name) {
+            continue;
+        }
+        for cell in &sheet.cells {
+            if let Some(formula) = cell.formula()
+                && let Some(&index) = formulas.get(&(name.to_owned(), cell.address().to_owned()))
+            {
+                listed[index].insert("after".into(), json!(format!("={formula}")));
+            }
+        }
+    }
+    let mut result = json!({"changes": listed});
+    if total > WRITTEN_LISTED {
+        result["more"] = json!(total - WRITTEN_LISTED);
+    }
+    Some(result)
+}
+
 /// How far up and down a column the values a written cell is compared with
 /// may lie.
 const COLUMN_REACH: u32 = 20;
 
+/// A text written into a cell empty in the original, and the value of its
+/// column it is to look like. Places are columns and rows.
+struct Beside<'a> {
+    sheet: &'a str,
+    place: (u32, u32),
+    font: Value,
+    /// Whether the cell has no format of its own.
+    unformatted: bool,
+    like: (u32, u32),
+    like_font: Value,
+}
+
 /// The cells of `written` (by sheet, as [`written_into_empty`] gives them)
-/// left without a format of their own whose text is in another font than
-/// the two values of their column nearest them, which agree: a mark written
-/// beside a table in the font of the empty cell, not in that of the marks
-/// above and below it. The values compared lie within [`COLUMN_REACH`] rows
-/// and are not written into empty cells themselves. A cell formatted for
-/// its value, as the input cells of a form are, is not compared.
-fn fonts_unlike_column(
-    book: &excel::Workbook,
+/// with the nearest value of their column, where the two nearest agree in
+/// font. The values compared lie within [`COLUMN_REACH`] rows, with no row
+/// between that holds nothing (a note below a table is none of its
+/// records), and are neither written into empty cells themselves nor links,
+/// whose look is their own.
+fn values_beside<'a>(
+    book: &'a excel::Workbook,
     written: &BTreeMap<&str, BTreeSet<(u32, u32)>>,
-) -> Vec<Value> {
-    let mut differences = Vec::new();
+) -> Vec<Beside<'a>> {
+    let mut beside = Vec::new();
+    if written.is_empty() {
+        return beside;
+    }
     for (name, cells) in book.value_fonts() {
         let Some(own) = written.get(name) else {
             continue;
@@ -647,45 +804,94 @@ fn fonts_unlike_column(
                 Some((excel::coordinate(address).ok()?, (font, unformatted)))
             })
             .collect();
+        let filled: HashSet<u32> = fonts.keys().map(|&(_, row)| row).collect();
+        let linked = book.links_on(name);
         for &(column, row) in own {
-            let Some((font, true)) = fonts.get(&(column, row)) else {
+            let Some((font, unformatted)) = fonts.get(&(column, row)) else {
                 continue;
             };
-            let reach = row.saturating_sub(COLUMN_REACH)..=row.saturating_add(COLUMN_REACH);
-            let mut near: Vec<(u32, u32)> = fonts
-                .range((column, *reach.start())..=(column, *reach.end()))
-                .map(|(place, _)| *place)
-                .filter(|place| place.1 != row && !own.contains(place))
+            let above = (row.saturating_sub(COLUMN_REACH)..row)
+                .rev()
+                .take_while(|row| filled.contains(row));
+            let below =
+                (row + 1..=row.saturating_add(COLUMN_REACH)).take_while(|row| filled.contains(row));
+            let mut near: Vec<(u32, u32)> = above
+                .chain(below)
+                .map(|row| (column, row))
+                .filter(|place| {
+                    fonts.contains_key(place) && !own.contains(place) && !linked(*place)
+                })
                 .collect();
             near.sort_by_key(|&(_, r)| (r.abs_diff(row), r));
             let [nearest, next, ..] = near[..] else {
                 continue;
             };
-            let like = &fonts[&nearest].0;
-            if fonts[&next].0 != *like || font == like {
+            let like_font = &fonts[&nearest].0;
+            if fonts[&next].0 != *like_font {
                 continue;
             }
-            let address = |(column, row): (u32, u32)| -> Option<String> {
-                Some(format!("{}{row}", excel::column_name(column).ok()?))
-            };
-            let (Some(cell), Some(like_cell)) = (address((column, row)), address(nearest)) else {
-                continue;
-            };
-            differences.push(json!({
-                "kind": "font_unlike_column",
-                "sheet": name,
-                "cell": cell,
-                "like_cell": like_cell,
-                "font": font,
-                "like_font": like,
-            }));
+            beside.push(Beside {
+                sheet: name,
+                place: (column, row),
+                font: font.clone(),
+                unformatted: *unformatted,
+                like: nearest,
+                like_font: like_font.clone(),
+            });
         }
     }
-    differences
+    beside
 }
 
-/// The text each changed cell of a column held and holds, by row.
-type Texts<'a> = BTreeMap<u32, (&'a str, &'a str)>;
+/// The texts of `beside` left without a format of their own in another font
+/// than the values of their column: a mark written beside a table in the
+/// font of the empty cell, not in that of the marks above and below it. A
+/// cell formatted for its value, as the input cells of a form are, is not
+/// compared.
+fn fonts_unlike_column(beside: &[Beside<'_>]) -> Vec<Value> {
+    let address = |(column, row): (u32, u32)| -> Option<String> {
+        Some(format!("{}{row}", excel::column_name(column).ok()?))
+    };
+    (beside.iter())
+        .filter(|text| text.unformatted && text.font != text.like_font)
+        .filter_map(|text| {
+            Some(json!({
+                "kind": "font_unlike_column",
+                "sheet": text.sheet,
+                "cell": address(text.place)?,
+                "like_cell": address(text.like)?,
+                "font": text.font,
+                "like_font": text.like_font,
+            }))
+        })
+        .collect()
+}
+
+/// The cells, by sheet, whose value `documents cells copy` wrote last: a block
+/// pasted onto itself a row higher or lower is the copy asked for, no row
+/// inserted or deleted by hand.
+fn pasted_cells(result: &Inspection) -> HashSet<(&str, &str)> {
+    let mut pasted = HashSet::default();
+    let records = result.mappings["value_edits"].as_array();
+    for record in records.into_iter().flatten() {
+        let copied = record["actor"] == super::copy_edit::ACTOR;
+        for edit in record["edits"].as_array().into_iter().flatten() {
+            let (Some(sheet), Some(cell)) = (edit["sheet"].as_str(), edit["cell"].as_str()) else {
+                continue;
+            };
+            if copied {
+                pasted.insert((sheet, cell));
+            } else {
+                pasted.remove(&(sheet, cell));
+            }
+        }
+    }
+    pasted
+}
+
+/// The text each changed cell of a column held and holds, by row, and whether
+/// a copy pasted it.
+type Texts<'a> = BTreeMap<u32, (&'a str, &'a str, bool)>;
 
 /// The fewest cells in a column that take the value of the cell next to
 /// them for the column to count as shifted by writing values.
@@ -694,8 +900,9 @@ const SHIFTED_CELLS: usize = 2;
 /// The runs of cells in a column of `changes` that each took the value the
 /// cell above (or below) held: records moved down or up by writing their
 /// values over the next, which leaves the formats, merges, row heights and
-/// whatever lies past the last record where they were.
-fn shifted_values(changes: &[Value]) -> Result<Vec<Value>> {
+/// whatever lies past the last record where they were. The cells `pasted` took
+/// theirs with a copy.
+fn shifted_values(changes: &[Value], pasted: &HashSet<(&str, &str)>) -> Result<Vec<Value>> {
     // Sheet and column to row: the text before and after.
     let mut columns: BTreeMap<(&str, u32), Texts<'_>> = BTreeMap::new();
     for change in changes {
@@ -713,6 +920,7 @@ fn shifted_values(changes: &[Value]) -> Result<Vec<Value>> {
             (
                 change["before"].as_str().unwrap_or(""),
                 change["after"].as_str().unwrap_or(""),
+                pasted.contains(&(sheet, cell)),
             ),
         );
     }
@@ -732,15 +940,18 @@ fn shifted_values(changes: &[Value]) -> Result<Vec<Value>> {
                 run.clear();
                 Ok(())
             };
-            for (&row, &(before, after)) in rows {
+            for (&row, &(before, after, pasted)) in rows {
                 let from = if down {
                     row.checked_sub(1)
                 } else {
                     row.checked_add(1)
                 };
-                let took = from
-                    .and_then(|from| rows.get(&from))
-                    .is_some_and(|&(held, _)| !held.is_empty() && held == after && after != before);
+                let took = !pasted
+                    && from
+                        .and_then(|from| rows.get(&from))
+                        .is_some_and(|&(held, ..)| {
+                            !held.is_empty() && held == after && after != before
+                        });
                 if !took || run.last().is_some_and(|last| last + 1 != row) {
                     close(&mut run)?;
                 }
@@ -756,11 +967,39 @@ fn shifted_values(changes: &[Value]) -> Result<Vec<Value>> {
 
 #[cfg(test)]
 mod form_tests {
+    use super::super::test_project::{BOOK, Project};
     use super::*;
+
+    #[test]
+    fn an_apply_reply_lists_the_first_changes_it_wrote() {
+        let project = Project::orders();
+        let dir = project.store.document(BOOK).unwrap();
+        let inspected = project.store.inspect(&dir, false).unwrap();
+        let told = |report: &Value| written_changes(report, inspected.original_extraction());
+        let change = |n: usize| json!({"sheet":"S","cell":format!("A{n}"),"field":"f","source_cell":"A1","before":n,"after":n + 1});
+        let formula =
+            json!([{"sheet":"S","cell":"C1","final_cell":"C2","before":"=B1","after":"=B1*10"}]);
+        let changes: Vec<Value> = (1..=12).map(change).collect();
+        let written = told(&json!({"changes":changes,"formula_changes":formula})).unwrap();
+        let listed = written["changes"].as_array().unwrap();
+        assert_eq!(listed.len(), WRITTEN_LISTED);
+        assert_eq!(
+            listed[0],
+            json!({"sheet":"S","cell":"A1","before":1,"after":2})
+        );
+        assert_eq!(written["more"], 3);
+        // A formula as the original written holds it, where it does.
+        assert_eq!(
+            told(&json!({"changes":[],"formula_changes":formula})).unwrap(),
+            json!({"changes":[{"sheet":"S","cell":"C2","before":"=B1","after":"=B2*10","formula":true}]})
+        );
+        assert!(told(&json!({"changes":[]})).is_none());
+    }
 
     #[test]
     fn values_written_over_the_cells_below_them_are_found() {
         let change = |cell: &str, before: Value, after: &str| json!({"sheet":"S","cell":cell,"before":before,"after":after,"field":"f"});
+        let none = HashSet::default();
         // A record written at B3, and the two below it moved down by value.
         let changes = [
             change("B3", json!("い"), "新"),
@@ -769,11 +1008,11 @@ mod form_tests {
             change("D3", json!("x"), "y"),
         ];
         assert_eq!(
-            shifted_values(&changes).unwrap(),
+            shifted_values(&changes, &none).unwrap(),
             vec![json!({"kind":"values_shifted_down","sheet":"S","cells":"B4:B5"})]
         );
         // One cell that takes its neighbour's value is a value changed.
-        assert!(shifted_values(&changes[..2]).unwrap().is_empty());
+        assert!(shifted_values(&changes[..2], &none).unwrap().is_empty());
         // A row taken out by moving the ones below it up.
         let up = [
             change("B3", json!("い"), "ろ"),
@@ -781,9 +1020,12 @@ mod form_tests {
             change("B5", json!("は"), ""),
         ];
         assert_eq!(
-            shifted_values(&up).unwrap(),
+            shifted_values(&up, &none).unwrap(),
             vec![json!({"kind":"values_shifted_up","sheet":"S","cells":"B3:B4"})]
         );
+        // A block pasted onto itself a row higher is a copy.
+        let pasted = HashSet::from_iter([("S", "B3"), ("S", "B4")]);
+        assert!(shifted_values(&up, &pasted).unwrap().is_empty());
     }
 }
 
@@ -809,9 +1051,11 @@ mod efficiency_tests {
                 count: 1,
                 style_from: None,
                 style_rows: 1,
+                style_above: false,
                 merges: false,
                 vba_unchanged: false,
                 band: None,
+                unmerged: vec![],
             })
             .collect();
         let addresses: Vec<_> = (1..=1000)

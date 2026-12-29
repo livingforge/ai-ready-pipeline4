@@ -1022,6 +1022,49 @@ pub(crate) fn table_reading(
     Ok(read)
 }
 
+/// The elements `elements` of a page as written, each text, formula and value
+/// of a table cell replaced by what `tell` makes of it and the element or
+/// cell `metadata` describes it by. Formulas a node fills down and blank
+/// records written together are written out, each record its own node.
+pub(crate) fn retold(
+    elements: Vec<BodyElement>,
+    metadata: &[Meta],
+    diagrams: &Diagrams,
+    mut tell: impl FnMut(Item<'_>, Value) -> Result<Value>,
+) -> Result<Vec<BodyElement>> {
+    let mut written = elements.into_iter();
+    let mut out = Vec::with_capacity(written.len());
+    for (place, e) in metadata.iter().enumerate() {
+        // The elements of a diagram are written as one, at its first.
+        let diagram = diagrams.of(place);
+        if diagram.is_some_and(|(_, first)| !first) {
+            continue;
+        }
+        let mut element = written.next().context("element count changed")?;
+        if diagram.is_none() {
+            ensure!(string(&e["type"])? == element.kind, "element kind changed");
+            element.value = match element.kind {
+                "text" | "formula" => tell(Item::Element(e), element.value)?,
+                "table" => {
+                    let mut values = table_values(e, element.value)?;
+                    for (record, row) in e.rows()?.iter().enumerate() {
+                        for (j, cell) in row.cells.iter().enumerate() {
+                            if let Some(value) = values.take(record, j) {
+                                values.set(record, j, tell(Item::Cell(cell), value)?);
+                            }
+                        }
+                    }
+                    table_body(e, values)?
+                }
+                _ => element.value,
+            };
+        }
+        out.push(element);
+    }
+    ensure!(written.next().is_none(), "element count changed");
+    Ok(out)
+}
+
 /// The body of the table `element` of the metadata holding `values` by the
 /// places of its cells: the values of its headings as `columns`, a map of them
 /// by [`Table::heading_keys`] for one heading record and a list of maps for

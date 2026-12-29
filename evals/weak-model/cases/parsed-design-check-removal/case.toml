@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), retire a check in a function design document: delete its row from the check table and its message from the message table, renumber the checks, delete the callout that recorded the check's addition, reword another check and its message, add a version to the revision history and change the update date, then write it back. The shapes stay, the screen picture moves up with its rows, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
 check_case = "design-check-removal-writeback"

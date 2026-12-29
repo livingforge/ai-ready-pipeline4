@@ -63,9 +63,23 @@ pub(super) fn remove_xml_attribute(opening: &str, name: &str) -> Result<String> 
     Ok(attribute_pattern(name)?.replace(opening, "").into_owned())
 }
 
+/// The length of the opening tag `raw` starts with. The value of an attribute
+/// may hold a `>`: a sheet name, a prompt or a pattern does.
+pub(super) fn opening_length(raw: &str) -> Result<usize> {
+    let mut quote = None;
+    for (at, byte) in raw.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'>') => return Ok(at + 1),
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (Some(open), _) if open == byte => quote = None,
+            _ => {}
+        }
+    }
+    bail!("invalid XML element")
+}
+
 pub(super) fn xml_opening(raw: &str) -> Result<(&str, &str)> {
-    let end = raw.find('>').context("invalid XML element")?;
-    Ok((&raw[..end + 1], &raw[end + 1..]))
+    Ok(raw.split_at(opening_length(raw)?))
 }
 
 /// `value` as an attribute holds it: line breaks and tabs by their numbers,
@@ -371,9 +385,154 @@ pub(crate) fn write_archive_without(
     Ok(())
 }
 
+/// Gives the rows and cells of every worksheet of `parts` written without an
+/// address theirs: a cell follows the one before it in its row, and a row the
+/// one before it, unless an address of its cells tells which it is. The
+/// attribute is optional and some programs leave it out, while cells are
+/// found by it when they are read and written. The original is not changed; a
+/// part an edit writes has them.
+pub(super) fn address_cells(parts: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    for (name, bytes) in parts.iter_mut() {
+        if !name.ends_with(".xml") {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(bytes)
+            && let Some(addressed) = addressed(text).with_context(|| name.clone())?
+        {
+            *bytes = addressed.into_bytes();
+        }
+    }
+    Ok(())
+}
+
+/// `text`, a worksheet, with the addresses its rows and cells lack; none when
+/// they lack none, or when it is no worksheet or not read here to its end: a
+/// part that is no XML is reported where it is read.
+fn addressed(text: &str) -> Result<Option<String>> {
+    const DATA: &str = "sheetData";
+    let (Some(start), Some(end)) = (text.find(DATA), text.rfind(DATA)) else {
+        return Ok(None);
+    };
+    let mut edits = vec![];
+    let (mut row, mut column) = (0u32, 0u32);
+    // Where the row read last and its cells lack an address, with the column
+    // of the cells: which row it is may be told by a cell further on.
+    let mut lacking: Vec<(usize, Option<String>)> = vec![];
+    let mut told = true;
+    let mut give = |lacking: &mut Vec<(usize, Option<String>)>, row: u32| {
+        for (at, column) in lacking.drain(..) {
+            let column = column.unwrap_or_default();
+            edits.push((at..at, format!(" r=\"{column}{row}\"")));
+        }
+    };
+    let mut at = start;
+    while let Some(open) = text[at..end].find('<') {
+        let tag = &text[at + open..end];
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>")]
+            .into_iter()
+            .find(|(begins, _)| tag.starts_with(begins));
+        if let Some((_, ends)) = skipped {
+            let Some(length) = tag.find(ends) else {
+                return Ok(None);
+            };
+            at += open + length + ends.len();
+            continue;
+        }
+        let name = tag[1..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+            .map_or(tag, |length| &tag[..length + 1]);
+        at += open + name.len().max(1);
+        let local = name[1..].rsplit(':').next().unwrap_or_default();
+        if !matches!(local, "row" | "c") {
+            continue;
+        }
+        let address = plain_attribute(&tag[name.len()..], "r");
+        if local == "row" {
+            give(&mut lacking, row);
+            column = 0;
+            told = address.is_some();
+            row = match address.map(|r| r.trim().parse()) {
+                Some(Ok(number)) => number,
+                Some(Err(_)) => return Ok(None),
+                None => row.saturating_add(1),
+            };
+            if !told {
+                lacking.push((at, None));
+            }
+        } else if let Some(address) = address {
+            let Ok(place) = coordinate(address) else {
+                return Ok(None);
+            };
+            column = place.0;
+            if !std::mem::replace(&mut told, true) {
+                row = place.1;
+            }
+        } else {
+            column += 1;
+            lacking.push((at, Some(column_name(column)?)));
+        }
+    }
+    give(&mut lacking, row);
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    splice(text, edits, "worksheet address").map(Some)
+}
+
+/// The value of the attribute `name` among those `tag` starts with, up to
+/// the end of its tag.
+fn plain_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    loop {
+        rest = rest.trim_ascii_start();
+        if rest.starts_with(['/', '>']) {
+            return None;
+        }
+        let (written, value) = rest.split_once('=')?;
+        let value = value.trim_ascii_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, after) = value[1..].split_once(quote)?;
+        if written.trim_ascii_end() == name {
+            return Some(value);
+        }
+        rest = after;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_and_cells_without_addresses_follow_the_ones_before_them() {
+        let sheet = |rows: &str| format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        let given = addressed(&sheet(
+            r#"<row spans="1:3"><c t="inlineStr"><is><t>a</t></is></c><!-- <c> --><c/><x:c r='E1'/><c s="1"/></row><row r="4" ht="3"><c/></row><row/>"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            given,
+            sheet(
+                r#"<row r="1" spans="1:3"><c r="A1" t="inlineStr"><is><t>a</t></is></c><!-- <c> --><c r="B1"/><x:c r='E1'/><c r="F1" s="1"/></row><row r="4" ht="3"><c r="A4"/></row><row r="5"/>"#
+            )
+        );
+        assert_eq!(addressed(&given).unwrap(), None);
+        // The cells of a row without a number tell which it is.
+        let given = addressed(&sheet(
+            r#"<row><c r="A1"/></row><row><c/><c r="C3"/><c/></row><row><c/></row>"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            given,
+            sheet(
+                r#"<row r="1"><c r="A1"/></row><row r="3"><c r="A3"/><c r="C3"/><c r="D3"/></row><row r="4"><c r="A4"/></row>"#
+            )
+        );
+        // A cell past the last column has no address.
+        assert!(addressed(&sheet(r#"<row><c r="XFD1"/><c/></row>"#)).is_err());
+    }
 
     #[test]
     fn relationships_are_found_by_id_the_first_of_those_with_one() {

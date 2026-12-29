@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::transaction::{Transaction, settle};
 
 pub(super) fn refresh(r: &mut Registry) -> Result<()> {
     let mut needed: BTreeSet<_> = r
@@ -22,7 +23,11 @@ pub(super) fn refresh(r: &mut Registry) -> Result<()> {
 }
 /// The manifest of the registry at `root`, which names its files.
 fn manifest(root: &Path) -> Result<Manifest> {
-    let manifest: Manifest = serde_json::from_value(read(&root.join("registry.json"), None)?)?;
+    ensure!(
+        root.join("registry.json").is_file(),
+        "the project has no registry yet: spec registry init makes it, once spec registry preflight answers ready"
+    );
+    let manifest: Manifest = crate::data::read_as(&root.join("registry.json"))?;
     ensure!(
         manifest.records.keys().all(|s| valid_id(s))
             && manifest.evidence.iter().all(|s| digest(s))
@@ -36,15 +41,17 @@ pub fn load(root: &Path) -> Result<Registry> {
 }
 /// [`load`] with the snapshots it read.
 fn load_checked(root: &Path) -> Result<(Registry, Snapshots)> {
+    if let Some(parent) = root.parent()
+        && let Ok(parent) = crate::data::canonicalize(parent)
+    {
+        settle(&parent)?;
+    }
     let manifest = manifest(root)?;
     // The files are read on several threads: a registry holds a record per
     // entry and a snapshot per capture its records cite.
     let ids: Vec<&String> = manifest.records.keys().collect();
     let entries = crate::data::in_order(&ids, |id| -> Result<Entry> {
-        Ok(serde_json::from_value(read(
-            &root.join("records").join(format!("{id}.json")),
-            None,
-        )?)?)
+        crate::data::read_as(&root.join("records").join(format!("{id}.json")))
     })
     .into_iter()
     .zip(&ids)
@@ -96,6 +103,12 @@ pub fn save(r: &Registry, out: &Path) -> Result<()> {
     validate(r)?;
     write(r, out)
 }
+/// [`save`] as one of the `changes` to the project.
+pub fn save_with(changes: &mut Transaction, r: &Registry, out: &Path) -> Result<()> {
+    validate(r)?;
+    let _lock = held(out)?;
+    write_with(changes, r, out)
+}
 /// Applies `change` to the registry at `root` and saves it. [`apply`]
 /// validates what it gives, so it is written without validating it again:
 /// each validation reads every evidence snapshot a record cites, and those
@@ -107,22 +120,44 @@ pub fn update(root: &Path, change: Change, additional: Vec<spec::Input>) -> Resu
     write(&r, root)?;
     Ok(r)
 }
+/// Refuses `root` where it holds a registry already, which another is not
+/// written over.
+pub fn absent(root: &Path) -> Result<()> {
+    ensure!(
+        crate::data::files(root)?.is_empty(),
+        "a registry exists already at {}: it is changed with spec registry apply, and not registered again",
+        root.display()
+    );
+    Ok(())
+}
 /// Writes the validated registry `r` over the one at `out`, which must be the
 /// one it was changed from.
 fn write(r: &Registry, out: &Path) -> Result<()> {
+    let _lock = held(out)?;
+    let parent = crate::data::canonicalize(out.parent().context("registry has no parent")?)?;
+    settle(&parent)?;
+    let out = &parent.join(out.file_name().context("registry has no name")?);
+    Transaction::run(&parent, |changes| write_with(changes, r, out))
+}
+/// The lock of the updates of the registry at `out`.
+fn held(out: &Path) -> Result<fs::File> {
     let parent = out.parent().context("registry has no parent")?;
     fs::create_dir_all(parent)?;
-    let _lock = crate::project::lock(
+    crate::project::lock(
         &parent.join("registry.lock"),
         "registry update already running; retry after it finishes; do not delete the lock file",
-    )?;
-    if out.exists() {
+    )
+}
+fn write_with(changes: &mut Transaction, r: &Registry, out: &Path) -> Result<()> {
+    if r.manifest.parent.is_none() {
+        absent(out)?;
+    } else if out.exists() {
         // The manifest names the registry and its files; the registry was
         // validated when it was read to be changed.
         let current = manifest(out)?;
         ensure!(
             r.manifest.parent.as_deref() == Some(&hash(&bytes(&current)?)),
-            "registry changed or already initialized"
+            "the registry was changed since it was read to be changed; run the command again on what it holds now"
         );
         let mut owned = BTreeSet::from(["registry.json".to_owned()]);
         owned.extend(
@@ -153,11 +188,9 @@ fn write(r: &Registry, out: &Path) -> Result<()> {
         );
     }
     let destination = out;
-    // The registry is .arp/registry: stage it in the untracked .arp/work so a
-    // failed save leaves nothing beside the tracked registry.
-    let stage = crate::data::Stage::new_in(&parent.join("work"), parent)?;
-    let ready = stage.path().join("ready");
-    fs::create_dir(&ready)?;
+    // The registry is .arp/registry: it is made in the untracked .arp/work, so
+    // a failed save leaves nothing beside the tracked registry.
+    let ready = changes.folder()?;
     let out = ready.as_path();
     for folder in ["records", "evidence", "archive"] {
         fs::create_dir(out.join(folder))?;
@@ -173,23 +206,16 @@ fn write(r: &Registry, out: &Path) -> Result<()> {
         stage_file(current, out, &format!("archive/{id}.json"), &encoded(v))?;
     }
     fs::write(out.join("registry.json"), bytes(&r.manifest)?)?;
-    let backup = stage.path().join("previous");
+    let mut moves = vec![];
     if destination.exists() {
-        fs::rename(destination, &backup)?;
+        moves.push((
+            destination.to_owned(),
+            changes.place(),
+            "set the registry aside",
+        ));
     }
-    if let Err(error) = fs::rename(out, destination) {
-        if backup.exists()
-            && let Err(restore) = fs::rename(&backup, destination)
-        {
-            let recovery = stage.keep();
-            anyhow::bail!(
-                "registry update failed: {error}; rollback failed: {restore}; recovery data: {}",
-                recovery.display()
-            );
-        }
-        return Err(error.into());
-    }
-    Ok(())
+    moves.push((ready, destination.to_owned(), "put the registry in place"));
+    changes.last_moves(&moves)
 }
 
 #[cfg(test)]
@@ -278,7 +304,7 @@ mod tests {
         let before = contents(&root);
         let error = message(save(&fixture(), &root));
         assert!(
-            error.contains("registry changed or already initialized"),
+            error.contains("a registry exists already") && error.contains("spec registry apply"),
             "{error}"
         );
         let sibling = crate::registry::tests::applied(
@@ -286,10 +312,7 @@ mod tests {
             json!({"entries":[authored("new:other","observation")]}),
         );
         let error = message(save(&sibling, &root));
-        assert!(
-            error.contains("registry changed or already initialized"),
-            "{error}"
-        );
+        assert!(error.contains("the registry was changed since"), "{error}");
         assert_eq!(contents(&root), before);
         assert_eq!(names(dir.path()), beside());
     }

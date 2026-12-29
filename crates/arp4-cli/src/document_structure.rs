@@ -130,6 +130,14 @@ pub(crate) fn headings(
     inference::headings(sheet)
 }
 
+pub(crate) use inference::HeadingRows;
+
+/// The rows of the column headings over the rows of `sheet`, as the tables
+/// inferred from the sheet, those of Excel and its filter give them.
+pub(crate) fn heading_rows(sheet: &crate::extraction::Sheet) -> Result<HeadingRows> {
+    inference::heading_rows(sheet)
+}
+
 /// Carries `structure`, the interpretation of the extraction `before`, onto
 /// `after`, the extraction of the original changed by `operations`. Returns
 /// the correction journal for `after`, naming its cells by `axes`, and the
@@ -145,6 +153,17 @@ pub fn carry_corrections(
     axes: &Axes,
 ) -> Result<(Value, Value)> {
     carry::carry(root, structure, before, after, operations, carrier, axes)
+}
+
+/// `structure`, the interpretation of an original, with the elements,
+/// visuals and image regions of its sheets where `written` puts them: by the
+/// names the sheets are written by, and named for their new places where
+/// their IDs tell of the places before. Those of a sheet deleted go with it.
+pub fn place_sheets(
+    structure: &Structure,
+    written: &[crate::excel::WrittenSheet],
+) -> Result<Structure> {
+    carry::place_sheets(structure, written)
 }
 
 /// The correction journal of `structure` on `extraction`, which names cells by
@@ -172,8 +191,11 @@ pub enum StructureCommand {
     /// Requires Windows and desktop Excel; does not save changes to the
     /// workbook.
     Render {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
         /// The ID of the element or visual to show, as read gives it.
@@ -190,20 +212,27 @@ pub enum StructureCommand {
         /// A1 range; omitted uses the visual's cell anchors, or the element sheet's UsedRange.
         #[arg(long)]
         range: Option<String>,
+        /// Seconds to wait for Excel.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
     },
     /// Create a read-only interpretation YAML from Excel, DOCX, PPTX, PDF or HTML extraction.
     Init {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The new interpretation file to write.
         #[arg(long)]
         out: PathBuf,
     },
     /// Validate source/image versions, cell references and review freshness.
     Check {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
     },
@@ -215,8 +244,11 @@ pub enum StructureCommand {
     /// verified image paths. A document too large for one response lists its
     /// sheets (sheets_listed) to read with --sheet; --full returns all of it.
     Read {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
         /// Return this sheet alone; repeat for several.
@@ -237,8 +269,11 @@ pub enum StructureCommand {
     /// Validate the whole interpretation and reset review only when content
     /// changes.
     Edit {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
         /// JSON or YAML request matching structure schema --edit.
@@ -250,8 +285,11 @@ pub enum StructureCommand {
     },
     /// Register an existing PNG region on an element or visual; does not render Excel.
     Region {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
         /// The ID of the element or visual the image shows, as read gives it.
@@ -261,32 +299,39 @@ pub enum StructureCommand {
         /// first number no region has, as sheet-1-table-1-region-1.
         #[arg(long)]
         id: Option<String>,
-        /// Repository-relative PNG path; keep evidence outside disposable work/cache directories.
+        /// PNG path in the project outside .arp/, as evidence/order-table.png.
         #[arg(long)]
         image: String,
         /// Cell range the image shows. Required for an element or a visual on a
         /// sheet; omitted for a visual not on a sheet, such as a Word picture.
         #[arg(long)]
         range: Option<String>,
-        /// Normalized x,y,width,height in the supplied full image.
-        #[arg(long, value_delimiter = ',', num_args = 4, default_value = "0,0,1,1")]
-        bbox: Vec<f64>,
+        /// The part of the supplied image, as x,y,width,height normalized to 0-1.
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = bbox, default_value = "0,0,1,1")]
+        bbox: [f64; 4],
     },
     /// Record an actual review of this exact interpretation, including image hashes.
     Review {
+        /// The document's folder, which names its extraction: .arp/documents/<ID>, or
+        /// .arp/changes/<ID> for a proposal.
         #[arg(long)]
         extraction: PathBuf,
+        /// The interpretation file, a structure.yml.
         #[arg(long)]
         structure: PathBuf,
+        /// What the review decided.
         #[arg(long, value_enum)]
         decision: Decision,
+        /// Who reviewed.
         #[arg(long)]
         actor: String,
+        /// What was checked, and what was found.
         #[arg(long)]
         reason: String,
     },
     /// Save the authoritative interpretation schema.
     Schema {
+        /// The new file to write.
         #[arg(long)]
         out: PathBuf,
         /// Save the batch editing request schema instead of the interpretation schema.
@@ -342,7 +387,7 @@ fn validate_schema(value: &Value) -> Result<()> {
     });
     let errors: Vec<_> = VALIDATOR
         .iter_errors(value)
-        .map(|e| e.to_string())
+        .map(|error| crate::data::Violation::told(&error))
         .collect();
     ensure!(
         errors.is_empty(),
@@ -350,6 +395,16 @@ fn validate_schema(value: &Value) -> Result<()> {
         errors.join("; ")
     );
     Ok(())
+}
+
+/// The place in an image `--bbox` names.
+fn bbox(value: &str) -> Result<[f64; 4], String> {
+    value
+        .split(',')
+        .map(|number| number.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|numbers| numbers.try_into().ok())
+        .ok_or_else(|| "four numbers with commas between them are needed, as 0,0,1,1".to_owned())
 }
 
 fn range(value: &str) -> Result<((u32, u32), (u32, u32))> {
@@ -367,7 +422,23 @@ fn contains(range: ((u32, u32), (u32, u32)), point: (u32, u32)) -> bool {
 /// `image` as a region holds it: relative to the project root, with `/`.
 /// A path given whole, as agents give the path of a file they will open, is
 /// taken when it lies in the project; one outside it is refused.
+/// So is one in .arp, whose files ARP replaces and removes.
 fn project_image(root: &Path, image: &str) -> Result<String> {
+    let relative = image_in_project(root, image)?;
+    let place = under(root, &relative)?;
+    let place = place.strip_prefix(root)?;
+    if place
+        .components()
+        .next()
+        .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case(".arp"))
+    {
+        return Err(Rejection(json!({"code":"invalid_request",
+            "message":format!("--image takes a PNG kept in the project outside .arp, whose files ARP replaces and removes: {image} is in it; keep the image at evidence/<name>.png")})).into());
+    }
+    Ok(relative)
+}
+
+fn image_in_project(root: &Path, image: &str) -> Result<String> {
     let slashed = image.replace('\\', "/");
     if !Path::new(image).is_absolute() && !slashed.contains(':') {
         return Ok(slashed);
@@ -391,40 +462,63 @@ fn project_image(root: &Path, image: &str) -> Result<String> {
     Ok(given[base.len() + 1..].to_owned())
 }
 
-fn image_path(root: &Path, image: &str) -> Result<PathBuf> {
-    let path = under(root, image)?;
-    let relative = path
-        .strip_prefix(root)?
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    ensure!(
-        !relative.starts_with(".arp/cache/") && !relative.starts_with(".arp/work/"),
-        "visual evidence must not be stored in disposable cache/work directories"
-    );
-    Ok(path)
-}
-
 fn png(root: &Path, image: &str) -> Result<Vec<u8>> {
-    let path = image_path(root, image)?;
+    let path = under(root, image)?;
     ensure!(
         image.to_ascii_lowercase().ends_with(".png"),
         "visual evidence requires a PNG path"
     );
+    let held = fs::metadata(&path).with_context(|| format!("read the image {image}"))?;
     ensure!(
-        fs::metadata(&path)?.len() <= 64 * 1024 * 1024,
-        "PNG exceeds size budget"
+        held.len() <= 64 * 1024 * 1024,
+        "PNG exceeds size budget: {image}"
     );
-    let bytes = fs::read(path)?;
-    crate::excel::validate_image_asset("assets/evidence.png", &bytes)?;
-    ensure!(
-        bytes.len() >= 33
-            && &bytes[12..16] == b"IHDR"
-            && u32::from_be_bytes(bytes[16..20].try_into()?) > 0
-            && u32::from_be_bytes(bytes[20..24].try_into()?) > 0,
-        "PNG dimensions missing"
-    );
+    let bytes = fs::read(path).with_context(|| format!("read the image {image}"))?;
+    check_png(&bytes).with_context(|| image.to_owned())?;
     Ok(bytes)
+}
+
+fn check_png(bytes: &[u8]) -> Result<()> {
+    crate::excel::validate_image_asset("assets/evidence.png", bytes)
+}
+
+/// What became of the image of `region` since it was registered, as an entry
+/// of what is unresolved; none while the file is the one registered. The
+/// interpretation stays readable without the image: only what it is evidence
+/// of cannot be confirmed.
+fn lost_image(root: &Path, region: &Value) -> Result<Option<Value>> {
+    let image = string(&region["image"])?;
+    let path = under(root, image)?;
+    let (state, what) = if !path.is_file() {
+        ("image_missing", "is missing")
+    } else if crate::data::hash_file(&path, false)
+        .with_context(|| format!("read the image {image}"))?
+        != region["image_sha256"]
+    {
+        ("image_changed", "is not the file registered")
+    } else {
+        return Ok(None);
+    };
+    let id = &region["id"];
+    Ok(Some(json!({"state":state,"region":id,"image":image,
+        "message":format!("{image} {what}: put the image back, or upsert the elements and visuals that name {id} in their evidence without it with spec structure edit, which drops the region")})))
+}
+
+/// Drops the regions of `value` that nothing names as its evidence any more
+/// and whose image is lost: such a region can confirm nothing again.
+fn drop_lost_regions(root: &Path, value: &mut Value) -> Result<()> {
+    let mut dropped = BTreeSet::new();
+    let cited = carry::referenced_regions(array(&value["elements"])?, array(&value["visuals"])?);
+    for region in array(&value["regions"])? {
+        let id = string(&region["id"])?;
+        if !cited.contains(id) && lost_image(root, region)?.is_some() {
+            dropped.insert(id.to_owned());
+        }
+    }
+    if let Some(regions) = value["regions"].as_array_mut() {
+        regions.retain(|region| region["id"].as_str().is_none_or(|id| !dropped.contains(id)));
+    }
+    Ok(())
 }
 
 fn extraction(path: &Path) -> Result<Extraction> {
@@ -592,14 +686,15 @@ fn validate_hashed(
 
 /// Whether `value` is ready, validated as [`validate_hashed`] validates it
 /// but without listing what is unresolved: replay reads only this, and a new
-/// interpretation of a large document lists each of its cells.
+/// interpretation of a large document lists each of its cells. With it the
+/// regions named as evidence whose image is lost.
 fn ready_hashed(
     root: &Path,
     extraction: &Extraction,
     extraction_hash: &str,
     value: &Structure,
     current: bool,
-) -> Result<bool> {
+) -> Result<(bool, Vec<Value>)> {
     let mut unresolved = Unresolved::default();
     let (reviewed, _) = verify(
         root,
@@ -609,7 +704,36 @@ fn ready_hashed(
         current,
         &mut unresolved,
     )?;
-    Ok(reviewed && unresolved.count == 0)
+    Ok((reviewed && unresolved.count == 0, unresolved.lost))
+}
+
+/// The refusal of a structure view of another version than `extraction`, with
+/// the command that takes one of it, where a document of `root` holds it.
+fn outdated(root: &Path, extraction: &Extraction, extraction_hash: &str) -> anyhow::Error {
+    let id = extraction["document_id"].as_str().unwrap_or("");
+    let held = |area: &str| -> Option<bool> {
+        let folder = under(root, &format!(".arp/{area}/{id}")).ok()?;
+        let meta = read(&folder.join("document.yml"), None).ok()?;
+        Some(
+            meta["extraction"] == extraction_hash
+                && meta["source"]["sha256"] == extraction["source"]["sha256"],
+        )
+    };
+    let which = match (held("documents"), held("changes")) {
+        (Some(true), None) | (None, Some(true)) => Some(""),
+        (_, Some(true)) => Some("--proposal"),
+        (Some(true), _) => Some("--adopted"),
+        _ => None,
+    };
+    let take =
+        which.map(|which| crate::suggested::suggest("documents structure-read", &[id], which));
+    let mut payload = json!({"code":"structure_view_outdated","document_id":id,
+        "message":format!("this structure view of {id} was taken of another version of it, an earlier one or the other of its adopted document and its proposal, and cannot be used or saved with this one: take a view of this version with {}",
+            take.as_deref().map_or("spec structure init".to_owned(), |take| format!("`{take}`")))});
+    if let Some(take) = take {
+        payload["next_actions"] = json!([take]);
+    }
+    Rejection(payload).into()
 }
 
 /// What validation finds unresolved: counted, and listed when `listed`.
@@ -618,6 +742,8 @@ struct Unresolved {
     listed: bool,
     count: usize,
     entries: Vec<Value>,
+    /// The regions named as evidence whose image is lost ([`lost_image`]).
+    lost: Vec<Value>,
 }
 
 impl Unresolved {
@@ -644,18 +770,31 @@ fn verify(
     relations::validate_elements(&value.elements, &value.fields)?;
     ensure!(
         value["document"] == extraction["document_id"]
-            && value["source"]["path"] == extraction["source"]["path"]
-            && value["source"]["sha256"] == extraction["source"]["sha256"]
-            && value["extraction_hash"] == extraction_hash,
-        "structure/extraction version mismatch"
+            && value["source"]["path"] == extraction["source"]["path"],
+        "the structure view is of the document {} and the extraction of {}",
+        value["document"],
+        extraction["document_id"]
     );
+    if value["source"]["sha256"] != extraction["source"]["sha256"]
+        || value["extraction_hash"] != extraction_hash
+    {
+        return Err(outdated(root, extraction, extraction_hash));
+    }
     if current {
-        let original = under(root, string(&value["source"]["path"])?)?;
-        // Read a part at a time: an original can be large.
+        let path = string(&value["source"]["path"])?;
+        let original = under(root, path)?;
         ensure!(
-            crate::data::hash_file(&original, false)? == value["source"]["sha256"],
-            "original changed; re-import and reinterpret"
+            original.is_file(),
+            "the original {path} is missing since it was extracted; put it back at that place"
         );
+        // Read a part at a time: an original can be large.
+        if crate::data::hash_file(&original, false)? != value["source"]["sha256"] {
+            let import = crate::suggested::suggest("documents import", &[path], "--adopt");
+            return Err(Rejection(json!({"code":"source_changed",
+                "message":format!("the original {path} changed since it was extracted; run `{import}`, then take the structure of the new version"),
+                "next_actions":[import]}))
+            .into());
+        }
     }
     let sheets: BTreeMap<_, _> = extraction
         .sheets
@@ -663,6 +802,7 @@ fn verify(
         .map(|s| (s["name"].as_str().unwrap(), s))
         .collect();
     let mut regions = BTreeMap::new();
+    let mut lost = vec![];
     for r in array(&value["regions"])? {
         let id = string(&r["id"])?;
         ensure!(regions.insert(id, r).is_none(), "duplicate region ID");
@@ -676,10 +816,7 @@ fn verify(
             r["source_sha256"] == value["source"]["sha256"],
             "image region belongs to another original version"
         );
-        ensure!(
-            hash(&png(root, string(&r["image"])?)?) == r["image_sha256"],
-            "image hash mismatch"
-        );
+        lost.extend(lost_image(root, r)?);
         let b: Vec<_> = array(&r["bbox"])?
             .iter()
             .map(|n| n.as_f64().unwrap())
@@ -690,6 +827,25 @@ fn verify(
         );
     }
     let elements = &value.elements;
+    // A region nothing names as its evidence confirms nothing.
+    if !lost.is_empty() {
+        let cited: HashSet<&str> = elements
+            .iter()
+            .map(|element| &element["evidence"])
+            .chain(array(&value["visuals"])?.iter().map(|v| &v["evidence"]))
+            .flat_map(|evidence| evidence.as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        lost.retain(|entry| {
+            entry["region"]
+                .as_str()
+                .is_some_and(|id| cited.contains(id))
+        });
+        for entry in lost {
+            unresolved.push(|| entry.clone());
+            unresolved.lost.push(entry);
+        }
+    }
     let mut ids = repeated_ids(elements).then(|| {
         let cell_count: usize = elements.iter().map(|e| e.cells.len()).sum();
         HashSet::with_capacity_and_hasher(elements.len() + cell_count, Default::default())
@@ -1039,7 +1195,7 @@ pub fn execute(root: &Path, command: StructureCommand) -> Result<Value> {
             if let Some(r) = &cell_range {
                 range(r)?;
             }
-            let image_file = image_path(root, &image)?;
+            let image_file = under(root, &image)?;
             ensure!(
                 image.to_ascii_lowercase().ends_with(".png") && !image_file.exists(),
                 "render requires a new PNG path"
@@ -1049,6 +1205,7 @@ pub fn execute(root: &Path, command: StructureCommand) -> Result<Value> {
                 sheet: string(&e["sheet"])?,
                 range: cell_range.as_deref(),
                 rows: None,
+                heading: &[],
                 widen: false,
             };
             let (bytes, rendering) = crate::excel::render(&original, &place, timeout, false)?;
@@ -1193,6 +1350,9 @@ pub fn execute(root: &Path, command: StructureCommand) -> Result<Value> {
             actor,
             reason,
         } => {
+            for (option, value) in [("--actor", &actor), ("--reason", &reason)] {
+                ensure!(!crate::data::blank(value), "{option} must not be empty");
+            }
             let ext = extraction(&path)?;
             let mut value = read(&structure, None)?;
             let report = validate(root, &ext, &value)?;
@@ -1204,7 +1364,7 @@ pub fn execute(root: &Path, command: StructureCommand) -> Result<Value> {
                     const LISTED: usize = 40;
                     let listed: Vec<Value> = unresolved.iter().take(LISTED).cloned().collect();
                     return Err(Rejection(json!({"code":"unresolved_remain",
-                        "message":"accepted is recorded for an interpretation with nothing unresolved, and unresolved lists what remains: cells whose role is unassigned, cells not examined or unreadable, visuals without a reading. They are resolved with spec structure edit, which is the author's work; a reviewer returns them to the author, or records --decision rejected with them as the reason",
+                        "message":"accepted is recorded for an interpretation with nothing unresolved, and unresolved lists what remains: cells whose role is unassigned, cells not examined or unreadable, visuals without a reading, regions whose image is lost. They are resolved with spec structure edit, which is the author's work; a reviewer returns them to the author, or records --decision rejected with them as the reason",
                         "unresolved_total":unresolved.len(),
                         "unresolved":unresolved_by_state(&json!(listed))})).into());
                 }
@@ -1330,10 +1490,26 @@ pub fn attach(
         "structure document missing from capture"
     );
     let report = validate(root, extraction, structure)?;
-    ensure!(
-        report["ready"] == true,
-        "structure requires current accepted review and complete reading"
-    );
+    if report["ready"] != true {
+        let unresolved = array(&report["unresolved"])?;
+        let state = if !unresolved.is_empty() {
+            format!("leaves {} of its places unresolved", unresolved.len())
+        } else if structure["review"]["status"] == "rejected" {
+            "was rejected by its review".to_owned()
+        } else {
+            "is not accepted by a review".to_owned()
+        };
+        let lost: String = unresolved
+            .iter()
+            .filter(|entry| entry.get("region").is_some())
+            .filter_map(|entry| entry["message"].as_str())
+            .map(|lost| format!("; {lost}"))
+            .collect();
+        return Err(Rejection(json!({"code":"structure_not_ready","document_id":document,
+            "message":format!("the structure saved with the document {document} {state}{lost}. A capture takes the structure from there: take a view of it with documents structure-read, resolve what spec structure check lists with spec structure edit, have it accepted with spec structure review, save it with documents structure-save (with --input <view> a view kept elsewhere, as one accepted already), review the document with documents review, and capture again"),
+            "unresolved_total":unresolved.len()}))
+        .into());
+    }
     input.revisions.insert(
         document.into(),
         hash(&encoded(&Value::Array(vec![

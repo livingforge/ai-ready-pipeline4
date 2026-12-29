@@ -3,7 +3,6 @@
 //! ones before it left and changes what is held here, and the worksheet is
 //! written once when all are applied. A script gives hundreds of operations
 //! to one sheet, so nothing here goes over the whole sheet for each.
-use super::fonts::{Line, StyleFormats};
 use super::formatting::Grid;
 use super::*;
 use foldhash::HashMap;
@@ -227,6 +226,32 @@ impl<'a> Painting<'a> {
         })
     }
 
+    /// The numbers of the rows the worksheet holds, in order.
+    pub(super) fn row_numbers(&self) -> Vec<u32> {
+        self.grid.rows.keys().copied().collect()
+    }
+
+    /// The columns of the cells the worksheet holds in `row`, in order.
+    pub(super) fn columns_of(&mut self, row: u32) -> Vec<u32> {
+        self.cell(0, row);
+        self.cells
+            .get(&row)
+            .into_iter()
+            .flat_map(|cells| cells.keys().copied())
+            .collect()
+    }
+
+    /// The last column of `row` holding a cell or formatted so far, else 0.
+    pub(super) fn last_column(&mut self, row: u32) -> u32 {
+        let formatted = self.formats.range((row, 0)..=(row, u32::MAX)).next_back();
+        let formatted = formatted.map_or(0, |((_, column), _)| *column);
+        self.columns_of(row)
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(formatted)
+    }
+
     /// The cell the worksheet holds at `column` of `row`.
     fn cell(&mut self, column: u32, row: u32) -> Option<Node<'a, 'a>> {
         let node = *self.grid.rows.get(&row)?;
@@ -246,14 +271,20 @@ impl<'a> Painting<'a> {
         if let Some(cell) = self.cell(column, row) {
             return Ok(cell.attribute("s").unwrap_or("0").parse()?);
         }
+        Ok(self.line_format(column, row))
+    }
+
+    /// The format of a cell left out at (`column`, `row`): the row's, else
+    /// the column's.
+    fn line_format(&mut self, column: u32, row: u32) -> usize {
         if let Some(format) = self.grid.rows.get(&row).and_then(row_format) {
-            return Ok(format);
+            return format;
         }
         let doc = self.doc;
-        Ok(*self
+        *self
             .columns
             .entry(column)
-            .or_insert_with(|| column_format(doc, column)))
+            .or_insert_with(|| column_format(doc, column))
     }
 
     /// The text of the cell at (`column`, `row`) as the copies so far leave
@@ -311,7 +342,11 @@ impl<'a> Painting<'a> {
                     self.formats.contains_key(&(row, column)) || self.cell(column, row).is_some();
                 // A cell left out is not added for the default format, but
                 // where its row or column gives it another.
-                let changes = style != current || !there && style != 0;
+                let changes = if there {
+                    style != current
+                } else {
+                    style != 0 || self.line_format(column, row) != 0
+                };
                 if changes {
                     self.formats.insert((row, column), style);
                 }
@@ -323,58 +358,6 @@ impl<'a> Painting<'a> {
                 (r.0.min(rows.0), r.1.max(rows.1)),
             )
         }));
-        Ok(())
-    }
-
-    /// Takes away the lines of the cells around `span` facing it where its
-    /// cells draw that edge, as Excel keeps a line of an edge with the cells
-    /// it formats: the line goes with them when they move or are deleted.
-    pub(super) fn face_neighbors(
-        &mut self,
-        (columns, rows): Span,
-        styles: &mut StyleFormats<'_>,
-    ) -> Result<()> {
-        // The cells past each edge, the side of theirs facing it, and the
-        // side of the range's cells there.
-        let above = (rows.0 > 1).then(|| (columns, (rows.0 - 1, rows.0 - 1)));
-        let below = (rows.1 < MAX_ROW).then(|| (columns, (rows.1 + 1, rows.1 + 1)));
-        let left = (columns.0 > 1).then(|| ((columns.0 - 1, columns.0 - 1), rows));
-        let right = (columns.1 < MAX_COLUMN).then(|| ((columns.1 + 1, columns.1 + 1), rows));
-        let strips = [(above, 3, 2), (below, 2, 3), (left, 1, 0), (right, 0, 1)];
-        const SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
-        for (strip, facing, side) in strips {
-            let Some(strip) = strip else {
-                continue;
-            };
-            // The formats of the range's cells along the edge.
-            let nearest = |column: u32, row: u32| {
-                (
-                    column.clamp(columns.0, columns.1),
-                    row.clamp(rows.0, rows.1),
-                )
-            };
-            let mut edge = HashMap::default();
-            for row in strip.1.0..=strip.1.1 {
-                for column in strip.0.0..=strip.0.1 {
-                    let cell = nearest(column, row);
-                    edge.insert(cell, self.format_at(cell.0, cell.1)?);
-                }
-            }
-            self.restyle(strip, |column, row, current| {
-                if !styles.draws(current, SIDES[facing])?
-                    || !styles.draws(edge[&nearest(column, row)], SIDES[side])?
-                {
-                    return Ok(None);
-                }
-                let mut lines: [Option<Option<Line>>; 4] = Default::default();
-                lines[facing] = Some(None);
-                Ok(Some(styles.with_look(
-                    current,
-                    &CellLook::default(),
-                    &lines,
-                )?))
-            })?;
-        }
         Ok(())
     }
 

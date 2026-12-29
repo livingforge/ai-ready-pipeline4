@@ -3,7 +3,7 @@
 use super::{AtomicValue, Comparison, Item, Source};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -160,45 +160,64 @@ impl QuantityExemption {
     }
 }
 
-fn bounded_date(text: &str, start: usize, end: usize) -> Option<&str> {
-    DATE.find_iter(text)
-        .find(|m| {
-            m.start() <= start
-                && end <= m.end()
-                && !text[..m.start()]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_digit())
-                && !text[m.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
-        })
-        .map(|m| m.as_str())
+/// The labels the fixed rules read in a text, each found once, in order and
+/// apart, and looked up for each number: a text may hold thousands of both.
+struct Labels<'t> {
+    text: &'t str,
+    dates: Vec<Range<usize>>,
+    month_days: Vec<Range<usize>>,
+    versions: Vec<Range<usize>>,
 }
-
-fn month_day(text: &str, start: usize, end: usize) -> Option<&str> {
-    MONTH_DAY
-        .captures_iter(text)
-        .filter_map(|c| c.name("date"))
-        .find(|m| {
-            m.start() <= start
-                && end <= m.end()
-                && !text[..m.start()]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_digit() || c == '/')
-        })
-        .map(|m| m.as_str())
+impl<'t> Labels<'t> {
+    fn of(text: &'t str) -> Self {
+        let before = |at: usize| text[..at].chars().next_back();
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        Self {
+            text,
+            dates: DATE
+                .find_iter(text)
+                .map(|m| m.range())
+                .filter(|m| !digit(before(m.start)) && !digit(text[m.end..].chars().next()))
+                .collect(),
+            month_days: MONTH_DAY
+                .captures_iter(text)
+                .filter_map(|c| c.name("date"))
+                .map(|m| m.range())
+                .filter(|m| !before(m.start).is_some_and(|c| c.is_ascii_digit() || c == '/'))
+                .collect(),
+            versions: JAPANESE_VERSION
+                .find_iter(text)
+                .map(|m| m.range())
+                .collect(),
+        }
+    }
+    /// The one of `labels` that holds all of `place`.
+    fn holding(&self, labels: &[Range<usize>], place: &Range<usize>) -> Option<String> {
+        let at = labels.partition_point(|label| label.end <= place.start);
+        labels
+            .get(at)
+            .filter(|label| label.start <= place.start && place.end <= label.end)
+            .map(|label| self.text[label.clone()].to_owned())
+    }
+    /// The date the digits `number` belong to, `phrase` being the whole
+    /// quantity phrase read with them.
+    fn date(&self, phrase: &Range<usize>, number: &Range<usize>) -> Option<String> {
+        self.holding(&self.dates, phrase)
+            .or_else(|| self.holding(&self.month_days, number))
+            .or_else(|| spaced_date(self.text, number))
+    }
 }
 
 /// "2026 年度" is still a calendar label once the spacing after the year is ignored.
-fn spaced_date(text: &str, number: (usize, usize)) -> Option<String> {
-    let rest = text[number.1..].trim_start();
-    if rest.len() == text.len() - number.1 || rest.starts_with(|c: char| c.is_ascii_digit()) {
+fn spaced_date(text: &str, number: &Range<usize>) -> Option<String> {
+    let after = &text[number.end..];
+    let rest = after.trim_start();
+    if rest.len() == after.len() || rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let joined = format!("{}{rest}", &text[number.0..number.1]);
+    // More than the longest date takes after its year, and not all the text.
+    let end = rest.char_indices().nth(16).map_or(rest.len(), |(at, _)| at);
+    let joined = format!("{}{}", &text[number.clone()], &rest[..end]);
     DATE.find(&joined)
         .filter(|d| {
             d.start() == 0
@@ -210,60 +229,62 @@ fn spaced_date(text: &str, number: (usize, usize)) -> Option<String> {
         .map(|d| d.as_str().to_owned())
 }
 
-/// A number glued to an ASCII name ("SHA-256", "voyage-4", "v1.2"). Callers
-/// keep it a quantity when a known unit follows ("Top-5件", "Top-5 件").
-fn identifier(text: &str, start: usize, end: usize) -> Option<(QuantityExemption, String)> {
-    let glued = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let head = text[..start]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| glued(*c))
-        .last()
-        .map_or(start, |(i, _)| i);
-    let prefix = text[head..start].to_ascii_lowercase();
-    // "x4" is a multiplier, not a name; "x64" and "x86" name CPU architectures.
-    let architecture = prefix == "x" && matches!(&text[start..end], "64" | "86");
-    if !prefix.chars().any(|c| c.is_ascii_alphabetic()) || (prefix == "x" && !architecture) {
-        return None;
-    }
-    let tail = end
-        + text[end..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
-            .map(char::len_utf8)
-            .sum::<usize>();
-    let kind = if matches!(prefix.as_str(), "v" | "ver" | "ver.") {
-        QuantityExemption::Version
-    } else {
-        QuantityExemption::Identifier
-    };
-    Some((kind, text[head..tail].to_owned()))
+/// The run of ASCII letters, digits, `-`, `_` and `.` up to the number a scan
+/// of a text has come to.
+#[derive(Default)]
+struct Glued {
+    scanned: usize,
+    head: usize,
+    letters: bool,
 }
-
-/// Byte ranges: `literal` is the matched quantity phrase, `number` its digits.
-fn exemption(
-    text: &str,
-    literal: (usize, usize),
-    number: (usize, usize),
-    has_unit: bool,
-) -> Option<(QuantityExemption, String)> {
-    if let Some(date) = bounded_date(text, literal.0, literal.1)
-        .or_else(|| month_day(text, number.0, number.1))
-        .map(str::to_owned)
-        .or_else(|| spaced_date(text, number))
-    {
-        return Some((QuantityExemption::CalendarDate, date));
+impl Glued {
+    fn advance(&mut self, text: &str, to: usize) {
+        for (at, c) in text[self.scanned..to].char_indices() {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                self.letters |= c.is_ascii_alphabetic();
+            } else {
+                self.head = self.scanned + at + c.len_utf8();
+                self.letters = false;
+            }
+        }
+        self.scanned = to;
     }
-    if has_unit {
-        return None;
+    /// A number glued to an ASCII name ("SHA-256", "voyage-4", "v1.2.3"),
+    /// with the whole name. A number with a known unit after it is a quantity
+    /// all the same ("Top-5件", "Top-5 件").
+    fn identifier(
+        &mut self,
+        text: &str,
+        number: &Range<usize>,
+    ) -> Option<(QuantityExemption, Range<usize>)> {
+        self.advance(text, number.start);
+        let prefix = &text[self.head..number.start];
+        // "x4" is a multiplier, not a name; "x64" and "x86" name CPU architectures.
+        let architecture = matches!(&text[number.clone()], "64" | "86");
+        if !self.letters || (prefix.eq_ignore_ascii_case("x") && !architecture) {
+            return None;
+        }
+        let mut end = number.end;
+        let mut rest = text[end..].chars().peekable();
+        while let Some(c) = rest.next() {
+            let within = c.is_ascii_alphanumeric()
+                || "-_".contains(c)
+                || c == '.' && rest.peek().is_some_and(char::is_ascii_alphanumeric);
+            if !within {
+                break;
+            }
+            end += 1;
+        }
+        let version = ["v", "ver", "ver."]
+            .iter()
+            .any(|name| prefix.eq_ignore_ascii_case(name));
+        let kind = if version {
+            QuantityExemption::Version
+        } else {
+            QuantityExemption::Identifier
+        };
+        Some((kind, self.head..end))
     }
-    if let Some(version) = JAPANESE_VERSION
-        .find_iter(text)
-        .find(|m| m.start() <= number.0 && number.1 <= m.end())
-    {
-        return Some((QuantityExemption::Version, version.as_str().to_owned()));
-    }
-    identifier(text, number.0, number.1)
 }
 
 #[derive(Default)]
@@ -272,24 +293,30 @@ pub(super) struct TextScan {
     pub exemptions: Vec<(QuantityExemption, String)>,
 }
 
-/// Classify every number in a text value: a recognized quantity, or a
-/// rule-based exemption that is reported instead of silently skipped.
+/// Classify every number in a text value: a recognized quantity, a rule-based
+/// exemption that is reported instead of silently skipped, or neither.
 pub(super) fn scan_text(text: &str) -> TextScan {
     let mut scan = TextScan::default();
+    let labels = Labels::of(text);
+    // Where the numbers read with a known unit start, in order.
+    let mut judged = vec![];
     for c in QUANTITY.captures_iter(text) {
         if c.name("unit").is_none() && c.name("period").is_none() {
             continue;
         }
         // Period words (日次) carry no digits to exempt.
-        let Some(number) = c.name("number").map(|n| (n.start(), n.end())) else {
+        let Some(number) = c.name("number").map(|n| n.range()) else {
             scan.quantity = true;
             continue;
         };
+        judged.push(number.start);
         let m = c.get(0).unwrap();
-        let literal = m.as_str().trim();
-        let start = m.start() + m.as_str().find(literal).unwrap();
-        match exemption(text, (start, start + literal.len()), number, true) {
-            Some(found) => scan.exemptions.push(found),
+        let phrase = m.as_str().trim();
+        let start = m.start() + m.as_str().find(phrase).unwrap();
+        match labels.date(&(start..start + phrase.len()), &number) {
+            Some(date) => scan
+                .exemptions
+                .push((QuantityExemption::CalendarDate, date)),
             None => scan.quantity = true,
         }
     }
@@ -300,15 +327,28 @@ pub(super) fn scan_text(text: &str) -> TextScan {
     {
         scan.quantity = true;
     }
+    let mut glued = Glued::default();
+    let mut named = 0;
     for n in NUMBER.find_iter(text) {
-        if !OPAQUE_TEXT_QUANTITY.is_match(&text[n.start()..]) {
+        let number = n.range();
+        // A number judged with its unit, or within the name just read.
+        if number.start < named || judged.binary_search(&number.start).is_ok() {
             continue;
         }
-        let number = (n.start(), n.end());
-        let found = exemption(text, number, number, false);
+        let found = if let Some(date) = labels.date(&number, &number) {
+            Some((QuantityExemption::CalendarDate, date))
+        } else if let Some(version) = labels.holding(&labels.versions, &number) {
+            Some((QuantityExemption::Version, version))
+        } else if let Some((kind, name)) = glued.identifier(text, &number) {
+            named = name.end;
+            Some((kind, text[name].to_owned()))
+        } else {
+            None
+        };
         match found {
             Some(found) => scan.exemptions.push(found),
-            None => scan.quantity = true,
+            // Only a separate word after it may be a unit no rule knows.
+            None => scan.quantity |= OPAQUE_TEXT_QUANTITY.is_match(&text[number.start..]),
         }
     }
     scan.exemptions.sort();
@@ -738,6 +778,7 @@ pub(super) fn quantity_issue(
         })
         .collect();
     let bare_candidates = if candidates.is_empty() {
+        let labels = Labels::of(&source.text);
         QUANTITY
             .captures_iter(&source.text)
             .filter(|c| {
@@ -753,7 +794,7 @@ pub(super) fn quantity_issue(
                     && end <= basis.end
                     && !before.is_some_and(|c| c.is_ascii_alphanumeric() || "@./:-".contains(c))
                     && (end == basis.end || after.is_none_or(|c| "）)、。,;: ]}".contains(c)))
-                    && bounded_date(&source.text, number.start(), number.end()).is_none()
+                    && labels.holding(&labels.dates, &number.range()).is_none()
             })
             .count()
     } else {
@@ -1069,26 +1110,76 @@ mod tests {
         );
     }
 
+    /// A number the rules name is reported whatever follows it: a space and
+    /// a word, a particle, a mark or the end of the text.
+    #[test]
+    fn an_exemption_is_reported_whatever_follows_the_number() {
+        use QuantityExemption::*;
+        for (text, expected) in [
+            ("SHA-256", vec![(Identifier, "SHA-256")]),
+            ("SHA-256で署名", vec![(Identifier, "SHA-256")]),
+            ("方式は SHA-256。", vec![(Identifier, "SHA-256")]),
+            ("ver.1.2", vec![(Version, "ver.1.2")]),
+            // A name is one, whatever numbers it holds.
+            ("v1.2.3", vec![(Version, "v1.2.3")]),
+            ("v1.2。", vec![(Version, "v1.2")]),
+            (
+                "v1.2、v1.3 に対応",
+                vec![(Version, "v1.2"), (Version, "v1.3")],
+            ),
+            ("4/1まで", vec![(CalendarDate, "4/1")]),
+            ("2026/04/01", vec![(CalendarDate, "2026/04/01")]),
+            ("第 1.2 版", vec![(Version, "第 1.2 版")]),
+            // No rule names these.
+            ("10:00、3ノード、3/4", vec![]),
+        ] {
+            let scan = scan_text(text);
+            assert!(!scan.quantity, "{text}");
+            let found: Vec<_> = scan
+                .exemptions
+                .iter()
+                .map(|(kind, quote)| (*kind, quote.as_str()))
+                .collect();
+            assert_eq!(found, expected, "{text}");
+        }
+        // One read with its unit is a quantity, and not a name as well.
+        for text in ["Top-5件", "Top-5 件を表示"] {
+            let scan = scan_text(text);
+            assert!(scan.quantity && scan.exemptions.is_empty(), "{text}");
+        }
+    }
+
     #[test]
     fn calendar_dates_must_be_complete_and_bounded() {
-        assert_eq!(bounded_date("2026/04/01", 0, 10), Some("2026/04/01"));
-        assert_eq!(bounded_date("2026-12", 0, 7), Some("2026-12"));
+        let bounded = |text: &str, place: Range<usize>| {
+            let labels = Labels::of(text);
+            labels.holding(&labels.dates, &place)
+        };
+        let month_day = |text: &str, place: Range<usize>| {
+            let labels = Labels::of(text);
+            labels.holding(&labels.month_days, &place)
+        };
+        assert_eq!(bounded("2026/04/01", 0..10), Some("2026/04/01".into()));
+        assert_eq!(bounded("2026-12", 0..7), Some("2026-12".into()));
         // Month 13 ends the date at month 1, so it no longer covers the number.
-        assert_eq!(bounded_date("2026/13/01", 0, 10), None);
-        assert_eq!(bounded_date("2026/04/011", 0, 11), None);
-        assert_eq!(bounded_date("12026/04/01", 1, 11), None);
-        assert_eq!(month_day("12/31まで", 0, 5), Some("12/31"));
-        assert_eq!(month_day("12/31 から", 3, 5), Some("12/31"));
-        assert_eq!(month_day("12/31", 0, 5), None);
-        assert_eq!(month_day("1/2/3に", 4, 5), None);
-        assert_eq!(month_day("13/1に", 3, 4), None);
-        assert_eq!(spaced_date("2026 年度", (0, 4)), Some("2026年度".into()));
-        assert_eq!(spaced_date("2026  年4月", (0, 4)), Some("2026年4月".into()));
+        assert_eq!(bounded("2026/13/01", 0..10), None);
+        assert_eq!(bounded("2026/04/011", 0..11), None);
+        assert_eq!(bounded("12026/04/01", 1..11), None);
+        assert_eq!(month_day("12/31まで", 0..5), Some("12/31".into()));
+        assert_eq!(month_day("12/31 から", 3..5), Some("12/31".into()));
+        assert_eq!(month_day("12/31", 0..5), None);
+        assert_eq!(month_day("1/2/3に", 4..5), None);
+        assert_eq!(month_day("13/1に", 3..4), None);
+        assert_eq!(spaced_date("2026 年度", &(0..4)), Some("2026年度".into()));
+        assert_eq!(
+            spaced_date("2026  年4月", &(0..4)),
+            Some("2026年4月".into())
+        );
         // Without spacing the bounded date decides; digits after the
         // spacing make another number, not a date.
-        assert_eq!(spaced_date("2026年度", (0, 4)), None);
-        assert_eq!(spaced_date("2026 1月", (0, 4)), None);
-        assert_eq!(spaced_date("2026 年度1", (0, 4)), None);
+        assert_eq!(spaced_date("2026年度", &(0..4)), None);
+        assert_eq!(spaced_date("2026 1月", &(0..4)), None);
+        assert_eq!(spaced_date("2026 年度1", &(0..4)), None);
     }
 
     #[test]
@@ -1107,8 +1198,10 @@ mod tests {
             ("5 件", (0, 1), None),
         ] {
             assert_eq!(
-                identifier(text, number.0, number.1),
-                expected.map(|(kind, quote)| (kind, quote.to_owned())),
+                Glued::default()
+                    .identifier(text, &(number.0..number.1))
+                    .map(|(kind, name)| (kind, &text[name])),
+                expected,
                 "{text}"
             );
         }

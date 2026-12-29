@@ -398,6 +398,9 @@ struct Rows<'w> {
     /// Border sides by position, and the cells holding nothing.
     sides: HashMap<(u32, u32), [bool; 4]>,
     blanks: Vec<(u32, u32)>,
+    /// Those of `blanks` whose empty value is saved, as the result an array
+    /// formula like IF(A2:A9="","",…) gives a cell it fills is.
+    empty_results: HashSet<(u32, u32)>,
     filled: Vec<(u32, u32)>,
     hidden_rows: Vec<u32>,
     /// The heights the rows give themselves (`ht`), in points, by row.
@@ -418,6 +421,7 @@ struct Rows<'w> {
 struct SheetRead {
     fields: Value,
     cells: Vec<Cell>,
+    unfilled: Vec<Cell>,
     /// Its cells holding rich values, and those of them holding pictures, as
     /// `sheet!address`.
     rich_values: Vec<String>,
@@ -500,6 +504,13 @@ impl Rows<'_> {
                             .unwrap_or_default();
                         ("string", json!(texts(c)))
                     }
+                    // A formula whose result is an empty string, as IF(A2="","",…)
+                    // gives: without its result saved, it has no `<v>`.
+                    "str"
+                        if raw_value.is_empty() && formula.is_some() && child(c, "v").is_some() =>
+                    {
+                        ("string", json!(""))
+                    }
                     _ if raw_value.is_empty() => ("null", Value::Null),
                     "s" => {
                         let (text, shared_runs) = self
@@ -541,6 +552,9 @@ impl Rows<'_> {
                 }
                 if value.is_null() && formula.is_none() {
                     self.blanks.push(position);
+                    if c.attribute("t") == Some("str") && child(c, "v").is_some() {
+                        self.empty_results.insert(position);
+                    }
                     continue;
                 }
                 self.filled.push(position);
@@ -589,7 +603,9 @@ impl Rows<'_> {
 
 /// The ranges that the array formulas and data tables below `node` fill, in
 /// order (see [`computed_ranges`]).
-fn computed_formulas<'a, 'i: 'a>(nodes: impl Iterator<Item = Node<'a, 'i>>) -> Result<Vec<Value>> {
+pub(super) fn computed_formulas<'a, 'i: 'a>(
+    nodes: impl Iterator<Item = Node<'a, 'i>>,
+) -> Result<Vec<Value>> {
     let mut ranges = vec![];
     for formula in nodes.filter(|n| n.has_tag_name((NS, "f"))) {
         let kind = match formula.attribute("t") {
@@ -607,13 +623,13 @@ fn computed_formulas<'a, 'i: 'a>(nodes: impl Iterator<Item = Node<'a, 'i>>) -> R
 
 impl Workbook {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_bytes(fs::read(path)?)
+        Self::from_bytes(crate::data::read_original(path)?)
     }
     /// The parts of the workbook package `raw`, by name, checked as
     /// [`Workbook::from_bytes`] checks them, without reading the sheets.
     pub fn parts_of(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         let package = crate::document_source::office_package(raw)?;
-        let mut archive = ZipArchive::new(Cursor::new(&*package))?;
+        let mut archive = crate::document_source::open_package(&*package)?;
         ensure!(
             archive.len() <= crate::document_source::MAX_PARTS
                 && crate::document_source::uncompressed_size(&mut archive)?
@@ -660,6 +676,7 @@ impl Workbook {
             );
         }
         crate::document_source::tell_objects_apart(&mut parts)?;
+        address_cells(&mut parts)?;
         Ok(parts)
     }
     pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {
@@ -867,6 +884,7 @@ impl Workbook {
                 places: HashSet::default(),
                 sides: HashMap::default(),
                 blanks: vec![],
+                empty_results: HashSet::default(),
                 filled: vec![],
                 hidden_rows: vec![],
                 heights: vec![],
@@ -911,6 +929,7 @@ impl Workbook {
                 cells,
                 sides,
                 blanks,
+                empty_results,
                 filled,
                 hidden_rows,
                 heights,
@@ -977,9 +996,31 @@ impl Workbook {
             {
                 sheet["heading_end"] = json!(end);
             }
+            let ranges = FilledRanges::new(&sheet, &[])?;
+            let unfilled = if ranges.is_empty() {
+                vec![]
+            } else {
+                (blanks.iter())
+                    .filter(|&&at| ranges.at(at).is_some())
+                    .map(|&(column, row)| {
+                        Ok(Cell {
+                            address: format!("{}{row}", column_name(column)?).into(),
+                            kind: crate::extraction::CellKind::Formula,
+                            value: match empty_results.contains(&(column, row)) {
+                                true => json!(""),
+                                false => Value::Null,
+                            },
+                            formula: None,
+                            format: 0,
+                            runs: Box::default(),
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            };
             Ok(SheetRead {
                 fields: sheet,
                 cells: crate::data::exact(cells),
+                unfilled,
                 rich_values,
                 picture_cells,
             })
@@ -989,10 +1030,12 @@ impl Workbook {
         let mut picture_cells = BTreeSet::new();
         let mut sheets = vec![];
         let mut sheet_cells = vec![];
+        let mut unfilled = vec![];
         for sheet in crate::data::shared_out(worksheets, size, read) {
             let sheet = sheet?;
             sheets.push(sheet.fields);
             sheet_cells.push(sheet.cells);
+            unfilled.push(sheet.unfilled);
             rich_values.extend(sheet.rich_values);
             picture_cells.extend(sheet.picture_cells);
         }
@@ -1068,6 +1111,7 @@ impl Workbook {
             parts,
             sheets,
             cells: sheet_cells,
+            unfilled,
             formats: cell_formats,
             skipped_sheets,
             date1904,
@@ -1432,6 +1476,24 @@ fn bordered_blanks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Some programs write no addresses, which Excel reads by the order.
+    #[test]
+    fn cells_written_without_addresses_are_read_and_written_by_their_places() {
+        let book = super::super::test_workbook::Package::content(
+            "<sheetData><row><c><v>1</v></c><c><v>2</v></c></row><row><c><v>3</v></c></row></sheetData>",
+        )
+        .workbook();
+        let addresses: Vec<_> = book.cells[0].iter().map(|c| &*c.address).collect();
+        assert_eq!(addresses, ["A1", "B1", "A2"]);
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("out.xlsx");
+        book.patch(&out, &[json!({"sheet":"S","cell":"B1","after":5})])
+            .unwrap();
+        let written = Workbook::open(&out).unwrap();
+        let changed = &written.cells[0][1];
+        assert_eq!((&*changed.address, &changed.value), ("B1", &json!(5)));
+    }
 
     /// A format is one of Excel's own only where it looks as its code says
     /// on every system, and the dates of the system by their one spelling.

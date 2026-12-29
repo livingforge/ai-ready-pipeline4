@@ -1,5 +1,8 @@
 use crate::response::Output;
 use crate::workspace;
+use arp4_cli::documents::option_values::{
+    border, cell, cells, color_or_none, number, number_format, only_color, row_height, text,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -71,7 +74,7 @@ pub(crate) fn command() -> clap::Command {
                     .long("proposal")
                     .action(clap::ArgAction::SetTrue)
                     .requires("document")
-                    .help("The proposal of the document, when it has an adopted document too"),
+                    .help("The proposal of the document, when it has an adopted document too. Without --proposal or --adopted, the one of the two the view is of"),
             )
             .arg(
                 clap::Arg::new("adopted")
@@ -82,7 +85,25 @@ pub(crate) fn command() -> clap::Command {
                     .help("The adopted document, when the document has a proposal too"),
             )
     }
-    <Cli as clap::CommandFactory>::command()
+    /// The options naming a person or a model refuse a blank name on every
+    /// command, before it changes anything: no record can hold it.
+    fn with_names(command: clap::Command) -> clap::Command {
+        let text = clap::builder::ValueParser::string().type_id();
+        command
+            .mut_args(|argument| {
+                let names = ["reviewer", "actor", "approved_by", "model"]
+                    .iter()
+                    .any(|name| argument.get_id() == name);
+                // A model of `spec` is a file.
+                if names && argument.get_value_parser().type_id() == text {
+                    argument.value_parser(name)
+                } else {
+                    argument
+                }
+            })
+            .mut_subcommands(with_names)
+    }
+    let command = <Cli as clap::CommandFactory>::command()
         .mut_subcommand("documents", with_export)
         .mut_subcommand("spec", |spec| {
             spec.mut_subcommand("structure", |structure| {
@@ -94,7 +115,17 @@ pub(crate) fn command() -> clap::Command {
                     structure.mut_subcommand(name, with_document)
                 })
             })
-        })
+        });
+    with_names(command)
+}
+
+/// The name of a person or a model, without the blanks around it: with them
+/// it would be another person to who counts by the name.
+fn name(text: &str) -> Result<String, String> {
+    if arp4_cli::data::blank(text) {
+        return Err("give a name, not a blank".to_owned());
+    }
+    Ok(text.trim().to_owned())
 }
 
 /// The export an editing command was given to make after its edit, with the
@@ -126,6 +157,57 @@ impl ExportRequest {
         })
     }
 }
+
+/// The commands that take the option `--proposal` or `--adopted`, each
+/// followed by it, as `documents diff --proposal`.
+pub(crate) fn takers() -> std::collections::HashSet<String> {
+    fn walk(command: &clap::Command, words: &str, found: &mut std::collections::HashSet<String>) {
+        for argument in command.get_arguments() {
+            if let Some(name @ ("proposal" | "adopted")) = argument.get_long() {
+                found.insert(format!("{words} --{name}"));
+            }
+        }
+        for sub in command.get_subcommands() {
+            let words = format!("{words} {}", sub.get_name());
+            walk(sub, words.trim_start(), found);
+        }
+    }
+    let mut found = std::collections::HashSet::new();
+    walk(&command(), "", &mut found);
+    found
+}
+
+/// The command a line names, and the document it names of the two the
+/// project may hold under one ID, as the commands suggested after a refusal
+/// name them again.
+#[derive(Default)]
+pub(crate) struct Named {
+    /// The words of the command, as `documents rows insert`.
+    pub command: String,
+    pub document: Option<String>,
+    pub proposal: bool,
+    pub adopted: bool,
+}
+
+impl Named {
+    pub(crate) fn of(matches: &clap::ArgMatches) -> Self {
+        let mut words = vec![];
+        let mut deepest = matches;
+        while let Some((name, sub)) = deepest.subcommand() {
+            words.push(name);
+            deepest = sub;
+        }
+        let flag = |id: &str| deepest.try_get_one::<bool>(id).ok().flatten() == Some(&true);
+        let document = deepest.try_get_one::<String>("document").ok().flatten();
+        Self {
+            command: words.join(" "),
+            document: document.cloned(),
+            proposal: flag("proposal"),
+            adopted: flag("adopted"),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Build and validate evidence-backed specification models.
@@ -144,7 +226,7 @@ pub(crate) enum Command {
         /// capabilities whose name holds one are returned whole.
         names: Vec<String>,
     },
-    /// Install the arp4 skill, and the custom agents asked for, into the
+    /// Install the arp4 skills, and the custom agents asked for, into the
     /// project for the hosts named.
     Skills {
         #[command(subcommand)]
@@ -160,8 +242,10 @@ pub(crate) enum Command {
     /// it, not a copy of the folders of a checkout: a copy leaves the files an
     /// earlier build had and this one does not.
     Upgrade {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
+        /// The folder of the project. Without it, the project the working
+        /// folder is in.
+        #[arg(long)]
+        root: Option<PathBuf>,
         /// Make the changes told.
         #[arg(long)]
         apply: bool,
@@ -169,6 +253,8 @@ pub(crate) enum Command {
     /// Import originals, read and search their content, edit it and write
     /// the edits back to the originals.
     Documents {
+        /// The project's root folder; otherwise the folder above the current one that
+        /// holds .arp/config.yml.
         #[arg(long, global = true)]
         root: Option<PathBuf>,
         /// Include the verification hashes replies leave out (content, original).
@@ -197,7 +283,9 @@ pub(crate) enum SpecCommand {
     },
     /// Prepare small semantic tasks and expand source-bound replies deterministically.
     Semantic {
-        /// Project configuration for agent reading material; otherwise use the current repository.
+        /// The project whose configuration sets the form of the reading
+        /// material, and whose registry finalize --registry makes; otherwise
+        /// the current repository.
         #[arg(long, global = true)]
         root: Option<PathBuf>,
         #[command(subcommand)]
@@ -213,29 +301,39 @@ pub(crate) enum SpecCommand {
     },
     /// Assign persistent sequential IDs using an explicit identity plan.
     AssignIds {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The specification model, a JSON file.
         #[arg(long)]
         model: PathBuf,
+        /// The identity plan, a JSON file: for each item of the model whether its ID
+        /// is new, retained or replaces others, and why.
         #[arg(long)]
         plan: PathBuf,
         /// Previous assigned model; its .ids.json ledger is required.
         #[arg(long)]
         previous: Option<PathBuf>,
+        /// The new file for the model with its IDs; the ledger is written beside it as
+        /// <out>.ids.json.
         #[arg(long)]
         out: PathBuf,
     },
     /// Write complete source text in document/sheet/cell order.
     Sources {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// Only this document of the bundle, by its ID.
         #[arg(long)]
         document: Option<String>,
+        /// The new file to write.
         #[arg(long)]
         out: PathBuf,
     },
     /// Save the full JSON Schema for extraction output.
     Schema {
+        /// The new file to write.
         #[arg(long)]
         out: PathBuf,
     },
@@ -248,21 +346,26 @@ pub(crate) enum SpecCommand {
         /// Reviewed documents whose canonical structure corrections should be captured.
         #[arg(long, num_args = 1.., requires = "root")]
         document: Vec<String>,
+        /// The project's root folder, whose documents --document names.
         #[arg(long)]
         root: Option<PathBuf>,
+        /// The new file to write the bundle to.
         #[arg(long)]
         out: PathBuf,
     },
     /// Write the extraction and independent review instructions.
     Prompt {
+        /// The new file to write.
         #[arg(long)]
         out: PathBuf,
     },
     /// Check a specification model against its input: contradictions,
     /// ranges left out and reviews missing.
     Check {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The specification model, a JSON file.
         #[arg(long)]
         model: PathBuf,
         /// Save all diagnostics to a file instead of a page on stdout.
@@ -272,12 +375,18 @@ pub(crate) enum SpecCommand {
     /// Write the design document of a checked specification model as
     /// Markdown; --draft writes one with what is unresolved.
     Render {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The specification model, a JSON file.
         #[arg(long)]
         model: PathBuf,
+        /// The new Markdown file to write; its report is written beside it as
+        /// <out>.report.json.
         #[arg(long)]
         out: PathBuf,
+        /// Write the document of a model that is not ready too, with what is
+        /// unresolved.
         #[arg(long)]
         draft: bool,
     },
@@ -286,35 +395,50 @@ pub(crate) enum SpecCommand {
 pub(crate) enum SemanticCommand {
     /// Plan document-level re-extraction; changed claims always require global review.
     Changes {
+        /// The input bundle captured before the change.
         #[arg(long)]
         before: PathBuf,
+        /// The input bundle captured after it.
         #[arg(long)]
         after: PathBuf,
+        /// The new file to write the plan to.
         #[arg(long)]
         out: PathBuf,
     },
+    /// Write the task of extracting one document: its text and the contract of the reply.
     Packet {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The document of the bundle to prepare the task for, by its ID.
         #[arg(long)]
         document: String,
+        /// The new file to write the task to.
         #[arg(long)]
         out: PathBuf,
     },
+    /// Build the model, catalog and identity plan from the extraction replies.
     Assemble {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The extraction replies, one JSON file for each document of the bundle.
         #[arg(long, required=true, num_args=1..)]
         reply: Vec<PathBuf>,
+        /// Who made the extraction, such as the model or the person.
         #[arg(long)]
         actor: String,
+        /// The new folder for model.json, catalog.json, identity-plan.json and
+        /// check.json.
         #[arg(long)]
         out: PathBuf,
     },
+    /// Write the task of reviewing one document, or the whole model.
     ReviewPacket {
         /// Explicit audit sources; common headings/notes belong in --context-source.
         #[arg(long, num_args=1.., requires="document", conflicts_with="sheet")]
         source: Vec<String>,
+        /// Source IDs shown for context beside --source, not to be audited.
         #[arg(long, num_args=1.., requires="source")]
         context_source: Vec<String>,
         /// Review all source text on one sheet, retaining document source aliases.
@@ -323,44 +447,62 @@ pub(crate) enum SemanticCommand {
         /// Emit expanded logical data for inspection/measurement instead of lossless tables.
         #[arg(long)]
         expanded: bool,
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The model assemble wrote, model.json.
         #[arg(long)]
         model: PathBuf,
+        /// The catalog assemble wrote, catalog.json.
         #[arg(long)]
         catalog: PathBuf,
+        /// Review this document of the bundle, by its ID; without it, the whole model
+        /// across documents.
         #[arg(long)]
         document: Option<String>,
+        /// The new file to write the task to.
         #[arg(long)]
         out: PathBuf,
     },
+    /// Record the review replies in the model.
     ReviewApply {
         /// Explicit source IDs omitted from independent review, with reasons.
         #[arg(long)]
         review_plan: Option<PathBuf>,
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The model assemble wrote, model.json.
         #[arg(long)]
         model: PathBuf,
+        /// The catalog assemble wrote, catalog.json.
         #[arg(long)]
         catalog: PathBuf,
+        /// The review replies, JSON files: one for each task of review-packet.
         #[arg(long, required=true, num_args=1..)]
         review: Vec<PathBuf>,
+        /// Who reviewed, such as the model or the person.
         #[arg(long)]
         reviewer: String,
+        /// The new file to write the reviewed model to.
         #[arg(long)]
         out: PathBuf,
     },
     /// Assign initial persistent IDs and remap the classification catalog. Not an update command.
     Finalize {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The reviewed model review-apply wrote.
         #[arg(long)]
         model: PathBuf,
+        /// The catalog assemble wrote, catalog.json.
         #[arg(long)]
         catalog: PathBuf,
+        /// The plan assemble wrote, identity-plan.json.
         #[arg(long)]
         plan: PathBuf,
+        /// The new folder for the finalized bundle.
         #[arg(long)]
         out: PathBuf,
         /// Also save the validated initial canonical registry revision.
@@ -375,30 +517,41 @@ pub(crate) enum SemanticCommand {
 pub(crate) enum RegistryCommand {
     /// Import reviewed extraction with explicit classifications; never auto-approve.
     Init {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The finalized model, model.json of the folder finalize wrote.
         #[arg(long)]
         model: PathBuf,
+        /// The finalized catalog, catalog.json of the folder finalize wrote.
         #[arg(long)]
         catalog: PathBuf,
+        /// The project's name in the registry.
         #[arg(long)]
         project: String,
     },
     /// Check a finalized bundle without creating a registry.
     Preflight {
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// The finalized model, model.json of the folder finalize wrote.
         #[arg(long)]
         model: PathBuf,
+        /// The finalized catalog, catalog.json of the folder finalize wrote.
         #[arg(long)]
         catalog: PathBuf,
+        /// The project's name in the registry.
         #[arg(long)]
         project: String,
     },
     /// Apply an explicit change against a fingerprinted base to the current registry.
     Apply {
+        /// The change to apply, a JSON or YAML file.
         #[arg(long)]
         change: PathBuf,
+        /// Captured input bundles holding the evidence the change cites; repeat for
+        /// several.
         #[arg(long)]
         input: Vec<PathBuf>,
     },
@@ -439,16 +592,20 @@ pub(crate) enum Format {
 }
 #[derive(Subcommand)]
 pub(crate) enum SkillCommand {
-    /// Install the ARP skill for a host and bring the project's skills in step
-    /// with this build.
+    /// Install the arp4 skills for a host and bring the project's skills in
+    /// step with this build.
     ///
-    /// Install the ARP skill and its references for the selected host, and
-    /// bring the skill and custom agents of the hosts the project has already
+    /// Install the skills arp4, arp4-edit and arp4-spec with their references
+    /// for the selected host, and bring the skills and custom agents of the hosts the project has already
     /// in step with this build, as upgrade does. Custom agents are installed
     /// only with --custom-agents.
     Install {
+        /// The project's root folder.
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// The host to add. The hosts the project has already are brought
+        /// in step whichever is given; none adds no host, and writes
+        /// nothing where the project has none
         #[arg(long, value_enum, default_value = "all")]
         agent: arp4_cli::skills::Agent,
         /// Also install the custom agents a kind of work is delegated to,
@@ -459,7 +616,7 @@ pub(crate) enum SkillCommand {
         /// takes them out
         #[arg(long, value_enum, value_delimiter = ',')]
         custom_agents: Vec<arp4_cli::skills::CustomAgents>,
-        /// The shell the skill and custom agents give their commands for:
+        /// The shell the skills and custom agents give their commands for:
         /// powershell or bash alone, for a host that runs one shell only,
         /// or both. Without it, the shell chosen before is kept, or both
         /// are given; upgrade keeps it too.
@@ -527,11 +684,13 @@ pub(crate) enum RowCommand {
         #[command(flatten)]
         place: InsertPlace,
         /// Number of rows; defaults to the number of --values items, or 1.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         count: Option<u32>,
         /// Row of the original whose formatting the new rows take, by its number
-        /// as the sheet shows it now; defaults to the row above them, as in Excel. Excel rows `9:10` are taken in turn by each
-        /// group of new rows, as a form laid out over two rows.
+        /// as the sheet shows it now; defaults to the row above them, as in Excel
+        /// (in Word, PowerPoint and HTML above the first row, to that one). Excel
+        /// rows `9:10` are taken in turn by each group of new rows, as a form laid
+        /// out over two rows.
         #[arg(long)]
         style_from: Option<String>,
         /// Excel only: leave out the merges within the style rows, as Excel's
@@ -565,7 +724,7 @@ pub(crate) enum RowCommand {
         #[arg(long)]
         from: String,
         /// Number of rows to delete.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
     },
     /// Move Excel rows to another place, as Excel inserts cut rows.
@@ -589,7 +748,7 @@ pub(crate) enum RowCommand {
         #[arg(long)]
         from: String,
         /// Number of rows moved.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
     },
 }
@@ -601,9 +760,11 @@ pub(crate) enum ColumnCommand {
         target: EditTarget,
         #[command(flatten)]
         place: InsertPlace,
+        /// First column moved, by its letters as the sheet shows it now (D).
         #[arg(long)]
         from: String,
-        #[arg(long, default_value_t = 1)]
+        /// Number of columns moved.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
     },
     /// Insert columns and write their values under the keys <operation ID>-<n>.
@@ -613,7 +774,7 @@ pub(crate) enum ColumnCommand {
         #[command(flatten)]
         place: InsertPlace,
         /// Number of columns; defaults to the number of --values items, or 1.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         count: Option<u32>,
         /// YAML or JSON file, or - for stdin: a list with one object per new column,
         /// keyed by row, by its number as the sheet shows it now or its key,
@@ -631,7 +792,7 @@ pub(crate) enum ColumnCommand {
         #[arg(long)]
         from: String,
         /// Number of columns to delete.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
     },
 }
@@ -709,23 +870,46 @@ pub(crate) struct ShapeTarget {
 /// Where a shape goes on the slide, in points from its top left corner.
 #[derive(clap::Args)]
 pub(crate) struct ShapePlace {
-    #[arg(long, allow_hyphen_values = true)]
+    /// Left edge in points; negative is left of the slide.
+    #[arg(long, allow_hyphen_values = true, value_parser = number("update_shape", "properties/left"))]
     pub(crate) left: Option<f64>,
-    #[arg(long, allow_hyphen_values = true)]
+    /// Top edge in points; negative is above the slide.
+    #[arg(long, allow_hyphen_values = true, value_parser = number("update_shape", "properties/top"))]
     pub(crate) top: Option<f64>,
-    #[arg(long)]
+    /// Width in points.
+    #[arg(long, allow_negative_numbers = true, value_parser = number("update_shape", "properties/width"))]
     pub(crate) width: Option<f64>,
-    #[arg(long)]
+    /// Height in points.
+    #[arg(long, allow_negative_numbers = true, value_parser = number("update_shape", "properties/height"))]
     pub(crate) height: Option<f64>,
     /// Rotation in degrees, clockwise.
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, value_parser = number("update_shape", "properties/rotation"))]
+    pub(crate) rotation: Option<f64>,
+}
+/// Where a shape added goes on the slide, in points from its top left corner.
+#[derive(clap::Args)]
+pub(crate) struct ShapeFrame {
+    /// Left edge in points; negative is left of the slide.
+    #[arg(long, allow_hyphen_values = true, value_parser = number("add_shape", "properties/left"))]
+    pub(crate) left: f64,
+    /// Top edge in points; negative is above the slide.
+    #[arg(long, allow_hyphen_values = true, value_parser = number("add_shape", "properties/top"))]
+    pub(crate) top: f64,
+    /// Width in points.
+    #[arg(long, allow_negative_numbers = true, value_parser = number("add_shape", "properties/width"))]
+    pub(crate) width: f64,
+    /// Height in points.
+    #[arg(long, allow_negative_numbers = true, value_parser = number("add_shape", "properties/height"))]
+    pub(crate) height: f64,
+    /// Rotation in degrees, clockwise.
+    #[arg(long, allow_hyphen_values = true, value_parser = number("add_shape", "properties/rotation"))]
     pub(crate) rotation: Option<f64>,
 }
 /// How a shape is drawn.
 #[derive(clap::Args)]
 pub(crate) struct ShapeLook {
     /// Fill color as RRGGBB, or none.
-    #[arg(long)]
+    #[arg(long, value_parser = color_or_none)]
     pub(crate) fill: Option<String>,
     #[command(flatten)]
     pub(crate) line: ShapeLine,
@@ -734,13 +918,18 @@ pub(crate) struct ShapeLook {
 #[derive(clap::Args)]
 pub(crate) struct ShapeLine {
     /// Line color as RRGGBB, or none.
-    #[arg(long)]
+    #[arg(long, value_parser = color_or_none)]
     pub(crate) line: Option<String>,
     /// Line weight in points.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true, value_parser = number("update_shape", "properties/line_weight"))]
     pub(crate) line_weight: Option<f64>,
 }
+/// The change of the format of a range, by one of its settings at least.
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("setting").required(true).multiple(true).args([
+    "from", "wrap", "shrink", "horizontal", "vertical", "bold", "italic", "strike", "underline",
+    "fill", "number_format", "borders", "row_height", "column_width", "merge", "unmerge",
+])))]
 pub(crate) struct FormatArgs {
     /// Document ID of an Excel workbook.
     pub(crate) document: String,
@@ -755,11 +944,11 @@ pub(crate) struct FormatArgs {
     #[arg(long)]
     pub(crate) sheet: String,
     /// The cells, such as B3:F10 or B3.
-    #[arg(long)]
+    #[arg(long, value_parser = cells)]
     pub(crate) range: String,
     /// Cell whose whole format (borders, fill, number format, font,
     /// alignment) the range takes.
-    #[arg(long)]
+    #[arg(long, value_parser = cell)]
     pub(crate) from: Option<String>,
     /// Wrap text in the cells (true) or not (false).
     #[arg(long)]
@@ -786,11 +975,11 @@ pub(crate) struct FormatArgs {
     #[arg(long, value_parser = ["none", "single", "double"])]
     pub(crate) underline: Option<String>,
     /// Fill the cells with a solid color, RRGGBB, or none for no fill.
-    #[arg(long)]
+    #[arg(long, value_parser = color_or_none)]
     pub(crate) fill: Option<String>,
     /// Number format code, such as 0.00, #,##0, yyyy/mm/dd or @ (text), as a
     /// file holds it; one Excel does not read is refused.
-    #[arg(long)]
+    #[arg(long, value_parser = number_format("format_cells", "number_format"))]
     pub(crate) number_format: Option<String>,
     /// Lines to draw, as edges:style[:RRGGBB], applied in the order given:
     /// edges all, outline, inside, horizontal, vertical, top, bottom, left or
@@ -798,14 +987,15 @@ pub(crate) struct FormatArgs {
     /// hair, ... or none to take the lines away. A range taking part of a
     /// merge is drawn around the whole of it (range_widened). Repeat for
     /// more.
-    #[arg(long = "border")]
-    pub(crate) borders: Vec<String>,
-    /// Height of the range's rows in points, or auto for the height Excel
-    /// fits to their text on opening.
-    #[arg(long)]
-    pub(crate) row_height: Option<String>,
-    /// Width of the range's columns in characters, as Excel gives it.
-    #[arg(long)]
+    #[arg(long = "border", value_parser = border)]
+    pub(crate) borders: Vec<serde_json::Value>,
+    /// Height of the range's rows in points, at most 409, or auto for the
+    /// height Excel fits to their text on opening.
+    #[arg(long, allow_negative_numbers = true, value_parser = row_height)]
+    pub(crate) row_height: Option<serde_json::Value>,
+    /// Width of the range's columns in characters, as Excel gives it, at most
+    /// 255.
+    #[arg(long, allow_negative_numbers = true, value_parser = number("format_cells", "column_width"))]
     pub(crate) column_width: Option<f64>,
     /// Merge the range; its cells other than the top left must be empty.
     #[arg(long, conflicts_with = "unmerge")]
@@ -844,7 +1034,7 @@ pub(crate) struct CellArgs {
     pub(crate) sheet: String,
     /// The cells, such as B5:D5, as the row and column operations recorded
     /// before leave them, as export writes them.
-    #[arg(long)]
+    #[arg(long, value_parser = cells)]
     pub(crate) range: String,
     /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
     #[arg(long)]
@@ -879,6 +1069,7 @@ pub(crate) enum CellCommand {
     Insert {
         #[command(flatten)]
         cells: CellArgs,
+        /// Where the cells there go.
         #[arg(long, value_parser = ["down", "right"])]
         shift: String,
     },
@@ -888,6 +1079,8 @@ pub(crate) enum CellCommand {
     Delete {
         #[command(flatten)]
         cells: CellArgs,
+        /// Where the cells filling the place come from: up moves those below up, left
+        /// those on the right to the left.
         #[arg(long, value_parser = ["up", "left"])]
         shift: String,
     },
@@ -897,16 +1090,18 @@ pub(crate) enum CellCommand {
     /// Excel pastes them: the values and formulas, their relative references
     /// moved by the distance, as value edits, and the formats and merges as a
     /// copy_cells operation, written together. The cells pasted over holding a
-    /// value a formula would replace, or a formula, are refused.
+    /// value a formula would replace, a formula, or a number a text would
+    /// replace (or the reverse) are refused, as are cells hidden by a merge.
     Copy {
         #[command(flatten)]
-        cells: CellArgs,
+        cells: ObjectArgs,
         /// The top left cell to paste to, as the operations recorded before
         /// leave it, or a range of the size of the copied cells, as Excel
         /// pastes to a selection of that size.
-        #[arg(long)]
+        #[arg(long, value_parser = cells)]
         to: String,
-        /// Copy the formats and merges only.
+        /// Copy the formats, merges and conditional formats only: the links,
+        /// notes and validations of the place pasted to stay.
         #[arg(long, conflicts_with = "values_only")]
         formats_only: bool,
         /// Copy the values and formulas only.
@@ -931,7 +1126,7 @@ pub(crate) struct ObjectArgs {
     pub(crate) sheet: String,
     /// The cells, such as B3:F10 or B3, as the row and column operations
     /// recorded before leave them, as export writes them.
-    #[arg(long, visible_alias = "cell")]
+    #[arg(long, visible_alias = "cell", value_parser = cells)]
     pub(crate) range: String,
     /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
     #[arg(long)]
@@ -957,14 +1152,15 @@ pub(crate) enum LinkCommand {
     Set {
         #[command(flatten)]
         cells: ObjectArgs,
-        #[arg(long, required_unless_present = "url", conflicts_with = "url")]
+        /// The place in the workbook: Sheet!A1 or a defined name.
+        #[arg(long, required_unless_present = "url", conflicts_with = "url", value_parser = text("set_link", "location"))]
         location: Option<String>,
         /// Refused unless a link of the sheet goes there already or the user
         /// set external_references: allow in .arp/config.yml.
-        #[arg(long)]
+        #[arg(long, value_parser = text("set_link", "url"))]
         url: Option<String>,
-        /// Text Excel shows over the link.
-        #[arg(long)]
+        /// Text Excel shows over the link, at most 255 characters.
+        #[arg(long, value_parser = text("set_link", "tooltip"))]
         tooltip: Option<String>,
     },
     /// Take the links off the cells of the range.
@@ -980,10 +1176,11 @@ pub(crate) enum NoteCommand {
     Set {
         #[command(flatten)]
         cells: ObjectArgs,
-        #[arg(long)]
+        /// The text of the note.
+        #[arg(long, value_parser = text("set_note", "text"))]
         text: String,
         /// The note's author; ARP when omitted.
-        #[arg(long)]
+        #[arg(long, value_parser = text("set_note", "author"))]
         author: Option<String>,
     },
     /// Delete the notes of the cells of the range.
@@ -1027,15 +1224,18 @@ pub(crate) struct ValidationArgs {
     /// How a value not allowed is met.
     #[arg(long, value_parser = ["stop", "warning", "information"])]
     pub(crate) error_style: Option<String>,
-    #[arg(long)]
+    /// Title of the message of --prompt, at most 32 characters.
+    #[arg(long, value_parser = text("set_validation", "rule/prompt_title"))]
     pub(crate) prompt_title: Option<String>,
-    /// Message Excel shows when the cell is selected.
-    #[arg(long)]
+    /// Message Excel shows when the cell is selected, at most 255
+    /// characters.
+    #[arg(long, value_parser = text("set_validation", "rule/prompt"))]
     pub(crate) prompt: Option<String>,
-    #[arg(long)]
+    /// Title of the message of --error, at most 32 characters.
+    #[arg(long, value_parser = text("set_validation", "rule/error_title"))]
     pub(crate) error_title: Option<String>,
-    /// Message Excel shows for a value not allowed.
-    #[arg(long)]
+    /// Message Excel shows for a value not allowed, at most 255 characters.
+    #[arg(long, value_parser = text("set_validation", "rule/error"))]
     pub(crate) error: Option<String>,
 }
 #[derive(Subcommand)]
@@ -1065,8 +1265,11 @@ pub(crate) enum ConditionalFormatCommand {
     Add {
         #[command(flatten)]
         cells: ObjectArgs,
+        /// Formula true for the cells formatted, relative to the top left cell, such as
+        /// =$C5>100.
         #[arg(long, required_unless_present = "cell_is", conflicts_with = "cell_is")]
         formula: Option<String>,
+        /// How the values of the cells compare with --value1.
         #[arg(long, value_parser = ["between", "not-between", "equal", "not-equal", "greater", "less", "greater-or-equal", "less-or-equal"], requires = "value1")]
         cell_is: Option<String>,
         /// What the cells are compared with: a number, a date (2026/01/02), a
@@ -1077,18 +1280,22 @@ pub(crate) enum ConditionalFormatCommand {
         #[arg(long, requires = "cell_is", conflicts_with = "formula")]
         value2: Option<String>,
         /// Fill color, RRGGBB.
-        #[arg(long)]
+        #[arg(long, value_parser = only_color)]
         fill: Option<String>,
         /// Font color, RRGGBB.
-        #[arg(long)]
+        #[arg(long, value_parser = only_color)]
         font_color: Option<String>,
+        /// Make the text bold.
         #[arg(long)]
         bold: bool,
+        /// Make the text italic.
         #[arg(long)]
         italic: bool,
+        /// Strike the text through.
         #[arg(long)]
         strike: bool,
-        #[arg(long)]
+        /// Number format code, such as 0.00 or yyyy/mm/dd.
+        #[arg(long, value_parser = number_format("add_conditional_format", "rule/format/number_format"))]
         number_format: Option<String>,
         /// Evaluate no later rule for the cells this one formats.
         #[arg(long)]
@@ -1128,7 +1335,7 @@ pub(crate) enum TableCommand {
         sheet: String,
         /// Top left cell of the table, as the operations recorded before
         /// leave it, such as B12.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         at: String,
         /// YAML or JSON file with columns (the headings) and rows (a list of
         /// lists, a value for each heading; null for an empty cell); - reads
@@ -1140,7 +1347,7 @@ pub(crate) enum TableCommand {
         /// of every row of values. A narrower new table takes its columns from
         /// the left; a wider one takes the last column's for the rest. Where
         /// the headings are merged over several columns, so are the new ones.
-        #[arg(long)]
+        #[arg(long, value_parser = cells)]
         like: Option<String>,
         /// Insert rows for the table at its top row when its place holds
         /// something; what is at and below that row moves down. A merge, an
@@ -1196,7 +1403,7 @@ pub(crate) enum TableCommand {
         #[arg(long)]
         sheet: String,
         /// The row of the table's headings, such as B7:E7.
-        #[arg(long)]
+        #[arg(long, value_parser = cells)]
         header: String,
         /// YAML or JSON file with the records: a list of mappings of
         /// headings to values ([{品名: ぶどう, 数量: 1}, ..]), or {records:
@@ -1237,11 +1444,12 @@ pub(crate) enum TableCommand {
         cells: ObjectArgs,
         /// Name of the table, such as Items, which no table and no defined
         /// name of the workbook has; the first free Table<n> when omitted.
-        #[arg(long)]
+        #[arg(long, value_parser = text("make_table", "name"))]
         name: Option<String>,
-        /// One of Excel's table styles, such as TableStyleMedium2 (the
-        /// default) or TableStyleLight9, or none.
-        #[arg(long)]
+        /// One of Excel's table styles, TableStyleLight1 to 21,
+        /// TableStyleMedium1 to 28 (TableStyleMedium2 when omitted) or
+        /// TableStyleDark1 to 11, or none.
+        #[arg(long, value_parser = text("make_table", "style"))]
         style: Option<String>,
     },
 }
@@ -1257,7 +1465,9 @@ pub(crate) enum DrawingCommand {
     /// cells, oneCell moves it keeping its size, absolute keeps it in place).
     /// The cells are named as the operations recorded before leave them.
     /// Objects inside a group move with the group; connectors joined to what
-    /// moves keep their places and are named in joined_connectors.
+    /// moves keep their places and are named in joined_connectors. A form
+    /// control is refused: move it in Excel.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["from", "width", "placement"])))]
     Place {
         /// Document ID of an Excel workbook.
         document: String,
@@ -1277,18 +1487,19 @@ pub(crate) enum DrawingCommand {
         drawing: String,
         /// Cell at the object's new top left corner, with --to or with
         /// --width and --height.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         from: Option<String>,
         /// Cell at the object's new bottom right corner.
-        #[arg(long, requires = "from", conflicts_with_all = ["width", "height"])]
+        #[arg(long, requires = "from", conflicts_with_all = ["width", "height"], value_parser = cell)]
         to: Option<String>,
-        /// Width of the object in points, with --height: it keeps this size
-        /// from its top left corner (--from, or where it is) and moves with
-        /// that cell, whatever the columns and rows under it are.
-        #[arg(long, requires = "height")]
+        /// Width of the object in points, at most 20000, with --height: it
+        /// keeps this size from its top left corner (--from, or where it is)
+        /// and moves with that cell, whatever the columns and rows under it
+        /// are.
+        #[arg(long, requires = "height", allow_negative_numbers = true, value_parser = number("place_drawing", "size/width"))]
         width: Option<f64>,
-        /// Height of the object in points, with --width.
-        #[arg(long, requires = "width")]
+        /// Height of the object in points, at most 20000, with --width.
+        #[arg(long, requires = "width", allow_negative_numbers = true, value_parser = number("place_drawing", "size/height"))]
         height: Option<f64>,
         /// How later row and column changes move the object.
         #[arg(long, value_parser = ["twoCell", "oneCell", "absolute"], conflicts_with_all = ["width", "height"])]
@@ -1331,10 +1542,10 @@ pub(crate) enum DrawingCommand {
         #[arg(long)]
         sheet: String,
         /// Cell at the top left corner, such as B2.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         from: String,
         /// Cell at the bottom right corner, right of and below --from.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         to: String,
         /// What is drawn.
         #[arg(long, default_value = "textBox", value_parser = ["textBox", "rect", "roundRect", "ellipse"])]
@@ -1343,29 +1554,33 @@ pub(crate) enum DrawingCommand {
         #[arg(long)]
         text: Option<String>,
         /// Name of the shape; generated when omitted.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_drawing", "name"))]
         name: Option<String>,
         /// Fill colour RRGGBB, or none.
-        #[arg(long)]
+        #[arg(long, value_parser = color_or_none)]
         fill: Option<String>,
         /// Outline colour RRGGBB, or none.
-        #[arg(long)]
+        #[arg(long, value_parser = color_or_none)]
         line: Option<String>,
         /// Font name of the text.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_drawing", "font/name"))]
         font_name: Option<String>,
-        /// Font size of the text in points.
-        #[arg(long)]
+        /// Font size of the text in points, 1 to 409.
+        #[arg(long, allow_negative_numbers = true, value_parser = number("add_drawing", "font/size"))]
         font_size: Option<f64>,
         /// Colour of the text, RRGGBB.
-        #[arg(long)]
+        #[arg(long, value_parser = only_color)]
         font_color: Option<String>,
+        /// Make the text bold.
         #[arg(long)]
         bold: bool,
+        /// Make the text italic.
         #[arg(long)]
         italic: bool,
+        /// Underline the text.
         #[arg(long)]
         underline: bool,
+        /// Strike the text through.
         #[arg(long)]
         strike: bool,
         /// Where the text lies across the shape.
@@ -1449,16 +1664,16 @@ pub(crate) enum ImageCommand {
         #[arg(long)]
         sheet: String,
         /// Cell at the picture's top left corner, such as B2.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         from: String,
         /// Cell at the picture's bottom right corner, right of and below --from.
-        #[arg(long)]
+        #[arg(long, value_parser = cell)]
         to: String,
         /// The picture: assets/<file>.png in the document folder.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_image", "asset"))]
         asset: String,
         /// Name of the picture.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_image", "name"))]
         name: Option<String>,
         /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
         #[arg(long)]
@@ -1498,7 +1713,7 @@ pub(crate) enum ImageCommand {
         #[arg(long)]
         drawing: String,
         /// The new picture: assets/<file>.png in the document folder.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_image", "asset"))]
         asset: String,
         /// Operation ID (^[a-zA-Z0-9][a-zA-Z0-9_-]*$); generated when omitted.
         #[arg(long)]
@@ -1522,6 +1737,9 @@ pub(crate) enum ShapeCommand {
     ///
     /// Connectors joined to a shape follow it; the columns and rows of a table
     /// take its new size.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args([
+        "left", "top", "width", "height", "rotation", "fill", "line", "line_weight", "name",
+    ])))]
     Update {
         #[command(flatten)]
         target: ShapeTarget,
@@ -1534,7 +1752,7 @@ pub(crate) enum ShapeCommand {
         #[command(flatten)]
         look: ShapeLook,
         /// New name of the shape.
-        #[arg(long)]
+        #[arg(long, value_parser = text("update_shape", "properties/name"))]
         name: Option<String>,
     },
     /// Add a rectangle, rounded rectangle, ellipse, text box or line, with
@@ -1542,12 +1760,14 @@ pub(crate) enum ShapeCommand {
     Add {
         #[command(flatten)]
         target: ShapeTarget,
+        /// What to add.
         #[arg(long = "type", value_parser = ["rectangle", "rounded_rectangle", "ellipse", "textbox", "line"])]
         shape_type: String,
-        #[arg(long)]
+        /// Name of the shape.
+        #[arg(long, value_parser = text("add_shape", "name"))]
         name: String,
         #[command(flatten)]
-        place: ShapePlace,
+        place: ShapeFrame,
         #[command(flatten)]
         look: ShapeLook,
         /// Text of the shape; a line break starts a paragraph. After apply it is
@@ -1560,6 +1780,8 @@ pub(crate) enum ShapeCommand {
     Delete {
         #[command(flatten)]
         target: ShapeTarget,
+        /// Shape to delete: its drawing ID, or the operation ID of a shape an earlier
+        /// operation added.
         #[arg(long)]
         shape: String,
     },
@@ -1568,23 +1790,27 @@ pub(crate) enum ShapeCommand {
         #[command(flatten)]
         target: ShapeTarget,
         /// The picture: assets/<file>.png in the document folder.
-        #[arg(long)]
+        #[arg(long, value_parser = text("add_picture", "asset"))]
         asset: String,
-        #[arg(long)]
+        /// Name of the picture.
+        #[arg(long, value_parser = text("add_shape", "name"))]
         name: String,
         /// Alternative text of the picture.
         #[arg(long)]
         description: Option<String>,
         #[command(flatten)]
-        place: ShapePlace,
+        place: ShapeFrame,
     },
     /// Show another PNG picture in a picture, keeping its place and size.
     ReplacePicture {
         #[command(flatten)]
         target: ShapeTarget,
+        /// Picture to change: its drawing ID, or the operation ID of a picture an
+        /// earlier operation added.
         #[arg(long)]
         shape: String,
-        #[arg(long)]
+        /// The new picture: assets/<file>.png in the document folder.
+        #[arg(long, value_parser = text("add_picture", "asset"))]
         asset: String,
     },
     /// Add a connector joining two shapes at connection sites: a rectangle's
@@ -1593,18 +1819,22 @@ pub(crate) enum ShapeCommand {
     AddConnector {
         #[command(flatten)]
         target: ShapeTarget,
+        /// How the connector runs.
         #[arg(long = "type", value_parser = ["straight", "elbow", "curve"])]
         connector_type: String,
-        #[arg(long)]
+        /// Name of the connector.
+        #[arg(long, value_parser = text("add_shape", "name"))]
         name: String,
         /// Shape the connector starts at.
         #[arg(long)]
         from: String,
+        /// Connection site of --from, from 0 as above.
         #[arg(long)]
         from_site: u32,
         /// Shape the connector ends at.
         #[arg(long)]
         to: String,
+        /// Connection site of --to, from 0 as above.
         #[arg(long)]
         to_site: u32,
         #[command(flatten)]
@@ -1632,8 +1862,8 @@ pub(crate) enum SheetCommand {
     /// sheet's current values, and the formats, placements, pictures and what
     /// cells carry recorded on the sheet are recorded on the copy too
     /// (copied_operations). Refused for sheets with pivot tables, threaded
-    /// comments, controls or embedded objects, and for sheets with row, column
-    /// or cell operations recorded: copy the sheet first.
+    /// comments, controls, embedded objects or SmartArt, and for sheets with
+    /// row, column or cell operations recorded: copy the sheet first.
     Copy {
         #[command(flatten)]
         target: SheetTarget,
@@ -1647,9 +1877,13 @@ pub(crate) enum SheetCommand {
     ///
     /// Delete a worksheet of the original, as Excel deletes a sheet: formulas,
     /// rules, chart series and names naming it read #REF!, its own names go,
-    /// links are left as they are. Its content page goes with the operations
-    /// and value edits recorded on it (dropped_operations). Export deletes it
-    /// after every other edit. Refused for the last visible sheet and a sheet
+    /// links are left as they are; a 3-D reference ending at it ends at the
+    /// sheet beside it. Its content page goes with the operations and value
+    /// edits recorded on it (dropped_operations, and dropped_edits counts the
+    /// edits). Taken back, the deletion gives the original's cells back as
+    /// they were edited, but not the operations, nor what was given to the
+    /// cells they inserted and the formulas written after one. Export
+    /// deletes it after every other edit. Refused for the last visible sheet and a sheet
     /// a pivot table reads from.
     Delete {
         #[command(flatten)]
@@ -1665,7 +1899,7 @@ pub(crate) enum SheetCommand {
         #[command(flatten)]
         target: SheetChangeTarget,
         /// The new name: at most 31 characters, none of : \ / ? * [ ],
-        /// unlike every other sheet's.
+        /// unlike every other sheet's whatever the case.
         #[arg(long)]
         name: String,
     },
@@ -1909,11 +2143,12 @@ pub(crate) enum ScriptCommand {
     /// change leaves them, chooses among them, and writes values and runs edit
     /// commands, all in one command. The script is Python, run in a sandbox
     /// without files, network or the host's modules, with sheets(),
-    /// cells(sheet), table(sheet, header=None), write(sheet, cell, value,
-    /// formula=False), update(record, values), run(command, **options) and
-    /// args. What it writes is recorded together: when the script fails or an
-    /// edit is refused (script_failed, with the line and the refusal), nothing
-    /// is recorded. A run that wrote is kept for script undo.
+    /// cells(sheet), table(sheet, header=None), date(value), write(sheet, cell,
+    /// value, formula=False), update(record, values, formula=False),
+    /// run(command, **options) and args. What it writes is recorded together:
+    /// when the script fails or an edit is refused (script_failed, with the
+    /// line and the refusal), nothing is recorded. A run that wrote is kept
+    /// for script undo.
     Run {
         #[command(flatten)]
         target: ScriptTarget,
@@ -1979,8 +2214,9 @@ pub(crate) enum OperationCommand {
     /// Take back a pending operation with what it did to the content.
     ///
     /// Take back a pending operation with what it did to the content: the
-    /// values of rows, columns and slides it inserted leave the content, and
-    /// those it deleted come back as the original holds them. Refused while
+    /// values of rows, columns and slides it inserted leave the content, the
+    /// rows, columns and cells it deleted come back with all they held, and the
+    /// cells a copy pasted hold again what they held before. Refused while
     /// another operation depends on it (a later one of the same sheet given by
     /// a position, or one naming what it added); take those back first.
     Remove {
@@ -2030,14 +2266,18 @@ pub(crate) enum DocumentCommand {
     },
     /// Make the project's .arp folder and configuration.
     Init {
-        /// Folder holding the originals, relative to the project root.
+        /// Folder holding the originals, below the project root and relative
+        /// to it; not the root itself.
         #[arg(long, default_value = arp4_cli::project::DEFAULT_SOURCES)]
         sources: String,
     },
     /// Import an original, or every original below a folder, as proposals.
     ///
     /// The document ID is the original's path below the sources folder.
-    /// Unchanged originals are skipped. In a folder that holds no project, an
+    /// Unchanged originals are skipped. An original moved by hand is left for
+    /// move: a folder lists it under moved, and it is refused when named
+    /// (original_moved). A proposal edited or recorded is not replaced
+    /// (proposal_formed): discard it first. In a folder that holds no project, an
     /// original or folder named below docs/ makes the project first, as init
     /// does (initialized); otherwise run init. Originals matching exclude of
     /// .arp/config.yml are left out of a folder unlisted and refused when
@@ -2055,8 +2295,13 @@ pub(crate) enum DocumentCommand {
     /// first: a password with --password-stdin, IRM and sensitivity labels by
     /// desktop Office on Windows with the signed-in account's rights.
     Import {
+        /// The original, or a folder of originals, in the project.
         source: PathBuf,
-        /// Re-extract even when the original's SHA-256 matches a proposal or adopted document.
+        /// Re-extract even when the original's SHA-256 matches a proposal or adopted
+        /// document, and take a workbook changed outside ARP whose rows and
+        /// columns are not known again for certain (ambiguous_correspondence),
+        /// matching them by their values, or naming them anew where its sheets
+        /// changed.
         #[arg(long)]
         force: bool,
         /// Read passwords of encrypted originals from standard input, one per line;
@@ -2064,9 +2309,11 @@ pub(crate) enum DocumentCommand {
         /// where protected_originals of .arp/config.yml is unprotect.
         #[arg(long)]
         password_stdin: bool,
-        /// Adopt each new proposal as extracted, without record and review: the
-        /// document is `adopted_as_extracted` until edited. A proposal whose adopted document
-        /// has edits or a review is kept for record and adopt (`not_adopted`).
+        /// Adopt each proposal import makes, or left before and nobody changed, as
+        /// extracted, without record and review: the document is
+        /// `adopted_as_extracted` until edited. A proposal edited or recorded, or whose
+        /// adopted document has edits or a review, is kept for record and adopt
+        /// (`not_adopted`).
         #[arg(long)]
         adopt: bool,
     },
@@ -2154,8 +2401,9 @@ pub(crate) enum DocumentCommand {
     /// the one of Shift_JIS, EUC-JP and ISO-2022-JP it reads as Japanese text
     /// in. Bytes are never replaced: an original that holds bytes the encoding
     /// does not define is refused (encoding_unknown), and one that reads in
-    /// more than one is refused with each candidate encoding and the first
-    /// lines it reads (encoding_ambiguous). Each converted original lists its
+    /// more than one, UTF-16 without a byte order mark counted, is refused
+    /// with each candidate encoding and the first lines it reads
+    /// (encoding_ambiguous). Each converted original lists its
     /// encoding and first lines (sample) to show the user. Originals in UTF-8
     /// are left alone.
     ///
@@ -2188,7 +2436,8 @@ pub(crate) enum DocumentCommand {
     Move {
         /// Document ID, or folder of documents, to move.
         from: String,
-        /// New document ID, or folder, below the sources folder.
+        /// New document ID, or folder for a folder, below the sources folder. A
+        /// document's is whole, with the file name and its extension as it was.
         to: String,
         /// Who moves it, recorded in the registry revision.
         #[arg(long)]
@@ -2204,6 +2453,7 @@ pub(crate) enum DocumentCommand {
     /// exclude of .arp/config.yml are kept. Lists the registry
     /// records citing them. Use move for a moved or renamed original.
     Remove {
+        /// Document ID, or a folder ID for all below it.
         document: String,
         /// Also delete the originals that still exist.
         #[arg(long)]
@@ -2237,8 +2487,9 @@ pub(crate) enum DocumentCommand {
         /// it, from the earliest to the latest, whatever their names,
         /// superseded or not, in .arp/versions.yml. A later version is added
         /// with the one it was made from alone; one recorded between two of
-        /// them is not left out. Import and search tell of the record then,
-        /// under version_history.
+        /// them is not left out. One put between a branch and the version
+        /// that merged it is given with both, and the other branches stay.
+        /// Import and search tell of the record then, under version_history.
         #[arg(long, num_args = 1.., conflicts_with_all = ["source", "separate"])]
         order: Vec<String>,
         /// Record what this original was made from, given with --from: for a
@@ -2270,16 +2521,21 @@ pub(crate) enum DocumentCommand {
     /// the proposal, so that diff shows what the version changed. The
     /// document holds the earlier version's content until adopt takes the
     /// proposal, which is recorded as formed by supersede and needs no
-    /// record. The
-    /// interpretation is carried along the rows and columns aligned between
-    /// the two versions by their values (structure), and so are the row and
+    /// record. The interpretation is carried along the rows and columns
+    /// aligned between the two versions by their values (structure), with its
+    /// review as an import tells it, and so are the row and
     /// column identities of an Excel original (alignment: aligned, or
     /// not_aligned with the reason, as when the sheets changed; the
     /// identities then follow the positions). What the current version was
-    /// imported as before makes way; refused when it holds work too, when
-    /// the earlier one has a proposal, or when the formats differ. A document
-    /// that holds no such work is removed, as is any with --discard, which
-    /// lists the registry records citing it.
+    /// imported as before makes way; refused when it holds work too, edits
+    /// not written to its original among it, when the earlier one has a
+    /// proposal, or when the formats differ.
+    ///
+    /// Edits of the earlier version not written to its original are taken by
+    /// no other version: refused (edits_not_written) while it holds some. A
+    /// document that holds no work, nor a proposal changed since import, is
+    /// removed, as is any with --discard, which lists the registry records
+    /// citing it; the document of the current version then stays as it is.
     Supersede {
         /// The earlier version: its document ID or path.
         document: String,
@@ -2302,7 +2558,10 @@ pub(crate) enum DocumentCommand {
         restore: bool,
     },
     /// Discard one proposal, leaving the original and adopted document untouched.
-    Discard { document: String },
+    Discard {
+        /// Document ID of the proposal.
+        document: String,
+    },
     /// Search adopted extraction passages with Japanese segmentation, BM25 and
     /// source locations from the local index.
     ///
@@ -2353,7 +2612,15 @@ pub(crate) enum DocumentCommand {
         /// Only hits with text in a filled cell (Excel cells, Word table cells).
         #[arg(long)]
         fill: bool,
-        /// Restrict to a document ID or folder ID.
+        /// Return only where the hits lie, a line each: the address and a
+        /// short part of the text found, under the document ID and sheet.
+        /// For looking over many hits before reading any; a page holds up
+        /// to 100. A line several files of a folder share is listed once,
+        /// under the ID of the first and the names of the others after " | ".
+        #[arg(long, conflicts_with = "full")]
+        places: bool,
+        /// Restrict to a document ID or folder ID; refused where no adopted
+        /// document is at or below it.
         #[arg(long)]
         document: Option<String>,
         /// Project vocabulary groups (search-synonyms schema). Defaults to .arp/search-synonyms.yml if present.
@@ -2369,16 +2636,18 @@ pub(crate) enum DocumentCommand {
     /// List the font colors, theme colors, fonts, sizes and emphasis of the indexed
     /// text, each with the hits a search filtering by it alone returns.
     SearchFormats {
-        /// Restrict to a document ID or folder ID.
+        /// Restrict to a document ID or folder ID; refused where no adopted
+        /// document is at or below it.
         #[arg(long)]
         document: Option<String>,
     },
     /// Check the links of adopted HTML documents.
     ///
     /// Check the links of adopted HTML documents: where each <a href> points
-    /// among the imported pages and their anchors (id, and name of a). Lists
-    /// the links that point to no page or anchor, to a file not imported or
-    /// from the site root; --all lists every link with its target.
+    /// among the adopted pages and their anchors (id, and name of a). Lists
+    /// the links that point to no page or anchor, to a file with no adopted
+    /// document (target.proposal names the one that awaits adopting, if any)
+    /// or from the site root; --all lists every link with its target.
     LinkCheck {
         /// Restrict to the links of a document ID or folder ID.
         #[arg(long)]
@@ -2406,12 +2675,15 @@ pub(crate) enum DocumentCommand {
     /// (installed), or tells that no host has them (missing): the agent that
     /// took the view hands it over and checks nothing of it itself.
     StructureRead {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// Where to write the view. Without it, the view is written to
         /// .arp/work/structure/<document>.yml, the place structure-save
         /// removes it from once it is saved; structure in the response is
-        /// its path from the project root. Leave it out unless the view is
-        /// to be kept elsewhere: a view among the originals is taken for one
+        /// its path from the project root. A view of an earlier version of the
+        /// document left there, or one that cannot be read, is put aside, at
+        /// outdated_view in the response. Leave --out out unless the view is to be kept elsewhere:
+        /// a view among the originals is taken for one.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Read the proposal of the document. Without --proposal or --adopted,
@@ -2431,10 +2703,12 @@ pub(crate) enum DocumentCommand {
     /// each cell of a table on one line; another extension is written as YAML.
     /// Without --out, a page of the elements is returned instead, each in the
     /// element_metadata of its page, with the pages' names and fonts: as many
-    /// as fit in the reply, or --limit of them. page.next_offset is the
-    /// --offset of the next page, which names a page the page before began and
-    /// lists its elements alone; --sheet reads fewer.
+    /// as fit in the reply, or --limit of them, each record of a table
+    /// counted as one. page.next_offset is the --offset of the next page,
+    /// which names a page and a table the page before began and lists its
+    /// elements and records alone; --sheet reads fewer.
     ElementsRead {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// The new file to write the elements to.
         #[arg(long)]
@@ -2460,7 +2734,10 @@ pub(crate) enum DocumentCommand {
     /// out, for a person to read: values where the original shows them, with
     /// its sizes, merges, fills, borders, fonts, shapes and pictures, and the
     /// values and fonts the content changes marked with the original's, and a
-    /// structure view of how the content YAML reads each table cell. Saved to
+    /// structure view of how the content YAML reads each table cell. Recorded
+    /// operations are not drawn (formats, rules, pictures, moved rows): the
+    /// reply counts them in not_drawn, and documents export --out renders the
+    /// document with them. Saved to
     /// .arp/view/<document>.html (a proposal's to
     /// .arp/view/proposal/<document>.html), which is not tracked; the content
     /// and the original are not changed. Several documents are viewed at once,
@@ -2522,24 +2799,27 @@ pub(crate) enum DocumentCommand {
     /// Read the cells of a document, each with its address and value.
     ///
     /// Without --out, a page of the cells is returned as the edits recorded
-    /// leave them, with the slides and sheets they add, each in the cells of its sheet as [address, value] where
-    /// it is shown now, with a third member for what else the cell holds
-    /// (formula, number_format, and a font or style of its own: the sheet
-    /// gives those most of its cells have once, as cell_font and
-    /// cell_style). A formula's cached result is its value. A page holds as
-    /// many cells as fit in the reply, or --limit of them; page.next_offset
-    /// is the --offset of the next page, which names a sheet the page before
-    /// began and lists its cells alone (the page before listed its merges
-    /// and drawings). A drawing gives its cells (at) and the shapes a
-    /// connector joins (connects). --full gives each cell as an object with
-    /// its ID, each drawing's anchor, transform and font, the print settings
-    /// and the part of each sheet.
+    /// leave them, with the slides and sheets they add, each in the cells of
+    /// its sheet as [address, value] where it is shown now, with a third member
+    /// for what else the cell holds (formula, number_format, and a font or
+    /// style of its own: the sheet gives those most of its cells have once, as
+    /// cell_font and cell_style). A formula's value is the result the original
+    /// holds, null where the formula or a cell it is calculated from has
+    /// changed since: Excel alone calculates it. A page holds as many cells as
+    /// fit in the reply, or --limit of them; page.next_offset is the --offset
+    /// of the next page, which names a sheet the page before began and lists
+    /// its cells alone (the page before listed its merges and drawings); the
+    /// pictures and findings are on the first page. A drawing gives its cells
+    /// (at) and the shapes a connector joins (connects). --full gives each cell
+    /// as an object with its ID, each drawing's anchor, transform and font, the
+    /// print settings and the part of each sheet.
     ///
     /// With --out, the extraction of the original, without the edits recorded
     /// since, is written to a file as the extraction-view contract describes:
     /// as the stored extraction holds it, one cell per line, with each font
     /// and style written out where the stored one has its index.
     ExtractionRead {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// The new file to write the extraction to.
         #[arg(long)]
@@ -2552,7 +2832,8 @@ pub(crate) enum DocumentCommand {
         pages: Vec<String>,
         /// Only the cell at this address (E2), on the pages read; repeat, or
         /// separate with commas, for several. Read into the reply, not
-        /// written with --out; the sheets holding none are left out.
+        /// written with --out; the sheets holding none are left out, and of
+        /// merges and drawings those that touch the cells are listed.
         #[arg(long = "cell", conflicts_with = "out", value_delimiter = ',')]
         cells: Vec<String>,
         /// Read the proposal of the document. Without --proposal or --adopted,
@@ -2565,13 +2846,14 @@ pub(crate) enum DocumentCommand {
     },
     /// Save structure corrections; remove a managed work/structure view on success.
     StructureSave {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// The view to save. Without it, the one structure-read wrote to
         /// .arp/work/structure/<document>.yml.
         #[arg(long)]
         input: Option<PathBuf>,
         /// Save into the proposal, before it is recorded and adopted. Without
-        /// --proposal or --adopted, into the one of the two the document has.
+        /// --proposal or --adopted, into the one of the two the view is of.
         #[arg(long)]
         proposal: bool,
         /// The adopted document, when the document has a proposal too.
@@ -2709,10 +2991,14 @@ pub(crate) enum DocumentCommand {
     Record {
         #[command(flatten)]
         targets: Targets,
+        /// The model that formed the proposal, such as its ID, or none.
         #[arg(long)]
         model: String,
+        /// Who formed the proposal.
         #[arg(long)]
         actor: String,
+        /// The file with the instructions the proposal was formed with; its hash is
+        /// recorded.
         #[arg(long)]
         prompt: PathBuf,
     },
@@ -2731,6 +3017,7 @@ pub(crate) enum DocumentCommand {
     /// the user to run it and waits. An edit made after it leaves the document
     /// unapproved; the apply it allows uses it up.
     Approve {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// The name of the person approving.
         #[arg(long)]
@@ -2741,6 +3028,7 @@ pub(crate) enum DocumentCommand {
     Review {
         #[command(flatten)]
         targets: Targets,
+        /// Who reviewed the document.
         #[arg(long)]
         reviewer: String,
     },
@@ -2793,7 +3081,8 @@ pub(crate) enum DocumentCommand {
     /// charts, links, input rules, print settings and what is hidden are not
     /// compared, nor the words in pictures. A cell whose formula is as it was
     /// but gives another value is marked recalculated, and a number of the
-    /// rows given anew renumbered.
+    /// rows given anew renumbered. One without a saved result in either
+    /// original, as documents export leaves without --calculate, is no change.
     ///
     /// Two originals edited apart from one a third is, neither of which came
     /// from the other, are compared with --base: without it, what the first
@@ -2878,6 +3167,7 @@ pub(crate) enum DocumentCommand {
     /// recorded as formed by apply. Open the images export rendered (or the
     /// exported file) first.
     Apply {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// Who looked at the export. Without it, the reviewer the export
         /// recorded (documents export --reviewer, or --export --reviewer of
@@ -2971,6 +3261,7 @@ pub(crate) enum DocumentCommand {
     /// places it changed to PNG images beside it (Windows and desktop Office;
     /// PDF pages by Windows), to look at before apply.
     Export {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// Record the review of the document by this reviewer first, as review
         /// does.
@@ -2997,6 +3288,7 @@ pub(crate) enum DocumentCommand {
     /// Office (Excel; Word or PowerPoint for their documents); PDF pages are
     /// rendered by Windows.
     Render {
+        /// Document ID: the path of the original below the folder of originals.
         document: String,
         /// The exported file, beside its .report.json.
         #[arg(long)]
@@ -3011,9 +3303,10 @@ pub(crate) enum DocumentCommand {
         #[arg(long)]
         range: Option<String>,
         /// Excel rows to draw alone, such as "14, 27-28" (at most 200): the
-        /// rows between them are hidden in the image, and the heading of
-        /// their table is drawn above them, from column A to the right of
-        /// the sheet's cells (at most 30 columns).
+        /// rows between them are hidden in the image, and the heading rows of
+        /// the tables they are in are drawn above them (heading_rows in the
+        /// reply; rows under no heading are in rows_without_heading), from
+        /// column A to the right of the sheet's cells (at most 30 columns).
         #[arg(long, conflicts_with = "range")]
         rows: Option<String>,
         /// Page of a Word or PDF document, or slide of a presentation in the
@@ -3033,9 +3326,14 @@ pub(crate) enum DocumentCommand {
     ///
     /// List the commands that changed the project, newest first, as the
     /// operation log (.arp/log) records them: when each ended, the command
-    /// line, the document it named, who it was run for (--reviewer, --actor,
-    /// --approved-by, or the ARP4_ACTOR environment variable), the session it
-    /// belongs to and how it ended (done, refused or failed). Every record has
+    /// line, the documents it named (document, and other_documents, such as
+    /// the ID move gave), who it was run for (--reviewer, --actor,
+    /// --approved-by, the actor of the file the command was given or the
+    /// reviewer of the export applied, or the ARP4_ACTOR environment
+    /// variable), the session it
+    /// belongs to and how it ended (done; refused, with a code; failed, with
+    /// any other error; or interrupted, its process killed before it could
+    /// tell, the time then being that it began). Every record has
     /// a session: the one the caller gave in ARP4_SESSION, or one the CLI
     /// issued and continues while commands follow each other within 30
     /// minutes; --session keeps one session's records. The values of options
@@ -3046,12 +3344,15 @@ pub(crate) enum DocumentCommand {
     /// --outcome keeps the records that ended so, --since those from a time
     /// on, and --summary counts what is kept instead of listing it: `documents
     /// log --since 2026-12-10 --summary` is what a check for trouble reads.
+    /// A line of the log that is no record, as one cut short, is listed under
+    /// failed.
     /// Changes nothing.
     Log {
-        /// Document or folder ID; every record when left out.
+        /// Document or folder ID: the records of the commands that named it, a
+        /// document below it or a folder it is in; every record when left out.
         document: Option<String>,
         /// Only the records that ended so; may be repeated.
-        #[arg(long, value_parser = ["done", "refused", "failed"])]
+        #[arg(long, value_parser = ["done", "refused", "failed", "interrupted"])]
         outcome: Vec<String>,
         /// Only the records of this session, as a record's `session` gives it.
         #[arg(long)]
@@ -3113,7 +3414,22 @@ pub(crate) fn log_since(text: &str) -> Result<String, String> {
                     other => *byte == other,
                 })
     };
-    if shaped("0000-00-00") || shaped("0000-00-00T00:00:00Z") {
+    let number = |at: std::ops::Range<usize>| text[at].parse::<u32>().unwrap_or(u32::MAX);
+    let is_date = || {
+        let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+        let days = match month {
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => 0,
+        };
+        (1..=days).contains(&day)
+    };
+    let is_time = || number(11..13) < 24 && number(14..16) < 60 && number(17..19) < 60;
+    if (shaped("0000-00-00") && is_date())
+        || (shaped("0000-00-00T00:00:00Z") && is_date() && is_time())
+    {
         Ok(text.to_owned())
     } else {
         Err(format!(
@@ -3136,8 +3452,78 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_that_take_one_of_the_two_documents_are_found_by_their_words() {
+        let takers = takers();
+        for taken in [
+            "documents operations remove --adopted",
+            "documents rows insert --proposal",
+            "spec structure read --adopted",
+        ] {
+            assert!(takers.contains(taken), "{taken}");
+        }
+        assert!(!takers.contains("documents export --adopted"));
+    }
+
+    /// A name no record can hold is refused before the command changes
+    /// anything, wherever one is taken.
+    #[test]
+    fn a_blank_name_is_refused_on_the_command_line() {
+        for (words, option) in [
+            ("documents review a.xlsx", "--reviewer"),
+            (
+                "documents rows delete a.xlsx --sheet S --from 2 --reason r --export",
+                "--reviewer",
+            ),
+            ("documents apply a.xlsx --reason r", "--reviewer"),
+            ("documents move a.xlsx b.xlsx --reason r", "--actor"),
+            (
+                "documents supersede a.xlsx --by b.xlsx --reason r",
+                "--actor",
+            ),
+            ("documents unprotect docs", "--approved-by"),
+            ("documents convert docs", "--approved-by"),
+            ("documents approve a.xlsx", "--approved-by"),
+            (
+                "documents record a.xlsx --actor a --prompt p.txt",
+                "--model",
+            ),
+            (
+                "spec structure review a.xlsx --decision accepted --reason r",
+                "--actor",
+            ),
+            ("spec workflow submit --task t --reply r.json", "--actor"),
+        ] {
+            let parse = |value: &str| {
+                let words = words.split(' ').chain([option, value]);
+                command().try_get_matches_from(std::iter::once("arp4").chain(words))
+            };
+            assert!(
+                parse("佐藤").is_ok(),
+                "{words}: {}",
+                parse("佐藤").unwrap_err()
+            );
+            let matches = parse(" 佐藤 ").unwrap();
+            let mut deepest = &matches;
+            while let Some((_, sub)) = deepest.subcommand() {
+                deepest = sub;
+            }
+            let id = option[2..].replace('-', "_");
+            assert_eq!(deepest.get_one::<String>(&id).unwrap(), "佐藤", "{words}");
+            for blank in ["", " \u{3000}"] {
+                let error = parse(blank).expect_err(words);
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{words}"
+                );
+                assert!(error.to_string().contains(option), "{words}: {error}");
+            }
+        }
+    }
+
+    #[test]
     fn log_since_takes_a_date_or_a_utc_date_and_time() {
-        for text in ["2026-12-10", "2026-12-10T06:19:44Z"] {
+        for text in ["2026-12-10", "2028-02-29", "2026-12-10T06:19:44Z"] {
             assert_eq!(log_since(text).unwrap(), text);
         }
         for text in [
@@ -3149,6 +3535,15 @@ mod tests {
             "2026-12-10 06:19:44Z",
             "2026-12-10t06:19:44z",
             "２０２６-12-10",
+            // As shaped, but no time: nothing would have ended since.
+            "2026-13-01",
+            "2026-00-10",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-12-00",
+            "2026-12-10T24:00:00Z",
+            "2026-12-10T06:60:00Z",
+            "2026-12-10T06:19:60Z",
         ] {
             let error = log_since(text).unwrap_err();
             assert!(error.starts_with(text), "{text}: {error}");

@@ -8,25 +8,11 @@ pub fn validate_image_asset(path: &str, bytes: &[u8]) -> Result<()> {
         path.starts_with("assets/") && path.to_ascii_lowercase().ends_with(".png"),
         "only PNG image assets are supported"
     );
-    let filename = path
-        .rsplit('/')
-        .next()
-        .context("image asset filename required")?;
-    ensure!(
-        filename
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || ".-_".contains(character)),
-        "image asset filename contains unsupported characters"
-    );
     ensure!(
         bytes.len() <= 64 * 1024 * 1024,
         "image asset exceeds size budget"
     );
-    ensure!(
-        bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image asset is not a PNG"
-    );
-    Ok(())
+    crate::picture::check_png(bytes)
 }
 
 /// Moves cell-anchored drawings with their cells as Excel does, by the object's
@@ -341,6 +327,21 @@ fn placed_anchor(anchor: &Value, placement: &PlaceOperation) -> Value {
         let [a, b] = placement.offsets.unwrap_or_default();
         anchor["from"] = json!({"col":from.0 - 1,"row":from.1 - 1,"colOff":a.0,"rowOff":a.1});
         anchor["to"] = json!({"col":to.0 - 1,"row":to.1 - 1,"colOff":b.0,"rowOff":b.1});
+        // Held by its corners, it moves as it did, if it is not told to move
+        // otherwise.
+        let moves = match anchor["kind"].as_str() {
+            Some("oneCellAnchor") => Some("oneCell"),
+            Some("absoluteAnchor") => Some("absolute"),
+            _ => None,
+        };
+        if let Some(moves) = moves {
+            anchor["kind"] = json!("twoCellAnchor");
+            anchor["edit_as"] = json!(moves);
+            if let Some(fields) = anchor.as_object_mut() {
+                fields.remove("ext");
+                fields.remove("pos");
+            }
+        }
     }
     if let Some(edit_as) = &placement.placement {
         anchor["edit_as"] = json!(edit_as);
@@ -475,19 +476,18 @@ pub(super) fn move_marker_anchor(
     Ok(())
 }
 
-/// A shape can show a cell's value (`textlink="$B$5"` or `Data!$B$5`); the link
-/// follows the cell like a formula of the sheet holding the drawing.
+/// The attributes naming the cells an object shows: a shape's text, and what a
+/// linked picture (Excel's Camera) is of (`a14:cameraTool`).
+pub(super) const SHOWN_CELLS: [&str; 2] = ["textlink", "cellRange"];
+
+/// A shape can show a cell's value (`textlink="$B$5"` or `Data!$B$5`), and a
+/// linked picture a range; the link follows the cells like a formula of the
+/// sheet holding the drawing.
 pub(super) fn rewrite_text_links(original: &str, sheet: &str, moves: &Moves<'_>) -> Result<String> {
     let doc = xml(original.as_bytes())?;
     let mut attributes = AttributeEdits::default();
     for node in doc.descendants() {
-        let Some(link) = node.attribute("textlink").filter(|link| !link.is_empty()) else {
-            continue;
-        };
-        let rewritten = moves.rewrite(link, Some(sheet))?;
-        if rewritten != link {
-            attributes.set(original, node, "textlink", &rewritten)?;
-        }
+        move_cells_named(original, node, &SHOWN_CELLS, sheet, moves, &mut attributes)?;
     }
     apply_edits(original, attributes.into_edits().collect(), vec![])
 }
@@ -597,9 +597,15 @@ pub(super) fn next_media_name<'a>(
         .next()
         .context("image asset filename missing")?;
     ensure!(
-        file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".png"),
+        file.to_ascii_lowercase().ends_with(".png"),
         "image asset must be PNG"
     );
+    // The part of a file named in other letters is named image: the names of
+    // parts are plain letters (`logo.png`, but `image.png` for ロゴ.png).
+    let plain = file
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+    let file = if plain { file } else { "image.png" };
     let stem = &file[..file.len() - 4];
     for suffix in 0..u32::MAX {
         let name = if suffix == 0 {
@@ -1131,9 +1137,8 @@ mod tests {
     use super::*;
     use crate::excel::test_workbook::Package;
 
-    /// The PNG signature and the start of a header: what an image asset is
-    /// checked for.
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    /// A picture of one pixel.
+    pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDATx\xdacd\xf8\x0f\0\x01\x05\x01\x01'\x18\xe3f\0\0\0\0IEND\xaeB`\x82";
 
     fn operation(kind: OperationKind, at: u32, count: u32) -> StructuralOperation {
         StructuralOperation {
@@ -1144,9 +1149,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -1230,9 +1237,26 @@ mod tests {
         }
     }
 
+    /// [`PNG`] stating another width and height.
+    fn header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = PNG.to_vec();
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut sum = flate2::Crc::new();
+        sum.update(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&sum.sum().to_be_bytes());
+        bytes
+    }
+
     #[test]
-    fn an_image_asset_is_a_png_under_assets_with_a_plain_file_name() {
-        validate_image_asset("assets/sub/logo-1_a.b.PNG", PNG).unwrap();
+    fn an_image_asset_is_a_whole_png_under_assets() {
+        for path in [
+            "assets/sub/logo-1_a.b.PNG",
+            "assets/my logo.png",
+            "assets/ロゴ.png",
+        ] {
+            validate_image_asset(path, PNG).unwrap();
+        }
         for (path, bytes, problem) in [
             ("media/logo.png", PNG, "only PNG image assets are supported"),
             (
@@ -1240,9 +1264,15 @@ mod tests {
                 PNG,
                 "only PNG image assets are supported",
             ),
-            ("assets/my logo.png", PNG, "unsupported characters"),
-            ("assets/ロゴ.png", PNG, "unsupported characters"),
             ("assets/logo.png", b"GIF89a".as_slice(), "is not a PNG"),
+            ("assets/logo.png", &PNG[..40], "damaged PNG"),
+            ("assets/logo.png", &PNG[..PNG.len() - 12], "damaged PNG"),
+            (
+                "assets/logo.png",
+                &header(0x0100_0000, 0x0100_0000),
+                "damaged PNG",
+            ),
+            ("assets/logo.png", &header(0, 1), "without a width"),
         ] {
             let error = refusal(validate_image_asset(path, bytes));
             assert!(error.contains(problem), "{path}: {error}");
@@ -1251,12 +1281,19 @@ mod tests {
 
     #[test]
     fn an_image_asset_may_hold_up_to_64_mib() {
-        let mut bytes = vec![0; 64 * 1024 * 1024 + 1];
-        bytes[..PNG.len()].copy_from_slice(PNG);
-        let error = refusal(validate_image_asset("assets/big.png", &bytes));
+        // The picture with a text of `size` bytes in it.
+        let big = |size: usize| {
+            let mut bytes = PNG[..33].to_vec();
+            bytes.extend((size as u32).to_be_bytes());
+            bytes.extend(b"tEXt");
+            bytes.resize(bytes.len() + size + 4, 0);
+            bytes.extend(&PNG[33..]);
+            bytes
+        };
+        let most = 64 * 1024 * 1024 - PNG.len() - 12;
+        let error = refusal(validate_image_asset("assets/big.png", &big(most + 1)));
         assert!(error.contains("exceeds size budget"), "{error}");
-        bytes.pop();
-        validate_image_asset("assets/big.png", &bytes).unwrap();
+        validate_image_asset("assets/big.png", &big(most)).unwrap();
     }
 
     /// Rows inserted between an object's corners stretch one that moves and
@@ -1656,7 +1693,12 @@ mod tests {
                 marker("from", [0, 0, 0, 0])
             )
         };
-        let original = drawing(&[shape(1, "$B$5"), shape(2, "Data!$B$5"), shape(3, "")].concat());
+        let original = drawing(&[shape(1, "$B$5"), shape(2, "Data!$B$5"), shape(3, "")].concat())
+            .replacen(
+                "<xdr:cNvSpPr/>",
+                r#"<xdr:cNvSpPr/><a:extLst><a:ext uri="u"><a14:cameraTool xmlns:a14="urn:a14" cellRange="Data!$A$4:$B$6"/></a:ext></a:extLst>"#,
+                1,
+            );
         let links = |sheet: &str| {
             let mut insert = operation(OperationKind::InsertRows, 2, 1);
             insert.sheet = sheet.into();
@@ -1666,12 +1708,12 @@ mod tests {
                     .unwrap();
             let doc = xml(rewritten.as_bytes()).unwrap();
             doc.descendants()
-                .filter_map(|n| n.attribute("textlink"))
+                .filter_map(|n| n.attribute("textlink").or(n.attribute("cellRange")))
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(links("S"), ["$B$6", "Data!$B$5", ""]);
-        assert_eq!(links("Data"), ["$B$5", "Data!$B$6", ""]);
+        assert_eq!(links("S"), ["$B$6", "Data!$A$4:$B$6", "Data!$B$5", ""]);
+        assert_eq!(links("Data"), ["$B$5", "Data!$A$5:$B$7", "Data!$B$6", ""]);
     }
 
     #[test]
@@ -1793,6 +1835,10 @@ mod tests {
             next_media_name(|name| parts.get(name), requested, bytes)
         };
         assert_eq!(name("assets/logo.png", PNG).unwrap(), "xl/media/logo.png");
+        // The names of parts are plain letters.
+        for asset in ["assets/ロゴ.png", "assets/my logo.png"] {
+            assert_eq!(name(asset, PNG).unwrap(), "xl/media/image.png");
+        }
         assert_eq!(
             name("assets/logo.png", b"other").unwrap(),
             "xl/media/logo-1.png"

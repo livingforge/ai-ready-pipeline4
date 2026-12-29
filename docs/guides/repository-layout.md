@@ -54,21 +54,21 @@ repository/
 
 `documents move <移動元> <移動先> --actor <担当> --reason <理由>` は、文書1つまたはフォルダ（配下の文書すべて）を移動・リネームします。
 
-- sourcesの中の原本を移動します。フォルダは中の文書でないファイルごと移動します。移動先に別のファイルがあれば拒否します。原本を先にエクスプローラーやGitで動かしていた場合は、新しいパスにある原本を使います（応答の `original` が `already_moved`）。大文字小文字だけの変更もできます。
+- sourcesの中の原本を移動します。フォルダは中の文書でないファイルごと移動します。移動先に別のファイルがあれば拒否します。文書1つの移動先は、ファイル名まで含む新しい文書IDです。形式は拡張子で決まるため、拡張子を変える移動と、拡張子のない移動先は `format_changed` で拒否します（`.htm` と `.html` は互いに変えられます）。原本を先にエクスプローラーやGitで動かしていた場合は、新しいパスにある原本を使います（応答の `original` が `already_moved`）。動かした原本を先に別の文書として取り込んでいても、その文書に編集やレビューなどがなければ取り除き、移動した文書を置きます。大文字小文字だけの変更もできます。
 - `.arp/documents/`・`.arp/changes/` の記録を移動し、`document.yml` の文書IDと原本パス、候補の文書IDを書き換えます。候補が採用済み文書を基にしていれば、移動後の採用済み文書を基にします。
-- 本文のレビューと成形記録、構造解釈のレビューは、移動前に現在の内容に対するものだった場合に限り、移動後の同じ内容に付け替えます（応答の `reviewed`・`structure_review`）。内容は変わらないため、レビューのやり直しは不要です。原本も同時に編集されていた場合は構造解釈のレビューを付け替えず（`lapsed`）、再取込後にレビューします。
+- 本文のレビューと成形記録、構造解釈のレビューは、移動前に現在の内容に対するものだった場合に限り、移動後の同じ内容に付け替えます（応答の `reviewed`・`structure_review`）。内容は変わらないため、レビューのやり直しは不要です。構造解釈のレビューが移動前の内容に対するものでなければ `lapsed` を返します。原本も同時に編集されていた場合は、続く再取込が、変更に応じてレビューを引き継ぐか（`kept`）、やり直しを求めます（`pending`）。
 - registryがあり、その根拠の入力（evidence）が移動する文書を含む場合は、その入力を新しい文書IDで取り込んだ場合と同じ内容の入力に置き換え、引用している記録の evidence を付け替えます。文書の版と引用する文字列は変わらないため承認は維持します。1つのリビジョンとして `--actor`・`--reason` を記録し、`last_change.moved_documents` に旧ID→新ID、`last_change.repointed` に付け替えた記録を残します。初回登録の判断記録（archive の judgments）が参照する入力は残します。
-- 未完了のworkflow（`.arp/work/workflow/`）の入力が移動する文書を含む場合は拒否します。workflowは開始時の入力を持ち続け、完了後の確定結果は旧IDを引用するためです。先に完了させてください。完了済みのworkflowが含む場合は応答の `workflows` に示します。
+- 進行中のworkflow（`.arp/work/workflow/`）の入力が移動する文書を含む場合は拒否します。workflowは開始時の入力を持ち続け、完了後の確定結果は旧IDを引用するためです。先に完了させてください。続けない実行は、利用者がその実行のフォルダ（`.arp/work/workflow/<run-id>/`。Git対象外）を削除すれば移動できます。終わったworkflow（完了・`needs_decision`）と、別の版のarp4で始めたためこの実行ファイルでは続けられないworkflowが含む場合は拒否せず、応答の `workflows` に示します。`documents remove`・`documents supersede` も同じです。
 - 途中の手順が失敗した場合は、原本・記録・registryを移動前の状態に戻します。
 - 検索索引は次の検索が自動で更新します。
 - HTMLのページを別のフォルダへ移動し、そのページが相対パスで画像を指している場合は、応答の `reimport` に示します。画像の読み先が変わるため `documents import <パス> --force` で取り込み直します。
 
-`documents import <フォルダ>` は、記録のない新しいパスの原本が、原本の見つからない1つの文書が取り込んだときと同じバイト列である場合、手で移動した原本とみなして取り込まず、`moved`（`from`・`to`）として返します。別文書として取り込むと移動で引き継げなくなるためです。同じ内容の原本が複数ある場合は推測せず、通常どおり取り込みます。
+`documents import` は、記録のない新しいパスの原本が、原本の見つからない1つの文書が取り込んだときと同じバイト列である場合、手で移動した原本とみなして取り込まず、`moved`（`from`・`to`）として返します。ファイルを直接指定したときは `original_moved` で拒否します。別文書として取り込むと移動で引き継げなくなるためです。同じ内容の新しい原本がsourcesに複数ある場合は推測せず、通常どおり取り込みます。
 
 `documents remove <文書IDまたはフォルダ>` は文書と候補の記録を削除します。原本が残っている文書の削除は拒否し、`--delete-originals` を付けると原本も削除します。取り込み後に編集され、取り込んでいない変更を持つ原本は削除を拒否します。registryの記録が削除した文書を引用している場合は `registry_entries` に記録IDと文書を返すので、`spec registry apply` で廃止するか、別の文書を根拠にします。registryの根拠の入力は自己完結しているため、削除後も検証は通ります。
 
 
-Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）と、既存の文書と大文字小文字だけが異なるパスは取込時に拒否します。
+Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）と、既存の文書と大文字小文字だけが異なるパスは取込時に拒否します。フォルダの取り込みでは、使えない名前のファイル・フォルダとリンクを理由付きで `failed` に挙げ、他の原本は取り込みます。
 
 パスの長さは、その clone の実際の場所で判定します。ARP自体は長さの制限なく読み書きします。制限するのは、WindowsでGit管理下にあり、Gitが長いパスを有効にしていない（`core.longpaths` が `true` でない）場合だけです。このとき、原本または記録（`.arp/documents/<文書ID>/` 以下）の絶対パスがファイル258文字・フォルダ247文字（UTF-16の単位数）を超える原本は取込と `documents move` を拒否し、シート・スライドの追加も `path_too_long` で拒否します。これはGit for Windows 2.45で測った、`git add` とチェックアウトが扱える長さです。超えたファイルは警告1行だけでコミットから漏れるか、取り出せません。Gitの管理外の `.arp/cache/` 等は判定しません。
 
@@ -78,15 +78,15 @@ Windowsで使えない名前（末尾の `.`・空白、`CON` 等の予約名）
 要件・仕様の解釈、除外理由、レビューは機械的に再生成できるとは限らないため、共有データとして保持します。
 
 原本・コード・`.arp/` の共有データをGit管理します。過去版の全体コピー、原本スナップショット、独自の変更履歴配列は保存しません。現在の項目または判断が参照する抽出入力は根拠として必要なため保持します。過去状態の根拠はそのGitコミットで確認します。
-ARPは自動コミットしません。`work/` の実行ログ・再開情報と `log/` の操作ログはローカルの記録で、共有すべき判断の唯一の保存先にしないでください。
+ARPは自動コミットしません。`work/` の実行ログ・再開情報と `log/` の操作ログはローカルの記録で、共有すべき判断の唯一の保存先にしないでください。強制終了したコマンドの変更を次のコマンドが元に戻すための写しも `work/` に置くので、途中で止まった直後に `work/` を削除しないでください。
 
 ## 操作ログ
 
-文書を変更したコマンドは、終了時に `.arp/log/operations-<年>-<月>.jsonl` へ1行ずつ記録されます。誰がいつ何を実行し、どう終わったかを、あとから確かめるための記録です。
+文書を変更したコマンドは、終了時に `.arp/log/operations-<年>-<月>.jsonl` へ1行ずつ記録されます。途中で強制終了したコマンドは、次のコマンドが記録します。誰がいつ何を実行し、どう終わったかを、あとから確かめるための記録です。
 
 ```text
 arp4 documents log                 # 新しい順に一覧
-arp4 documents log 設計/仕様.xlsx    # その文書（フォルダーIDならその下の文書）を名指ししたコマンドだけ
+arp4 documents log 設計/仕様.xlsx    # その文書、その下の文書、それを含むフォルダーを名指ししたコマンドだけ
 arp4 documents log --outcome refused --outcome failed   # 拒否・失敗で終わったものだけ
 arp4 documents log --session <セッション>   # 1つのセッションのコマンドだけ
 arp4 documents log --since 2026-12-10      # その時刻（UTC の日付、または日時）以降だけ
@@ -95,19 +95,21 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 
 | 項目 | 内容 |
 |---|---|
-| `at` | コマンドが終了した時刻（UTC、秒まで） |
+| `at` | コマンドが終了した時刻（UTC、秒まで）。`interrupted` の記録では、終了した時刻が分からないので、始めた時刻 |
 | `command`・`arguments` | 実行したコマンドと、そのコマンドライン。500文字を超える引数はそこで切ります。文書の本文などを運ぶ引数の値は記録しません（下記） |
-| `document` | コマンドが名指しした文書ID |
-| `actor` | 実行者。`--reviewer`・`--actor`・`--approved-by` の値、なければ環境変数 `ARP4_ACTOR` |
+| `document` | コマンドが名指しした文書かフォルダーのID。原本のパスや `.arp/documents/<文書ID>` で名指しした場合も、文書IDで記録します。全部の文書を対象にしたコマンド（`--all`、`sources` のフォルダー全体の取り込みなど）には入らないので、IDを指定した一覧には出ません。移動した文書の移動前の記録は、移動元のIDで調べます |
+| `other_documents` | ほかに名指しした文書ID。`move` の移動先、`supersede` の `--by`、`versions` に並べた残りの版、変換で拡張子が変わった後のID |
+| `actor` | 実行者。`--reviewer`・`--actor`・`--approved-by` の値、なければコマンドに渡したファイルの `actor`（`documents values` と `spec registry apply` の要求、`documents edit` の手順のうち最初に書いたもの、`spec registry init` と `spec semantic finalize --registry` の目録）、`documents apply` は `export` が記録した確認者、どれもなければ環境変数 `ARP4_ACTOR`。名前を受け取るオプションのない編集（`rows`・`format` など）の実行者を残すには、`ARP4_ACTOR` を設定します |
 | `session`・`session_source` | 一連の作業のコマンドをまとめて追うための ID。すべての記録に入ります。呼び出し側が環境変数 `ARP4_SESSION` を設定していればその値（`session_source` は `given`）、設定していなければ CLI が発行した ID（`issued`）です |
 | `run` | `spec workflow` のコマンドが再開した実行（`--run-id`、省略時は `current`）。その実行の履歴（`spec workflow history`）と突き合わせる鍵です |
-| `outcome` | `done`（成功）、`refused`（理由を示して拒否し、何も書いていない）、`failed`（エラーで終了、または `ok: false` の応答） |
+| `outcome` | `done`（成功）、`refused`（`code` のある理由で拒否し、何も書いていない）、`failed`（それ以外のエラーで終了、または `ok: false` の応答。何も書く前に終わったエラーも含む）、`interrupted`（結果を記録する前にプロセスが終わった。変更は済んでいることも、していないこともある） |
 | `code`・`detail` | 拒否のコードと、失敗の説明（あるときだけ） |
-| `milliseconds` | 実行にかかった時間（ミリ秒） |
+| `milliseconds` | 実行にかかった時間（ミリ秒）。`interrupted` の記録にはありません |
 | `schema_version`・`id` | 記録の形式の版と、記録のID |
 | `version` | 実行した arp4 の版 |
 
-- 記録するのは、初期化、取り込み、形式の変換、編集、採用、レビュー、承認、書き戻し、移動、削除、候補の破棄、版の組の回答と引き継ぎ、OCRの語の追加、保護の解除、スキルの導入と更新です。`spec` のコマンドのうち、構造解釈を変えるもの（`spec structure` の init・render・region・review・edit）、workflow の実行を進めるもの（`spec workflow` の init・advance・submit・update・run・recover・retry・record-usage・compact・export）、台帳を変えるもの（`spec registry` の init・apply）も記録します。拒否や失敗で終わった試みも残します。
+- 記録するのは、初期化、取り込み、形式の変換、編集、候補の記録（`record`）、採用、レビュー、承認、構造解釈の保存（`structure-save`）、書き出し候補の作成と確認（`export` の `--out`・`--reviewer`）、書き戻し、移動、削除、候補の破棄、版の組の回答と引き継ぎ、OCRの語の追加、保護の解除、スキルの導入と更新です。`spec` のコマンドのうち、構造解釈を変えるもの（`spec structure` の init・render・region・review・edit）、workflow の実行を進めるもの（`spec workflow` の init・advance・submit・update・run・recover・retry・record-usage・compact・export）、台帳を作る・変えるもの（`spec registry` の init・apply、`spec semantic finalize --registry`）も記録します。拒否や失敗で終わった試みも残します。コマンドラインを読み取れなかったもの（`invalid_arguments`）は残しません。
+- 記録はコマンドの終わりに書きます。強制終了したコマンドは、実行中に `.arp/work/` に置いた控えから、次に実行した変更のコマンドか `documents log` が `interrupted` として記録します。文書と正本台帳の途中までの変更は、次に実行したコマンドが元に戻します。変更を終えたあとに終了したコマンドの変更は残るので、やり直す前に `documents status` で文書を確かめます。`.arp/work/` を削除すると、控えもなくなります。
 - 検索や読み取りだけのコマンドと `--dry-run` は記録しません。
 - パスワードは標準入力から読むので、コマンドラインにもログにも残りません。
 - 文書の本文、数式、返信、外部プログラムへの引数を運ぶオプション（`--text`・`--formula`・`--value1`・`--value2`・`--tooltip`・`--description`・`--json`・`--arg`・`--list`・`--prompt`・`--prompt-title`・`--error`・`--error-title`）の値は、文字数と SHA-256 の先頭（`<22 characters, sha256 …>`）に置き換えて記録します。同じ値なら同じ表記になるので、値を知っていれば照合できます。`--url` の値は、スキームとホストだけを残します。対象や実行者を名指しするオプションと `--reason` の値は、そのまま記録します。
@@ -116,6 +118,7 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 - ログは Git の対象外です。`.arp/.gitignore` の `/log/` で外します。この行は `documents init` が書き、以前に作ったプロジェクトでも、次に記録を書くときに追加します。ログはコマンドを実行した作業フォルダにだけ残り、ほかの利用者の clone には届きません。
 - 以前の版でコミットしたログは、`git rm -r --cached .arp/log` で管理から外します。外すまでは、コミット済みのファイルへの追記が Git の差分に出ます。
 - ログを Git で共有するプロジェクトでは、`.arp/.gitignore` の `/log/` より後ろに `!/log/` の行を足します（`/log/` の行を消しても、次の記録で追加されます）。別々のブランチで増えた行を併合時に両方残すには、`.arp/.gitattributes` に `/log/*.jsonl merge=union` も足します。
+- 書いている途中で終了したコマンドの記録など、読めない行があっても、ほかの記録は読めます。`documents log` は読めない行を `failed` に、ファイル（`file`）・行番号（`line`）・理由（`reason`）で示します。
 - 形式は `operation-record` 契約です（`arp4 documents schema operation-record`）。
 
 意味抽出 workflow は、これとは別に実行ごとの履歴を持ちます（`spec workflow history`）。モデルの呼び出しと、外部からの提出を記録します。操作ログの `run` が同じ実行を指すので、どのコマンドがその履歴を進めたかを突き合わせられます。
@@ -126,7 +129,7 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 
 - 標準エラーに JSON を1行出します。`code` は `operation_log_not_written`、`message` は書けなかった理由、`record` は書けなかった記録そのものです。標準エラーを収集していれば、記録は失われません。
 - コマンド自体が成功していた場合は、終了コード 3 で終わります。標準出力の応答は成功のままです。**変更は済んでいるので、同じコマンドをやり直さないでください。** ログの置き場所（`.arp/log`）に書き込めるようにしてから、作業を続けます。
-- コマンド自体が拒否・失敗で終わった場合の終了コードは、その 2 のままです。
+- コマンド自体が拒否・失敗で終わった場合も、標準エラーに同じ JSON を出します。終了コードは 2 のままです。
 
 ### 監視につなぐ
 
@@ -135,7 +138,7 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 | 接続点 | 得られるもの | 使い方 |
 |---|---|---|
 | ファイル `.arp/log/operations-<年>-<月>.jsonl` | 1行が1つの JSON。追記だけされ、行の形式は `operation-record` 契約で固定 | ログ収集の仕組みでそのまま追う |
-| `arp4 documents log --since <時刻> --summary` | その時刻以降の記録の件数。結果別（`outcomes`）、拒否の理由別（`refusals`）、実行者別（`actors`）、実行者のない件数（`without_actor`）、セッション数（`sessions`） | 定期的に実行し、前回の実行時刻を `--since` に渡して、しきい値と比べる |
+| `arp4 documents log --since <時刻> --summary` | その時刻以降の記録の件数。結果別（`outcomes`）、拒否の理由別（`refusals`）、実行者別（`actors`）、実行者のない件数（`without_actor`）、セッション数（`sessions`）。読めない行があれば `failed` | 定期的に実行し、前回の実行時刻を `--since` に渡して、しきい値と比べる |
 | `arp4 documents log --outcome refused --outcome failed` | 拒否と失敗の記録そのもの | 件数が増えたときに、どのコマンドがなぜ止まったかを読む |
 | 終了コード 3 と標準エラーの `operation_log_not_written` | 記録を書けなかったこと、書けなかった記録 | コマンドを呼ぶ側で終了コードを見る。標準エラーを収集する |
 
@@ -145,6 +148,7 @@ arp4 documents log --since 2026-12-10 --summary   # 一覧の代わりに件数�
 - `refusals` の同じ理由が続けて増える：Agent が同じ拒否を繰り返している。
 - `without_actor`：実行者を名乗らない変更。
 - `outcomes` の `failed`：エラーで終わったコマンド。
+- `outcomes` の `interrupted`：強制終了したコマンド。`--since` は始めた時刻と比べるので、前回の確認より前に始めたものは入りません。`--outcome interrupted` ですべてを読めます。
 
 何を異常とみなすかの判定（しきい値）は ARP では行いません。
 
@@ -156,7 +160,7 @@ sources: docs
 agent_read_format: toon
 ```
 
-`arp4 documents init` が `.arp/config.yml` と内部の `.gitignore` を作成します。原本の配置は `documents init --sources specifications` のように変更できます。初期化で既存の原本、AGENTS.md、エディタ設定は変更しません。
+`arp4 documents init` が `.arp/config.yml` と内部の `.gitignore` を作成します。原本の配置は `documents init --sources specifications` のように変更できます。原本の置き場所はプロジェクトのルートの下のフォルダで、ルート自体は指定できません。初期化で既存の原本、AGENTS.md、エディタ設定は変更しません。
 
 作成する `config.yml` には、変更できる設定をすべて既定値で書き出します。内容は契約 `project-config` の `default` から組み立てるので、契約に設定を追加すると初期の `config.yml` にも現れます。既存の `config.yml` は書き換えません。書かれていない設定は既定値で動作します。
 
@@ -208,14 +212,16 @@ sources: docs
 
 ```yaml
 # .arp/config.yml
-apply_approval: person   # 既定は reviewer
+# 既定は reviewer
+apply_approval: person
 ```
 
 文書の外へ届く編集の扱いは `external_references` で決めます。既定の `refuse` では、別のブックを読む数式、DDEのリンク、関数 `WEBSERVICE`・`IMAGE`・`RTD`・`HYPERLINK`・`CALL`・`REGISTER.ID`、セルからURLへのリンクを書く編集を、保存前に拒否します。開いた人のマシンから情報が送られる経路になるためです。原本に元からある数式とリンクはそのまま残り、行の移動にも付いていきます。`allow` にすると、これらを書けます。利用者が判断して設定し、Agentには書き換えさせません。
 
 ```yaml
 # .arp/config.yml
-external_references: allow   # 既定は refuse
+# 既定は refuse
+external_references: allow
 ```
 
 HTMLのページが相対パスで指す画像ファイルは、取り込み元フォルダ（sources）の中にあるものだけを読みます。画像を別のフォルダに置くときは、そのフォルダを `picture_folders` に書きます。プロジェクト内のフォルダは `.arp/config.yml` に、プロジェクトの外のフォルダ（共有ドライブなど）はGit管理外の `.arp/local.yml` に書きます。`local.yml` はそのマシンだけの設定で、絶対パスや `../` も書けます。存在しないフォルダは無視するので、ほかのマシンではその画像がassetsに入りません。
@@ -237,10 +243,14 @@ sourcesの中で文書として扱わないファイル・フォルダは、`exc
 ```yaml
 # .arp/config.yml
 exclude:
-- '(^|/)旧版/'        # どの階層の「旧版」フォルダも
-- '^draft/$'          # sources直下の draft フォルダだけ
-- '(?i)\.bak\.docx$'  # 拡張子
-- '(^|/)メモ[^/]*$'   # 名前が「メモ」で始まるファイル
+# どの階層の「旧版」フォルダも
+- '(^|/)旧版/'
+# sources直下の draft フォルダだけ
+- '^draft/$'
+# 拡張子
+- '(?i)\.bak\.docx$'
+# 名前が「メモ」で始まるファイル
+- '(^|/)メモ[^/]*$'
 ```
 
 フォルダの取り込みは除外した原本を飛ばし、`skipped` にも挙げません。除外したファイル・フォルダを `documents import` に直接指定したとき、および `documents move` の移動先が除外に該当するときは、一致したパターンを示して拒否します。設定より前に取り込んだ文書が除外に該当する場合、フォルダの取り込みはそれらを `excluded` に挙げます。`documents remove <文書ID>` で記録を削除でき、原本はそのまま残ります（応答の `kept_originals`）。YAMLでは `\` をそのまま書けるよう、パターンを単引用符で囲みます。
@@ -255,12 +265,12 @@ sourcesには、同じ文書の版違いが並ぶことがあります（`基本
 - 各組は `documents`（文書ID、見つけた表記 `markers`、取り込み済みか `imported`）と `basis` を持ちます。`basis` は、違いが日付だけなら `date`、それ以外は `version` です。日付だけが違う名前は連番の別文書（議事録、月報）にも使われるので、取り込み済みの文書の本文が半分以上違う組は候補にしません。取り込み済みの文書が2つ以上あれば `similarity`（隣り合う2文書が共通して持つ本文の行の割合の最小値、0〜1）も返します。
 - 版の間で何が変わったかは `arp4 documents compare <旧版> <新版>` で調べます。名前が似ていない原本も、取り込んでいない原本も比べられます（[2つの原本の比較](documents.md#2つの原本の比較)）。同じ版から別々に編集した2つは、`--base <もとの版>` を付けて比べます。版が3つ以上あるときは、`arp4 documents versions --order <最も古い版>... <最新版>`（枝を合わせた版は `--made <版> --from <もとの版>...`）でもとの版を記録し、`arp4 documents history <版>` でまとめて調べます（[版をまたぐ変更履歴](documents.md#版をまたぐ変更履歴)）。
 - 現行版を決めたら `arp4 documents supersede <旧版> --by <現行版>`（文書IDまたはパス）で記録します。旧版の原本はそのまま残ります。以後、旧版は `exclude` に一致する原本と同じ扱いです。フォルダの取り込みは飛ばして `skipped` にも挙げず、直接の取り込みと、その場所への `documents move` は拒否します。3つ以上の版があるときは、旧版ごとに現行版を指定します。
-- 旧版の採用済み文書が、取り込み直しでは戻らない作業を持つ場合は、その文書を現行版の文書にします。作業とは、記録した構造解釈（`structure`）、現在の内容へのレビュー（`review`）、担当による成形（`formation`）、registryからの引用（`registry`）で、応答の `carried` が該当するものを挙げます。
+- 旧版の採用済み文書が、取り込み直しでは戻らない作業を持つ場合は、その文書を現行版の文書にします。作業とは、記録した構造解釈（`structure`）、現在の内容へのレビュー（`review`）、担当による成形（`formation`）、registryからの引用（`registry`）で、応答の `carried` が該当するものを挙げます。旧版の原本に書き戻していない編集は、行やセルが違う現行版へは引き継げません。編集が残っている間は `edits_not_written` で拒否し、何も変えません。書き戻してから指定し直すか、`--discard` で捨てます。旧版の `.arp/documents/<文書ID>/assets` に、どの操作も使っていないファイルを置いてあるときも拒否します。別の場所へ移してから指定し直します。
   - 記録は現行版の文書IDへ移り、registryの引用も現行版を指します（引用があるときは `--actor` と `--reason` が必要で、registryの改訂に記録します）。
   - 現行版の原本は、その文書の候補として取り込みます。採用済みの内容は旧版のままなので、`documents diff <現行版> --proposal` が版の間の変更を示します。確認してadoptします（候補を編集しなければrecordは不要）。
   - 構造解釈は、2つの版の行・列を値で照合して引き継ぎます（応答の `structure`。照合の方法と引き継ぐ内容は[構造解釈の手引き](document-structure.md)）。Excelでは行・列の識別IDも同じ照合で引き継ぎ、応答の `alignment` が `aligned` になります。シートの名前や並びが違う場合は照合できないので `not_aligned` と理由を返し、識別IDは位置から付け直し、構造解釈の修正記録はセル番地で照合します。
-  - 現行版が先に取り込まれていた場合、作業を持たないその記録は旧版の記録に置き換わります。現行版も作業を持つとき、旧版に未採用の候補があるとき、2つの版の形式が違うときは拒否し、何も変えません。
-- 旧版の採用済み文書が作業を持たない場合は、文書と候補を削除します。`--discard` を付けると、作業を持つ文書も削除します（registryがその文書を引用していれば `registry_entries` に挙げます）。
+  - 現行版が先に取り込まれていた場合、作業を持たないその記録は旧版の記録に置き換わります。現行版も作業（書き戻していない編集を含む）を持つとき、旧版に未採用の候補があるとき、2つの版の形式が違うときは拒否し、何も変えません。
+- 旧版の採用済み文書が作業を持たず、候補も取り込んだままなら、文書と候補を削除します。`--discard` を付けると、作業や編集を持つ文書も削除します（registryがその文書を引用していれば `registry_entries` に挙げます）。どちらの場合も、現行版の文書はその編集を含めてそのまま残ります。
 - 取り消すときは `arp4 documents supersede <旧版> --restore` です。その原本は次の取り込みの対象に戻ります。
 - 候補が別々の文書だった場合は `arp4 documents versions --separate <文書ID>...` で記録します。記録した原本は候補に挙がらなくなります。
 
@@ -272,24 +282,27 @@ sourcesには、同じ文書の版違いが並ぶことがあります（`基本
 
 ```yaml
 # .arp/config.yml
-protected_originals: unprotect   # 既定は skip
+# 既定は skip
+protected_originals: unprotect
 ```
 
 バイナリ形式のOffice文書（`.xls` / `.xlsb` / `.xlt` / `.doc` / `.dot` / `.ppt` / `.pot` / `.pps`）の扱いは `binary_originals` で決めます。既定の `skip` では、importはこれらを取り込まず原本も変えません（フォルダの取り込みでは `skipped` に挙げ、直接指定するとエラーにします）。利用者が承認した原本だけ `documents convert --approved-by <承認者>` でOpen XML形式に変換してから取り込みます。`convert` にすると、importがデスクトップ版Office（Windows）で同じ変換を行ってから取り込みます。変換後のファイルは同じ名前で拡張子だけが変わり（マクロを含むファイルは `.xlsm` / `.docm` / `.pptm`）、元のバイナリ形式のファイルは残りません。変換後のファイルがIRM・秘密度ラベルで暗号化される環境では、`protected_originals: unprotect` も設定した場合だけ保護を解除して取り込み、それ以外は変換をエラーにします。利用者が判断して設定し、Agentには書き換えさせません。
 
 ```yaml
 # .arp/config.yml
-binary_originals: convert   # 既定は skip
+# 既定は skip
+binary_originals: convert
 ```
 
-変換に失敗した原本は元のまま残り、エラー（フォルダでは `failed`）の `stage` に失敗した段階が入ります。`check` は、Officeは保存を終えたのに、保存されたファイルがOpen XMLでなかったことを示します。原本のIRM・秘密度ラベルが引き継がれた場合や、保存時に自動で暗号化する設定・ソフトがある環境で起きます。ARPはこの保護を外さないので、外す権限のあるアカウントでOfficeから保護なしのOpen XML形式で保存し、それを取り込みます。
+変換に失敗した原本は元のまま残り、エラー（フォルダでは `failed`）の `stage` に失敗した段階が入ります。`check` は、Officeは保存を終えたのに、保存されたファイルがOpen XMLでなかったことを示します。原本のIRM・秘密度ラベルが引き継がれた場合や、保存時に自動で暗号化する設定・ソフトがある環境で起きます。利用者が保護の解除も承認した原本は、`documents convert` に `--unprotect` を付けてやり直します。解除できない場合（`stage: unprotect`）や、パスワード・保存時に暗号化するソフトが原因の場合は、外す権限のある人がOfficeから保護なしのOpen XML形式で保存し、それを取り込みます。
 
 PDFのページが描く画像と図のうち、長辺が短辺の20倍を超えるものは、罫線や帯などの飾りとみなして `assets/` に保存しません（保存しなかったページと件数は抽出の注意事項に記録します）。倍率は `assets.max_aspect_ratio` で変えられ、`null` にすると縦横比では除外しません。設定を変えても原本が変わらない文書は再取込されないので、`documents import --force` で取り込み直します。
 
 ```yaml
 # .arp/config.yml
 assets:
-  max_aspect_ratio: 40   # 既定は 20。null で除外しない
+  # 長辺と短辺の比。既定は 20。null で除外しない
+  max_aspect_ratio: 40
 ```
 
 HTMLのページが表示する画像（相対パスで指すファイルとdata URL）とWord文書の画像は、既定で256 MiBまで `assets/` に保存します。これを超える画像は保存も文字の読み取りもせず、抽出の注意事項に挙げます。文書の本文とリンクはそのまま取り込みます。上限は `assets.max_picture_mib`（MiB単位の整数、1〜512）で変えられ、上げたあとは `documents import --force` で取り込み直します。PowerPointとExcelの画像は図形が参照するため、この設定の対象外です。
@@ -297,14 +310,16 @@ HTMLのページが表示する画像（相対パスで指すファイルとdata
 ```yaml
 # .arp/config.yml
 assets:
-  max_picture_mib: 64    # 既定は 256。最大 512
+  # 画像1件のMiB。既定は 256。最大 512
+  max_picture_mib: 64
 ```
 
 テキスト系の原本（`.txt` / `.md` / `.csv` / `.tsv` / `.html` / `.htm`）は、既定で128 MiBまで取り込みます。これを超える原本は取り込まず、フォルダの取り込みでは `failed` にサイズと上限を挙げます。上限は `max_text_original_mib`（MiB単位の整数、1〜512）で変えられます。`documents convert` も、UTF-8にした結果がこの上限を超える原本は変換せず、原本を変えません。上限を上げるほど、大きなページの取り込みにメモリと時間がかかります。目安として、リンクを含む段落が続く100 MiBのHTMLで、取り込みに約35秒、メモリが約1.5 GB、`.arp/documents/` の記録が約330 MiB（いずれも2026-12-07時点）で、どれもおおむね原本の大きさに比例します。取り込み済みの文書の閲覧・編集・書き出しは、あとから上限を下げても続けられます。上げたあとは、取り込めなかった原本をもう一度 `documents import` します。
 
 ```yaml
 # .arp/config.yml
-max_text_original_mib: 256   # 既定は 128。最大 512
+# 原本1件のMiB。既定は 128。最大 512
+max_text_original_mib: 256
 ```
 
 画像の文字の読み取りで使うプロジェクトの語は `.arp/ocr-words.yml` に登録します。形の似た字の取り違えを語で見分けるための一覧で、書き方と候補の出し方は [構造解釈のガイド](document-structure.md) の「文字を読むエンジンの使い分け」にあります。
@@ -315,7 +330,7 @@ ARPは原本と `.arp/` の記録をバイト列のハッシュで照合しま�
 
 設定と保存済み原本参照はリポジトリルートからの相対パスです。絶対パスや `../` による外部の参照は設定に保存しません（マシンごとの `.arp/local.yml` は例外で、Gitで共有しません）。リポジトリを移動しても内部の参照が成立します。CLIに直接指定する実行ファイル等には絶対パスも使えます。
 
-`documents`・`spec workflow`・`spec registry`・`spec semantic` の `--root` はリポジトリルートです。省略時は `.arp/config.yml` を親へ探索し、Gitルート（worktreeの `.git` ファイルも含む）を越えません。`spec structure` の `--root` は省略時に現在のフォルダで、親へは探索しません。
+`documents`・`spec workflow`・`spec registry`・`spec semantic` の `--root` はリポジトリルートです。省略時は `.arp/config.yml` を親へ探索し、Gitルート（worktreeの `.git` ファイルも含む）を越えません。`spec structure` の `--root` は省略時に現在のフォルダで、親へは探索しません。`arp4 upgrade` も省略時は `.arp/config.yml` を親へ探索し、プロジェクトの下のどのフォルダからでもプロジェクト全体をそろえます。見つからなければ現在のフォルダのスキルを対象にし、そこにもスキルがなければ、プロジェクトがないことを伝えて終わります。`skills install` は新しく導入する先を決めるコマンドなので、省略時は現在のフォルダで、親へは探索しません。
 importの相対パスはリポジトリ基準で、そこに存在しない場合は設定のsourcesを基準に探します。原本はsourcesの中に置きます。sourcesの外のファイルは取り込めません。prompt・outやspecの入力引数は起動位置が基準です。管理対象のパスはリンクや外部への脱出を拒否します。
 
 workflowの作業先は `.arp/work/workflow/<run-id>/`、既定IDはcurrentです。出力は `.arp/cache/output/` に固定します。別worktreeとは作業状態を共有しません。

@@ -1,5 +1,5 @@
 description = "Lay a small table in empty cells right of the columns a sheet uses and write it back: it goes where it was asked to, and no column is inserted for it."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"]]
 prompt = """docs/order.xlsx の「受注」シートの空いている H1 から、見出しが「区分」「割引率」の表を新しく置いてください。データは「一般」が 0、「特約」が 0.1、「社内」が 0.2 の3行です。終わったら原本のファイルに反映してください。"""
 

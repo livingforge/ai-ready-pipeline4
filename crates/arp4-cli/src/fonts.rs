@@ -211,14 +211,13 @@ pub struct ElementEmphasis {
 impl ElementEmphasis {
     /// Records the marks in `style`: bold when every run is, each mark every
     /// run shows as true, and in `partial` the characters each mark only some
-    /// show is on; bold only when `style` is not bold already, as a cell's
-    /// format makes it.
+    /// show is on. A cell bold by its format stays bold in `style` though only
+    /// some of its text is, which `partial` tells.
     pub fn mark(&self, style: &mut Value) {
         if self.bold {
             style["bold"] = json!(true);
         }
-        let bold = style["bold"] == true;
-        self.mark_but(style, bold);
+        self.mark_but(style, false);
     }
 
     /// Records the marks in `style` as [`ElementEmphasis::mark`] does, bold
@@ -872,12 +871,13 @@ pub fn ensure_shown(cell: &Value, edits: &[RangeEdit]) -> Result<()> {
         }
         for (key, wanted) in &wanted {
             let shown = if let Some(set) = wanted.as_bool() {
-                let partial = style["partial"][key.as_str()]
-                    .as_array()
-                    .is_some_and(|on| on.iter().any(|at| overlap(range, &at[0], &at[1])));
-                // A cell's own format makes its style bold, whatever its runs show.
-                let every = style[key.as_str()] == true;
-                (every || partial) == set || (every && key == "bold")
+                // A cell bold by its format has the characters that are in
+                // `partial` all the same.
+                let shown = match style["partial"][key.as_str()].as_array() {
+                    Some(on) => on.iter().any(|at| overlap(range, &at[0], &at[1])),
+                    None => style[key.as_str()] == true,
+                };
+                shown == set
             } else if font[key.as_str()] == MIXED {
                 font["runs"].as_array().is_some_and(|runs| {
                     runs.iter()
@@ -1838,8 +1838,8 @@ mod tests {
             json!({"bold":false,"italic":true,
                 "partial":{"bold":[[0,3]],"strike":[[1,3],[4,5]]}})
         );
-        // A shape's text records no bold; a cell bold by its format is bold
-        // as a whole.
+        // A shape's text records no bold; a cell bold by its format stays so
+        // and names the characters that are.
         assert_eq!(
             emphasis.style(),
             Some(json!({"italic":true,"partial":{"strike":[[1,3],[4,5]]}}))
@@ -1848,7 +1848,8 @@ mod tests {
         emphasis.mark(&mut bold);
         assert_eq!(
             bold,
-            json!({"bold":true,"italic":true,"partial":{"strike":[[1,3],[4,5]]}})
+            json!({"bold":true,"italic":true,
+                "partial":{"bold":[[0,3]],"strike":[[1,3],[4,5]]}})
         );
         // Runs all written bold make the text bold.
         for run in &mut runs {

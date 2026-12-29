@@ -65,7 +65,7 @@ arp4 documents search "注文" --document 設計/注文API.md --root C:/project
 arp4 documents search "注文" --document 設計 --root C:/project
 ```
 
-`--document` には文書ID（原本フォルダからの相対パス）か、フォルダを指定します。フォルダは区切りの単位で一致し、`設計` を指定しても `設計書/…` は含みません。
+`--document` には文書ID（原本フォルダからの相対パス）か、フォルダを指定します。フォルダは区切りの単位で一致し、`設計` を指定しても `設計書/…` は含みません。`docs/設計` のような原本のパスでも指定できます。当てはまる採用済みの文書がなければ、0件とせずに拒否し、名前の近い文書や必要な手順を示します。
 
 ## 結果の読み方
 
@@ -123,17 +123,16 @@ arp4 documents search "注文" --document 設計 --root C:/project
 
 ### 一覧で見る（PowerShell）
 
-JSONのままでは読みにくい場合は、PowerShellで表に整形できます。構造解釈のある表の行は `document_id` や `sources` を `tables` 側に持つため、[表を見出し込みで探す](#表を見出し込みで探す)の例を使います。
+JSONのままでは読みにくい場合は、PowerShellで表に整形できます。最初の行は、CLIが返すUTF-8のJSONを文字化けさせずに読むための設定で、PowerShellを開くたびに一度実行します。構造解釈のある表の行は `document_id` や `sources` を `tables` 側に持つため、[表を見出し込みで探す](#表を見出し込みで探す)の例を使います。
 
 ```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $r = arp4 documents search "注文" --root C:/project | ConvertFrom-Json
 $r.items | Select-Object @{n='文書'; e={ $r.documents.($_.document).document_id }},
     @{n='場所'; e={ ($_.sources | ForEach-Object { "$($_.sheet)!$($_.address)" }) -join ',' }},
     text | Format-Table -AutoSize
 $r.page
 ```
-
-日本語が文字化けする場合は、先に `[Console]::OutputEncoding = [Text.Encoding]::UTF8` を実行してください。
 
 ### 結果の並び順
 
@@ -186,21 +185,24 @@ arp4 documents search "在庫照会 タイムアウト" --root C:/project
 
 - 段組みの見出しは `["性能", "タイムアウト"]` のように、上の見出しから順に並びます。
 - 縦に結合した項目名など、別の行にある行見出しがその行にかかる場合は、`row_context` に `{"headers": [...], "text": "..."}` の組で入ります。
-- 空のセルは `""` です。読み取れなかったセルや未確認のセルは `unread` にセル番地ごとの状態が入り、抽出した文字があれば値はその文字です。抽出に文字がないセルと計算結果のない数式のセルは `null` になります。
+- 空のセルは `values` にも `columns` にも載りません。`""` は、結果が空文字列の数式など、空文字列を持つセルです。読み取れなかったセルや未確認のセルは `unread` にセル番地ごとの状態が入り、抽出した文字があれば値はその文字です。抽出に文字がないセルと計算結果のない数式のセルは `null` になります。
 - 入れ子の表では、親の表の見出しが `headings` に、その表が属する親の行の値が見出しとの組で `within` に、外側から順に入ります。
 
 表の行を一覧で見るには、次のようにします。
 
 ```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $r = arp4 documents search "タイムアウト" --root C:/project | ConvertFrom-Json
 $r.items | Where-Object table_ref | ForEach-Object {
     $t = $r.tables.($_.table_ref)
     for ($i = 0; $i -lt $_.values.Count; $i++) {
         [pscustomobject]@{文書 = $r.documents.($t.document).document_id; セル = "$($t.sheet)!$($t.columns[$i])$($_.row)"
-            見出し = $t.column_headers[$i] -join ' / '; 値 = $_.values[$i]}
+            見出し = if ($t.column_headers) { $t.column_headers[$i] -join ' / ' }; 値 = $_.values[$i]}
     }
 } | Format-Table -AutoSize
 ```
+
+見出しの行そのものも結果に入ります。その行には `column_headers` がなく、見出しは空になります。
 
 **見出しとの対応付けには構造解釈が必要です。** 構造解釈は、表のどこが見出しでどこが値かをARPに記録したものです。構造解釈のない表では、行の値だけが検索されます。上の例では、構造解釈がなければ `在庫照会 GET` では見つかっても、`在庫照会 タイムアウト` では見つかりません。構造解釈は通常、arp4スキルでAgentに作成・レビューさせます（[Office・PDFの構造解釈](document-structure.md)）。構造解釈を保存すると、次の検索が先に索引を更新します。
 
@@ -260,7 +262,7 @@ arp4 documents search-formats --root C:/project
 
 ## 件数が多いとき
 
-既定では1回に20件を返します。続きは `page.next_offset` と `revision` を使って取得します。
+既定では1回に20件（`--places` では100件）を返します。続きは `page.next_offset` と `revision` を使って取得します。
 
 ```powershell
 arp4 documents search "注文" --limit 5 --root C:/project
@@ -332,14 +334,14 @@ groups:
 
 | 症状・メッセージ | 対処 |
 |---|---|
-| `search index unavailable; run documents search-refresh --rebuild`（または `invalid search index; …`） | 索引が壊れていて、検索が更新できません。`documents search-refresh --rebuild` を実行します。 |
+| `no document or folder of that ID; …`（`document_not_found`） | `--document` に当てはまる採用済みの文書がありません。メッセージが示す文書ID・手順（取り込み・採用）に従います。 |
 | 原本を直したのに古い内容が出る | 変更した原本を採用し直していません。[結果の状態を確認する](#結果の状態を確認する)を参照してください。サイズと更新日時を変えないツールで書き換えた場合は `search-refresh` を実行します。 |
 | 表の列見出しの語で見つからない | その表に構造解釈がありません。[表を見出し込みで探す](#表を見出し込みで探す)を参照してください。 |
 | `search revision changed; restart at offset 0 without --revision` | ページ送りの途中で索引が更新されました。`--offset` と `--revision` を外して最初から検索し直します。 |
 | `the argument '--full' cannot be used with '--limit <LIMIT>'`（指定順により逆の文言。`--offset` も同様） | `--full` は全件を返すため、件数の指定とは併用できません。どちらかを外します。 |
 | `search query must contain 1..256 characters` | 検索語が空か、長すぎます。書式だけで探す場合は検索語を省きます。 |
 | `unknown color …` | `--color` に指定できない値です。`RRGGBB`、色の系統（`red` など）、テーマの色枠（`accent1` など）、`auto` のいずれかを指定します。 |
-| `ok: false` で `failed` に文書が並ぶ | 一部の文書の検証に失敗し、その文書を除いた結果が返っています。**「該当なし」と判断しないでください。** 該当文書の状態を `documents status` で確認し、直してから検索し直します。 |
-| 索引が壊れた様子がある | `documents search-refresh --rebuild` で索引を作り直します。索引は再生成できるキャッシュなので、作り直しても文書は失われません。 |
+| `ok: false` で `failed` に文書が並ぶ | 一部の文書の検証に失敗し、その文書を除いた結果が返っています。**「該当なし」と判断しないでください。** `reason` が「別のプロセスが使用中」なら、その原本を開いているプログラムを閉じて検索し直します。それ以外は該当文書の状態を `documents status` で確認し、直してから検索し直します。 |
+| 索引が壊れた様子がある | 壊れた索引は検索が自動で作り直します。結果がおかしいときは `documents search-refresh --rebuild` で作り直せます。索引は再生成できるキャッシュなので、文書は失われません。 |
 
 検索の時間を測りたい場合は `documents search` に `--profile` を付けます。検索結果とは別に、処理時間が標準エラーへ1行のJSONで出力されます。項目の意味は[採用済み文書の検索](document-search.md#処理時間の計測)を参照してください。

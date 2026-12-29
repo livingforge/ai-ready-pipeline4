@@ -22,7 +22,7 @@
 - 現行版が決まったら旧版ごとに `documents supersede <旧版> --by <現行版>` を実行する（原本は残り、以後のimportは旧版を飛ばす。取り消しは `documents supersede <旧版> --restore`）。原本を動かす・`documents remove` する・`.arp/versions.yml` を直接編集するのではない。
 - 旧版の文書が作業（記録した構造解釈・レビュー・担当による成形・registryの引用。応答の `carried`）を持つと、その文書が現行版の文書になり、現行版の原本はその候補として取り込まれる。採用データ（検索に出る内容）は `documents adopt <現行版>` まで旧版の内容のまま。`next_actions` の `documents diff <現行版> --proposal` で版の間の変更を確認してから `documents adopt <現行版>` で採用する（この候補はsupersedeが記録済みで、recordは要らない）。
 - 応答の `alignment` が `not_aligned` のとき（シートの名前・並びが違うなど）は行・列を対応付けられていないので、`structure` の `reasons` と `documents status` の `structure_conflicts` を確認する。
-- registryが旧版を引用していて `--actor`・`--reason` を求められたら付けて再実行する。adoptの応答の `registry_entries` は、版の変更で引用箇所が変わったregistryの記録なので、利用者に伝え、captureし直して `spec registry apply` で確認する。
-- `both versions hold work`・`has a proposal`・`another format` で拒否されたら何も変わっていない。利用者に、旧版の作業を捨てる（`--discard`）か2つの文書のまま残すかを尋ねる。`has a proposal` は旧版の原本に採用していない変更があるので、その候補を採用するか捨てるか（`documents discard`）も尋ね、答えまで何もしない。
-- 作業を持たない旧版の文書は削除される（`removed`。`registry_entries` があれば下のremoveと同じく差し替える）。
+- registryが旧版を引用していて `--actor`・`--reason` を求められたら、`--actor` に自分の名前（作業しているAgent）、`--reason` に利用者が現行版を示したことを書いて再実行する（利用者に名前を尋ねない）。adoptの応答の `registry_entries` は、版の変更で引用箇所が変わったregistryの記録なので、利用者に伝え、captureし直して `spec registry apply`（[正本の継続保守](../../arp4-spec/references/registry.md)）で確認する。
+- `edits_not_written`（旧版の原本に書き戻していない編集がある）・`both versions hold work`・`has a proposal`・`another format` で拒否されたら何も変わっていない。`edits_not_written` は `next_actions` で編集を確かめ、旧版の原本へ書き戻すか捨てるかを利用者に尋ねる。ほかは利用者に、旧版の作業を捨てる（`--discard`）か2つの文書のまま残すかを尋ねる。`has a proposal` は旧版の原本に採用していない変更があるので、その候補を採用するか捨てるか（`documents discard`）も尋ね、答えまで何もしない。
+- 作業も編集も持たない旧版の文書は削除される（`removed`。`registry_entries` があれば、[取り込みと採用](import.md) の `documents remove` と同じく差し替える）。
 - 別々の文書だった組（`basis: date` は議事録・月報の連番にも付く）は `documents versions --separate <文書ID>...` で候補から外す。supersede済みの原本をimportすると `is superseded by` で拒否されるので、現行版のほうを使う。

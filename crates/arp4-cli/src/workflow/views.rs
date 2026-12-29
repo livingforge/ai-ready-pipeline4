@@ -1,5 +1,14 @@
 use super::*;
 
+/// A source as the packet of its document names it, with the sheet and the
+/// cell it is in when it is of a workbook.
+#[derive(Clone)]
+struct SourceName {
+    document: String,
+    alias: String,
+    cell: Option<(String, String)>,
+}
+
 impl Workflow {
     /// Agent-facing task row: the short reference, progress fields and structured
     /// diagnostics. Artifact digests and the escaped error text stay in state.json.
@@ -31,6 +40,9 @@ impl Workflow {
             "next_actions":self.next_actions(),"quality":quality,"provenance":self.provenance_summary(),"run_id":self.run_id(),"notices":self.notices(),"exports":self.state.exports,"escalation":escalation,"drafts":self.state.drafts.as_object().map(|d| d.keys().map(|name| format!("{}/draft/{name}", self.working_dir())).collect::<Vec<_>>()),"runs":self.state.runs.len(),
             "concerns":self.concerns(None, quality["diagnostics"].as_array().map(Vec::as_slice).unwrap_or_default())?,
             "references":{"count":self.state.references.as_object().map_or(0, |r|r.len()),"details_command":"read --task <task_ref> --pointer references"}});
+        for key in ["quality", "concerns"] {
+            self.name_sources(&mut status[key])?;
+        }
         // Absent means empty here; tasks and next_actions stay visible even when empty.
         status["review_plan"] = json!(self.state.review_plan);
         status.as_object_mut().unwrap().retain(|key, value| {
@@ -89,6 +101,95 @@ impl Workflow {
         }
         fields.insert("details_command".into(), json!("status"));
         Ok(status)
+    }
+    /// Names each source that a diagnostic in `value` gives by its stored ID
+    /// as the packet of its document does (`s<n>`), with its sheet and cell:
+    /// the ID is in nothing an agent reads, and a location counts the sheets
+    /// in the order of the workbook, not of the packet's tables.
+    pub(super) fn name_sources(&self, value: &mut Value) -> Result<()> {
+        fn walk(
+            value: &mut Value,
+            names: &mut dyn FnMut(&str) -> Result<Option<SourceName>>,
+        ) -> Result<()> {
+            match value {
+                Value::Object(fields) => {
+                    if let Some(id) = fields.get("source").and_then(Value::as_str)
+                        && let Some(name) = names(id)?
+                    {
+                        fields.insert("source".into(), json!(name.alias));
+                        if let Some((sheet, cell)) = name.cell {
+                            fields.entry("sheet").or_insert(json!(sheet));
+                            fields.entry("cell").or_insert(json!(cell));
+                        }
+                    }
+                    // Aliases of several documents tell which each is of.
+                    let several = fields
+                        .get("documents")
+                        .and_then(Value::as_array)
+                        .is_some_and(|documents| documents.len() > 1);
+                    for id in fields
+                        .get_mut("sources")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = id.as_str().map(&mut *names).transpose()?.flatten() {
+                            *id = json!(if several {
+                                format!("{}/{}", name.document, name.alias)
+                            } else {
+                                name.alias
+                            });
+                        }
+                    }
+                    for value in fields.values_mut() {
+                        walk(value, names)?;
+                    }
+                }
+                Value::Array(values) => {
+                    for value in values {
+                        walk(value, names)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        // Read when the first ID is met.
+        let mut known: Option<foldhash::HashMap<String, SourceName>> = None;
+        walk(value, &mut |id| {
+            if id.len() != 64 {
+                return Ok(None);
+            }
+            if known.is_none() {
+                let indexed = self.indexed_input()?;
+                let input = indexed.get();
+                let documents: BTreeSet<&str> = input
+                    .input
+                    .sources
+                    .iter()
+                    .map(|source| source.document.as_str())
+                    .collect();
+                let mut names = foldhash::HashMap::default();
+                for document in documents {
+                    for (row, source) in input.rows(document)?.into_iter().enumerate() {
+                        let cell = source
+                            .context
+                            .as_ref()
+                            .map(|context| (context.sheet.clone(), context.cell.clone()));
+                        names.insert(
+                            source.id.clone(),
+                            SourceName {
+                                document: document.to_owned(),
+                                alias: format!("s{}", row + 1),
+                                cell,
+                            },
+                        );
+                    }
+                }
+                known = Some(names);
+            }
+            Ok(known.as_ref().unwrap().get(id).cloned())
+        })
     }
     /// The run identifier is the working directory name under .arp/work/workflow.
     pub(super) fn run_id(&self) -> String {

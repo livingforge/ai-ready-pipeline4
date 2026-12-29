@@ -284,6 +284,7 @@
             "operations": {"$ref": "#/$defs/ids"},
             "moved": {"type": "integer", "minimum": 0},
             "review": {"enum": ["kept", "pending", "not_reviewed"]},
+            "as_inferred": {"const": true, "description": "Given when nobody had recorded an interpretation of the version before: what was carried is what ARP inferred of it, no work of a reader an import must keep."},
             "reasons": {"type": "array", "items": {"$ref": "#/$defs/text"}},
             "affected": {"type": "array", "items": {"type": "object", "additionalProperties": false,
               "required": ["kind", "id", "reason"], "properties": {

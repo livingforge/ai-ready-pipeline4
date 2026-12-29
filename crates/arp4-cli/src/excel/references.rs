@@ -158,12 +158,27 @@ impl Area {
         Ok(reference.area())
     }
 
+    pub(super) fn of(columns: (u32, u32), rows: (u32, u32)) -> Self {
+        Self {
+            columns: Some(columns),
+            rows: Some(rows),
+        }
+    }
+
     pub(super) fn first_column(&self) -> u32 {
         self.columns.map_or(1, |(start, _)| start)
     }
 
     pub(super) fn first_row(&self) -> u32 {
         self.rows.map_or(1, |(start, _)| start)
+    }
+
+    pub(super) fn last_column(&self) -> u32 {
+        self.columns.map_or(MAX_COLUMN, |(_, end)| end)
+    }
+
+    pub(super) fn last_row(&self) -> u32 {
+        self.rows.map_or(MAX_ROW, |(_, end)| end)
     }
 
     pub(super) fn render(&self) -> Result<String> {
@@ -195,14 +210,23 @@ pub(super) fn map_area(area: Area, operations: &[&StructuralOperation]) -> Resul
 /// Maps a merged range; `None` when it is deleted or shrinks to one cell,
 /// which Excel no longer keeps as a merge. Cells shifted in a band through
 /// part of a merge are refused: Excel would take the merge apart.
+/// One taken apart before is dropped there.
 pub(super) fn map_merge(area: Area, operations: &[&StructuralOperation]) -> Result<Option<Area>> {
+    Ok(merge_through(area, operations)?.filter(|mapped| {
+        !(mapped.columns.is_some_and(|(a, b)| a == b) && mapped.rows.is_some_and(|(a, b)| a == b))
+    }))
+}
+
+/// [`map_merge`], giving the one cell a merge shrinks to.
+pub(super) fn merge_through(
+    area: Area,
+    operations: &[&StructuralOperation],
+) -> Result<Option<Area>> {
     let mut areas = vec![area];
     for operation in operations {
         areas = areas_through(areas, operation, false, Straddle::Refuse)?;
     }
-    Ok(areas.pop().filter(|mapped| {
-        !(mapped.columns.is_some_and(|(a, b)| a == b) && mapped.rows.is_some_and(|(a, b)| a == b))
-    }))
+    Ok(areas.pop())
 }
 
 /// The ranges the cells of the format range `area` take after `operations`:
@@ -229,13 +253,17 @@ pub(super) fn map_format_area(
 }
 
 /// A part of the cells a copy pasted: how far its first cell lies right of
-/// and below the first cell pasted, and where it is now.
+/// and below the first cell pasted, and where it is now. Or cells inserted
+/// since that are made like some of those: then all its columns, or all its
+/// rows, are like the one `right`, or `down`, tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Piece {
     pub(super) right: u32,
     pub(super) down: u32,
     pub(super) columns: (u32, u32),
     pub(super) rows: (u32, u32),
+    /// Whether its columns, and its rows, are inserted ones like one line.
+    pub(super) alike: (bool, bool),
 }
 
 impl Piece {
@@ -246,16 +274,36 @@ impl Piece {
         }
     }
 
-    /// The cells pasted here, of those copied from `source` on.
+    /// Whether its cells are inserted ones made like cells pasted.
+    pub(super) fn inserted(&self) -> bool {
+        self.alike.0 || self.alike.1
+    }
+
+    /// The cells pasted here, of those copied from `source` on; of cells
+    /// inserted since, those they are made like.
     pub(super) fn copied_from(&self, source: Area) -> Area {
         let (column, row) = (
             source.first_column() + self.right,
             source.first_row() + self.down,
         );
+        let last = |first: u32, span: (u32, u32), alike: bool| {
+            first + if alike { 0 } else { span.1 - span.0 }
+        };
         Area {
-            columns: Some((column, column + self.columns.1 - self.columns.0)),
-            rows: Some((row, row + self.rows.1 - self.rows.0)),
+            columns: Some((column, last(column, self.columns, self.alike.0))),
+            rows: Some((row, last(row, self.rows, self.alike.1))),
         }
+    }
+
+    /// How far right of and below the first cell copied the cell is that the
+    /// one at `column` and `row` here is pasted from, or made like.
+    pub(super) fn offsets(&self, column: u32, row: u32) -> (u32, u32) {
+        let from =
+            |offset: u32, position: u32, alike: bool| offset + if alike { 0 } else { position };
+        (
+            from(self.right, column - self.columns.0, self.alike.0),
+            from(self.down, row - self.rows.0, self.alike.1),
+        )
     }
 
     /// The part of it at `span` of its rows or columns, moved to begin at
@@ -263,14 +311,57 @@ impl Piece {
     fn part(self, rows: bool, span: (u32, u32), to: u32) -> Self {
         let mut part = self;
         let size = span.1 - span.0;
-        let (offset, over) = if rows {
-            (&mut part.down, &mut part.rows)
+        let (offset, over, alike) = if rows {
+            (&mut part.down, &mut part.rows, self.alike.1)
         } else {
-            (&mut part.right, &mut part.columns)
+            (&mut part.right, &mut part.columns, self.alike.0)
         };
-        *offset += span.0 - over.0;
+        if !alike {
+            *offset += span.0 - over.0;
+        }
         *over = (to, to + size);
         part
+    }
+
+    /// The cells `insertion` inserts that are made like cells of it, where it
+    /// is before: `like` names the lines the inserted ones are made like, one
+    /// after another and again from the first, none for one like no line.
+    fn made_like(self, insertion: &StructuralOperation, like: &[Option<u32>]) -> Vec<Self> {
+        let rows = insertion.row_operation();
+        let (across, along) = if rows {
+            (self.columns, self.rows)
+        } else {
+            (self.rows, self.columns)
+        };
+        let band = insertion.band.unwrap_or((1, u32::MAX));
+        let reached = (across.0.max(band.0), across.1.min(band.1));
+        if reached.0 > reached.1 {
+            return vec![];
+        }
+        let piece = self.part(!rows, reached, reached.0);
+        let last = insertion.at + insertion.count - 1;
+        let mut made = vec![];
+        for (first, line) in (insertion.at..=last).zip(like) {
+            let Some(line) = line.filter(|line| (along.0..=along.1).contains(line)) else {
+                continue;
+            };
+            let mut start = first;
+            while start <= last {
+                let mut inserted = piece.part(rows, (line, line), start);
+                // Lines all like one are one piece.
+                let end = if like.len() == 1 { last } else { start };
+                if rows {
+                    inserted.rows = (start, end);
+                    inserted.alike.1 = true;
+                } else {
+                    inserted.columns = (start, end);
+                    inserted.alike.0 = true;
+                }
+                made.push(inserted);
+                start = end + like.len() as u32;
+            }
+        }
+        made
     }
 
     /// The pieces `operation` leaves of it.
@@ -339,6 +430,18 @@ pub(super) fn pasted_pieces(
     to: Area,
     operations: &[&StructuralOperation],
 ) -> Result<Vec<Piece>> {
+    pasted_and_like(copied, to, operations, |_| vec![])
+}
+
+/// The [`pasted_pieces`], and the cells inserted since that are made like
+/// them: `like` names, for the insertion of that index, the lines of its axis
+/// the inserted ones are made like in turn, where they are before it.
+pub(super) fn pasted_and_like(
+    copied: Area,
+    to: Area,
+    operations: &[&StructuralOperation],
+    like: impl Fn(usize) -> Vec<Option<u32>>,
+) -> Result<Vec<Piece>> {
     let size = |span: Option<(u32, u32)>| span.map_or(0, |(first, last)| last - first);
     let (column, row) = (to.first_column(), to.first_row());
     let mut pieces = vec![Piece {
@@ -346,10 +449,17 @@ pub(super) fn pasted_pieces(
         down: 0,
         columns: (column, column + size(copied.columns)),
         rows: (row, row + size(copied.rows)),
+        alike: (false, false),
     }];
-    for operation in operations {
+    for (index, operation) in operations.iter().enumerate() {
+        let like = if operation.insertion() {
+            like(index)
+        } else {
+            vec![]
+        };
         let mut left = vec![];
         for piece in pieces {
+            left.extend(piece.made_like(operation, &like));
             left.extend(piece.through(operation)?);
         }
         pieces = left;
@@ -403,15 +513,130 @@ pub(super) fn map_sqref(
 ) -> Result<Option<String>> {
     let mut mapped = vec![];
     for part in text.split_whitespace() {
-        let mut areas = vec![Area::parse(part)?];
-        for operation in operations {
-            areas = areas_through(areas, operation, formatting, Straddle::Split)?;
-        }
-        for area in areas {
+        let area = Area::parse(part)?;
+        for area in map_parts(area, operations.iter().copied(), formatting)? {
             mapped.push(area.render()?);
         }
     }
     Ok((!mapped.is_empty()).then(|| mapped.join(" ")))
+}
+
+/// Where `operations` leave the cells of `area`, in several parts where cells
+/// shifted in a band reach part of it.
+pub(super) fn map_parts<'o>(
+    area: Area,
+    operations: impl IntoIterator<Item = &'o StructuralOperation>,
+    formatting: bool,
+) -> Result<Vec<Area>> {
+    let mut areas = vec![area];
+    for operation in operations {
+        areas = areas_through(areas, operation, formatting, Straddle::Split)?;
+    }
+    Ok(areas)
+}
+
+/// The rows or columns the band of `operation` holds of `across`, those of a
+/// range beside the axis it moves: all, some or none.
+fn band_holds(across: (u32, u32), operation: &StructuralOperation) -> (bool, bool) {
+    operation.band.map_or((true, true), |(first, last)| {
+        (
+            across.0 <= last && first <= across.1,
+            first <= across.0 && across.1 <= last,
+        )
+    })
+}
+
+/// Cells a range left by `operations` has some of, if it held one of `area`
+/// before them and any of its cells beside that are left. Where the cells are
+/// deleted, those are the ones that came together there.
+pub(super) fn neighborhood<'o>(
+    area: Area,
+    operations: impl IntoIterator<Item = &'o StructuralOperation>,
+) -> Area {
+    let (c0, c1, r0, r1) = super::cell_objects::bounds(area);
+    let (mut columns, mut rows) = ((c0, c1), (r0, r1));
+    for operation in operations {
+        let (along, across, max) = if operation.row_operation() {
+            (&mut rows, columns, MAX_ROW)
+        } else {
+            (&mut columns, rows, MAX_COLUMN)
+        };
+        let (meets, whole) = band_holds(across, operation);
+        if !meets {
+            continue;
+        }
+        let (start, end) = *along;
+        let (at, count) = (operation.at, operation.count);
+        let past = at.saturating_add(count);
+        let mut moved = if let OperationKind::MoveColumns { to } = operation.kind {
+            let (first, last) = (at.min(to), at.max(to).saturating_add(count - 1));
+            if start <= last && first <= end {
+                (start.min(first), end.max(last))
+            } else {
+                (start, end)
+            }
+        } else if operation.insertion() {
+            let down = |line: u32| {
+                if line >= at {
+                    line.saturating_add(count)
+                } else {
+                    line
+                }
+            };
+            (down(start), down(end))
+        } else {
+            let up = |line: u32, deleted: u32| match line {
+                _ if line < at => line,
+                _ if line < past => deleted,
+                _ => line - count,
+            };
+            let (start, end) = (up(start, at), up(end, at - 1));
+            (start.min(end), start.max(end))
+        };
+        if !whole {
+            moved = (moved.0.min(start), moved.1.max(end));
+        }
+        *along = (moved.0.clamp(1, max), moved.1.clamp(1, max));
+    }
+    Area {
+        columns: Some(columns),
+        rows: Some(rows),
+    }
+}
+
+/// Where `area` was before `operations`; none when they inserted its cells.
+pub(super) fn before<'o>(
+    area: Area,
+    operations: impl DoubleEndedIterator<Item = &'o StructuralOperation>,
+) -> Option<Area> {
+    let (c0, c1, r0, r1) = super::cell_objects::bounds(area);
+    let (mut columns, mut rows) = ((c0, c1), (r0, r1));
+    for operation in operations.rev() {
+        let (along, across) = if operation.row_operation() {
+            (&mut rows, columns)
+        } else {
+            (&mut columns, rows)
+        };
+        if !band_holds(across, operation).1 {
+            continue;
+        }
+        let (at, count) = (operation.at, operation.count);
+        let back = |line: u32, inserted: u32| match operation.kind {
+            OperationKind::MoveColumns { to } => moved_column(line, to, count, at),
+            _ if line < at => line,
+            _ if !operation.insertion() => line.saturating_add(count),
+            _ if line < at.saturating_add(count) => inserted,
+            _ => line - count,
+        };
+        *along = (back(along.0, at), back(along.1, at - 1));
+        if along.0 > along.1 {
+            return None;
+        }
+    }
+    Some(Area {
+        columns: Some(columns),
+        rows: Some(rows),
+    })
 }
 
 /// The operations as the range `area` meets them, in order: whole rows and
@@ -504,6 +729,17 @@ enum Straddle {
     Refuse,
 }
 
+/// Whether the merge `area` was taken apart before `operation`.
+fn taken_apart(area: Area, operation: &StructuralOperation) -> Result<bool> {
+    let span = super::painting::span_of(area)?;
+    for range in &operation.unmerged {
+        if super::painting::inside(span, super::painting::span_of(Area::parse(range)?)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Maps `areas` through one operation. Whole rows or columns map each area
 /// on the operation's axis. Cells shifted in a band move an area the band
 /// holds across, leave alone one it misses or that ends before them, and
@@ -557,6 +793,7 @@ fn areas_through(
             continue;
         }
         match straddle {
+            Straddle::Refuse if taken_apart(area, operation)? => {}
             Straddle::Refuse => bail!(
                 "the cells {} shifts reach only part of the merged range {}, which Excel would take apart; take the merge apart first (documents format --unmerge), or shift cells across the whole merge",
                 operation.id,
@@ -751,10 +988,6 @@ fn reference_ends(rest: &str) -> bool {
 enum Replacement {
     Keep,
     Text(String),
-    /// The reference as it is, after another sheet prefix.
-    Prefixed(String),
-    /// Another text in place of the reference and its sheet prefix.
-    Whole(String),
     Deleted,
 }
 
@@ -767,10 +1000,43 @@ enum Target {
     Opaque,
 }
 
+/// The sheets written before a `!` that are of the workbook itself: one, or
+/// the first and the last of those a 3-D reference spans.
+struct Sheets {
+    first: String,
+    last: Option<String>,
+}
+
+/// What becomes of the [`Sheets`] before a `!`.
+enum Placed {
+    Keep,
+    /// Written so, up to the `!`.
+    Prefix(String),
+    /// Gone: the reference or the name after it reads `#REF!`.
+    Gone,
+}
+
+/// `formula` with the sheets it names given to `place`: those of its cells
+/// and ranges, of its 3-D references (`First:Last!A1`) and of the names of a
+/// sheet (`Sheet!Name`).
+fn place_sheets(formula: &str, mut place: impl FnMut(&Sheets) -> Result<Placed>) -> Result<String> {
+    transform_placed(formula, &mut place, |_, _| Ok(Replacement::Keep))
+}
+
 /// Calls `visit` for every cell, range, column or row reference outside string
 /// literals, structured references and error values.
 fn transform(
     formula: &str,
+    visit: impl FnMut(&Target, Reference) -> Result<Replacement>,
+) -> Result<String> {
+    transform_placed(formula, &mut |_| Ok(Placed::Keep), visit)
+}
+
+/// [`transform`], the sheets before each `!` given to `place` first
+/// ([`place_sheets`]); `visit` sees the references whose sheets it keeps.
+fn transform_placed(
+    formula: &str,
+    place: &mut dyn FnMut(&Sheets) -> Result<Placed>,
     mut visit: impl FnMut(&Target, Reference) -> Result<Replacement>,
 ) -> Result<String> {
     let mut output = String::with_capacity(formula.len());
@@ -785,8 +1051,6 @@ fn transform(
         match visit(target, reference)? {
             Replacement::Keep => output.push_str(&format!("{prefix}{raw}")),
             Replacement::Text(text) => output.push_str(&format!("{prefix}{text}")),
-            Replacement::Prefixed(other) => output.push_str(&format!("{other}{raw}")),
-            Replacement::Whole(text) => output.push_str(&text),
             Replacement::Deleted => output.push_str(&format!("{prefix}#REF!")),
         }
         Ok(())
@@ -843,19 +1107,77 @@ fn transform(
             if let Some(prefix) = SHEET_PREFIX.captures(rest) {
                 let prefix_text = prefix.get(0).unwrap().as_str();
                 let after = &rest[prefix_text.len()..];
+                let quoted = prefix.name("quoted").map(|m| m.as_str());
+                let elsewhere = external || quoted.is_some_and(|q| q.contains('['));
+                // A1:Sheet!B2 is a range up to a cell of one sheet.
+                let range_from = prefix
+                    .name("last")
+                    .and_then(|_| prefix.name("first"))
+                    .map(|first| first.as_str())
+                    .filter(|first| reads_as_reference(first));
+                let sheets = match (quoted, range_from) {
+                    (Some(quoted), _) => {
+                        let names = quoted.replace("''", "'");
+                        match names.split_once(':') {
+                            Some((first, last)) => Sheets {
+                                first: first.to_owned(),
+                                last: Some(last.to_owned()),
+                            },
+                            None => Sheets {
+                                first: names,
+                                last: None,
+                            },
+                        }
+                    }
+                    (None, Some(_)) => Sheets {
+                        first: prefix["last"].to_owned(),
+                        last: None,
+                    },
+                    (None, None) => Sheets {
+                        first: prefix["first"].to_owned(),
+                        last: prefix.name("last").map(|last| last.as_str().to_owned()),
+                    },
+                };
+                let placed = if elsewhere {
+                    Placed::Keep
+                } else {
+                    place(&sheets)?
+                };
+                if !matches!(placed, Placed::Keep) {
+                    if let Some(from) = range_from {
+                        output.push_str(from);
+                        output.push(':');
+                    }
+                    // What the sheets are named for: a reference, or a name.
+                    let named = match parse_reference(after)
+                        .filter(|(_, n)| reference_ends(&after[*n..]))
+                    {
+                        Some((_, length)) => length,
+                        None => match ERROR_LITERAL.find(after) {
+                            Some(error) => error.end(),
+                            None => after.find(|c| !name_char(c)).unwrap_or(after.len()),
+                        },
+                    };
+                    match placed {
+                        Placed::Prefix(prefix) => {
+                            output.push_str(&prefix);
+                            output.push_str(&after[..named]);
+                        }
+                        _ => output.push_str("#REF!"),
+                    }
+                    index += prefix_text.len() + named;
+                    external = false;
+                    continue;
+                }
                 match parse_reference(after).filter(|(_, n)| reference_ends(&after[*n..])) {
                     Some((reference, length)) => {
-                        let quoted = prefix.name("quoted").map(|m| m.as_str());
-                        let opaque = external
+                        let target = if elsewhere
                             || prefix.name("last").is_some()
-                            || quoted.is_some_and(|q| q.starts_with('[') || q.contains(':'));
-                        let target = if opaque {
+                            || sheets.last.is_some()
+                        {
                             Target::Opaque
                         } else {
-                            Target::Sheet(match quoted {
-                                Some(q) => q.replace("''", "'"),
-                                None => prefix["first"].to_owned(),
-                            })
+                            Target::Sheet(sheets.first)
                         };
                         emit(
                             &mut output,
@@ -920,18 +1242,62 @@ pub(super) fn sheet_prefix(name: &str) -> String {
     }
 }
 
-/// `formula` with its references to the sheet `from` naming the sheet `to`,
-/// as Excel writes the formulas of a sheet it copies.
-pub(crate) fn rename_sheet(formula: &str, from: &str, to: &str) -> Result<String> {
+/// The prefix of a 3-D reference to the sheets from `first` to `last`,
+/// quoted together where one of them is ([`sheet_prefix`]).
+fn span_prefix(first: &str, last: &str) -> String {
+    if [first, last]
+        .iter()
+        .any(|name| sheet_prefix(name).starts_with('\''))
+    {
+        format!(
+            "'{}:{}'!",
+            first.replace('\'', "''"),
+            last.replace('\'', "''")
+        )
+    } else {
+        format!("{first}:{last}!")
+    }
+}
+
+/// `formula` with what it names of the sheet `from` alone, its cells and its
+/// names, naming the sheet `to`, as Excel writes the formulas of a sheet it
+/// copies: the 3-D references stay, as the copy is another sheet.
+pub(crate) fn copied_sheet_formula(formula: &str, from: &str, to: &str) -> Result<String> {
     let from = from.to_lowercase();
-    transform(formula, |target, _| {
-        Ok(match target {
-            Target::Sheet(sheet) if sheet.to_lowercase() == from => {
-                Replacement::Prefixed(sheet_prefix(to))
-            }
-            _ => Replacement::Keep,
-        })
+    place_sheets(formula, |sheets| {
+        Ok(
+            if sheets.last.is_none() && sheets.first.to_lowercase() == from {
+                Placed::Prefix(sheet_prefix(to))
+            } else {
+                Placed::Keep
+            },
+        )
     })
+}
+
+/// Whether `formula` names the sheet `sheet`: its cells, its names, or the
+/// end of a 3-D reference.
+pub(crate) fn names_sheet(formula: &str, sheet: &str) -> Result<bool> {
+    let sheet = sheet.to_lowercase();
+    let mut named = false;
+    place_sheets(formula, |sheets| {
+        named |= std::iter::once(&sheets.first)
+            .chain(&sheets.last)
+            .any(|name| name.to_lowercase() == sheet);
+        Ok(Placed::Keep)
+    })?;
+    Ok(named)
+}
+
+/// Whether `formula` holds a 3-D reference, whose cells change with the
+/// sheets between its ends.
+pub(crate) fn spans_sheets(formula: &str) -> Result<bool> {
+    let mut spans = false;
+    place_sheets(formula, |sheets| {
+        spans |= sheets.last.is_some();
+        Ok(Placed::Keep)
+    })?;
+    Ok(spans)
 }
 
 /// Where the rows `first` to `last` moved before the row `at` put the row
@@ -1010,29 +1376,127 @@ pub(crate) fn moved_rows_formula(
     })
 }
 
-/// `formula` with its references to the sheet `sheet`, and to the tables
-/// `tables` (by their names in lowercase) it holds, read `#REF!`, as Excel
-/// writes the formulas of the other sheets when it deletes a sheet.
-pub(crate) fn delete_sheet_references(
-    formula: &str,
-    sheet: &str,
-    tables: &BTreeSet<String>,
-) -> Result<String> {
-    let sheet = sheet.to_lowercase();
-    let formula = transform(formula, |target, _| {
-        Ok(match target {
-            Target::Sheet(name) if name.to_lowercase() == sheet => {
-                Replacement::Whole("#REF!".to_owned())
-            }
-            _ => Replacement::Keep,
-        })
-    })?;
-    if tables.is_empty() {
-        return Ok(formula);
+/// What the sheets deleted and renamed make of the formulas of a workbook, its
+/// charts, rules and names, whatever the number of the sheets.
+#[derive(Default)]
+pub(crate) struct SheetsFollowed {
+    /// The names given to the sheets renamed, none for those deleted, by the
+    /// names they had, in lowercase.
+    changed: BTreeMap<String, Option<String>>,
+    /// The tables the deleted sheets hold, by their names in lowercase.
+    tables: BTreeSet<String>,
+    /// The worksheets before, in order, by the names they are left with.
+    order: Vec<String>,
+    /// Their places in `order`, by the names they had, in lowercase.
+    places: BTreeMap<String, usize>,
+    /// The place of the first sheet kept from each place of `order` on, and of
+    /// the last one kept up to it.
+    kept_from: Vec<Option<usize>>,
+    kept_to: Vec<Option<usize>>,
+}
+
+impl SheetsFollowed {
+    /// The sheets `changed` (the names they had, with the names they are
+    /// given, none for those deleted) of the worksheets `order`, those deleted
+    /// with the tables `tables` (by their names in lowercase).
+    pub(crate) fn new<'a>(
+        order: impl IntoIterator<Item = &'a str>,
+        changed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        tables: BTreeSet<String>,
+    ) -> Self {
+        let changed: BTreeMap<String, Option<String>> = changed
+            .into_iter()
+            .map(|(sheet, name)| (sheet.to_lowercase(), name.map(str::to_owned)))
+            .collect();
+        let (mut names, mut places, mut kept) = (vec![], BTreeMap::new(), vec![]);
+        for (place, sheet) in order.into_iter().enumerate() {
+            let had = sheet.to_lowercase();
+            let given = changed.get(&had);
+            kept.push((given != Some(&None)).then_some(place));
+            names.push(given.cloned().flatten().unwrap_or_else(|| sheet.to_owned()));
+            places.insert(had, place);
+        }
+        let nearest = |next: &mut Option<usize>, place: &Option<usize>| {
+            *next = place.or(*next);
+            Some(*next)
+        };
+        let kept_to = kept.iter().scan(None, nearest).collect();
+        let mut kept_from: Vec<Option<usize>> = kept.iter().rev().scan(None, nearest).collect();
+        kept_from.reverse();
+        Self {
+            changed,
+            tables,
+            order: names,
+            places,
+            kept_from,
+            kept_to,
+        }
     }
-    Ok(map_structured_references(&formula, |table, _| {
-        tables.contains(table).then(|| "#REF!".to_owned())
-    }))
+
+    /// The sheets `renamed`, from and to, whatever others there are.
+    pub(crate) fn renamed<'a>(renamed: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let renamed = renamed.into_iter().map(|(from, to)| (from, Some(to)));
+        Self::new([], renamed, BTreeSet::new())
+    }
+
+    /// `formula` as Excel writes it when it renames and deletes the sheets:
+    /// what names a renamed sheet, its cells, its names and the ends of 3-D
+    /// references, names it so, and what names a deleted one, or a table it
+    /// holds, reads `#REF!`. A 3-D reference ending at a deleted sheet ends at
+    /// the sheet next to it on the side of its other end.
+    pub(crate) fn formula(&self, formula: &str) -> Result<String> {
+        let given = |name: &str| self.changed.get(&name.to_lowercase());
+        let formula = place_sheets(formula, |sheets| {
+            let first = given(&sheets.first);
+            let Some(last_name) = &sheets.last else {
+                return Ok(match first {
+                    None => Placed::Keep,
+                    Some(None) => Placed::Gone,
+                    Some(Some(name)) => Placed::Prefix(sheet_prefix(name)),
+                });
+            };
+            let last = given(last_name);
+            Ok(match (first, last) {
+                (None, None) => Placed::Keep,
+                (Some(None), _) | (_, Some(None)) => {
+                    match self.kept_ends(&sheets.first, last_name) {
+                        None => Placed::Gone,
+                        Some((one, other)) if one == other => {
+                            Placed::Prefix(sheet_prefix(&self.order[one]))
+                        }
+                        Some((first, last)) => {
+                            Placed::Prefix(span_prefix(&self.order[first], &self.order[last]))
+                        }
+                    }
+                }
+                (first, last) => Placed::Prefix(span_prefix(
+                    first.and_then(Option::as_deref).unwrap_or(&sheets.first),
+                    last.and_then(Option::as_deref).unwrap_or(last_name),
+                )),
+            })
+        })?;
+        if self.tables.is_empty() {
+            return Ok(formula);
+        }
+        Ok(map_structured_references(&formula, |table, _| {
+            self.tables.contains(table).then(|| "#REF!".to_owned())
+        }))
+    }
+
+    /// The places of the outermost sheets kept of those from `first` to
+    /// `last`, in that direction; none when all are deleted, or one is no
+    /// worksheet.
+    fn kept_ends(&self, first: &str, last: &str) -> Option<(usize, usize)> {
+        let at = |name: &str| self.places.get(&name.to_lowercase()).copied();
+        let (first, last) = (at(first)?, at(last)?);
+        let inward = |from: usize, to: usize| Some((self.kept_from[from]?, self.kept_to[to]?));
+        if first <= last {
+            inward(first, last).filter(|(first, last)| first <= last)
+        } else {
+            let (last, first) = inward(last, first)?;
+            (last <= first).then_some((first, last))
+        }
+    }
 }
 
 /// `formula` with the tables `renamed` (by their names in lowercase) named
@@ -1359,7 +1823,7 @@ fn bracket_end(text: &str, start: usize) -> usize {
 
 /// Column names named by a structured reference body (`[Col]`, `[[#This Row],[Col]]`,
 /// `[[Col1]:[Col2]]`), unescaped and lowercased; special items are skipped.
-fn structured_columns(body: &str) -> Vec<String> {
+pub(super) fn structured_columns(body: &str) -> Vec<String> {
     let inner = &body[1..body.len().saturating_sub(1).max(1)];
     let items: Vec<&str> = if inner.starts_with('[') {
         let mut items = vec![];
@@ -1724,9 +2188,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -1922,6 +2388,71 @@ mod tests {
         }
     }
 
+    /// The rows, columns and cells inserted like cells pasted are made like
+    /// what was pasted on those: a row like the one before it or like its
+    /// style rows in turn.
+    #[test]
+    fn cells_inserted_like_pasted_ones_are_followed_with_them() {
+        let area = |text: &str| Area::parse(text).unwrap();
+        let insert = |kind, at, count| operation("S", kind, at, count);
+        let rows = |at, count| insert(OperationKind::InsertRows, at, count);
+        let band = |mut shifted: StructuralOperation, band| {
+            shifted.band = Some(band);
+            shifted
+        };
+        for (operations, lines, expected) in [
+            // After the last row pasted, among them, and before the first.
+            (vec![rows(8, 2)], vec![Some(7)], vec!["A3:C3->E8:G9"]),
+            (vec![rows(6, 1)], vec![Some(5)], vec!["A1:C1->E6:G6"]),
+            (vec![rows(5, 1)], vec![Some(4)], vec![]),
+            // Like two style rows in turn, one of them pasted.
+            (
+                vec![rows(8, 3)],
+                vec![Some(7), Some(4)],
+                vec!["A3:C3->E8:G8", "A3:C3->E10:G10"],
+            ),
+            (
+                vec![insert(OperationKind::InsertColumns, 8, 1)],
+                vec![Some(7)],
+                vec!["C1:C3->H5:H7"],
+            ),
+            // Cells after one column of those pasted alone.
+            (
+                vec![band(rows(8, 1), (6, 9))],
+                vec![Some(7)],
+                vec!["B3:C3->F8:G8"],
+            ),
+            // Those inserted move on with later operations.
+            (
+                vec![rows(8, 1), rows(1, 2)],
+                vec![Some(7)],
+                vec!["A3:C3->E10:G10"],
+            ),
+        ] {
+            let later: Vec<_> = operations.iter().collect();
+            let like = |index| {
+                if index == 0 {
+                    lines.clone()
+                } else {
+                    vec![None]
+                }
+            };
+            let pieces = pasted_and_like(area("A1:C3"), area("E5"), &later, like).unwrap();
+            let inserted: Vec<_> = pieces
+                .iter()
+                .filter(|piece| piece.inserted())
+                .map(|piece| {
+                    format!(
+                        "{}->{}",
+                        piece.copied_from(area("A1:C3")).render().unwrap(),
+                        piece.area().render().unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(inserted, expected, "{operations:?}");
+        }
+    }
+
     /// The cells copied are read where they are after the later operations,
     /// which have to leave them together.
     #[test]
@@ -1987,13 +2518,161 @@ mod tests {
             (r#"IF(S!A1="S!A1",1,0)"#, r##"IF(#REF!="S!A1",1,0)"##),
         ] {
             assert_eq!(
-                delete_sheet_references(formula, "S", &tables).unwrap(),
+                deleting(&["S"], &["S"], &tables).formula(formula).unwrap(),
                 expected
             );
         }
         assert_eq!(
-            delete_sheet_references("SUM(Data[x])", "S", &BTreeSet::new()).unwrap(),
+            deleting(&["S"], &["S"], &BTreeSet::new())
+                .formula("SUM(Data[x])")
+                .unwrap(),
             "SUM(Data[x])"
+        );
+    }
+
+    /// 3-D references name the sheets at their ends, and a name of a sheet
+    /// is read after its name: both follow the sheet.
+    #[test]
+    fn sheets_are_renamed_and_deleted_at_the_ends_of_3d_references_and_before_names() {
+        let order = ["Jan", "Data", "Feb", "Q 3"];
+        let none = BTreeSet::new();
+        for (formula, copied, renamed, deleted) in [
+            // One sheet: its cells, and its names.
+            (
+                "Data!A1+Feb!A1",
+                "'N 1'!A1+Feb!A1",
+                "'N 1'!A1+Feb!A1",
+                "#REF!+Feb!A1",
+            ),
+            (
+                "Data!率*'data'!率",
+                "'N 1'!率*'N 1'!率",
+                "'N 1'!率*'N 1'!率",
+                "#REF!*#REF!",
+            ),
+            (
+                "SUM(Data!A:B)",
+                "SUM('N 1'!A:B)",
+                "SUM('N 1'!A:B)",
+                "SUM(#REF!)",
+            ),
+            // The ends of spans; a copy is not among the sheets they span.
+            (
+                "SUM(Jan:Data!A1)",
+                "SUM(Jan:Data!A1)",
+                "SUM('Jan:N 1'!A1)",
+                "SUM(Jan!A1)",
+            ),
+            (
+                "SUM(Data:Feb!A1:B2)",
+                "SUM(Data:Feb!A1:B2)",
+                "SUM('N 1:Feb'!A1:B2)",
+                "SUM(Feb!A1:B2)",
+            ),
+            (
+                "SUM('Data:Q 3'!A1)",
+                "SUM('Data:Q 3'!A1)",
+                "SUM('N 1:Q 3'!A1)",
+                "SUM('Feb:Q 3'!A1)",
+            ),
+            (
+                "SUM(Data:Data!A1)",
+                "SUM(Data:Data!A1)",
+                "SUM('N 1:N 1'!A1)",
+                "SUM(#REF!)",
+            ),
+            (
+                "SUM(Data:無い!A1)",
+                "SUM(Data:無い!A1)",
+                "SUM('N 1:無い'!A1)",
+                "SUM(#REF!)",
+            ),
+            (
+                "SUM(Jan:Feb!A1)",
+                "SUM(Jan:Feb!A1)",
+                "SUM(Jan:Feb!A1)",
+                "SUM(Jan:Feb!A1)",
+            ),
+            (
+                "SUM(Data!#REF!)",
+                "SUM('N 1'!#REF!)",
+                "SUM('N 1'!#REF!)",
+                "SUM(#REF!)",
+            ),
+            // A range up to a cell of the sheet, other workbooks, text.
+            (
+                "SUM(A1:Data!B2)",
+                "SUM(A1:'N 1'!B2)",
+                "SUM(A1:'N 1'!B2)",
+                "SUM(A1:#REF!)",
+            ),
+            (
+                "[1]Data!A1+'[1]Data'!A1",
+                "[1]Data!A1+'[1]Data'!A1",
+                "[1]Data!A1+'[1]Data'!A1",
+                "[1]Data!A1+'[1]Data'!A1",
+            ),
+            (
+                r#""Data!A1"&Data[x]"#,
+                r#""Data!A1"&Data[x]"#,
+                r#""Data!A1"&Data[x]"#,
+                r#""Data!A1"&Data[x]"#,
+            ),
+        ] {
+            assert_eq!(
+                copied_sheet_formula(formula, "Data", "N 1").unwrap(),
+                copied
+            );
+            let renaming = SheetsFollowed::renamed([("Data", "N 1")]);
+            assert_eq!(renaming.formula(formula).unwrap(), renamed);
+            assert_eq!(
+                deleting(&order, &["Data"], &none).formula(formula).unwrap(),
+                deleted
+            );
+            assert_eq!(names_sheet(formula, "data").unwrap(), renamed != formula);
+        }
+    }
+
+    fn deleting(order: &[&str], sheets: &[&str], tables: &BTreeSet<String>) -> SheetsFollowed {
+        SheetsFollowed::new(
+            order.iter().copied(),
+            sheets.iter().map(|sheet| (*sheet, None)),
+            tables.clone(),
+        )
+    }
+
+    /// Several sheets deleted and renamed are followed at once, as one after
+    /// another in any order would be.
+    #[test]
+    fn sheets_changed_together_are_followed_together() {
+        let changed = SheetsFollowed::new(
+            ["A", "B", "C", "D", "E"],
+            [
+                ("B", None),
+                ("C", Some("し 3")),
+                ("D", None),
+                ("E", Some("e")),
+            ],
+            BTreeSet::from(["data".to_owned()]),
+        );
+        for (formula, expected) in [
+            ("A!A1+B!A1+C!A1+E!A1", "A!A1+#REF!+'し 3'!A1+e!A1"),
+            ("SUM(A:E!A1)", "SUM(A:e!A1)"),
+            ("SUM(B:D!A1)", "SUM('し 3'!A1)"),
+            ("SUM(D:B!A1)", "SUM('し 3'!A1)"),
+            ("SUM(B:E!A1)", "SUM('し 3:e'!A1)"),
+            ("SUM(E:B!A1)", "SUM('e:し 3'!A1)"),
+            ("SUM(A:B!A1)", "SUM(A!A1)"),
+            ("SUM(B:B!A1)", "SUM(#REF!)"),
+            ("SUM(A:C!A1,Data[x])", "SUM('A:し 3'!A1,#REF!)"),
+            ("SUM(D:無い!A1)", "SUM(#REF!)"),
+        ] {
+            assert_eq!(changed.formula(formula).unwrap(), expected);
+        }
+        let swapped = SheetsFollowed::renamed([("A", "B"), ("B", "A")]);
+        assert_eq!(
+            swapped.formula("A!A1+B!A1+SUM(A:B!A1)").unwrap(),
+            "B!A1+A!A1+SUM(B:A!A1)"
         );
     }
 }

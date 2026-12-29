@@ -102,8 +102,7 @@ impl SheetFilter {
 
 /// `text` with the number `value` as the attribute `name` of its element.
 fn set_first(text: &str, name: &str, value: u32) -> Result<String> {
-    let end = text.find('>').context("invalid XML element")?;
-    let (opening, rest) = text.split_at(end + 1);
+    let (opening, rest) = xml_opening(text)?;
     Ok(set_xml_attribute(opening, name, &value.to_string())? + rest)
 }
 

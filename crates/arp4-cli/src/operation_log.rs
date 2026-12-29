@@ -2,28 +2,39 @@
 //! documents or the skills installed in it, appended to
 //! `.arp/log/operations-<year>-<month>.jsonl` when the command ends.
 //!
-//! A record tells when the command ended, the command line, the document it
+//! While it runs, a note of it is kept in `.arp/work`, held by a lock the
+//! operating system gives up however the command ends. A note no process
+//! holds is of a command killed before it was recorded: whichever comes next
+//! records that one as `interrupted` ([`record_interrupted`]).
+//!
+//! A record tells when the command ended, the command line, the documents it
 //! named, who it was run for, the session it belongs to, and how it ended.
 //! What the command wrote is in the files it changed, which Git holds; the
 //! record ties those changes to the command and the person. Passwords never
 //! reach a command line (`--password-stdin`), so none is recorded, and the
 //! values of the options that carry a document's text are recorded as their
 //! length and a digest.
-use crate::arguments;
 use crate::cli::{
-    Command, DocumentCommand, OperationCommand, RegistryCommand, ScriptCommand, SkillCommand,
-    SpecCommand,
+    Command, DocumentCommand, Named, OperationCommand, RegistryCommand, ScriptCommand,
+    SemanticCommand, SkillCommand, SpecCommand,
 };
 use anyhow::{Context, Result};
-use arp4_cli::data::{under, validate};
+use arp4_cli::data::{Stage, blank, move_path, transaction, under, validate};
+use arp4_cli::document_structure::StructureCommand;
+use arp4_cli::documents::Store;
 use arp4_cli::project::{LOG_FOLDER, ensure_lines};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    any::Any,
+    collections::HashSet,
     ffi::OsString,
     fs,
     io::{Read, Seek, SeekFrom, Write},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -57,6 +68,8 @@ const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 /// How often a record that could not be appended is tried again, and the
 /// wait before each further try.
 const APPEND_TRIES: u32 = 3;
+/// What the record of a killed command says of how it ended.
+const INTERRUPTED: &str = "the process ended before the command told how it went: what it was to change may be changed or not, so look before running it again";
 const APPEND_WAIT: Duration = Duration::from_millis(100);
 
 /// Whether a documents command changes the project: the documents ARP
@@ -114,17 +127,16 @@ pub(crate) fn changes_documents(command: &DocumentCommand) -> bool {
 }
 
 /// Whether a structure command changes the structure interpretation kept
-/// with a document.
-fn changes_structure(command: &arp4_cli::document_structure::StructureCommand) -> bool {
-    use arp4_cli::document_structure::StructureCommand;
-    matches!(
-        command,
-        StructureCommand::Init { .. }
-            | StructureCommand::Render { .. }
-            | StructureCommand::Region { .. }
-            | StructureCommand::Review { .. }
-            | StructureCommand::Edit { .. }
-    )
+/// with a document, and the document's folder it names; none for the others.
+fn structure_changed(command: &StructureCommand) -> Option<&Path> {
+    match command {
+        StructureCommand::Init { extraction, .. }
+        | StructureCommand::Render { extraction, .. }
+        | StructureCommand::Region { extraction, .. }
+        | StructureCommand::Review { extraction, .. }
+        | StructureCommand::Edit { extraction, .. } => Some(extraction),
+        _ => None,
+    }
 }
 
 /// Whether a workflow command changes the state of its run.
@@ -157,11 +169,277 @@ fn option_value(given: &[String], option: &str) -> Option<String> {
         })
 }
 
+/// A document a command line names.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Document {
+    /// By its ID, or a folder of documents by its own.
+    Id(String),
+    /// By the path of its original, or of a folder of originals.
+    Original(PathBuf),
+}
+
+/// What a command found out of itself that its record tells and its command
+/// line does not.
+struct Told {
+    actor: Option<String>,
+    documents: Vec<String>,
+}
+
+static TOLD: Mutex<Told> = Mutex::new(Told {
+    actor: None,
+    documents: vec![],
+});
+
+/// What the note of a running command holds: its record as far as it is
+/// known, and each thing [`TOLD`] since, a line each.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Noted {
+    Begun {
+        record: Value,
+        documents: Vec<Document>,
+        /// Who it is run for unless something else tells.
+        actor: Option<String>,
+    },
+    Actor(String),
+    Document(String),
+}
+
+/// The note of the running command.
+enum Note {
+    /// To be written once the command has made its project.
+    Waiting(Noted),
+    Kept {
+        file: fs::File,
+        /// Removed when dropped, the file closed before.
+        _folder: Stage,
+    },
+}
+
+static NOTE: Mutex<Option<Note>> = Mutex::new(None);
+
+fn note() -> MutexGuard<'static, Option<Note>> {
+    NOTE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Begins the note of a command running in the project at `root`.
+fn begin_note(root: &Path, first: &Noted) -> Result<Note> {
+    let arp = under(root, ".arp")?;
+    let work = under(root, ".arp/work")?;
+    // Another command that ends removes the folder once it is empty.
+    let made = (0..APPEND_TRIES).find_map(|_| Stage::new_in(&work, &arp).ok());
+    let folder = made.context("make a folder for the note")?;
+    // It has its name once this process holds it.
+    let making = folder.path().join("operation.new");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&making)?;
+    file.try_lock().context("hold the note")?;
+    write_line(&mut file, first)?;
+    let named = folder.path().join(transaction::OPERATION);
+    move_path(&making, &named, "keep the note")?;
+    Ok(Note::Kept {
+        file,
+        _folder: folder,
+    })
+}
+
+fn write_line(file: &mut fs::File, noted: &Noted) -> Result<()> {
+    let mut line = serde_json::to_vec(noted)?;
+    line.push(b'\n');
+    Ok(file.write_all(&line)?)
+}
+
+/// Adds `noted` to the note of the running command, where it has one.
+fn also_note(noted: &Noted) {
+    if let Some(Note::Kept { file, .. }) = &mut *note() {
+        let _ = write_line(file, noted);
+    }
+}
+
+/// Notes the running command in the project at `root`, which it has made.
+pub(crate) fn project_made(root: &Path) {
+    let mut note = note();
+    if let Some(Note::Waiting(first)) = &*note {
+        *note = begin_note(root, first).ok();
+    }
+}
+
+/// Records the commands in the project at `root` whose process ended before
+/// it did: killed, or with the session it ran in. What cannot be read or
+/// recorded now is left to the next command.
+pub(crate) fn record_interrupted(root: &Path) {
+    let Ok(work) = under(root, ".arp/work") else {
+        return;
+    };
+    for folder in transaction::left_folders(&work) {
+        let path = folder.join(transaction::OPERATION);
+        if path.exists() && record_left(root, &path).unwrap_or(false) {
+            let _ = fs::remove_dir_all(&folder);
+            arp4_cli::data::remove_empty_directories(&work, &root.join(".arp"));
+        }
+    }
+}
+
+/// Records the command of the note at `path`; false where it still runs.
+fn record_left(root: &Path, path: &Path) -> Result<bool> {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    // Its command, or another recording it, may have ended meanwhile.
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    // The last line may be cut short.
+    let mut lines = text
+        .lines()
+        .map_while(|line| serde_json::from_str::<Noted>(line).ok());
+    let Some(Noted::Begun {
+        mut record,
+        documents,
+        mut actor,
+    }) = lines.next()
+    else {
+        // Another program changed it: nothing is left to record.
+        return Ok(true);
+    };
+    let mut made = vec![];
+    for line in lines {
+        match line {
+            Noted::Actor(told) => actor = Some(told),
+            Noted::Document(id) => made.push(id),
+            Noted::Begun { .. } => {}
+        }
+    }
+    if is_recorded(root, &record["id"])? {
+        return Ok(true);
+    }
+    name_actor(&mut record, actor);
+    name_documents(&mut record, root, documents, made);
+    record["outcome"] = json!("interrupted");
+    record["detail"] = json!(INTERRUPTED);
+    append(root, &record, SystemTime::now())?;
+    Ok(true)
+}
+
+/// Whether the log holds the record `id`: its command may have ended between
+/// writing it and removing its note. Reads the whole log.
+fn is_recorded(root: &Path, id: &Value) -> Result<bool> {
+    let id = id.as_str().context("the note names no command")?;
+    for path in log_files(root)?.iter().rev() {
+        let text = fs::read(path)?;
+        if text.windows(id.len()).any(|bytes| bytes == id.as_bytes()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Gives `record` the `actor` its command line does not name.
+fn name_actor(record: &mut Value, actor: Option<String>) {
+    if record["actor"].is_null()
+        && let Some(actor) = actor
+    {
+        record["actor"] = json!(actor);
+    }
+}
+
+/// Gives `record` the IDs of the `documents` its command named, first the one
+/// it worked on, and of those it `made`.
+fn name_documents(record: &mut Value, root: &Path, documents: Vec<Document>, made: Vec<String>) {
+    // Looked up now: before its first import a folder is no project.
+    let store = Store::as_left(root).ok();
+    let named = documents.into_iter().filter_map(|document| match document {
+        Document::Id(id) => Some(id_form(&id)),
+        Document::Original(given) => store.as_ref()?.id_at(&given),
+    });
+    let mut seen = HashSet::new();
+    let mut ids: Vec<String> = named
+        .chain(made)
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+    if !ids.is_empty() {
+        let others = ids.split_off(1);
+        record["document"] = json!(ids[0]);
+        if !others.is_empty() {
+            record["other_documents"] = json!(others);
+        }
+    }
+}
+
+/// Records the running command as run for `actor`, named by what it reads
+/// and not on its command line: the actor of a request, of a step or of a
+/// catalog, the reviewer an export recorded.
+pub(crate) fn run_for(actor: Option<&str>) {
+    if let Some(actor) = actor.filter(|actor| !blank(actor)) {
+        let actor = cut(actor.trim());
+        also_note(&Noted::Actor(actor.clone()));
+        TOLD.lock().unwrap_or_else(PoisonError::into_inner).actor = Some(actor);
+    }
+}
+
+/// Records the running command as one of the document `id` too, which it
+/// made of the original it was given.
+pub(crate) fn also_of(id: &str) {
+    also_note(&Noted::Document(id.to_owned()));
+    TOLD.lock()
+        .unwrap_or_else(|told| told.into_inner())
+        .documents
+        .push(id.to_owned());
+}
+
+/// The documents `command`, which changes documents, names on its command
+/// line, first the one it works on.
+fn documents_named(command: &DocumentCommand, named: &Named) -> Vec<Document> {
+    let id = |id: &String| Document::Id(id.clone());
+    let original = |given: &String| Document::Original(given.into());
+    match command {
+        DocumentCommand::Import { source, .. }
+        | DocumentCommand::Unprotect { source, .. }
+        | DocumentCommand::Convert { source, .. } => vec![Document::Original(source.clone())],
+        DocumentCommand::Move { from, to, .. } => vec![id(from), id(to)],
+        // These take the path of an original as well as an ID.
+        DocumentCommand::Supersede { document, by, .. } => {
+            [document].into_iter().chain(by).map(original).collect()
+        }
+        DocumentCommand::Versions {
+            separate,
+            order,
+            made,
+            from,
+            forget,
+            ..
+        } => [separate, order]
+            .into_iter()
+            .flatten()
+            .chain(made)
+            .chain(from)
+            .chain(forget)
+            .map(original)
+            .collect(),
+        _ => named.document.iter().map(id).collect(),
+    }
+}
+
+/// A document or folder ID as records hold it: `/` between names, none at
+/// the end.
+fn id_form(id: &str) -> String {
+    id.replace('\\', "/").trim_end_matches('/').to_owned()
+}
+
 /// A command to record once it has ended.
 pub(crate) struct Operation {
     /// Where the project is looked for: --root, or the working folder.
     start: PathBuf,
     record: Value,
+    documents: Vec<Document>,
     started: Instant,
 }
 
@@ -174,23 +452,38 @@ pub(crate) enum Outcome<'a> {
     Failed(Option<String>),
 }
 
-/// The record to write for `command` given as `args`, or none for a command
-/// that changes nothing: a reading command, or a change asked for with
-/// --dry-run.
-pub(crate) fn begin(command: &Command, args: &[OsString]) -> Option<Operation> {
+/// The record to write for `command`, or none for a command that changes
+/// nothing: a reading command, or a change asked for with --dry-run. `args`
+/// is the command line as it was given, `named` what it names, and
+/// `structure_of` the document a `spec structure` command names by its ID.
+pub(crate) fn begin(
+    command: &Command,
+    args: &[OsString],
+    named: &Named,
+    structure_of: Option<&str>,
+) -> Option<Operation> {
     let given: Vec<String> = args
         .iter()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
+    let mut documents = vec![];
     let root = match command {
-        Command::Documents { root, command, .. } if changes_documents(command) => root.clone(),
+        Command::Documents { root, command, .. } if changes_documents(command) => {
+            documents = documents_named(command, named);
+            root.clone()
+        }
         Command::Skills {
             command: SkillCommand::Install { root, .. },
         } => Some(root.clone()),
-        Command::Upgrade { root, apply: true } => Some(root.clone()),
+        Command::Upgrade { root, apply: true } => root.clone(),
         Command::Spec { command } => match command {
-            SpecCommand::Structure { root, command } if changes_structure(command) => {
+            SpecCommand::Structure { root, command } => {
+                let folder = structure_changed(command)?;
+                let id = structure_of
+                    .map(str::to_owned)
+                    .or_else(|| arp4_cli::extraction::document_of(folder));
+                documents.extend(id.map(Document::Id));
                 Some(root.clone())
             }
             SpecCommand::Workflow { command, .. } if changes_workflow(command) => {
@@ -199,6 +492,13 @@ pub(crate) fn begin(command: &Command, args: &[OsString]) -> Option<Operation> {
             SpecCommand::Registry {
                 root,
                 command: RegistryCommand::Init { .. } | RegistryCommand::Apply { .. },
+            } => root.clone(),
+            SpecCommand::Semantic {
+                root,
+                command:
+                    SemanticCommand::Finalize {
+                        registry_out: true, ..
+                    },
             } => root.clone(),
             _ => return None,
         },
@@ -215,12 +515,9 @@ pub(crate) fn begin(command: &Command, args: &[OsString]) -> Option<Operation> {
         "schema_version": "1",
         "id": uuid::Uuid::new_v4().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
-        "command": arguments::command_path(args),
+        "command": named.command,
         "arguments": recorded(&given),
     });
-    if let Some((_, document, _)) = arguments::document_argument(args) {
-        record["document"] = json!(document);
-    }
     if let Some(actor) = actor(&given) {
         record["actor"] = json!(actor);
     }
@@ -235,9 +532,31 @@ pub(crate) fn begin(command: &Command, args: &[OsString]) -> Option<Operation> {
             &option_value(&given, "--run-id").unwrap_or_else(|| "current".to_owned())
         ));
     }
+    let mut noted = record.clone();
+    let now = SystemTime::now();
+    noted["at"] = json!(utc(now));
+    let root = arp4_cli::project::discover(&start).ok();
+    if let Some(root) = &root {
+        record_interrupted(root);
+    }
+    let (session, source) = session(root.as_deref(), now);
+    noted["session"] = json!(session);
+    noted["session_source"] = json!(source);
+    let first = Noted::Begun {
+        record: noted,
+        documents: documents.clone(),
+        actor: environment("ARP4_ACTOR"),
+    };
+    // Where none can be written the log cannot be either, which the end of
+    // the command tells.
+    *note() = match root {
+        Some(root) => begin_note(&root, &first).ok(),
+        None => Some(Note::Waiting(first)),
+    };
     Some(Operation {
         start,
         record,
+        documents,
         started: Instant::now(),
     })
 }
@@ -247,10 +566,26 @@ impl Operation {
     /// log holds it. A project that cannot be found has no log. A record
     /// that cannot be written is given on standard error as one line of
     /// JSON, code `operation_log_not_written`, with the record itself.
-    pub(crate) fn end(mut self, outcome: Outcome<'_>) -> bool {
+    pub(crate) fn end(self, outcome: Outcome<'_>) -> bool {
+        let logged = self.append(outcome);
+        // Only now: a process killed before leaves the note to be recorded.
+        *note() = None;
+        logged
+    }
+
+    fn append(mut self, outcome: Outcome<'_>) -> bool {
         let Ok(root) = arp4_cli::project::discover(&self.start) else {
             return true;
         };
+        let (actor, made) = {
+            let mut told = TOLD.lock().unwrap_or_else(|told| told.into_inner());
+            (told.actor.take(), std::mem::take(&mut told.documents))
+        };
+        name_actor(
+            &mut self.record,
+            actor.or_else(|| environment("ARP4_ACTOR")),
+        );
+        name_documents(&mut self.record, &root, self.documents, made);
         let (name, code, detail) = match outcome {
             Outcome::Done => ("done", None, None),
             Outcome::Refused(code) => ("refused", code.map(str::to_owned), None),
@@ -264,7 +599,7 @@ impl Operation {
             self.record["detail"] = json!(cut(&detail));
         }
         let now = SystemTime::now();
-        let (session, source) = session(&root, now);
+        let (session, source) = session(Some(&root), now);
         self.record["session"] = json!(session);
         self.record["session_source"] = json!(source);
         self.record["at"] = json!(utc(now));
@@ -293,16 +628,35 @@ impl Operation {
     }
 }
 
+/// What `command` answers, which `operation` records: one that ends in a
+/// panic is recorded as failed, with what `told` tells of it, before the panic
+/// goes on.
+pub(crate) fn recorded_if_it_panics<T>(
+    operation: Option<Operation>,
+    told: impl FnOnce(&(dyn Any + Send)) -> String,
+    command: impl FnOnce() -> T,
+) -> (T, Option<Operation>) {
+    match catch_unwind(AssertUnwindSafe(command)) {
+        Ok(answer) => (answer, operation),
+        Err(panic) => {
+            if let Some(operation) = operation {
+                operation.end(Outcome::Failed(Some(told(&*panic))));
+            }
+            resume_unwind(panic)
+        }
+    }
+}
+
 /// The session a command ending at `now` belongs to, and where it comes
 /// from: `given` by the caller in ARP4_SESSION, or `issued` here. One issued
 /// to the command before this one is continued while that command ended
 /// within [`SESSION_IDLE`]; otherwise a new one begins.
-fn session(root: &Path, now: SystemTime) -> (String, &'static str) {
+fn session(root: Option<&Path>, now: SystemTime) -> (String, &'static str) {
     if let Some(given) = environment("ARP4_SESSION") {
         return (given, "given");
     }
     let since = utc(now.checked_sub(SESSION_IDLE).unwrap_or(UNIX_EPOCH));
-    let continued = last_record(root).and_then(|last| {
+    let continued = root.and_then(last_record).and_then(|last| {
         (last["session_source"] == "issued" && last["at"].as_str()? >= since.as_str())
             .then(|| last["session"].as_str().map(str::to_owned))?
     });
@@ -312,7 +666,8 @@ fn session(root: &Path, now: SystemTime) -> (String, &'static str) {
     )
 }
 
-/// The record written last to the newest file of the log.
+/// The record of the command that ended last, of those in the newest file of
+/// the log. The one of a killed command is written later than it ended.
 fn last_record(root: &Path) -> Option<Value> {
     /// More than the longest record: its arguments are cut.
     const TAIL: u64 = 256 * 1024;
@@ -324,8 +679,22 @@ fn last_record(root: &Path) -> Option<Value> {
     let mut tail = Vec::new();
     file.read_to_end(&mut tail).ok()?;
     let text = String::from_utf8_lossy(&tail);
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    serde_json::from_str(line).ok()
+    // One cut short after it does not end its session.
+    let mut records = text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .map(Value::Object);
+    let mut last = records.next()?;
+    let interrupted = |record: &Value| record["outcome"] == "interrupted";
+    let mut ended = !interrupted(&last);
+    while !ended && let Some(before) = records.next() {
+        ended = !interrupted(&before);
+        if before["at"].as_str() >= last["at"].as_str() {
+            last = before;
+        }
+    }
+    Some(last)
 }
 
 /// The files of the log, oldest first.
@@ -413,23 +782,39 @@ fn append(root: &Path, record: &Value, now: SystemTime) -> Result<()> {
     // A project made before the log was kept out of Git ignores it from here on.
     ensure_lines(&under(root, ".arp/.gitignore")?, &[LOG_FOLDER])?;
     let month = &utc(now)[..7];
-    let mut line = serde_json::to_string(record)?;
-    line.push('\n');
-    // One write of a whole line to a file opened for appending: two commands
-    // ending together each add their own line.
-    fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .open(folder.join(format!("operations-{month}.jsonl")))
-        .context("open the operation log")?
-        .write_all(line.as_bytes())
+        .context("open the operation log")?;
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    // A line a killed process or a full disk cut short stays alone.
+    if cut_short(&mut file).context("read the operation log")? {
+        line.insert(0, '\n');
+    }
+    // One write of a whole line to a file opened for appending: two commands
+    // ending together each add their own line.
+    file.write_all(line.as_bytes())
         .context("append to the operation log")
+}
+
+/// Whether the last line of `file` has no end.
+fn cut_short(file: &mut fs::File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 /// Which records of the log to read.
 #[derive(Default)]
 pub(crate) struct Filter<'a> {
-    /// Those naming this document or a document below it.
+    /// Those naming this document, a document below it or a folder it is in.
     pub(crate) document: Option<&'a str>,
     /// Those that ended in one of these ways; any when empty.
     pub(crate) outcomes: &'a [String],
@@ -440,33 +825,52 @@ pub(crate) struct Filter<'a> {
     pub(crate) since: Option<&'a str>,
 }
 
-/// The records of the project at `root` that `filter` keeps, newest first.
-pub(crate) fn records(root: &Path, filter: &Filter<'_>) -> Result<Vec<Value>> {
+/// Whether `record` names the document `id`, a document below it or a folder
+/// it is in.
+fn names(record: &Value, id: &str) -> bool {
+    let holds = |folder: &str, id: &str| {
+        id.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let others = record["other_documents"].as_array().into_iter().flatten();
+    std::iter::once(&record["document"])
+        .chain(others)
+        .filter_map(Value::as_str)
+        .any(|named| holds(id, named) || holds(named, id))
+}
+
+/// The records of the project at `root` that `filter` keeps, newest first,
+/// and the lines of the log that are none, as a process killed while it
+/// wrote leaves one: each with its file, its number and why it is not read.
+pub(crate) fn records(root: &Path, filter: &Filter<'_>) -> Result<(Vec<Value>, Vec<Value>)> {
+    record_interrupted(root);
     let Filter {
         document,
         outcomes,
         session,
         since,
     } = *filter;
+    let document = document.map(id_form);
     let mut records = Vec::new();
+    let mut unreadable = Vec::new();
     for path in log_files(root)? {
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        for (at, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        for (at, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            if line.trim_ascii().is_empty() {
                 continue;
             }
-            let record: Value = serde_json::from_str(line)
-                .with_context(|| format!("{} line {} is not a record", path.display(), at + 1))?;
-            let named = record["document"].as_str();
-            let wanted = match document {
-                None => true,
-                Some(document) => named.is_some_and(|named| {
-                    named == document
-                        || named
-                            .strip_prefix(document)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }),
+            // Not only whole JSON but an object: the end of a cut line may be
+            // a number alone.
+            let record = match serde_json::from_slice::<Map<String, Value>>(line) {
+                Ok(record) => Value::Object(record),
+                Err(error) => {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    unreadable.push(json!({"file":format!(".arp/log/{file}"),"line":at + 1,
+                        "reason":format!("not a record: {error}")}));
+                    continue;
+                }
             };
+            let wanted = document.as_deref().is_none_or(|id| names(&record, id));
             let ended = outcomes.is_empty()
                 || record["outcome"]
                     .as_str()
@@ -482,7 +886,7 @@ pub(crate) fn records(root: &Path, filter: &Filter<'_>) -> Result<Vec<Value>> {
     // order; records of the same second stay as written, the later first.
     records.reverse();
     records.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
-    Ok(records)
+    Ok((records, unreadable))
 }
 
 /// What `records` hold, counted: what a check for trouble compares with
@@ -506,7 +910,7 @@ pub(crate) fn summary(records: &[Value]) -> Value {
             .collect()
     };
     let mut outcomes = count("outcome", None);
-    for outcome in ["done", "refused", "failed"] {
+    for outcome in ["done", "refused", "failed", "interrupted"] {
         outcomes.entry(outcome).or_insert(json!(0));
     }
     let times = || records.iter().filter_map(|record| record["at"].as_str());
@@ -522,33 +926,33 @@ pub(crate) fn summary(records: &[Value]) -> Value {
     })
 }
 
-/// The person the command line names, or the one ARP4_ACTOR names.
+/// The person the command line names.
 fn actor(given: &[String]) -> Option<String> {
     for (at, argument) in given.iter().enumerate() {
         for option in ACTOR_OPTIONS {
             match argument.strip_prefix(option) {
                 Some("") => {
                     if let Some(value) = given.get(at + 1) {
-                        return Some(cut(value));
+                        return Some(cut(value.trim()));
                     }
                 }
                 Some(rest) => {
                     if let Some(value) = rest.strip_prefix('=') {
-                        return Some(cut(value));
+                        return Some(cut(value.trim()));
                     }
                 }
                 None => {}
             }
         }
     }
-    environment("ARP4_ACTOR")
+    None
 }
 
 fn environment(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| cut(value.trim()))
-        .filter(|value| !value.is_empty())
+        .filter(|value| !blank(value))
 }
 
 fn cut(text: &str) -> String {
@@ -603,6 +1007,66 @@ mod tests {
         assert_eq!(at(4_102_444_800), "2100-01-01T00:00:00Z");
     }
 
+    /// The note a killed command left gives one record, with what the command
+    /// told while it ran; none where the log has the command already, or the
+    /// command still runs.
+    #[test]
+    fn a_note_left_gives_the_record_the_log_lacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = arp4_cli::project::init(temp.path(), "docs").unwrap();
+        let noted = |id: &str, at: &str| Noted::Begun {
+            record: json!({"schema_version":"1","id":id,"version":"1","command":"documents edit",
+                "arguments":["documents","edit"],"at":at,"session":"s","session_source":"issued"}),
+            documents: vec![Document::Id("a.xlsx".into())],
+            actor: Some("環境".into()),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let leave = |mut told: Vec<Noted>| {
+            let Note::Kept { mut file, _folder } =
+                begin_note(&root, &noted(&id, "2026-01-01T00:00:00Z")).unwrap()
+            else {
+                panic!("no note")
+            };
+            for noted in told.drain(..) {
+                write_line(&mut file, &noted).unwrap();
+            }
+            file.write_all(b"{\"actor\":\"cut").unwrap();
+            (file, _folder)
+        };
+        let logged = || records(&root, &Filter::default()).unwrap().0;
+        let (file, folder) = leave(vec![
+            Noted::Actor("佐藤".into()),
+            Noted::Document("b.xlsx".into()),
+        ]);
+        assert_eq!(logged(), Vec::<Value>::new());
+        folder.keep();
+        drop(file);
+        let found = logged();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["outcome"], "interrupted");
+        assert_eq!(found[0]["actor"], "佐藤");
+        assert_eq!(found[0]["document"], "a.xlsx");
+        assert_eq!(found[0]["other_documents"], json!(["b.xlsx"]));
+        assert!(!root.join(".arp/work").exists());
+
+        let (file, folder) = leave(vec![]);
+        folder.keep();
+        drop(file);
+        assert_eq!(logged(), found);
+        assert!(!root.join(".arp/work").exists());
+
+        // The session is of the command that ended last, not of the record
+        // written last.
+        let mut ended = found[0].clone();
+        ended["outcome"] = json!("done");
+        ended["at"] = json!("2026-01-02T00:00:00Z");
+        ended["session"] = json!("later");
+        ended["milliseconds"] = json!(1);
+        append(&root, &ended, SystemTime::now()).unwrap();
+        append(&root, &found[0], SystemTime::now()).unwrap();
+        assert_eq!(last_record(&root).unwrap()["session"], "later");
+    }
+
     #[test]
     fn actor_is_read_from_either_option_form() {
         let given = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
@@ -625,6 +1089,45 @@ mod tests {
             ])),
             Some("Tanaka".into())
         );
+        // As the command takes it.
+        assert_eq!(
+            actor(&given(&[
+                "documents",
+                "review",
+                "a",
+                "--reviewer",
+                " 佐藤 "
+            ])),
+            Some("佐藤".into())
+        );
+    }
+
+    /// A command that ends in a panic may have changed the project: its
+    /// attempt is in the log.
+    #[test]
+    fn a_command_that_panics_is_recorded_as_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("docs")).unwrap();
+        Store::init(temp.path(), "docs").unwrap();
+        let root = temp.path().to_str().unwrap();
+        let line = ["arp4", "documents", "--root", root, "discard", "a.xlsx"];
+        let line: Vec<OsString> = line.into_iter().map(OsString::from).collect();
+        let (cli, _, named, _) = crate::arguments::parse(&line).unwrap();
+        let operation = begin(&cli.command, &line, &named, None);
+        assert!(operation.is_some());
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            recorded_if_it_panics::<()>(
+                operation,
+                |panic| arp4_cli::data::panic_message(panic).to_owned(),
+                || panic!("no such row"),
+            )
+        }));
+        assert!(ended.is_err());
+        let (records, _) = records(temp.path(), &Filter::default()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["outcome"], "failed");
+        assert_eq!(records[0]["detail"], "no such row");
+        assert_eq!(records[0]["document"], "a.xlsx");
     }
 
     #[test]
@@ -788,7 +1291,7 @@ mod tests {
                 "records": 3,
                 "first_at": "2026-12-10T01:00:00Z",
                 "last_at": "2026-12-10T03:00:00Z",
-                "outcomes": {"done": 1, "refused": 2, "failed": 0},
+                "outcomes": {"done": 1, "refused": 2, "failed": 0, "interrupted": 0},
                 "refusals": {"approval_required": 2},
                 "actors": {"佐藤": 1},
                 "without_actor": 2,

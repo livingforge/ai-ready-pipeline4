@@ -22,7 +22,10 @@ struct Carried {
     origin: Option<String>,
 }
 
-fn referenced_regions<'a>(elements: &'a [Value], visuals: &'a [Value]) -> BTreeSet<&'a str> {
+pub(super) fn referenced_regions<'a>(
+    elements: &'a [Value],
+    visuals: &'a [Value],
+) -> BTreeSet<&'a str> {
     elements
         .iter()
         .chain(visuals.iter())
@@ -42,9 +45,11 @@ fn insert_rows(at: u32, count: u32, style_from: Option<u32>) -> StructuralOperat
         count,
         style_from,
         style_rows: 1,
+        style_above: false,
         merges: false,
         vba_unchanged: false,
         band: None,
+        unmerged: vec![],
     }
 }
 
@@ -144,7 +149,8 @@ mod visual_performance_tests {
         let coordinate_cells = coordinate_cells(&indexed_cells).unwrap();
         for row in (1..=1_000).step_by(10) {
             let shown = format!("A{row}:J{}", row + 9);
-            black_box(moved_range("S", &shown, &[], &coordinate_cells, &coordinate_cells).unwrap());
+            let by = (&[][..], Carrier::Apply);
+            black_box(moved_range("S", &shown, by, &coordinate_cells, &coordinate_cells).unwrap());
         }
         eprintln!(
             "region_100_ms={:.2}",
@@ -177,7 +183,7 @@ mod visual_performance_tests {
             })
             .collect();
         let started = Instant::now();
-        black_box(join_new_cells(&mut elements, &inferred, &mut owned).unwrap());
+        black_box(join_new_cells(&mut elements, &inferred, &BTreeMap::new(), &mut owned).unwrap());
         eprintln!(
             "join_198_ms={:.2}",
             started.elapsed().as_secs_f64() * 1000.0
@@ -338,6 +344,102 @@ fn coordinate_cells<'a>(
     Ok(indexed)
 }
 
+/// `id` with the number of a sheet before, `from`, in the ID the parser gives
+/// a cell, element or visual of it (`s1-A1`, `sheet-1-table-2`, `image-0-3`)
+/// turned to the sheet's place now, `to`; another ID as it is.
+fn placed_id(id: &str, stem: &str, from: usize, to: usize) -> String {
+    match id
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix(&from.to_string()))
+    {
+        Some(rest) if rest.is_empty() || rest.starts_with(['-', '/']) => {
+            format!("{stem}{to}{rest}")
+        }
+        _ => id.to_owned(),
+    }
+}
+
+/// See [`super::place_sheets`].
+pub(super) fn place_sheets(
+    structure: &Structure,
+    written: &[crate::excel::WrittenSheet],
+) -> Result<Structure> {
+    // Each sheet of the original kept: its place before, its place now and
+    // the name it is written by.
+    let places: BTreeMap<&str, (usize, usize, &str)> = written
+        .iter()
+        .enumerate()
+        .filter_map(|(now, sheet)| {
+            Some((
+                sheet.called.as_str(),
+                (sheet.original?, now, sheet.name.as_str()),
+            ))
+        })
+        .collect();
+    let mut value = structure.to_value();
+    let reviewed = value["review"]["content_hash"].is_string()
+        && value["review"]["content_hash"] == json_content_hash(&value);
+    let rename = |value: &mut Value, stem: &str, from: usize, to: usize| {
+        if let Some(id) = value.as_str() {
+            *value = json!(placed_id(id, stem, from, to));
+        }
+    };
+    let rename_all = |list: &mut Value, stem: &str, from: usize, to: usize| {
+        for id in list.as_array_mut().into_iter().flatten() {
+            rename(id, stem, from, to);
+        }
+    };
+    for kind in ["elements", "visuals", "regions"] {
+        let items = value[kind].as_array_mut().context("structure members")?;
+        // An image of no sheet is of the document.
+        items.retain(|item| {
+            item["sheet"]
+                .as_str()
+                .is_none_or(|sheet| places.contains_key(sheet))
+        });
+        for item in items {
+            let Some(&(before, now, name)) = item["sheet"].as_str().and_then(|s| places.get(s))
+            else {
+                continue;
+            };
+            item["sheet"] = json!(name);
+            if kind == "elements" {
+                let (from, to) = (before + 1, now + 1);
+                rename(&mut item["id"], "sheet-", from, to);
+                for cell in item["cells"].as_array_mut().into_iter().flatten() {
+                    rename(&mut cell["id"], "s", from, to);
+                    rename_all(&mut cell["headers"], "s", from, to);
+                }
+                if let Some(related) = item.get_mut("descriptions") {
+                    rename_all(related, "sheet-", from, to);
+                }
+                if let Some(parent) = item.get_mut("parent") {
+                    rename(&mut parent["element"], "sheet-", from, to);
+                    rename_all(&mut parent["context"], "s", from, to);
+                }
+            } else if kind == "visuals" {
+                rename(&mut item["id"], "image-", before, now);
+                rename(&mut item["id"], "diagram-", before, now);
+                rename_all(&mut item["sources"], "/sheets/", before, now);
+                rename_all(&mut item["evidence"], "/sheets/", before, now);
+                if let Some(graph) = item.get_mut("graph") {
+                    for part in ["nodes", "edges"] {
+                        for drawn in graph[part].as_array_mut().into_iter().flatten() {
+                            if let Some(sources) = drawn.get_mut("sources") {
+                                rename_all(sources, "/sheets/", before, now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if reviewed {
+        value["review"]["content_hash"] = json!(json_content_hash(&value));
+    }
+    Structure::from_value(value)
+}
+
 /// Carries `structure`, the interpretation of `before`, onto `after`, the
 /// extraction of the original changed by `operations`. Returns the correction
 /// journal for `after` and the record of what was carried.
@@ -490,7 +592,13 @@ pub(super) fn carry(
         .iter()
         .map(super::Element::to_value)
         .collect();
-    let joined = join_new_cells(&mut elements, &inferred, &mut owned)?;
+    let mut merges = BTreeMap::new();
+    for sheet in &after.sheets {
+        if let (Some(name), true) = (sheet["name"].as_str(), sheet["merges"].is_array()) {
+            merges.insert(name, Merges::new(&sheet["merges"])?);
+        }
+    }
+    let joined = join_new_cells(&mut elements, &inferred, &merges, &mut owned)?;
     if !joined.is_empty() {
         reasons.push(format!(
             "{} new cells joined the elements around them with the roles of their neighbours; check them",
@@ -663,7 +771,7 @@ pub(super) fn carry(
         let moved_to = moved_range(
             string(&region["sheet"])?,
             string(&region["range"])?,
-            operations,
+            (operations, carrier),
             &before_coordinates,
             &after_coordinates,
         )?;
@@ -909,10 +1017,12 @@ type Corners = ((u32, u32), (u32, u32));
 /// covers it, unless the parser finds its group a table of new cells only,
 /// which is a new table and stays the parser's. A joined cell takes the role
 /// of its nearest cell in the element, in its column above, else in its row
-/// to the left, and the header links of that cell moved onto its own line.
+/// to the left, and the header links of that cell moved onto its own line: a
+/// header `merges`, those of each sheet, stretch over that line stays.
 fn join_new_cells(
     elements: &mut [Element],
     inferred: &[Value],
+    merges: &BTreeMap<&str, Merges<'_>>,
     owned: &mut BTreeSet<(String, String)>,
 ) -> Result<Vec<(String, String)>> {
     let mut owner: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1055,25 +1165,53 @@ fn join_new_cells(
             .chain(added.iter().map(|(cell, _)| cell))
             .map(|cell| Ok((point(cell)?, string(&cell["id"])?.to_owned())))
             .collect::<Result<_>>()?;
-        let by_id: BTreeMap<&str, (u32, u32)> = existing
+        let by_id: BTreeMap<&str, ((u32, u32), &Value)> = existing
             .iter()
             .zip(&points)
-            .map(|(cell, p)| (cell["id"].as_str().unwrap_or(""), *p))
+            .map(|(cell, p)| (cell["id"].as_str().unwrap_or(""), (*p, &cell["role"])))
             .collect();
+        // The cell shown at a place: of one a merge hides, the merge's first.
+        let own_merges = merges.get(sheet.as_str());
+        let shown = |at: (u32, u32)| -> Result<(u32, u32)> {
+            match own_merges.and_then(|merges| merges.hiding_at(at.0, at.1)) {
+                Some(merge) => crate::excel::coordinate(merge.split(':').next().unwrap_or(merge)),
+                None => Ok(at),
+            }
+        };
         for (cell, from) in &mut added {
             let (column, row) = point(cell)?;
             let (from_column, from_row) = points[*from];
             let mut links = vec![];
             for header in array(&existing[*from]["headers"])? {
-                let Some(&(header_column, header_row)) = by_id.get(string(header)?) else {
+                let Some(&(at, role)) = by_id.get(string(header)?) else {
                     continue;
                 };
-                let link = if from_column == column && header_row == from_row {
-                    by_address.get(&(header_column, row)).cloned()
-                } else if from_row == row && header_column == from_column {
-                    by_address.get(&(column, header_row)).cloned()
-                } else {
-                    Some(string(header)?.to_owned())
+                let (header_column, header_row) = at;
+                // Where the header is for the joined cell's line, and where
+                // for the template's.
+                let places =
+                    if from_column == column && (header_row == from_row || role == "row_header") {
+                        Some(((header_column, row), (header_column, from_row)))
+                    } else if from_row == row
+                        && (header_column == from_column || role == "column_header")
+                    {
+                        Some(((column, header_row), (from_column, header_row)))
+                    } else {
+                        None
+                    };
+                let kept = Some(string(header)?.to_owned());
+                let link = match places {
+                    None => kept,
+                    Some((own, beside)) => {
+                        let own = shown(own)?;
+                        match by_address.get(&own) {
+                            _ if own == at => kept,
+                            Some(id) => Some(id.clone()),
+                            // The header of the template's line alone.
+                            None if shown(beside)? == at => None,
+                            None => kept,
+                        }
+                    }
                 };
                 if let Some(link) = link
                     && !links.contains(&json!(link))
@@ -1310,12 +1448,13 @@ fn carry_visuals(
 }
 
 /// Where the range an image region shows lies after `operations`, when they
-/// moved it whole and left every cell it shows as it was; None when they
-/// inserted or deleted lines inside it or changed a cell it shows.
+/// moved it whole and left every cell it shows as it was ([`difference`]);
+/// None when they inserted or deleted lines inside it or changed a cell it
+/// shows.
 fn moved_range(
     sheet: &str,
     shown: &str,
-    operations: &[StructuralOperation],
+    (operations, carrier): (&[StructuralOperation], Carrier),
     before_cells: &CoordinateCells<'_>,
     after_cells: &CoordinateCells<'_>,
 ) -> Result<Option<String>> {
@@ -1335,23 +1474,23 @@ fn moved_range(
     {
         return Ok(None);
     }
-    // The cells of each range by their place in it.
-    let shown_cells =
-        |cells: &CoordinateCells<'_>, left: u32, top: u32, right: u32, bottom: u32| {
-            cells
-                .get(sheet)
-                .into_iter()
-                .flat_map(|sheet_cells| sheet_cells.range((top, 0)..=(bottom, u32::MAX)))
-                .filter(|&(&(row, column), _)| {
-                    (left..=right).contains(&column) && (top..=bottom).contains(&row)
-                })
-                .map(|(&(row, column), &cell)| Ok(((column - left, row - top), content(cell)?)))
-                .collect::<Result<BTreeMap<_, _>>>()
-        };
-    if shown_cells(before_cells, left, top, right, bottom)?
-        != shown_cells(after_cells, new_left, new_top, new_right, new_bottom)?
-    {
+    let then = shown_cells(before_cells, sheet, (left, top), (right, bottom));
+    let now = shown_cells(
+        after_cells,
+        sheet,
+        (new_left, new_top),
+        (new_right, new_bottom),
+    );
+    if then.len() != now.len() {
         return Ok(None);
+    }
+    for ((was, then), (is, now)) in then.into_iter().zip(now) {
+        if was != is
+            || (difference(then, now, operations, carrier)? != Difference::None
+                && !shifted(then, now, operations)?)
+        {
+            return Ok(None);
+        }
     }
     let name = |column: u32, row: u32| -> Result<String> {
         Ok(format!("{}{row}", crate::excel::column_name(column)?))
@@ -1365,6 +1504,46 @@ fn moved_range(
     } else {
         name(new_left, new_top)?
     }))
+}
+
+/// Whether `now` shows what `then` showed, its formula naming the same cells
+/// where the `operations` moved them. A later version of a workbook, as Excel
+/// saves it, holds such formulas with their results.
+fn shifted(
+    then: SourceCell<'_>,
+    now: SourceCell<'_>,
+    operations: &[StructuralOperation],
+) -> Result<bool> {
+    let (Some(was), Some(is)) = (then.1.formula(), now.1.formula()) else {
+        return Ok(false);
+    };
+    if crate::excel::rewrite_formula(was, string(&then.0["name"])?, operations)? != is {
+        return Ok(false);
+    }
+    let (mut before, mut after) = (content(then)?, content(now)?);
+    for content in [&mut before, &mut after] {
+        if let Some(fields) = content.as_object_mut() {
+            fields.remove("formula");
+        }
+    }
+    Ok(before == after)
+}
+
+/// The cells of `sheet` from `first` to `last`, given as column and row, by
+/// their place in that range.
+fn shown_cells<'a>(
+    cells: &CoordinateCells<'a>,
+    sheet: &str,
+    first: (u32, u32),
+    last: (u32, u32),
+) -> Vec<((u32, u32), SourceCell<'a>)> {
+    cells
+        .get(sheet)
+        .into_iter()
+        .flat_map(|sheet_cells| sheet_cells.range((first.1, 0)..=(last.1, u32::MAX)))
+        .filter(|&(&(_, column), _)| (first.0..=last.0).contains(&column))
+        .map(|(&(row, column), &cell)| ((column - first.0, row - first.1), cell))
+        .collect()
 }
 
 /// Drops the header links of `cell` to cells that are `gone`.
@@ -1399,11 +1578,11 @@ mod tests {
         let before = coordinate_cells(&sheet_cells(&before_doc).unwrap()).unwrap();
         let after = coordinate_cells(&sheet_cells(&after_doc).unwrap()).unwrap();
         assert_eq!(
-            moved_range("S", "A1:B2", &[], &before, &after).unwrap(),
+            moved_range("S", "A1:B2", (&[], Carrier::Apply), &before, &after).unwrap(),
             Some("A1:B2".into())
         );
         assert_eq!(
-            moved_range("S", "A1:C3", &[], &before, &after).unwrap(),
+            moved_range("S", "A1:C3", (&[], Carrier::Apply), &before, &after).unwrap(),
             None
         );
     }
@@ -1470,7 +1649,8 @@ mod tests {
             // cell inside the notes' range and one outside every range.
             group("text", &["B2", "D1", "G8", "Z50"]),
         ];
-        let joined = join_new_cells(&mut elements, &inferred, &mut owned).unwrap();
+        let joined =
+            join_new_cells(&mut elements, &inferred, &BTreeMap::new(), &mut owned).unwrap();
         assert_eq!(
             joined,
             [
@@ -1493,6 +1673,56 @@ mod tests {
             assert!(!owned.contains(&("S".to_owned(), address.to_owned())));
         }
         assert!(owned.contains(&("S".to_owned(), "G8".to_owned())));
+    }
+
+    /// Cells beside and below merged headers take the headers of their own
+    /// lines, and those no header of theirs stands on take none.
+    #[test]
+    fn new_cells_outside_a_merged_header_are_not_linked_to_it() {
+        let ranges = json!(["B1:C1", "A3:A4"]);
+        let merges = BTreeMap::from([("S", Merges::new(&ranges).unwrap())]);
+        let known = ["A1", "B1", "B2", "C2", "A3", "B3", "C3", "B4", "C4"];
+        for (new, linked) in [
+            (&["D1", "D3"][..], &[("D3", &["D1", "A3"][..])][..]),
+            (&["D3"], &[("D3", &["A3"])]),
+            (&["D2", "D3"], &[("D3", &["D2", "A3"])]),
+            (&["A5", "C5"], &[("C5", &["B1", "C2", "A5"])]),
+            (&["C5"], &[("C5", &["B1", "C2"])]),
+        ] {
+            let mut elements = vec![element(
+                "table",
+                "table",
+                vec![
+                    cell("A1", "column_header", &[]),
+                    cell("B1", "column_header", &[]),
+                    cell("B2", "column_header", &["B1"]),
+                    cell("C2", "column_header", &["B1"]),
+                    cell("A3", "row_header", &["A1"]),
+                    cell("B3", "data", &["B1", "B2", "A3"]),
+                    cell("C3", "data", &["B1", "C2", "A3"]),
+                    cell("B4", "data", &["B1", "B2", "A3"]),
+                    cell("C4", "data", &["B1", "C2", "A3"]),
+                ],
+            )];
+            let mut owned = known
+                .iter()
+                .map(|a| ("S".to_owned(), (*a).to_owned()))
+                .collect();
+            let inferred = [group("table", &[&known[..], new].concat())];
+            join_new_cells(&mut elements, &inferred, &merges, &mut owned).unwrap();
+            for (address, headers) in linked {
+                let mut told: Vec<&str> = held(&elements[0], address).unwrap()["headers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.as_str().unwrap().trim_start_matches("s1-"))
+                    .collect();
+                let mut headers = headers.to_vec();
+                told.sort_unstable();
+                headers.sort_unstable();
+                assert_eq!(told, headers, "{address} of {new:?}");
+            }
+        }
     }
 
     #[test]
@@ -1677,7 +1907,8 @@ mod tests {
             .map(|a| ("S".to_owned(), (*a).to_owned()))
             .collect();
         let inferred = [group("text", &["A1", "B1", "C2"])];
-        let joined = join_new_cells(&mut elements, &inferred, &mut owned).unwrap();
+        let joined =
+            join_new_cells(&mut elements, &inferred, &BTreeMap::new(), &mut owned).unwrap();
         assert!(joined.is_empty(), "{joined:?}");
         assert!(elements.iter().all(|e| held(e, "C2").is_none()));
     }

@@ -5,7 +5,6 @@
 //! The rows, the values and the formats are recorded as the operations and
 //! value edits the other commands record, together or not at all.
 use super::format_edit::FormatRequest;
-use super::move_edit::{restore, snapshot};
 use super::setting_batch::Unwritten;
 use super::sheet_edit::{
     Axis, EditKind, PartOf, Position, SheetEdit, base_changed, ensure_vba, rejection,
@@ -88,22 +87,18 @@ pub(super) fn range_of((columns, rows): Span) -> Result<String> {
 /// The first and last columns, and the first and last rows, of a range.
 pub(super) type Span = ((u32, u32), (u32, u32));
 
-/// The worksheet the original names `sheet` in the workbook `now` every
-/// pending change of `inspected` makes, where sheets are added among the
-/// others and renamed.
-fn written_sheet(now: &excel::Workbook, inspected: &Inspection, sheet: &str) -> Result<Value> {
-    named_sheet(&now.sheet_values(), inspected, sheet).cloned()
+/// The worksheet `sheet` in the workbook `now` every pending change makes
+/// ([`Store::written_workbook`]), where sheets are added among the others.
+fn written_sheet(now: &excel::Workbook, sheet: &str) -> Result<Value> {
+    named_sheet(&now.sheet_values(), sheet).cloned()
 }
 
-/// The worksheet of `written`, the sheets of that workbook, the original
-/// names `sheet`.
-fn named_sheet<'a>(written: &'a [Value], inspected: &Inspection, sheet: &str) -> Result<&'a Value> {
-    let renamed = super::object_edit::renamed_sheets(inspected);
-    let name = renamed.get(sheet).copied().unwrap_or(sheet);
+/// The worksheet `sheet` of `written`, the sheets of that workbook.
+fn named_sheet<'a>(written: &'a [Value], sheet: &str) -> Result<&'a Value> {
     written
         .iter()
-        .find(|written| written["name"] == name)
-        .with_context(|| format!("no worksheet {name} in the written workbook"))
+        .find(|written| written["name"] == sheet)
+        .with_context(|| format!("no worksheet {sheet} in the written workbook"))
 }
 
 /// The range `text`, if it is one.
@@ -306,12 +301,7 @@ impl Store {
     /// it holds and a free place, unless room is made for the table.
     pub fn add_table(&self, id: &str, proposal: bool, edit: &TableRequest) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -324,19 +314,8 @@ impl Store {
                 "tables are laid on Excel worksheets only",
             ));
         }
-        if !extraction
-            .sheets
-            .iter()
-            .any(|sheet| sheet["name"] == edit.sheet.as_str())
-        {
-            let names: Vec<_> = extraction
-                .sheets
-                .iter()
-                .map(|s| s["name"].clone())
-                .collect();
-            return Err(Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {} in this workbook",edit.sheet),"sheets":names})).into());
-        }
-        if edit.reason.trim().is_empty() {
+        ensure_sheet(&inspected, &edit.sheet)?;
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         let invalid = |message: String| rejection("invalid_values", message);
@@ -386,7 +365,7 @@ impl Store {
         let now = self
             .written_workbook(&dir, &inspected)
             .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
-        let shown = &written_sheet(&now, &inspected, &edit.sheet)?;
+        let shown = &written_sheet(&now, &edit.sheet)?;
         let merges = merges_of(shown);
         if let Some(again) = again {
             let given = TableAgain {
@@ -558,21 +537,14 @@ impl Store {
             top,
             like,
         };
-        let before = snapshot(&dir)?;
-        let result = self.lay_table(id, proposal, edit, &dir, &id_base, &place);
-        match result {
-            Ok(mut report) if edit.dry_run => {
-                restore(&dir, &before)?;
-                report["state"] = json!("planned");
-                report["content"] = json!(inspected.fingerprint);
-                Ok(report)
-            }
-            Ok(report) => Ok(report),
-            Err(error) => {
-                restore(&dir, &before)?;
-                Err(error)
-            }
+        let mut report = self.edits_as_one(id, proposal, edit.dry_run, |_| {
+            self.lay_table(id, proposal, edit, &dir, &id_base, &place)
+        })?;
+        if edit.dry_run {
+            report["state"] = json!("planned");
+            report["content"] = json!(inspected.fingerprint);
         }
+        Ok(report)
     }
 
     /// Records the rows, values and formats of the table of `edit` at
@@ -743,6 +715,7 @@ impl Store {
                             to,
                             formats: true,
                             values: false,
+                            objects: true,
                             id: Some(copy_id),
                             reason: edit.reason.clone(),
                             base: None,
@@ -753,7 +726,7 @@ impl Store {
             }
             None => {
                 settings.push(CellSetting::Format(Box::new(FormatRequest {
-                    borders: vec!["all:thin".into()],
+                    borders: vec![json!({"edges":"all","style":"thin"})],
                     ..format(whole.clone(), "borders")
                 })));
                 settings.push(CellSetting::Format(Box::new(FormatRequest {
@@ -776,8 +749,12 @@ impl Store {
         }
         let formats = batch.operations();
         operations.extend(formats.iter().map(|operation| operation["id"].clone()));
+        // Values in free cells go with the first of the formats, which is
+        // taken back last; those in rows inserted for them, with the rows.
+        let first = formats.first().and_then(|format| format["id"].as_str());
         let beside = Beside {
             operations: &formats,
+            operation: first.filter(|_| room == Room::Free),
             ..Beside::default()
         };
         let mut written = self.edit_values_with(id, proposal, &request, false, &beside)?;
@@ -813,12 +790,7 @@ impl Store {
     /// given for.
     pub fn add_records(&self, id: &str, proposal: bool, edit: &RecordsRequest) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -831,19 +803,8 @@ impl Store {
                 "records are added to the tables of Excel worksheets only",
             ));
         }
-        if !extraction
-            .sheets
-            .iter()
-            .any(|sheet| sheet["name"] == edit.sheet.as_str())
-        {
-            let names: Vec<_> = extraction
-                .sheets
-                .iter()
-                .map(|s| s["name"].clone())
-                .collect();
-            return Err(Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {} in this workbook",edit.sheet),"sheets":names})).into());
-        }
-        if edit.reason.trim().is_empty() {
+        ensure_sheet(&inspected, &edit.sheet)?;
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         if edit.records.is_empty() || edit.records.len() > MOST_ROWS {
@@ -888,7 +849,7 @@ impl Store {
             .written_workbook(&dir, &inspected)
             .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
         let sheets = now.sheet_values();
-        let shown = named_sheet(&sheets, &inspected, &edit.sheet)?;
+        let shown = named_sheet(&sheets, &edit.sheet)?;
         // Cells left of the headings too: a heading merged from there holds
         // its text in its first cell.
         let held = held_cells(shown)?;
@@ -1039,12 +1000,10 @@ impl Store {
         let mut warnings = vec![];
         if excel_table.is_none() {
             table.ensure_no_total(id)?;
-            warnings.extend(table.total_label()?);
+            warnings.extend(table.total_label(id)?);
         }
         if last > header_bottom {
-            let names = super::object_edit::renamed_sheets(&inspected);
-            let name = names.get(edit.sheet.as_str()).copied();
-            warnings.extend(table.read_to_the_end(&sheets, name.unwrap_or(&edit.sheet))?);
+            warnings.extend(table.read_to_the_end(&sheets, &edit.sheet)?);
         }
         let structural = excel::parse_operations(&recorded_operations, &extraction.sheets)?;
         let index = extraction
@@ -1187,8 +1146,7 @@ impl Store {
         } else {
             vec![]
         };
-        let before = snapshot(&dir)?;
-        let result = (|| -> Result<Value> {
+        let mut report = self.edits_as_one(id, proposal, edit.dry_run, |_| {
             let rows_id = format!("{id_base}-rows");
             let mut report = self.edit_sheet_as(
                 id,
@@ -1253,6 +1211,7 @@ impl Store {
                             to: address(*from, first + record * size)?,
                             formats: true,
                             values: false,
+                            objects: true,
                             id: Some(format!("{id_base}-like-{record}{suffix}")),
                             reason: edit.reason.clone(),
                             base: None,
@@ -1328,20 +1287,12 @@ impl Store {
                 report["warnings"] = json!(warnings);
             }
             Ok(report)
-        })();
-        match result {
-            Ok(mut report) if edit.dry_run => {
-                restore(&dir, &before)?;
-                report["state"] = json!("planned");
-                report["content"] = json!(inspected.fingerprint);
-                Ok(report)
-            }
-            Ok(report) => Ok(report),
-            Err(error) => {
-                restore(&dir, &before)?;
-                Err(error)
-            }
+        })?;
+        if edit.dry_run {
+            report["state"] = json!("planned");
+            report["content"] = json!(inspected.fingerprint);
         }
+        Ok(report)
     }
 }
 
@@ -1396,35 +1347,39 @@ fn heading_fields(merges: &[Span], (left, right): (u32, u32), top: u32) -> Vec<(
 }
 
 /// The lines the records under headings over `fields` on the rows `rows`
-/// take from them, as --border gives them: those at the sides of each
+/// take from them, as format_cells records them: those at the sides of each
 /// heading, and one under each record where the heading is boxed.
 fn heading_lines(
     look: &excel::SheetLook,
     fields: &[(u32, u32)],
     (top, bottom): (u32, u32),
-) -> Vec<((u32, u32), Vec<String>)> {
+) -> Vec<((u32, u32), Vec<Value>)> {
     let side = |column: u32, row: u32, side: usize| {
-        let line = look.cell(column, row)?.borders[side].as_ref()?;
-        Some(match &line.color {
-            Some(color) => format!("{}:{color}", line.style),
-            None => line.style.clone(),
-        })
+        look.cell(column, row)
+            .and_then(|cell| cell.borders[side].as_ref())
     };
-    let mut lines: Vec<((u32, u32), Vec<String>)> = vec![];
+    let drawn = |edges: &str, line: &excel::BorderSide| {
+        let mut border = json!({"edges":edges,"style":line.style});
+        if let Some(color) = &line.color {
+            border["color"] = json!(color.to_ascii_uppercase());
+        }
+        border
+    };
+    let mut lines: Vec<((u32, u32), Vec<Value>)> = vec![];
     for &(from, to) in fields {
         let (left, right) = (side(from, top, 0), side(to, top, 1));
         let below = side(from, bottom, 3).filter(|_| side(from, top, 2).is_some());
-        let borders: Vec<String> = if left.is_some() && left == right && left == below {
-            left.map(|line| format!("all:{line}")).into_iter().collect()
+        let borders: Vec<Value> = if left.is_some() && left == right && left == below {
+            left.map(|line| drawn("all", line)).into_iter().collect()
         } else {
             [
-                ("left", &left),
-                ("right", &right),
-                ("horizontal", &below),
-                ("bottom", &below),
+                ("left", left),
+                ("right", right),
+                ("horizontal", below),
+                ("bottom", below),
             ]
             .into_iter()
-            .filter_map(|(edge, line)| Some(format!("{edge}:{}", line.as_ref()?)))
+            .filter_map(|(edges, line)| Some(drawn(edges, line?)))
             .collect()
         };
         if borders.is_empty() {
@@ -1432,7 +1387,7 @@ fn heading_lines(
         }
         match lines.last_mut() {
             Some(((_, end), held))
-                if *end + 1 == from && *held == borders && borders[0].starts_with("all:") =>
+                if *end + 1 == from && *held == borders && borders[0]["edges"] == "all" =>
             {
                 *end = to;
             }
@@ -1564,6 +1519,19 @@ impl Records<'_> {
         Ok(first)
     }
 
+    /// The command inserting rows above the row `row` of the sheet of the
+    /// document `id`.
+    fn insert_above(&self, id: &str, row: u32) -> String {
+        suggest(
+            "documents rows insert",
+            &[id],
+            &format!(
+                "{} --before {row} --values <file> --reason <why>",
+                option("--sheet", self.sheet)
+            ),
+        )
+    }
+
     /// Refuses records under a row that totals those above it: they would
     /// take its formulas, and it would leave them out.
     fn ensure_no_total(&self, id: &str) -> Result<()> {
@@ -1575,14 +1543,15 @@ impl Records<'_> {
             .map(|(cell, formula)| json!({"cell":cell,"formula":formula}))
             .collect();
         Err(Rejection(json!({"code":"total_row","message":format!(
-            "row {row} totals the records above it ({} {}), so records under it would stay out of the total and take its formula; insert them above it (documents rows insert {} --sheet {} --before {row} --values <file> --reason <why>) and then write their rows into the total's formula (documents values)",
-            totals[0].0, totals[0].1, command_word(id), command_word(self.sheet)
+            "row {row} totals the records above it ({} {}), so records under it would stay out of the total and take its formula; insert them above it ({}) and then write their rows into the total's formula (documents values)",
+            totals[0].0, totals[0].1,
+            self.insert_above(id, row)
         ),"row":row,"totals":listed,"last_record":row - 1})).into())
     }
 
     /// A warning when the last record is named as a total is, though no
     /// formula of it totals the records, or is a note under a total.
-    fn total_label(&self) -> Result<Option<String>> {
+    fn total_label(&self, id: &str) -> Result<Option<String>> {
         let row = self.rows.1;
         if row <= self.rows.0 {
             return Ok(None);
@@ -1593,7 +1562,8 @@ impl Records<'_> {
         if held.len() == 1 && self.columns.0 < self.columns.1 && self.above(row - 1)?.is_total() {
             let total = row - 1;
             return Ok(Some(format!(
-                "the records went under row {row}, right under row {total}, which totals the records above it; if they belong to that total, take them back (documents operations remove) and insert them above it (documents rows insert --before {total})"
+                "the records went under row {row}, right under row {total}, which totals the records above it; if they belong to that total, take them back (documents operations remove) and insert them above it ({})",
+                self.insert_above(id, total)
             )));
         }
         let Some(first) = held.iter().find_map(|cell| cell["value"].as_str()) else {
@@ -1612,7 +1582,8 @@ impl Records<'_> {
         .contains(&label.to_lowercase().as_str());
         Ok(total.then(|| {
             format!(
-                "the records went under row {row}, which begins with {label}; if that row totals the records, take them back (documents operations remove) and insert them above it (documents rows insert --before {row})"
+                "the records went under row {row}, which begins with {label}; if that row totals the records, take them back (documents operations remove) and insert them above it ({})",
+                self.insert_above(id, row)
             )
         }))
     }
@@ -2106,7 +2077,7 @@ mod tests {
         let dir = project.store.document(BOOK).unwrap();
         let inspected = project.store.inspect(&dir, false).unwrap();
         let now = project.store.written_workbook(&dir, &inspected).unwrap();
-        let shown = written_sheet(&now, &inspected, "S").unwrap();
+        let shown = written_sheet(&now, "S").unwrap();
         let merged: BTreeSet<String> = merges_of(&shown)
             .into_iter()
             .map(|span| range_of(span).unwrap())
@@ -2174,6 +2145,24 @@ mod tests {
         let edit = records(json!([{"品名":"なし"}]));
         let report = project.store.add_records(BOOK, false, &edit).unwrap();
         assert_eq!(report["operations"], json!(["r-rows"]));
+    }
+
+    /// The values of a table laid in free cells go with the last of its
+    /// operations taken back.
+    #[test]
+    fn a_table_taken_back_takes_its_values_with_it() {
+        let project = Project::orders();
+        let (shown, before) = (project.shown("S"), project.files());
+        project.store.add_table(BOOK, false, &table("E2")).unwrap();
+        assert_eq!(project.shown("S").len(), shown.len() + 5);
+        let mut told = vec![];
+        for id in project.operation_ids().iter().rev() {
+            let report = project.store.remove_operation(BOOK, false, id, None, false);
+            told.push(report.unwrap()["reverted_values"].clone());
+        }
+        assert_eq!(told, [Value::Null, json!(5)]);
+        assert_eq!(project.shown("S"), shown);
+        assert!(project.files() == before);
     }
 
     #[test]
@@ -2612,7 +2601,10 @@ mod tests {
         };
         warned(&table(&[("A4", "合計"), ("B4", "5")]), "begins with 合計");
         let noted = [("A4", "合計"), ("C4", "=SUM(C2:C3)"), ("A5", "※税抜")];
-        warned(&table(&noted), "rows insert --before 4");
+        warned(
+            &table(&noted),
+            "documents rows insert book.xlsx --sheet S --before 4",
+        );
         warned(&table(&[("E1", "=SUM(C2:C3)")]), "S!E1 (=SUM(C2:C3))");
         let report = Project::orders()
             .store

@@ -2052,6 +2052,20 @@ pub fn store_of(dir: &Path) -> Result<PathBuf> {
     )
 }
 
+/// The ID of the document or of the proposal whose folder, `.arp/documents/<ID>`
+/// or `.arp/changes/<ID>` of a project, `dir` is. It need not exist.
+pub fn document_of(dir: &Path) -> Option<String> {
+    let dir = std::path::absolute(dir).ok()?;
+    let area = dir.ancestors().find(|folder| {
+        ["documents", "changes"]
+            .iter()
+            .any(|area| folder.file_name() == Some(area.as_ref()))
+            && folder.parent().and_then(Path::file_name) == Some(".arp".as_ref())
+    })?;
+    let id = dir.strip_prefix(area).ok()?.to_string_lossy();
+    (!id.is_empty()).then(|| id.replace('\\', "/"))
+}
+
 /// The file of `store` holding the extraction whose stored bytes hash to
 /// `key`.
 pub fn file_in(store: &Path, key: &str) -> Result<PathBuf> {
@@ -2062,9 +2076,10 @@ pub fn file_in(store: &Path, key: &str) -> Result<PathBuf> {
     Ok(store.join(format!("{key}.json")))
 }
 
-/// The `document.yml` of the document folder `dir` and the file holding its
-/// stored extraction, which that record names by its hash.
-fn located(dir: &Path) -> Result<(PathBuf, Value)> {
+/// The `document.yml` of the document folder `dir`, the store of its project
+/// and the file there of the extraction that record names by its hash,
+/// whether or not it is there.
+fn named(dir: &Path) -> Result<(PathBuf, PathBuf, Value)> {
     let record = dir.join("document.yml");
     if !record.is_file() && dir.file_name() == Some("extraction.json".as_ref()) {
         bail!(
@@ -2073,26 +2088,81 @@ fn located(dir: &Path) -> Result<(PathBuf, Value)> {
             dir.parent().unwrap_or(dir).display()
         );
     }
-    let meta = data::read(&record, Some("document"))
-        .with_context(|| format!("{} holds no document.yml", dir.display()))?;
+    let meta = data::read(&record, Some("document")).with_context(|| match record.is_file() {
+        true => format!("read {}", record.display()),
+        false => format!(
+            "{} holds no document.yml; import its original first with documents import <original> --adopt",
+            dir.display()
+        ),
+    })?;
     let key = meta["extraction"]
         .as_str()
         .with_context(|| format!("{} names no extraction", record.display()))?;
     // A folder a command names from elsewhere is found from the root.
-    let path = match store_of(dir) {
-        Ok(store) => file_in(&store, key)?,
+    let store = match store_of(dir) {
+        Ok(store) => store,
         Err(error) => match data::canonicalize(dir) {
-            Ok(whole) if whole != dir => file_in(&store_of(&whole)?, key)?,
+            Ok(whole) if whole != dir => store_of(&whole)?,
             _ => return Err(error),
         },
     };
-    // Told apart from an extraction gone missing; the file is not read.
+    let path = file_in(&store, key)?;
+    // Told apart from an extraction gone missing.
     ensure!(
         path.is_file() || !dir.join("extraction.json").is_file(),
-        "{} keeps its extraction in its own folder, as an earlier build stored it; run arp4 upgrade --apply",
-        dir.display()
+        "{} keeps its extraction in its own folder, as an earlier build stored it; run {}",
+        dir.display(),
+        crate::suggested::suggest("upgrade", &[], "--apply")
     );
+    Ok((path, store, meta))
+}
+
+/// The file of the stored extraction the document folder `dir` names, which
+/// may be gone, and the hash it names it by.
+pub fn named_by(dir: &Path) -> Result<(PathBuf, String)> {
+    let (path, _, meta) = named(dir)?;
+    Ok((path, meta["extraction"].as_str().unwrap_or_default().into()))
+}
+
+/// The file holding the stored extraction of the document folder `dir`,
+/// which is there, and its `document.yml`.
+fn located(dir: &Path) -> Result<(PathBuf, Value)> {
+    let (path, store, meta) = named(dir)?;
+    if !path.is_file() {
+        return Err(gone(&path, &store, &meta));
+    }
     Ok((path, meta))
+}
+
+/// Why the stored extraction at `path` of `store`, which the document `meta`
+/// names, cannot be read, and what puts it back: the import of the original
+/// it was made from, or making the document anew where the original changed.
+fn gone(path: &Path, store: &Path, meta: &Value) -> anyhow::Error {
+    let (id, source) = (
+        meta["document_id"].as_str().unwrap_or_default(),
+        meta["source"]["path"].as_str().unwrap_or_default(),
+    );
+    let same = store
+        .ancestors()
+        .nth(2)
+        .and_then(|root| data::hash_file(&root.join(source), false).ok())
+        .is_some_and(|hash| meta["source"]["sha256"] == hash);
+    let import = |options| crate::suggested::suggest("documents import", &[source], options);
+    let (how, next) = match same {
+        true => (
+            "which extracts the original again as it was",
+            import("--adopt"),
+        ),
+        false => (
+            "which makes the document anew from the original as it is now, without what was edited or reviewed",
+            import("--force --adopt"),
+        ),
+    };
+    data::Rejection(json!({"code":"extraction_missing","message":format!(
+        "{} is missing, the stored extraction of {id}: put .arp/extractions back from Git or a copy, or run `{next}`, {how}",
+        path.display()),
+        "next_actions":[next]}))
+    .into()
 }
 
 /// The file holding the stored extraction of the document folder `dir`.
@@ -2145,12 +2215,8 @@ pub fn pictures(reader: impl std::io::Read) -> Result<Vec<Picture>> {
 }
 
 fn read_stored_file(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).with_context(|| {
-        format!(
-            "read {}: the stored extraction a document names is missing; re-import the original with documents import --force",
-            path.display()
-        )
-    })
+    std::fs::read_to_string(path)
+        .with_context(|| format!("read the stored extraction {}", path.display()))
 }
 
 /// Reads and validates the stored extraction of the document folder `dir`,

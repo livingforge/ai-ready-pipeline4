@@ -263,7 +263,7 @@ fn named_commands(tree: &Tree, sources: &[&checks::Document]) -> Result<(Named, 
         let mut text = source.text.clone();
         // The manuscripts as the hosts are given them: `{{run: …}}` for both
         // shells. The other documents write their commands out.
-        if file.starts_with("surface/skills/") || file.starts_with("surface/agents/") {
+        if of_the_skills(file) {
             text = arp4_cli::shell_examples::render(&text, arp4_cli::shell_examples::Shells::Both)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| file.clone())?;
@@ -357,16 +357,21 @@ fn named_commands(tree: &Tree, sources: &[&checks::Document]) -> Result<(Named, 
     Ok((named, wrong))
 }
 
+/// Whether a file is a manuscript of the skills or custom agents, or a text
+/// several of them share.
+fn of_the_skills(file: &str) -> bool {
+    ["surface/skills/", "surface/agents/", "surface/shared/"]
+        .iter()
+        .any(|folder| file.starts_with(folder))
+}
+
 /// The page that tells which commands the skills and custom agents name and
 /// which they leave to the reference. A command or an option that does not
 /// exist fails the generation.
 fn guidance_coverage(documents: &[checks::Document], tree: &Tree) -> Result<String> {
     let sources: Vec<_> = documents
         .iter()
-        .filter(|document| {
-            document.file.starts_with("surface/skills/")
-                || document.file.starts_with("surface/agents/")
-        })
+        .filter(|document| of_the_skills(&document.file))
         .collect();
     let (named, wrong) = named_commands(tree, &sources)?;
     ensure!(
@@ -385,7 +390,7 @@ fn guidance_coverage(documents: &[checks::Document], tree: &Tree) -> Result<Stri
         .count();
     let mut out = page(
         "スキルの案内とコマンドの対応",
-        "`surface/skills`・`surface/agents` の本文と clap 定義",
+        "`surface/skills`・`surface/agents`・`surface/shared` の本文と clap 定義",
     );
     writeln!(
         out,
@@ -719,6 +724,11 @@ fn artifacts(root: &Path) -> Result<BTreeMap<String, String>> {
     problems.extend(checks::refused_examples(&documents, &tree)?);
     problems.extend(checks::unexplained(&documents, &program)?);
     problems.extend(checks::unnamed(root, &program)?);
+    problems.extend(checks::undescribed(&cli));
+    let contracts = arp4_cli::schemas();
+    let contracts = contracts.as_object().unwrap().keys();
+    let contracts: Vec<&str> = contracts.map(String::as_str).collect();
+    problems.extend(checks::unused_contracts(&contracts, &program));
     ensure!(
         problems.is_empty(),
         "The handwritten documents differ from the program; correct them:\n{}",

@@ -98,15 +98,18 @@ pub fn import(
 ///
 /// init deliberately fails fast because it is a write operation. This
 /// read-only report is intended for operators and workflow preflight: it
-/// keeps the same gates, but reports the independent gates together.
+/// keeps the same gates, but reports the independent gates together. `root`
+/// is where init would write the registry.
 pub fn preflight(
     input: &spec::Input,
     model: &spec::Model,
     ledger: &Ledger,
     catalog: &Catalog,
     project: &str,
+    root: &Path,
 ) -> Result<Value> {
     let mut checks = Vec::new();
+    add_check(&mut checks, "registry_absent", absent(root), None);
 
     let report = match spec::assess(input, model) {
         Ok(report) => {
@@ -118,7 +121,9 @@ pub fn preflight(
                 if report.ready {
                     Ok(())
                 } else {
-                    Err(anyhow::anyhow!("model has validation issues"))
+                    Err(anyhow::anyhow!(
+                        "model has validation issues, which spec check lists"
+                    ))
                 },
                 Some(details),
             );
@@ -172,6 +177,47 @@ pub fn preflight(
         "coverage": report.map(|r| r.coverage),
         "checks": checks,
     }))
+}
+
+/// The classification keys missing or unknown a response names of a gate.
+pub const TOLD_KEYS: usize = 20;
+/// `report`, of [`preflight`], as a response gives it unless all is asked
+/// for: every gate with its result and message, and of what may be as long as
+/// the input its counts and the first of it.
+pub fn told_preflight(mut report: Value) -> Value {
+    let coverage = |value: &mut Value| {
+        if value.is_object() {
+            *value = spec::told_coverage(value.take(), false);
+        }
+    };
+    coverage(&mut report["coverage"]);
+    for check in report["checks"].as_array_mut().into_iter().flatten() {
+        let name = check["name"].as_str().unwrap_or_default().to_owned();
+        let Some(details) = check.get_mut("details").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match name.as_str() {
+            "model_validation" => {
+                // The coverage stands beside the gates.
+                details.remove("issues");
+                details.remove("coverage");
+            }
+            "classification_keys" => {
+                for key in ["missing", "unknown"] {
+                    let Some(ids) = details.get_mut(key).and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    let total = ids.len();
+                    if total > TOLD_KEYS {
+                        ids.truncate(TOLD_KEYS);
+                        details.insert(format!("{key}_total"), json!(total));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    report
 }
 
 /// Points the evidence of the records citing an earlier snapshot at one of
@@ -312,7 +358,10 @@ pub(super) fn apply_with(
     mut snapshots: Snapshots,
 ) -> Result<Registry> {
     let parent = fingerprint(&r)?;
-    ensure!(change.base_hash == parent, "stale base revision");
+    ensure!(
+        change.base_hash == parent,
+        "stale base revision: the registry was changed since base_hash was taken; look at what changed, and take summary.base_hash of spec registry check"
+    );
     nonempty(&change.actor)?;
     nonempty(&change.reason)?;
     let mut added = BTreeSet::new();
@@ -336,7 +385,11 @@ pub(super) fn apply_with(
     // counted on, rather than searched again for every new entry.
     let mut numbers: BTreeMap<&str, u64> = BTreeMap::new();
     for e in &change.entries {
-        ensure!(touched.insert(e.id.clone()), "duplicate change ID");
+        ensure!(
+            touched.insert(e.id.clone()),
+            "duplicate change ID: {}",
+            e.id
+        );
         if e.id.starts_with("new:") {
             ensure!(slug(&e.id[4..]), "invalid temporary ID");
             let prefix = match e.category {
@@ -365,16 +418,19 @@ pub(super) fn apply_with(
         } else {
             ensure!(
                 r.entries.contains_key(&e.id),
-                "unknown update ID; use new:<key>"
+                "unknown update ID; use new:<key>: {}",
+                e.id
             );
             ensure!(
                 r.entries[&e.id].status != Status::Retired,
-                "cannot reactivate retired ID"
+                "cannot reactivate retired ID: {}",
+                e.id
             );
         }
         ensure!(
             e.status == Status::Proposed && e.approval.is_none(),
-            "submitted entries must be proposed without approval"
+            "submitted entries must be proposed without approval: {}",
+            e.id
         );
     }
     let mut changed = BTreeSet::new();
@@ -391,9 +447,15 @@ pub(super) fn apply_with(
         r.entries.insert(e.id.clone(), e);
     }
     for id in change.retire {
-        ensure!(changed.insert(id.clone()), "duplicate retirement/update");
-        let e = r.entries.get_mut(&id).context("unknown retirement ID")?;
-        ensure!(e.status != Status::Retired, "already retired");
+        ensure!(
+            changed.insert(id.clone()),
+            "duplicate retirement/update: {id}"
+        );
+        let e = r
+            .entries
+            .get_mut(&id)
+            .with_context(|| format!("unknown retirement ID: {id}"))?;
+        ensure!(e.status != Status::Retired, "already retired: {id}");
         e.status = Status::Retired;
         e.approval = None;
     }
@@ -437,7 +499,7 @@ pub(super) fn apply_with(
         nonempty(resolution)?;
         ensure!(
             r.manifest.open_issues.contains(issue),
-            "unknown issue resolution"
+            "unknown issue resolution: resolve_issues names an open issue by its whole text, as spec registry check gives it, and none is {issue:?}"
         );
         r.manifest.open_issues.retain(|x| x != issue);
     }
@@ -449,15 +511,19 @@ pub(super) fn apply_with(
     for approval in change.approve {
         ensure!(
             r.manifest.open_issues.is_empty(),
-            "resolve open issues before approval"
+            "resolve open issues before approval: {} remain, which spec registry check lists",
+            r.manifest.open_issues.len()
         );
         nonempty(&approval.reason)?;
         let id = aliases.get(&approval.id).cloned().unwrap_or(approval.id);
-        ensure!(seen.insert(id.clone()), "duplicate approval");
-        let e = r.entries.get_mut(&id).context("unknown approval ID")?;
+        ensure!(seen.insert(id.clone()), "duplicate approval: {id}");
+        let e = r
+            .entries
+            .get_mut(&id)
+            .with_context(|| format!("unknown approval ID: {id}"))?;
         ensure!(
             e.status == Status::Proposed,
-            "only proposed entries can be approved"
+            "only proposed entries can be approved: {id}"
         );
         e.status = Status::Approved;
         e.approval = Some(Approval {
@@ -565,6 +631,11 @@ mod tests {
         );
     }
 
+    /// Where no registry is.
+    fn nowhere() -> std::path::PathBuf {
+        "no/registry".into()
+    }
+
     fn failed(report: &Value) -> Vec<&str> {
         report["checks"]
             .as_array()
@@ -584,13 +655,13 @@ mod tests {
             "REQ-000009".into(),
             serde_json::from_value(json!({"category":"requirement","module":"backup"})).unwrap(),
         );
-        let report = preflight(&input, &model, &ledger, &catalog, "").unwrap();
+        let report = preflight(&input, &model, &ledger, &catalog, "", &nowhere()).unwrap();
         assert_eq!(report["ready"], false);
         assert_eq!(
             failed(&report),
             ["project", "catalog_actor", "classification_keys"]
         );
-        assert_eq!(report["summary"], json!({"checks":6,"passed":3,"failed":3}));
+        assert_eq!(report["summary"], json!({"checks":7,"passed":4,"failed":3}));
         let keys = report["checks"]
             .as_array()
             .unwrap()
@@ -613,19 +684,19 @@ mod tests {
     #[test]
     fn preflight_tries_the_import_once_the_other_gates_pass() {
         let (input, model, ledger, catalog) = imported();
-        let report = preflight(&input, &model, &ledger, &catalog, "example").unwrap();
+        let report = preflight(&input, &model, &ledger, &catalog, "example", &nowhere()).unwrap();
         assert_eq!(report["ready"], true, "{report}");
-        assert_eq!(report["summary"], json!({"checks":7,"passed":7,"failed":0}));
-        assert_eq!(report["checks"][6]["name"], "registry_import");
+        assert_eq!(report["summary"], json!({"checks":8,"passed":8,"failed":0}));
+        assert_eq!(report["checks"][7]["name"], "registry_import");
         // A classification into a module the catalog does not declare
         // passes each gate alone and fails only the import.
         let mut catalog = catalog;
         catalog.entries.get_mut("SPEC-000001").unwrap().module = "other".into();
-        let report = preflight(&input, &model, &ledger, &catalog, "example").unwrap();
+        let report = preflight(&input, &model, &ledger, &catalog, "example", &nowhere()).unwrap();
         assert_eq!(report["ready"], false);
         assert_eq!(failed(&report), ["registry_import"]);
         assert!(
-            report["checks"][6]["message"]
+            report["checks"][7]["message"]
                 .as_str()
                 .unwrap()
                 .contains("unknown module: other")

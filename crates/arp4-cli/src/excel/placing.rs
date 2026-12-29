@@ -50,7 +50,25 @@ pub(super) fn apply_placements(
         let anchor = top_level_anchor(&doc, number, id)?;
         let (root, _) = xml_opening(&source[doc.root_element().range()])?;
         let root_tag = element_tag(root)?;
-        let mut text = format!("{root}{}</{root_tag}>", &source[anchor.range()]);
+        // Between the two stand the prefixes declared on what the anchor is
+        // in, as `mc:Choice` declares the one it requires.
+        let between: String = anchor
+            .namespaces()
+            .filter_map(|namespace| Some((namespace.name()?, namespace.uri())))
+            .filter(|(prefix, _)| {
+                *prefix != "xml"
+                    && doc
+                        .root_element()
+                        .lookup_namespace_uri(Some(*prefix))
+                        .is_none()
+            })
+            .map(|(prefix, uri)| format!(r#" xmlns:{prefix}="{}""#, xml_attr(uri)))
+            .collect();
+        let mut text = format!(
+            "{}{between}>{}</{root_tag}>",
+            &root[..root.len() - 1],
+            &source[anchor.range()]
+        );
         let sheet = &operations[0].sheet;
         let own = |from: usize, to: usize| -> Vec<StructuralOperation> {
             structural[from..to]
@@ -144,13 +162,34 @@ fn place(text: &str, operation: &PlaceOperation) -> Result<String> {
     if let Some((width, height)) = operation.size {
         return sized(text, anchor, &prefix, operation, (emu(width), emu(height)));
     }
+    if !two_cell {
+        // Excel keeps every object by two corners, one it is to move without
+        // sizing or to leave in place too: one given its corners is kept so.
+        let one_cell = anchor.has_tag_name((XDR, "oneCellAnchor"));
+        let own = if one_cell { "oneCell" } else { "absolute" };
+        let placement = operation.placement.as_deref();
+        let (Some(from), Some(to)) = (operation.from, operation.to) else {
+            ensure!(
+                placement == Some(own),
+                "drawing {} is held by {}, so it can only be --placement {own}; to give it another placement, give the cells of its corners with it: --from and --to",
+                operation.drawing,
+                if one_cell {
+                    "its top left cell and its size"
+                } else {
+                    "its place on the sheet and its size"
+                }
+            );
+            return Ok(text.to_owned());
+        };
+        let offsets = operation.offsets.unwrap_or_default();
+        let markers = [("from", from, offsets[0]), ("to", to, offsets[1])]
+            .map(|(name, cell, offset)| marker(&prefix, name, cell, offset))
+            .concat();
+        let edit_as = Some(placement.unwrap_or(own)).filter(|placement| *placement != "twoCell");
+        return anchored(text, anchor, &prefix, "twoCellAnchor", edit_as, &markers);
+    }
     let mut edits = vec![];
     if let Some(placement) = &operation.placement {
-        ensure!(
-            two_cell,
-            "drawing {} is anchored to one cell or to the sheet; Excel sets the placement of a two-cell anchor",
-            operation.drawing
-        );
         // Excel leaves out the placement that moves and sizes with the cells.
         let opening = opening_range(text, anchor)?;
         let tag = if placement == "twoCell" {
@@ -161,30 +200,67 @@ fn place(text: &str, operation: &PlaceOperation) -> Result<String> {
         edits.push((opening, tag));
     }
     if let (Some(from), Some(to)) = (operation.from, operation.to) {
-        ensure!(
-            two_cell,
-            "drawing {} is anchored to one cell or to the sheet; place a two-cell anchor by its corners",
-            operation.drawing
-        );
         let offsets = operation.offsets.unwrap_or_default();
-        for (corner, (name, (column, row))) in [("from", from), ("to", to)].into_iter().enumerate()
-        {
-            let (column_offset, row_offset) = offsets[corner];
-            let marker = anchor
+        for (name, cell, offset) in [("from", from, offsets[0]), ("to", to, offsets[1])] {
+            let held = anchor
                 .children()
                 .find(|n| n.has_tag_name((XDR, name)))
                 .with_context(|| format!("anchor without {name}"))?;
-            edits.push((
-                marker.range(),
-                format!(
-                    "<{prefix}{name}><{prefix}col>{}</{prefix}col><{prefix}colOff>{column_offset}</{prefix}colOff><{prefix}row>{}</{prefix}row><{prefix}rowOff>{row_offset}</{prefix}rowOff></{prefix}{name}>",
-                    column - 1,
-                    row - 1
-                ),
-            ));
+            edits.push((held.range(), marker(&prefix, name, cell, offset)));
         }
     }
     splice(text, edits, "placement")
+}
+
+/// The marker `name` of an anchor at `cell` (its column and row), `offset`
+/// into it across and down.
+fn marker(
+    prefix: &str,
+    name: &str,
+    (column, row): (u32, u32),
+    (column_offset, row_offset): (u64, u64),
+) -> String {
+    format!(
+        "<{prefix}{name}><{prefix}col>{}</{prefix}col><{prefix}colOff>{column_offset}</{prefix}colOff><{prefix}row>{}</{prefix}row><{prefix}rowOff>{row_offset}</{prefix}rowOff></{prefix}{name}>",
+        column - 1,
+        row - 1
+    )
+}
+
+/// The drawing `text` with its anchor `anchor` made one of the `kind`, held
+/// by `markers` and moved as `edit_as`, around the same object.
+fn anchored(
+    text: &str,
+    anchor: Node<'_, '_>,
+    prefix: &str,
+    kind: &str,
+    edit_as: Option<&str>,
+    markers: &str,
+) -> Result<String> {
+    let opening = &text[opening_range(text, anchor)?];
+    let tag = match edit_as {
+        Some(placement) => set_xml_attribute(opening, "editAs", placement)?,
+        None => remove_xml_attribute(opening, "editAs")?,
+    };
+    let old_name = element_tag(&text[anchor.range()])?;
+    let name = format!("{prefix}{kind}");
+    let tag = tag.replacen(&format!("<{old_name}"), &format!("<{name}"), 1);
+    // The object and what follows it.
+    let rest: String = anchor
+        .children()
+        .filter(|child| {
+            child.is_element()
+                && !(child.tag_name().namespace() == Some(XDR)
+                    && ["from", "to", "ext", "pos"].contains(&child.tag_name().name()))
+        })
+        .map(|child| &text[child.range()])
+        .collect();
+    let anchor = anchor.range();
+    Ok(format!(
+        "{}{tag}{markers}{rest}</{name}>{}",
+        &text[..anchor.start],
+        &text[anchor.end..]
+    ))
 }
 
 /// The drawing `text` holding the one anchor `anchor`, anchored at its top
@@ -200,17 +276,13 @@ fn sized(
 ) -> Result<String> {
     ensure!(
         !anchor.has_tag_name((XDR, "absoluteAnchor")),
-        "drawing {} is anchored to the sheet, not to a cell; size it in Excel",
+        "drawing {} is held by its place on the sheet, not by a cell; place it by the cells of its corners, --from and --to",
         operation.drawing
     );
     let from = match operation.from {
-        Some((column, row)) => {
-            let [(column_offset, row_offset), _] = operation.offsets.unwrap_or_default();
-            format!(
-                "<{prefix}from><{prefix}col>{}</{prefix}col><{prefix}colOff>{column_offset}</{prefix}colOff><{prefix}row>{}</{prefix}row><{prefix}rowOff>{row_offset}</{prefix}rowOff></{prefix}from>",
-                column - 1,
-                row - 1
-            )
+        Some(cell) => {
+            let [offset, _] = operation.offsets.unwrap_or_default();
+            marker(prefix, "from", cell, offset)
         }
         None => {
             let marker = anchor
@@ -220,28 +292,10 @@ fn sized(
             text[marker.range()].to_owned()
         }
     };
-    let opening = opening_range(text, anchor)?;
-    let tag = remove_xml_attribute(&text[opening.clone()], "editAs")?;
-    let old_name = element_tag(&text[anchor.range()])?.to_owned();
-    let name = format!("{prefix}oneCellAnchor");
-    let tag = tag.replacen(&format!("<{old_name}"), &format!("<{name}"), 1);
-    // The object and what follows it; its own extent takes the size when
-    // the anchor takes the place of the one the other edits wrote.
-    let rest: String = anchor
-        .children()
-        .filter(|child| {
-            child.is_element()
-                && !(child.tag_name().namespace() == Some(XDR)
-                    && ["from", "to", "ext"].contains(&child.tag_name().name()))
-        })
-        .map(|child| &text[child.range()])
-        .collect();
-    let (start, end) = (anchor.range().start, anchor.range().end);
-    Ok(format!(
-        "{}{tag}{from}<{prefix}ext cx=\"{width}\" cy=\"{height}\"/>{rest}</{name}>{}",
-        &text[..start],
-        &text[end..]
-    ))
+    // The object's own extent takes the size when the anchor takes the place
+    // of the one the other edits wrote.
+    let markers = format!("{from}<{prefix}ext cx=\"{width}\" cy=\"{height}\"/>");
+    anchored(text, anchor, prefix, "oneCellAnchor", None, &markers)
 }
 
 /// `raw`, the object `object` of an anchor as written, with the extent it
@@ -292,8 +346,9 @@ fn replace_anchor(target: &str, placed: &str, number: &str, id: &str) -> Result<
         .children()
         .find(|n| n.has_tag_name((XDR, "ext")))
         .and_then(|ext| Some((ext.attribute("cx")?, ext.attribute("cy")?)));
-    // An anchor sized by its width and height is of another kind: it takes
-    // the place of the target's, with the object the other edits wrote.
+    // An anchor sized by its width and height, or given corners it had not,
+    // is of another kind: it takes the place of the target's, with the
+    // object the other edits wrote.
     if new.tag_name().name() != anchor.tag_name().name() {
         let opening = &placed[opening_range(placed, new)?];
         let placed_markers: String = new
@@ -524,11 +579,14 @@ mod tests {
             anchor(&place(&text, &operation).unwrap(), "2").edit_as,
             None
         );
-        let error = refusal(place(&drawing(&one_cell(&shape(2), from)), &operation));
-        assert!(
-            error.contains("Excel sets the placement of a two-cell anchor"),
-            "{error}"
-        );
+        // One held by its top left cell and size moves as `oneCell` already;
+        // to move otherwise it needs its other corner.
+        let text = drawing(&one_cell(&shape(2), from));
+        let error = refusal(place(&text, &operation));
+        assert!(error.contains("--placement oneCell"), "{error}");
+        assert!(error.contains("--from and --to"), "{error}");
+        operation.placement = Some("oneCell".into());
+        assert_eq!(place(&text, &operation).unwrap(), text);
     }
 
     #[test]
@@ -551,14 +609,45 @@ mod tests {
             (placed.from, placed.to),
             (Some([2, 0, 3, 0]), Some([4, 0, 8, 0]))
         );
-        let error = refusal(place(
-            &drawing(&one_cell(&shape(2), [1, 0, 1, 0])),
-            &operation,
-        ));
-        assert!(
-            error.contains("place a two-cell anchor by its corners"),
-            "{error}"
+    }
+
+    /// An object held by its size is held by the corners it is given, as
+    /// Excel holds one, and moves as it did unless the placement says how.
+    #[test]
+    fn corners_given_to_an_object_held_by_its_size_make_a_two_cell_anchor() {
+        let absolute = format!(
+            r#"<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="1" cy="1"/>{}<xdr:clientData/></xdr:absoluteAnchor>"#,
+            shape(2)
         );
+        let mut operation = placement();
+        operation.from = Some((3, 4));
+        operation.to = Some((5, 9));
+        for (held, own) in [
+            (one_cell(&shape(2), [1, 0, 1, 0]), "oneCell"),
+            (absolute, "absolute"),
+        ] {
+            let target = drawing(&held);
+            for (given, edit_as) in [
+                (None, Some(own)),
+                (Some("twoCell"), None),
+                (Some("absolute"), Some("absolute")),
+            ] {
+                operation.placement = given.map(str::to_owned);
+                let placed = place(&target, &operation).unwrap();
+                let replaced = replace_anchor(&target, &placed, "2", ID).unwrap();
+                assert_eq!(
+                    anchor(&replaced, "2"),
+                    Anchor {
+                        kind: "twoCellAnchor".into(),
+                        edit_as: edit_as.map(str::to_owned),
+                        from: Some([2, 0, 3, 0]),
+                        to: Some([4, 0, 8, 0]),
+                        ext: None,
+                        members: ["from", "to", "sp", "clientData"].map(str::to_owned).into(),
+                    }
+                );
+            }
+        }
     }
 
     /// Markers written into a drawing whose elements take no prefix take
@@ -619,7 +708,7 @@ mod tests {
         ));
         let error = refusal(place(&absolute, &operation));
         assert!(
-            error.contains("anchored to the sheet, not to a cell; size it in Excel"),
+            error.contains("not by a cell; place it by the cells of its corners, --from and --to"),
             "{error}"
         );
     }
@@ -760,9 +849,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -816,6 +907,41 @@ mod tests {
         );
         // The other edits moved the other objects.
         assert_eq!(anchor(&after, "5"), anchor(&before, "5"));
+    }
+
+    /// Excel writes what an older reader cannot show in `mc:Choice`, which
+    /// declares the prefix it requires.
+    #[test]
+    fn an_object_in_an_alternative_is_placed_with_the_prefixes_declared_there() {
+        const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        let shape = shape(2).replace("<a:xfrm>", r#"<a14:m/><a:xfrm>"#);
+        // One held by its size is given an anchor of another kind there.
+        for held in [
+            two_cell("", &shape, [1, 0, 1, 0], [3, 0, 4, 0]),
+            one_cell(&shape, [1, 0, 1, 0]),
+        ] {
+            let package = package(&format!(
+                r#"<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice xmlns:a14="urn:a14" Requires="a14">{held}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+            ));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("book.xlsx");
+            fs::write(&path, package.bytes()).unwrap();
+            let mut moved = placement();
+            moved.from = Some((3, 4));
+            moved.to = Some((5, 9));
+            apply_placements(&package.workbook(), &path, &[], &[moved]).unwrap();
+            let after = drawing_of(&path);
+            let placed = anchor(&after, "2");
+            assert_eq!(placed.kind, "twoCellAnchor");
+            assert_eq!(
+                (placed.from, placed.to),
+                (Some([2, 0, 3, 0]), Some([4, 0, 8, 0]))
+            );
+            assert!(
+                after.contains(r#"<mc:Choice xmlns:a14="urn:a14""#) && after.contains("<a14:m/>"),
+                "{after}"
+            );
+        }
     }
 
     #[test]

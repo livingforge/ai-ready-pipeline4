@@ -401,6 +401,16 @@ pub struct Report {
     pub quantity_exemptions: Vec<Value>,
 }
 
+/// `coverage` of a [`Report`] as a response gives it: its counts, and only
+/// when all is asked for (`whole`) the row of each source, `matrix`. The rows
+/// grow with the input, and would push the counts out of the response with them.
+pub fn told_coverage(mut coverage: Value, whole: bool) -> Value {
+    if !whole && let Some(coverage) = coverage.as_object_mut() {
+        coverage.remove("matrix");
+    }
+    coverage
+}
+
 /// The results of `spec check` a project keeps for its later pages.
 const ASSESSED_KEPT: usize = 8;
 
@@ -428,21 +438,12 @@ pub fn page_assessment(input: &std::path::Path, model: &std::path::Path) -> Resu
         return assessed();
     };
     let directory = crate::data::under(&arp, "cache/spec-check")?;
+    let bytes = |path: &std::path::Path| {
+        std::fs::read(path).map_err(|error| crate::data::unread(error, path))
+    };
     let key = hash(&encoded(&json!({"program":crate::data::program()?,
-        "input":hash(&std::fs::read(input)?),"model":hash(&std::fs::read(model)?)})));
-    let path = directory.join(format!("{key}.json"));
-    if let Some(saved) = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        return Ok(saved);
-    }
-    let result = assessed()?;
-    // A check that cannot save its assessment still answers.
-    if crate::data::replace_cache(&path, &serde_json::to_vec(&result)?).is_ok() {
-        crate::data::keep_newest(&directory, ASSESSED_KEPT);
-    }
-    Ok(result)
+        "input":hash(&bytes(input)?),"model":hash(&bytes(model)?)})));
+    crate::data::kept_result(&directory, &key, ASSESSED_KEPT, assessed)
 }
 
 #[cfg(test)]
@@ -769,7 +770,10 @@ mod tests {
         let saved: Vec<_> = std::fs::read_dir(&cache).unwrap().flatten().collect();
         assert_eq!(saved.len(), 1);
         // What is saved is what is read back: a changed record proves it was read.
-        std::fs::write(saved[0].path(), br#"{"ready":"saved"}"#).unwrap();
+        let path = saved[0].path();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["result"]["ready"] = json!("saved");
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(page_assessment(&input, &model).unwrap()["ready"], "saved");
         // A changed model is assessed again under another key.
         value["audits"] = json!([]);

@@ -207,6 +207,17 @@ pub(super) struct SlideLayout<'a, 'input> {
     rows: BTreeMap<usize, Node<'a, 'input>>,
 }
 
+impl<'a, 'input> SlideLayout<'a, 'input> {
+    pub(super) fn rows(&self) -> &BTreeMap<usize, Node<'a, 'input>> {
+        &self.rows
+    }
+
+    /// Makes the elements of `rows` the rows, by these numbers.
+    pub(super) fn number_rows(&mut self, rows: BTreeMap<usize, Node<'a, 'input>>) {
+        self.rows = rows;
+    }
+}
+
 pub(super) fn layout<'a, 'input>(xml: &'a Document<'input>) -> Result<SlideLayout<'a, 'input>> {
     let mut output = SlideLayout {
         blocks: vec![],
@@ -589,12 +600,14 @@ impl SlideLayout<'_, '_> {
     /// row above it, or `style_from`) into the same shape or table, with the
     /// text `values` gives it. A shape keeps an empty paragraph when all of
     /// its paragraphs are deleted, and a table whose rows are all deleted is
-    /// deleted.
+    /// deleted. Rows inserted before characters of the row they copy took a
+    /// font copy it as `plain` has it.
     pub(super) fn restructure(
         &self,
         original: &str,
         operations: &[&StructuralOperation],
         values: &InsertedText,
+        plain: Option<&super::word::PlainRows<'_, '_, '_>>,
     ) -> Result<Vec<(Range<usize>, String)>> {
         if operations.is_empty() {
             return Ok(vec![]);
@@ -665,6 +678,7 @@ impl SlideLayout<'_, '_> {
                 operation,
                 offset,
                 template,
+                ..
             } = entry
             else {
                 continue;
@@ -673,10 +687,13 @@ impl SlideLayout<'_, '_> {
             ensure_row_editable(node, *template)?;
             let table_row = drawing(node, "tr");
             let text = |column: &str| texts.of(operation, *offset, column);
+            let (source, copied) = plain
+                .and_then(|plain| plain.of(operation, *template))
+                .unwrap_or((original, node));
             let xml = if table_row {
-                new_table_row(original, node, *template, text)?
+                new_table_row(source, copied, *template, text)?
             } else {
-                new_paragraph(original, node, &text("A"))?
+                new_paragraph(source, copied, &text("A"))?
             };
             // Next to the nearest original row of the same shape or table.
             let container = node.parent().context("row outside a shape or table")?;
@@ -823,9 +840,11 @@ mod tests {
             count,
             style_from,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -843,7 +862,7 @@ mod tests {
             })
             .collect();
         let operations: Vec<_> = operations.iter().collect();
-        let edits = layout.restructure(xml, &operations, &values)?;
+        let edits = layout.restructure(xml, &operations, &values, None)?;
         splice(xml, edits, "slide")
     }
 

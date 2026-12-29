@@ -47,12 +47,7 @@ impl Store {
     /// pages it adds or removes.
     pub fn edit_slides(&self, id: &str, proposal: bool, edit: &SlideEdit) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -69,13 +64,8 @@ impl Store {
                 "slide edits apply to PowerPoint presentations (.pptx)",
             ));
         }
-        if !inspected.source_current {
-            return Err(rejection(
-                "source_changed",
-                "the original changed or is missing; re-import it before editing slides",
-            ));
-        }
-        if edit.reason.trim().is_empty() {
+        self.ensure_editable(&inspected)?;
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         let mappings_path = dir.join("mappings.yml");
@@ -304,6 +294,7 @@ impl Store {
                         .as_str()
                         .is_some_and(|id| dropped.iter().any(|d| d == id))
                 });
+                identity::forget(&mut layout, &dropped);
                 let gone: BTreeSet<String> = names
                     .iter()
                     .filter_map(|name| page_of(&before, name))
@@ -398,8 +389,10 @@ impl Store {
         Source::open(&under(&self.root, source_path)?)?
             .ensure_slide_edits_supported(&values)
             .map_err(|error| rejection("structural_edit_unsupported", format!("{error:#}")))?;
-        self.try_slides(&dir, source_path, &values)
-            .map_err(|error| rejection("structural_edit_unsupported", format!("{error:#}")))?;
+        if !self.tried_later() {
+            self.try_slides(&dir, source_path, &values)
+                .map_err(|error| rejection("structural_edit_unsupported", format!("{error:#}")))?;
+        }
         let result = self
             .inspect_with(&dir, false, &planned)
             .map_err(|error| rejection("validation_failed", format!("{error:#}")))?;
@@ -421,10 +414,7 @@ impl Store {
         self.commit(&dir, &planned, &inspected.fingerprint)?;
         report["state"] = json!("written");
         report["content"] = json!(result.fingerprint);
-        // The written content was inspected above; its status is made from
-        // that inspection rather than by inspecting the document again.
-        let row = self.state_of(id, &dir, Ok(result));
-        self.remember_state(id, &dir, &row);
+        self.written(id, &dir, result);
         Ok(report)
     }
 }

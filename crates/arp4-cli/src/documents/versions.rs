@@ -291,6 +291,37 @@ impl Record {
         Ok(listed)
     }
 
+    /// The versions `from` a merge was made from, with the one that `base`
+    /// comes from replaced by `base`. `base` alone when it comes from none.
+    fn with_later_base(&self, from: Vec<String>, base: &str) -> Result<Vec<String>> {
+        let ids = |id: &str| -> Result<BTreeSet<String>> {
+            Ok(self
+                .descent(id)?
+                .into_iter()
+                .map(|known| known.id)
+                .collect())
+        };
+        let before = ids(base)?;
+        let Some(place) = from.iter().position(|known| before.contains(known)) else {
+            return Ok(vec![base.to_owned()]);
+        };
+        let mut later = vec![];
+        let mut held = false;
+        for (at, known) in from.into_iter().enumerate() {
+            if at == place {
+                later.push(base.to_owned());
+            } else if !before.contains(&known) {
+                // Another branch that `base` went into already holds it.
+                held |= ids(&known)?.contains(base);
+                later.push(known);
+            }
+        }
+        if held {
+            later.retain(|known| known != base);
+        }
+        Ok(later)
+    }
+
     /// The versions next to each: those it was made from and those made from
     /// it.
     fn near(&self) -> BTreeMap<&str, Vec<&str>> {
@@ -331,6 +362,10 @@ fn together<'a>(near: &BTreeMap<&'a str, Vec<&'a str>>, id: &'a str) -> BTreeSet
     found
 }
 
+/// The work of a document or proposal that holds files among its pictures
+/// that are none of its original ([`Store::work_of_proposal`]).
+pub(super) const ASSETS: &str = "assets";
+
 /// Refuses versions that are not all of one application, which are compared.
 fn ensure_one_application(ids: &[String]) -> Result<()> {
     let of = |id: &str| extension(Path::new(id));
@@ -342,6 +377,15 @@ fn ensure_one_application(ids: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The names of the `assets`, the first of many; none where there are none.
+fn asset_names(assets: Planned) -> Option<String> {
+    let names: Vec<String> = assets
+        .into_keys()
+        .map(|name| name.replacen("assets/", "", 1))
+        .collect();
+    (!names.is_empty()).then(|| super::operation_edit::listed(&names))
 }
 
 impl Store {
@@ -386,6 +430,15 @@ impl Store {
         }
     }
 
+    /// [`Self::save_versions`] of a record telling of versions, as one of the
+    /// `changes`.
+    fn save_versions_with(&self, changes: &mut Transaction, record: &Record) -> Result<()> {
+        let bytes = self
+            .stored_versions(record)?
+            .context("no versions to tell of")?;
+        changes.write(&under(&self.root, VERSIONS)?, &bytes)
+    }
+
     /// The originals another version supersedes, by their document IDs,
     /// each with the ID of the document that supersedes it. They are no
     /// documents: import leaves them out.
@@ -403,25 +456,232 @@ impl Store {
         ))
     }
 
-    /// What the adopted document `id` holds that import does not give again:
-    /// a structure interpretation someone recorded (`structure`), a review
-    /// of it as it is (`review`), a formation by an actor (`formation`) and
-    /// registry records citing it (`registry`). Nothing for an original
-    /// adopted as extracted, or not adopted.
+    /// What the document `id` holds that import does not give again: the work
+    /// of the adopted document ([`Self::work_of_adopted`]), and of its
+    /// proposal what was changed since import extracted it.
     fn work_of(&self, id: &str) -> Result<Vec<&'static str>> {
+        let mut work = self.work_of_adopted(id)?;
+        let proposal = self.entry("changes", id)?;
+        if proposal.join("proposal.json").is_file() {
+            let plan = read(&proposal.join("proposal.json"), Some("proposal"))?;
+            let own = self.changed_since(&proposal, &plan, "extracted")?;
+            work.extend(own.filter(|own| !work.contains(own)));
+        }
+        Ok(work)
+    }
+
+    /// What the proposal of `id` holds that extracting its original again
+    /// does not give: what was changed since import extracted it, or the
+    /// record of who formed it (`formation`). None without a proposal.
+    pub(super) fn work_of_proposal(&self, id: &str) -> Result<Option<&'static str>> {
+        let dir = self.entry("changes", id)?;
+        if !dir.join("proposal.json").is_file() {
+            return Ok(None);
+        }
+        let plan = read(&dir.join("proposal.json"), Some("proposal"))?;
+        let changed = self.changed_since(&dir, &plan, "extracted")?;
+        if changed.is_some_and(|changed| changed != ASSETS) {
+            return Ok(changed);
+        }
+        let formed = dir.join("formation.json").is_file()
+            && !adoption::formed_by_arp(&self.formation(&dir)?.0);
+        Ok(formed.then_some("formation").or(changed))
+    }
+
+    /// What was changed in the document or proposal in `dir`: `edits` of its
+    /// values, fonts, rows and the like that an export would write, files put
+    /// beside its pictures (`assets`), or else its interpretation
+    /// (`structure`). `record`, its formation or proposal.json,
+    /// names its content by `key`; whatever that does not account for and an
+    /// export would write is an edit too: an operation taken back can leave
+    /// rows and columns it named, or their order, which are none. A formation
+    /// someone recorded names the edits with the rest.
+    fn changed_since(&self, dir: &Path, record: &Value, key: &str) -> Result<Option<&'static str>> {
+        let mappings = read_mappings(&dir.join("mappings.yml"))?;
+        let holds = |list: &str| !mappings[list].as_array().is_none_or(Vec::is_empty);
+        let valued = holds("value_edits");
+        if holds("operations") || valued && !self.writes_nothing(dir)? {
+            return Ok(Some("edits"));
+        }
+        let content = self.fingerprint(dir)?.context("document.yml missing")?;
+        if self.names_content(dir, record, key, &content, &Planned::new())? {
+            return Ok(None);
+        }
+        if self.stray_assets_alone(dir, &mappings, record, key)? {
+            return Ok(Some(ASSETS));
+        }
+        if import::decided(&mappings["interpretation"]) {
+            return Ok(Some("structure"));
+        }
+        Ok((!valued && !self.writes_nothing(dir)?).then_some("edits"))
+    }
+
+    /// The files in the assets folder of the document or proposal in `dir`
+    /// that are none of its original, and that no operation of its `mappings`
+    /// shows: those one since taken back showed, or was to show. None where
+    /// its extraction, which names the others, is gone. Each is planned as
+    /// removed.
+    fn stray_assets(&self, dir: &Path, mappings: &Value) -> Result<Planned> {
+        let mut stray = self.assets_unshown(dir, mappings)?;
+        if stray.is_empty() {
+            return Ok(stray);
+        }
+        let extraction = crate::extraction::named_by(dir)?.0;
+        if !extraction.is_file() {
+            return Ok(Planned::new());
+        }
+        let reader = std::io::BufReader::new(fs::File::open(&extraction)?);
+        for picture in crate::extraction::pictures(reader)? {
+            stray.remove(&format!("assets/{}", picture.path));
+        }
+        Ok(stray)
+    }
+
+    /// The files in the assets folder of the document or proposal in `dir`
+    /// that no operation of its `mappings` shows, the pictures of its original
+    /// with them, each planned as removed.
+    fn assets_unshown(&self, dir: &Path, mappings: &Value) -> Result<Planned> {
+        let mut stray = Planned::new();
+        for (name, _) in self.planned_files(dir, &Planned::new())? {
+            if name.starts_with("assets/") {
+                stray.insert(name, None);
+            }
+        }
+        for operation in array(&mappings["operations"])? {
+            if let Some(shown) = operation["asset"].as_str() {
+                stray.remove(shown);
+            }
+        }
+        Ok(stray)
+    }
+
+    /// The names of the [`Self::stray_assets`] of the document or proposal in
+    /// `dir`, the first of many; none where there are none.
+    pub(super) fn strays_named(&self, dir: &Path) -> Result<Option<String>> {
+        let mappings = read_mappings(&dir.join("mappings.yml"))?;
+        Ok(asset_names(self.stray_assets(dir, &mappings)?))
+    }
+
+    /// What is told of the files in the assets folder of the adopted document
+    /// `id` before another takes its place, where its extraction is gone or an
+    /// earlier version wrote its records, so that its [`Self::stray_assets`]
+    /// are not known; empty otherwise, or without any. They are to be copied,
+    /// not moved: the proposal is of the document with them.
+    pub(super) fn assets_untold(&self, id: &str) -> Result<String> {
+        let dir = self.document(id)?;
+        let extracted = crate::extraction::named_by(&dir).is_ok_and(|(path, _)| path.is_file());
+        if extracted && self.strays_named(&dir).is_ok() {
+            return Ok(String::new());
+        }
+        let mappings = read_mappings(&dir.join("mappings.yml"));
+        let mappings = mappings.unwrap_or_else(|_| json!({"operations":[]}));
+        let names = asset_names(self.assets_unshown(&dir, &mappings)?);
+        Ok(names.map_or_else(String::new, |names| format!(
+            " The files in .arp/documents/{id}/assets ({names}) go with it, and which of them were put there cannot be told from the pictures of the original: copy those still wanted elsewhere first."
+        )))
+    }
+
+    /// What a refusal that has the proposal of `id` discarded tells of its
+    /// [`Self::stray_assets`], which go with it; empty without any.
+    pub(super) fn strays_discarded(&self, id: &str) -> Result<String> {
+        let strays = self.strays_named(&self.entry("changes", id)?)?;
+        Ok(strays.map_or_else(String::new, |names| format!(
+            ". Discarding it also deletes the files put into .arp/changes/{id}/assets that no operation shows ({names}): move those still wanted elsewhere first"
+        )))
+    }
+
+    /// What a proposal of the document in `dir` is made on: its fingerprint
+    /// without its [`Self::stray_assets`], which are no part of what it holds
+    /// and can be moved away before the proposal is adopted. None where there
+    /// is no document.
+    pub(super) fn base_of(&self, dir: &Path) -> Result<Option<String>> {
+        if !dir.join("document.yml").is_file() {
+            return Ok(None);
+        }
+        let stray = self.stray_assets(dir, &read_mappings(&dir.join("mappings.yml"))?)?;
+        let files = self.file_hashes_with(dir, &stray)?;
+        Ok(files.map(|files| fingerprint_of(&files)))
+    }
+
+    /// Whether the document in `dir`, whose fingerprint is `held`, is as it
+    /// was when the proposal whose proposal.json is `plan` was made.
+    pub(super) fn holds_base(&self, dir: &Path, held: Option<&str>, plan: &Value) -> Result<bool> {
+        let base = plan["base"].as_str();
+        Ok(held == base || self.base_of(dir)?.as_deref() == base)
+    }
+
+    /// Whether [`Self::stray_assets`] are all by which the document or
+    /// proposal in `dir`, with its `mappings`, differs from what `record`
+    /// names by `key`.
+    fn stray_assets_alone(
+        &self,
+        dir: &Path,
+        mappings: &Value,
+        record: &Value,
+        key: &str,
+    ) -> Result<bool> {
+        let stray = self.stray_assets(dir, mappings)?;
+        if stray.is_empty() {
+            return Ok(false);
+        }
+        let files = self.file_hashes_with(dir, &stray)?;
+        let content = fingerprint_of(&files.context("document.yml missing")?);
+        self.names_content(dir, record, key, &content, &stray)
+    }
+
+    /// The names of the [`Self::stray_assets`] of the adopted document `id`,
+    /// if any, and whether they alone are what it holds beside what import or
+    /// apply extracted. Records of an earlier version tell of none
+    /// ([`Self::assets_untold`]).
+    pub(super) fn strays_of_adopted(&self, id: &str) -> Result<(Option<String>, bool)> {
+        let dir = self.document(id)?;
+        let Ok(Some(strays)) = self.strays_named(&dir) else {
+            return Ok((None, false));
+        };
+        let formation = self.formation(&dir)?.0;
+        let alone = adoption::formed_by_arp(&formation)
+            && self
+                .changed_since(&dir, &formation, "content")
+                .is_ok_and(|changed| changed == Some(ASSETS));
+        Ok((Some(strays), alone))
+    }
+
+    /// Whether an export of the document or proposal in `dir`, which holds no
+    /// operations, would write nothing: its edits gave each value back what
+    /// the original holds. One whose original changed since tells nothing.
+    fn writes_nothing(&self, dir: &Path) -> Result<bool> {
+        let inspected = self.inspect(dir, false)?;
+        if !inspected.source_current {
+            return Ok(false);
+        }
+        let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
+        let plan = self.writeback(dir, &inspected, &Planned::new(), &Source::open(&source)?)?;
+        Ok(plan.changes.is_empty() && plan.formulas.is_empty() && plan.fonts.is_empty())
+    }
+
+    /// What the adopted document `id` holds that import does not give again:
+    /// edits not written to its original (`edits`), a structure interpretation
+    /// someone recorded (`structure`), a review of it as it is (`review`), a
+    /// formation by an actor (`formation`) and registry records citing it
+    /// (`registry`). Nothing for an original adopted as extracted, or not
+    /// adopted.
+    pub(super) fn work_of_adopted(&self, id: &str) -> Result<Vec<&'static str>> {
         let dir = self.document(id)?;
         if !dir.join("document.yml").is_file() {
             return Ok(vec![]);
         }
+        let formation = self.formation(&dir)?.0;
         let mut work = vec![];
+        work.extend(self.changed_since(&dir, &formation, "content")?);
         let journal = &read_mappings(&dir.join("mappings.yml"))?["interpretation"];
-        if !journal.is_null() && import::interpreted(journal) {
+        if import::decided(journal) && import::interpreted(journal) && !work.contains(&"structure")
+        {
             work.push("structure");
         }
         if self.current_review(&dir)?.is_some() {
             work.push("review");
         }
-        if !adoption::formed_by_arp(&self.formation(&dir)?.0) {
+        if !adoption::formed_by_arp(&formation) {
             work.push("formation");
         }
         let registry = under(&self.arp, "registry")?;
@@ -448,6 +708,10 @@ impl Store {
     /// of an Excel original aligned with those of `old` by their values.
     /// `how.discard` leaves the work behind. A document of `old` that holds
     /// none is removed, as is one whose work is left behind.
+    ///
+    /// Edits not written to an original are of its rows and cells, which no
+    /// other version takes: `old` holding some is refused, and so is a
+    /// document of `by` holding work that would make way for that of `old`.
     pub fn supersede(&self, old: &Path, by: &Path, how: &Supersession<'_>) -> Result<Value> {
         let (old_path, old) = self.resolve(old)?;
         let (by_path, by) = self.resolve(by)?;
@@ -459,7 +723,8 @@ impl Store {
         let mut record = self.version_record()?;
         if let Some(current) = record.superseded.get(&old) {
             bail!(
-                "{old} is superseded by {current} already; documents supersede {old} --restore takes that back"
+                "{old} is superseded by {current} already; `{}` takes that back",
+                suggest("documents supersede", &[&old], "--restore")
             );
         }
         if let Some(pattern) = self.exclusion()?.pattern(&old) {
@@ -478,34 +743,43 @@ impl Store {
         } else {
             self.work_of(&old)?
         };
+        ensure!(
+            work.is_empty() || !self.entry("changes", &old)?.exists(),
+            "{old} has a proposal, a change of its original not adopted, and holds work import does not give again ({}): whether to adopt it, discard it (documents discard) or leave the work of {old} behind (--discard) before {by} takes its place is the user's to choose; ask, and change nothing until they answer{}",
+            work.join(", "),
+            self.strays_discarded(&old)?
+        );
+        if work.contains(&"edits") {
+            return Err(Self::edits_held(&old, &by, &work));
+        }
+        let strays = match work.is_empty() {
+            true => None,
+            false => self.strays_of_adopted(&old)?.0,
+        };
+        ensure!(
+            strays.is_none(),
+            "{old} has files put into .arp/documents/{old}/assets that no operation shows ({}), which {by} does not take: nothing was changed, as they would be lost. Move the files elsewhere and run the command again; to give them up with all other work of {old}, which the user is asked first, leave it behind with --discard",
+            strays.unwrap_or_default()
+        );
         let mut result = json!({"state":"superseded","document_id":old,"by":by});
-        let before = self.stored_versions(&record)?;
         record.superseded.insert(old.clone(), by.clone());
         record.separate.remove(&old);
         if !work.is_empty() {
-            let carried = self.carry_version(&old, &by, &by_path, how)?;
-            self.save_versions(&record)?;
+            let carried = self.carry_version(&old, &by, &by_path, &work, how, &record)?;
             for (key, value) in carried.as_object().into_iter().flatten() {
                 result[key] = value.clone();
             }
             result["carried"] = json!(work);
             result["detail"] = json!(format!(
-                "The document of {old} is now that of {by}, with its {}. It holds what {old} held until its proposal, the original of {by}, is adopted: documents diff {by} --proposal shows what the version changed; check it, then adopt it.",
-                work.join(", ")
+                "The document of {old} is now that of {by}, with its {}. It holds what {old} held until its proposal, the original of {by}, is adopted: `{}` shows what the version changed; check it, then adopt it.",
+                work.join(", "),
+                suggest("documents diff", &[&by], "--proposal")
             ));
             if self.entry("changes", &by)?.join("proposal.json").is_file() {
-                // Nobody formed the later version's extraction: it is recorded
-                // as formed by supersede, as apply records its own, so adopt
-                // takes it with no record. Agents met record's --prompt file
-                // for a proposal they had not formed.
-                self.record_formed_by_arp(&by, "supersede")
-                    .with_context(|| {
-                        format!("{old} is superseded by {by}, but the proposal of {by} is not recorded: documents record {by}, then adopt it")
-                    })?;
                 result["proposal"] = json!(format!(".arp/changes/{by}"));
                 result["next_actions"] = json!([
-                    format!("arp4 documents diff {by} --proposal"),
-                    format!("arp4 documents adopt {by}"),
+                    suggest("documents diff", &[&by], "--proposal"),
+                    suggest("documents adopt", &[&by], ""),
                 ]);
             } else {
                 // The later version extracts as the earlier one held it.
@@ -516,113 +790,114 @@ impl Store {
             }
             return Ok(result);
         }
-        self.save_versions(&record)?;
-        if held(&old)? {
-            match self.remove(&old, false) {
-                Ok(removed) => {
-                    for key in ["removed", "registry_entries", "detail"] {
-                        if let Some(value) = removed.get(key) {
-                            result[key] = value.clone();
-                        }
-                    }
-                }
-                Err(error) => {
-                    let path = under(&self.root, VERSIONS)?;
-                    match before {
-                        Some(bytes) => replace(&path, &bytes)?,
-                        None => fs::remove_file(&path)?,
-                    }
-                    return Err(error.context(format!(
-                        "{old} was not superseded: its document could not be removed"
-                    )));
+        // Removed as an original of no document, which the record makes it.
+        let removed = Transaction::run(&self.arp, |changes| {
+            self.save_versions_with(changes, &record)?;
+            held(&old)?
+                .then(|| self.remove_records(changes, &old, false))
+                .transpose()
+        })
+        .with_context(|| format!("{old} was not superseded: its document could not be removed"))?;
+        if let Some((removed, ids)) = removed {
+            self.forget_removed(&ids)?;
+            for key in ["removed", "registry_entries", "workflows", "detail"] {
+                if let Some(value) = removed.get(key) {
+                    result[key] = value.clone();
                 }
             }
         }
         if !held(&by)? {
-            result["next_actions"] = json!([format!(
-                "arp4 documents import {} --adopt",
-                self.source_path(&by)?
+            result["next_actions"] = json!([suggest(
+                "documents import",
+                &[&self.source_path(&by)?],
+                "--adopt"
             )]);
         }
         Ok(result)
     }
 
+    /// The refusal to supersede `old`, which holds `work` with edits not
+    /// written to its original, by `by`.
+    fn edits_held(old: &str, by: &str, work: &[&str]) -> anyhow::Error {
+        let list = suggest("documents export", &[old], "");
+        let others: Vec<&str> = work.iter().filter(|w| **w != "edits").copied().collect();
+        let others = match others.is_empty() {
+            true => String::new(),
+            false => format!(", with its other work ({}),", others.join(", ")),
+        };
+        Rejection(json!({"code":"edits_not_written",
+            "message":format!(
+                "the document of {old} holds edits not written to its original, which {by} does not take: nothing was changed, as they would be lost. `{list}` lists them. What becomes of them is the user's to choose; ask, and change nothing until they answer: write them to the original of {old} (documents export with --reviewer and --out, then documents apply) and supersede it then, or leave them behind{others} with --discard; those still wanted in {by} are made there again"
+            ),
+            "work":work,"next_actions":[list]}))
+        .into()
+    }
+
     /// Makes the document of `old`, which holds work, the document of `by`,
     /// and imports the original of `by` at `by_path` as its proposal.
     /// Returns what the import says of the structure it carried and of the
-    /// rows and columns it aligned. Nothing changes when it fails.
+    /// rows and columns it aligned, with `record` saved as the record of the
+    /// versions. Nothing changes when it fails.
     fn carry_version(
         &self,
         old: &str,
         by: &str,
         by_path: &Path,
+        work: &[&str],
         how: &Supersession<'_>,
+        record: &Record,
     ) -> Result<Value> {
         let format = |id: &str| import::extension(Path::new(id));
         ensure!(
             format(old) == format(by),
             "{old} holds work, which a version in another format ({by}) does not take; --discard leaves it behind"
         );
-        ensure!(
-            !self.entry("changes", old)?.exists(),
-            "{old} has a proposal, a change of its original not adopted: whether to adopt it, discard it (documents discard) or leave the work of {old} behind (--discard) before {by} takes its place is the user's to choose; ask, and change nothing until they answer"
-        );
         let theirs = self.work_of(by)?;
         ensure!(
             theirs.is_empty(),
-            "both versions hold work ({old}: its document; {by}: {}), and one document cannot hold both; --discard leaves that of {old} behind",
+            "both versions hold work ({old}: {}; {by}: {}), and one document cannot hold both; --discard leaves that of {old} behind",
+            work.join(", "),
             theirs.join(", ")
         );
         let ids = BTreeSet::from([old.to_owned(), by.to_owned()]);
         crate::workflow::ensure_no_open_run(&self.root, &ids, "supersede")?;
         // What the current version was imported as holds no work and makes
-        // way; it is set aside until its place is taken.
-        let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-        let mut aside = vec![];
-        for area in ["documents", "changes"] {
-            let dir = under(&self.arp, &format!("{area}/{by}"))?;
-            if dir.exists() {
-                let kept = stage.path().join(area);
-                move_path(&dir, &kept, "set the document of the current version aside")?;
-                aside.push((kept, dir));
+        // way.
+        let mut replaced = false;
+        let (imported, relocated) = Transaction::run(&self.arp, |changes| {
+            for area in ["documents", "changes"] {
+                let dir = under(&self.arp, &format!("{area}/{by}"))?;
+                if dir.exists() {
+                    changes.remove(&dir, "set the document of the current version aside")?;
+                    replaced = true;
+                }
+            }
+            let (_, relocated) =
+                self.relocate_records(changes, old, by, how.actor, how.reason, true)?;
+            let imported = self.import_version(changes, by_path, by).with_context(|| {
+                format!("{old} was not superseded: {by} could not be imported as its later version")
+            })?;
+            if self.entry("changes", by)?.join("proposal.json").is_file() {
+                // Nobody formed the later version's extraction: it is recorded
+                // as formed by supersede, as apply records its own, so adopt
+                // takes it with no record. Agents met record's --prompt file
+                // for a proposal they had not formed.
+                self.record_formed_by_arp(by, "supersede")?;
+            }
+            self.save_versions_with(changes, record)?;
+            Ok((imported, relocated))
+        })?;
+        self.forget_relocated(old, by, &relocated)?;
+        if replaced {
+            self.forget_derived(by)?;
+        }
+        let mut carried = json!({});
+        for key in ["structure", "alignment", "findings"] {
+            if let Some(value) = imported.get(key) {
+                carried[key] = value.clone();
             }
         }
-        let put_back = |error: anyhow::Error| -> anyhow::Error {
-            for (kept, dir) in &aside {
-                if let Err(failed) = move_path(kept, dir, "put the document back") {
-                    return error.context(format!("{failed:#}"));
-                }
-            }
-            error
-        };
-        if let Err(error) = self.relocate_records(old, by, how.actor, how.reason, true) {
-            return Err(put_back(error));
-        }
-        match self.import_version(by_path, by) {
-            Ok(imported) => {
-                if !aside.is_empty() {
-                    self.forget_derived(by)?;
-                }
-                let mut carried = json!({});
-                for key in ["structure", "alignment", "findings"] {
-                    if let Some(value) = imported.get(key) {
-                        carried[key] = value.clone();
-                    }
-                }
-                Ok(carried)
-            }
-            Err(error) => {
-                let error = error.context(format!(
-                    "{old} was not superseded: {by} could not be imported as its later version"
-                ));
-                match self.relocate_records(by, old, how.actor, how.reason, true) {
-                    Ok(_) => Err(put_back(error)),
-                    Err(back) => Err(error.context(format!(
-                        "the document stays at {by}; putting it back at {old} failed: {back:#}"
-                    ))),
-                }
-            }
-        }
+        Ok(carried)
     }
 
     /// Takes back that `old` is superseded: it is an original to import
@@ -642,9 +917,10 @@ impl Store {
         self.save_versions(&record)?;
         let mut result = json!({"state":"restored","document_id":id,"was_superseded_by":by});
         if self.original(&self.source_path(&id)?)?.is_some() {
-            result["next_actions"] = json!([format!(
-                "arp4 documents import {} --adopt",
-                self.source_path(&id)?
+            result["next_actions"] = json!([suggest(
+                "documents import",
+                &[&self.source_path(&id)?],
+                "--adopt"
             )]);
         }
         Ok(result)
@@ -671,7 +947,9 @@ impl Store {
     }
 
     /// Records that each of the originals `ids` was made from the one before
-    /// it: the versions of a document kept in one line, or a part of them.
+    /// it: the versions of a document kept in one line, or a part of them. A
+    /// version put between a branch and the one that merged it takes the place
+    /// of that branch there.
     pub fn order_versions(&self, ids: &[String]) -> Result<Value> {
         let order = self.versions_named(ids)?;
         ensure!(
@@ -679,15 +957,26 @@ impl Store {
             "name the versions of one document from the earliest to the latest: two or more originals"
         );
         let mut record = self.version_record()?;
-        let made: Vec<(String, Vec<String>)> = order
-            .windows(2)
-            .filter(|pair| {
-                // One that merged it with others stays as it is.
-                let known = record.made_from.get(&pair[1]);
-                !known.is_some_and(|from| from.contains(&pair[0]))
-            })
-            .map(|pair| (pair[1].clone(), vec![pair[0].clone()]))
-            .collect();
+        // As the pairs before leave it: what a merge was made from is looked
+        // for among the versions the one before it comes from by now.
+        let mut known = self.version_record()?;
+        let mut made: Vec<(String, Vec<String>)> = vec![];
+        for pair in order.windows(2) {
+            let (base, version) = (&pair[0], &pair[1]);
+            let earlier = known.made_from.get(version);
+            // One that merged it with others stays as it is.
+            if earlier.is_some_and(|from| from.contains(base)) {
+                continue;
+            }
+            let from = match earlier {
+                Some(earlier) if earlier.len() > 1 => {
+                    known.with_later_base(earlier.clone(), base)?
+                }
+                _ => vec![base.clone()],
+            };
+            known.made_from.insert(version.clone(), from.clone());
+            made.push((version.clone(), from));
+        }
         self.record_made_from(&mut record, made, &order[order.len() - 1])
     }
 
@@ -719,6 +1008,27 @@ impl Store {
             false => vec![(id.clone(), from)],
         };
         self.record_made_from(&mut record, made, &id)
+    }
+
+    /// The version `id` of a descent with no original, and what to do: put
+    /// back, it is read again; else nothing may be left out unseen.
+    pub(super) fn version_missing(&self, id: &str) -> Result<String> {
+        let record = self.version_record()?;
+        let mut bases = record.made_from.values().flatten();
+        if bases.any(|base| base == id) {
+            return Ok(format!(
+                "{id}, a version recorded as one others were made from, is missing: put it back, or record what those were made from without it with documents versions --made <version> --from <base>..."
+            ));
+        }
+        let from = record.made_from.get(id).into_iter().flatten();
+        let histories: Vec<String> = from
+            .map(|base| format!("`{}`", suggest("documents history", &[base], "")))
+            .collect();
+        Ok(format!(
+            "{id} is recorded as a version, but its original is missing: put it back, read the history up to what it was made from with {}, or take its record back with `{}`",
+            histories.join(" or "),
+            suggest("documents versions", &[], &option("--forget", id))
+        ))
     }
 
     /// The document IDs of originals named as versions of one document.
@@ -761,7 +1071,18 @@ impl Store {
                 }
                 ensure!(
                     self.original(&self.source_path(&lost)?)?.is_none(),
-                    "{id} is recorded as made from {lost}, which this leaves out: name it too, or, for a version made of several branches, name the latest of each with documents versions --made {id} --from <version>...; a wrong record is taken back with documents versions --forget {id}"
+                    "{id} is recorded as made from {lost}, which this leaves out: name it too, or, for a version made of several branches, name the latest of each with `{}`. When one of the versions named was itself made from {lost}, record that first with `{}`, then run this command again. A wrong record is taken back with `{}`",
+                    suggest(
+                        "documents versions",
+                        &[],
+                        &format!("{} --from <version>...", option("--made", id))
+                    ),
+                    suggest(
+                        "documents versions",
+                        &[],
+                        &format!("{} <version>", option("--order", &lost))
+                    ),
+                    suggest("documents versions", &[], &option("--forget", id))
                 );
                 // It is gone, and nothing is told of it any more.
                 if !record
@@ -784,7 +1105,7 @@ impl Store {
         Ok(
             json!({"state":if made.is_empty() { "unchanged" } else { "recorded" },
             "made_from":told,
-            "next_actions":[format!("arp4 documents history {latest}")]}),
+            "next_actions":[suggest("documents history", &[latest], "")]}),
         )
     }
 
@@ -858,8 +1179,7 @@ impl Store {
                 continue;
             }
             let latest = versions.iter().filter(|id| !bases.contains(**id));
-            histories
-                .extend(latest.map(|id| format!("arp4 documents history {}", command_word(id))));
+            histories.extend(latest.map(|id| suggest("documents history", &[id], "")));
         }
         if histories.is_empty() {
             return Ok(None);
@@ -910,11 +1230,11 @@ impl Store {
         let sources = self.sources()?;
         let (dir, scope) = self.resolve(source.unwrap_or(&sources))?;
         ensure!(dir.is_dir(), "name a folder of the sources: {scope}");
-        let ids = self
-            .originals_below(&dir)?
-            .iter()
-            .map(|path| Ok(self.resolve(path)?.1))
-            .collect::<Result<Vec<_>>>()?;
+        if !scope.is_empty() {
+            import::usable_name(&scope)?;
+        }
+        let originals = self.originals_below(&dir)?.files;
+        let ids: Vec<String> = originals.into_iter().map(|(_, id)| id).collect();
         let within = |id: &str| {
             scope.is_empty()
                 || id
@@ -1046,8 +1366,8 @@ impl Store {
         // Each folder with how many of the key's folders lead to it.
         let mut pending = vec![(sources, 0)];
         while let Some((dir, depth)) = pending.pop() {
-            let (folders, originals) = left_out.entries(&dir)?;
-            for folder in folders {
+            let entries = left_out.entries(&dir)?;
+            for folder in entries.folders {
                 let name = folder.file_name().unwrap().to_string_lossy().into_owned();
                 if version_folder(&name).is_some() {
                     pending.push((folder, depth));
@@ -1056,9 +1376,7 @@ impl Store {
                 }
             }
             if depth == key.0.len() {
-                for original in originals {
-                    ids.push(self.resolve(&original)?.1);
-                }
+                ids.extend(entries.files.into_iter().map(|(_, id)| id));
             }
         }
         Ok(self.version_candidates(&ids)?.into_iter().find(|group| {

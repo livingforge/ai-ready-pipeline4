@@ -2,18 +2,149 @@
 //! have a proven permutation writer are refused before the operation is saved.
 use super::*;
 
+/// Refuses the column move `operations` ends in when it would part the cells
+/// that a pending operation of `all`, recorded before it, is of, as formats
+/// and copies are.
+pub(crate) fn ensure_pending_ranges_kept(
+    all: &[Value],
+    operations: &[StructuralOperation],
+) -> Result<()> {
+    let Some(moved) = operations
+        .last()
+        .filter(|o| matches!(o.kind, OperationKind::MoveColumns { .. }))
+    else {
+        return Ok(());
+    };
+    // The moves recorded after each operation, going back from the last.
+    let mut later: Vec<&StructuralOperation> = vec![];
+    let mut own = operations.iter().rev().filter(|o| o.sheet == moved.sheet);
+    for operation in all.iter().rev() {
+        // The formulas of a validation, or those of a conditional format.
+        let rule = &operation["rule"];
+        let listed = rule["formulas"].as_array().into_iter().flatten();
+        for formula in [&rule["formula1"], &rule["formula2"]]
+            .into_iter()
+            .chain(listed)
+        {
+            ensure_references_stand(formula.as_str().unwrap_or_default()).with_context(|| {
+                let id = operation["id"].as_str().unwrap_or_default();
+                format!("the rule of the pending operation {id}")
+            })?;
+        }
+        if operation["sheet"] != moved.sheet.as_str() {
+            continue;
+        }
+        if is_structural(operation) {
+            later.splice(0..0, own.next());
+            continue;
+        }
+        let Some(range) = operation["range"].as_str() else {
+            continue;
+        };
+        let mut areas: Vec<Area> = range
+            .split([' ', ','])
+            .filter_map(|part| Area::parse(part).ok())
+            .collect();
+        if operation["kind"] == "copy_cells"
+            && let (Some(copied), Some(to)) = (areas.first(), operation["to"].as_str())
+            && let (Some((first, last)), Ok(to)) = (copied.columns, Area::parse(to))
+        {
+            let column = to.first_column();
+            areas.push(Area {
+                columns: Some((column, column + last - first)),
+                rows: to.rows,
+            });
+        }
+        for area in areas {
+            ensure!(
+                map_area(area, &later).is_ok(),
+                "the move would part the cells {} of the pending operation {}; take that back (documents operations remove), move the columns and record it again",
+                area.render()?,
+                operation["id"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The conditional formats and data validations of the sheet `name`, whose
+/// worksheet is `source`, read as `doc`, that `operations` change: each goes
+/// with its cells, and reads where the cells it reads went.
+fn moved_rules(
+    source: &str,
+    doc: &Document<'_>,
+    name: &str,
+    operations: &[StructuralOperation],
+) -> Result<Vec<(std::ops::Range<usize>, String)>> {
+    let own = sheet_operations(name, operations);
+    let others: Vec<StructuralOperation> = operations
+        .iter()
+        .filter(|operation| operation.sheet != name)
+        .cloned()
+        .collect();
+    let mut changed = vec![];
+    for rule in doc.descendants().filter(|node| {
+        node.has_tag_name((NS, "conditionalFormatting"))
+            || node.has_tag_name((NS, "dataValidation"))
+    }) {
+        let moved = super::rules::formula_places(rule)
+            .iter()
+            .try_for_each(|(_, formula, _)| ensure_references_stand(formula))
+            .and_then(|()| super::rules::relocate_rule(source, rule, name, &own, &others))
+            .with_context(|| {
+                format!(
+                    "the conditional format or validation of {name}!{}",
+                    rule.attribute("sqref").unwrap_or_default()
+                )
+            })?;
+        if moved != source[rule.range()] {
+            changed.push((rule.range(), moved));
+        }
+    }
+    Ok(changed)
+}
+
+/// Refuses a `formula` that makes references as it is calculated, which a
+/// move cannot follow.
+fn ensure_references_stand(formula: &str) -> Result<()> {
+    let text = formula.to_ascii_uppercase();
+    ensure!(
+        !text.contains("INDIRECT(") && !text.contains("OFFSET("),
+        "column move cannot prove dynamic references"
+    );
+    Ok(())
+}
+
 impl Workbook {
     pub(super) fn ensure_column_moves_supported(
         &self,
         operations: &[StructuralOperation],
     ) -> Result<()> {
         self.ensure_structural_parts_supported(operations)?;
-        ensure!(
-            operations
+        let moves = |o: &&StructuralOperation| matches!(o.kind, OperationKind::MoveColumns { .. });
+        let (moved, others): (Vec<_>, Vec<_>) = operations.iter().partition(moves);
+        if !moved.is_empty() && !others.is_empty() {
+            // The operation given last is the one that cannot be recorded.
+            let moving = operations.last().is_some_and(|last| moves(&last));
+            let pending: Vec<&str> = if moving { &others } else { &moved }
                 .iter()
-                .all(|o| matches!(o.kind, OperationKind::MoveColumns { .. })),
-            "apply other structural operations before moving columns"
-        );
+                .map(|o| o.id.as_str())
+                .collect();
+            bail!(
+                "{}, which is not in the original yet: write it there first (documents export, then documents apply), or take it back (documents operations remove)",
+                if moving {
+                    format!(
+                        "columns are not moved after rows, columns or cells are inserted or deleted by a pending operation ({})",
+                        pending.join(", ")
+                    )
+                } else {
+                    format!(
+                        "rows, columns and cells are not inserted or deleted after a pending column move ({})",
+                        pending.join(", ")
+                    )
+                }
+            );
+        }
         self.ensure_move_parts()?;
         for sheet in &self.sheets {
             let source = std::str::from_utf8(&self.parts[string(&sheet["part"])?])?;
@@ -32,24 +163,32 @@ impl Workbook {
                             | "pageSetup"
                             | "printOptions"
                             | "headerFooter"
+                            | "conditionalFormatting"
+                            | "dataValidations"
                     ),
                     "column move is not supported with worksheet feature {}; edit in Excel",
                     node.tag_name().name()
                 );
             }
+            moved_rules(source, &doc, string(&sheet["name"])?, operations)?;
             for cell in doc.descendants().filter(|n| n.has_tag_name((NS, "c"))) {
                 if let Some(formula) = child(cell, "f") {
-                    ensure!(
-                        formula.attributes().len() == 0,
-                        "column move requires ordinary formulas, not shared/array formulas"
-                    );
                     let text = formula.text().unwrap_or("");
-                    ensure!(
-                        !text.to_ascii_uppercase().contains("INDIRECT(")
-                            && !text.to_ascii_uppercase().contains("OFFSET("),
-                        "column move cannot prove dynamic references"
-                    );
-                    rewrite_references(text, Some(string(&sheet["name"])?), operations)?;
+                    let name = string(&sheet["name"])?;
+                    let checked = || -> Result<()> {
+                        ensure!(
+                            formula.attributes().len() == 0,
+                            "column move requires ordinary formulas, not shared/array formulas"
+                        );
+                        ensure_references_stand(text)?;
+                        rewrite_references(text, Some(name), operations).map(|_| ())
+                    };
+                    checked().with_context(|| {
+                        format!(
+                            "the formula of {name}!{} (={text})",
+                            cell.attribute("r").unwrap_or_default()
+                        )
+                    })?;
                 }
             }
         }
@@ -113,7 +252,13 @@ impl Workbook {
             let text = string(&change["after"])?
                 .strip_prefix('=')
                 .context("a formula must start with =")?;
-            let moved = rewrite_references(text, Some(sheet), &operations[after..])?;
+            let moved =
+                rewrite_references(text, Some(sheet), &operations[after..]).with_context(|| {
+                    format!(
+                        "the new formula of {sheet}!{} (={text})",
+                        change["cell"].as_str().unwrap_or_default()
+                    )
+                })?;
             change["after"] = json!(format!("={moved}"));
             change["written_after"] = Value::Null;
         }
@@ -146,7 +291,7 @@ impl Workbook {
         self.ensure_column_moves_supported(operations)?;
         let edits = self.formula_edits(formulas)?;
         let mut patched = BTreeMap::new();
-        for sheet in &self.sheets {
+        for (index, sheet) in self.sheets.iter().enumerate() {
             let name = string(&sheet["name"])?;
             let part = string(&sheet["part"])?;
             let source = std::str::from_utf8(&self.parts[part])?;
@@ -316,11 +461,23 @@ impl Workbook {
                     }
                 }
             }
-            if !replacements.is_empty() {
-                patched.insert(
-                    part.to_owned(),
-                    splice(source, replacements, "column move")?.into_bytes(),
-                );
+            replacements.extend(moved_rules(source, &doc, name, operations)?);
+            let mut written = match replacements.is_empty() {
+                true => None,
+                false => Some(super::worksheet::tidy_containers(splice(
+                    source,
+                    replacements,
+                    "column move",
+                )?)?),
+            };
+            if self.sheet_has_formulas(index)
+                && let Some(text) =
+                    super::writeback::without_results(written.as_deref().unwrap_or(source))?
+            {
+                written = Some(text);
+            }
+            if let Some(written) = written {
+                patched.insert(part.to_owned(), written.into_bytes());
             }
         }
         patched.insert(
@@ -407,9 +564,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -421,9 +580,8 @@ mod tests {
     const DATA: &str = r#"<dimension ref="A1:C1"/><cols><col min="1" max="1" width="5" customWidth="1"/><col min="2" max="2" width="20" customWidth="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><f>A1*10+B1</f><v>12</v></c></row></sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#;
 
     fn refusal(book: &Workbook, operations: &[StructuralOperation]) -> String {
-        book.ensure_column_moves_supported(operations)
-            .unwrap_err()
-            .to_string()
+        let error = book.ensure_column_moves_supported(operations).unwrap_err();
+        format!("{error:#}")
     }
 
     #[test]
@@ -435,14 +593,27 @@ mod tests {
 
     #[test]
     fn a_column_move_is_recorded_apart_from_other_operations() {
-        let error = refusal(
-            &workbook(DATA),
-            &[swap(), operation(OperationKind::InsertRows, 2, 1)],
-        );
-        assert!(
-            error.contains("apply other structural operations before moving columns"),
-            "{error}"
-        );
+        let named = |id: &str, operation: StructuralOperation| StructuralOperation {
+            id: id.into(),
+            ..operation
+        };
+        let moved = named("moved", swap());
+        let rows = named("rows", operation(OperationKind::InsertRows, 2, 1));
+        // The one recorded before is what has to be written or taken back.
+        for (operations, told) in [
+            (
+                [moved.clone(), rows.clone()],
+                "after a pending column move (moved)",
+            ),
+            ([rows, moved], "deleted by a pending operation (rows)"),
+        ] {
+            let error = refusal(&workbook(DATA), &operations);
+            assert!(error.contains(told), "{error}");
+            assert!(
+                error.contains("documents apply") && error.contains("documents operations remove"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -451,10 +622,6 @@ mod tests {
             (
                 "mergeCells",
                 r#"<mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells>"#,
-            ),
-            (
-                "conditionalFormatting",
-                r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>"#,
             ),
             ("autoFilter", r#"<autoFilter ref="A1:C1"/>"#),
         ] {
@@ -484,6 +651,7 @@ mod tests {
             let sheet = DATA.replace("<f>A1*10+B1</f>", formula);
             let error = refusal(&workbook(&sheet), &[swap()]);
             assert!(error.contains(problem), "{formula}: {error}");
+            assert!(error.contains("the formula of S!C1"), "{error}");
         }
     }
 
@@ -562,6 +730,96 @@ mod tests {
         // Excel calculates the moved formulas again on opening.
         let book_part = std::str::from_utf8(&written.parts["xl/workbook.xml"]).unwrap();
         assert!(book_part.contains("fullCalcOnLoad=\"1\""), "{book_part}");
+    }
+
+    /// Conditional formats and validations go with their cells and read the
+    /// cells they read where these went; one whose cells the move parts, or
+    /// whose references are made as it is calculated, is refused.
+    #[test]
+    fn moved_columns_carry_their_rules() {
+        let with = |range: &str, formula: &str| {
+            let rules = format!(
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="expression" priority="1"><formula>{formula}</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="{range}"><formula1>{formula}</formula1></dataValidation></dataValidations>"#
+            );
+            workbook(&DATA.replace("<pageMargins", &format!("{rules}<pageMargins")))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("moved.xlsx");
+        with("A1", "A1&gt;$B$1+C1")
+            .patch_moved_columns(&destination, &[swap()], &[], &[], &[])
+            .unwrap();
+        let written = Workbook::open(&destination).unwrap();
+        let sheet = std::str::from_utf8(&written.parts["xl/worksheets/sheet1.xml"]).unwrap();
+        for rule in [
+            r#"<conditionalFormatting sqref="B1">"#,
+            "<formula>B1>$A$1+C1</formula>",
+            r#"<dataValidation type="custom" sqref="B1"><formula1>B1>$A$1+C1</formula1>"#,
+        ] {
+            assert!(sheet.contains(rule), "{rule}: {sheet}");
+        }
+        for (range, formula) in [("B1:C1", "1"), ("A1", "INDIRECT(&quot;B1&quot;)=1")] {
+            let error = refusal(&with(range, formula), &[swap()]);
+            let place = format!("the conditional format or validation of S!{range}");
+            assert!(error.contains(&place), "{error}");
+        }
+    }
+
+    /// The ranges of a rule judging its cells together stay in one element, or
+    /// duplicates would be looked for in each of them alone.
+    #[test]
+    fn a_rule_over_ranges_apart_stays_one() {
+        let rules = r#"<conditionalFormatting sqref="A1 C1"><cfRule type="duplicateValues" priority="1"/></conditionalFormatting>"#;
+        let book = workbook(&DATA.replace("<pageMargins", &format!("{rules}<pageMargins")));
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("moved.xlsx");
+        book.patch_moved_columns(&destination, &[swap()], &[], &[], &[])
+            .unwrap();
+        let written = Workbook::open(&destination).unwrap();
+        let sheet = std::str::from_utf8(&written.parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(sheet.contains(r#"sqref="B1:C1""#), "{sheet}");
+        assert_eq!(sheet.matches("<cfRule").count(), 1, "{sheet}");
+    }
+
+    /// A move that would part the cells of an operation recorded before it is
+    /// refused with the operation to take back.
+    #[test]
+    fn a_move_parting_the_cells_of_a_pending_operation_names_it() {
+        let recorded = |kind: &str, range: &str| {
+            [
+                json!({"id":"one","kind":kind,"sheet":"S","range":range,"to":"C9","reason":"r"}),
+                json!({"id":"op","kind":"move_columns","sheet":"S","reason":"r"}),
+            ]
+        };
+        for (kind, range, parted) in [
+            ("format_cells", "C1:D1", false),
+            ("format_cells", "B1:C1", true),
+            ("copy_cells", "D1:E1", false),
+        ] {
+            let kept = ensure_pending_ranges_kept(&recorded(kind, range), &[swap()]);
+            assert_eq!(kept.is_err(), parted, "{kind} {range}");
+            if let Err(error) = kept {
+                let told = error.to_string();
+                assert!(
+                    told.contains("B1:C1 of the pending operation one"),
+                    "{told}"
+                );
+            }
+        }
+        // A rule is refused as it is once it is in the original.
+        for rule in [
+            json!({"type":"custom","formula1":"C1>INDIRECT(C2)"}),
+            json!({"type":"expression","formulas":["OFFSET(C1,0,1)=1"]}),
+        ] {
+            let mut dynamic = recorded("set_validation", "C1");
+            dynamic[0]["rule"] = rule;
+            // A rule of another sheet may read the columns moved.
+            for sheet in ["S", "T"] {
+                dynamic[0]["sheet"] = json!(sheet);
+                let error = ensure_pending_ranges_kept(&dynamic, &[swap()]).unwrap_err();
+                let told = format!("{error:#}");
+                assert!(told.contains("operation one: column move cannot"), "{told}");
+            }
+        }
     }
 
     /// Every cell is checked against the cell written where it moved, over

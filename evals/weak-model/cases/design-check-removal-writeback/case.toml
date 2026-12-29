@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents (no .arp project yet), retire a check in a function design document: delete its row from the check table and its message from the message table, renumber the checks, delete the callout that recorded the check's addition, reword another check and its message, add a version to the revision history and change the update date, then write it back. The shapes stay, the screen picture moves up with its rows, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 prompt = """docs/機能設計書_受注登録.xlsx の納期チェックを廃止します。
 - 処理設計シートの入力チェックの表から「納期」の行を削除し、No を詰めて振り直す

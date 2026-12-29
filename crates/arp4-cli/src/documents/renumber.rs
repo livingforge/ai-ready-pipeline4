@@ -346,7 +346,8 @@ impl Store {
                 ));
             }
             warning.push_str(&format!(
-                ". If it is, take this operation back (documents operations remove {id} {operation}) and insert again with --renumber {letters}, leaving the numbers out of --values: the new records take the numbers after the record above, and the records below move down. If its numbers mean something else, leave them as written"
+                ". If it is, take this operation back ({}) and insert again with --renumber {letters}, leaving the numbers out of --values: the new records take the numbers after the record above, and the records below move down. If its numbers mean something else, leave them as written",
+                suggest("documents operations remove", &[id, operation], "")
             ));
             warnings.push(warning);
         }
@@ -607,6 +608,7 @@ mod tests {
         Store {
             root: PathBuf::from("no-project"),
             arp: PathBuf::from("no-project/.arp"),
+            as_one: Default::default(),
         }
     }
 

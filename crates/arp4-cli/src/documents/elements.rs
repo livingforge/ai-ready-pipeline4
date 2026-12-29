@@ -1835,14 +1835,27 @@ pub(super) fn adopt_cells(
     Ok(())
 }
 
+/// A cell coming back to a page: its ID, and that of the cell of the original
+/// it is, which cells shifted before may hold elsewhere; none for a cell of an
+/// operation, or where it does not matter.
+pub(super) type Returned = (String, Option<String>);
+
 /// Puts in the groups of the layout `sheet` the groups that `classified`,
-/// the same sheet classified from the interpretation, gives the cells `ids`
-/// coming back to the page, as when an operation deleting them is taken
-/// back. A table the sheet holds other cells of keeps the ID the sheet gives
-/// it.
-pub(super) fn restore_groups(groups: &mut Groups, classified: &Groups, ids: &[String]) {
+/// the same sheet classified from the interpretation, gives the cells
+/// `returned` to the page, as when an operation deleting them is taken
+/// back. A cell of the original at another place is in the table of that
+/// place, else in the one it was in, as `origins` has it, the groups with the
+/// rows and columns deleted since; one outside the tables is in none, though
+/// the operation put it in one. A table the sheet holds other cells of keeps
+/// the ID the sheet gives it. One coming back whole takes its title and notes
+/// again, which stand as texts of their own while it is gone.
+pub(super) fn restore_groups(
+    groups: &mut Groups,
+    (classified, origins): (&Groups, &Groups),
+    returned: &[Returned],
+) {
     let mut names: HashMap<&str, Arc<str>> = HashMap::default();
-    for (id, group) in classified.iter() {
+    for (id, group) in classified.iter().chain(origins.iter()) {
         if let (Some(table), Some(current)) = (
             group.table.as_deref(),
             groups.get(&id).and_then(|current| current.table.as_ref()),
@@ -1850,15 +1863,99 @@ pub(super) fn restore_groups(groups: &mut Groups, classified: &Groups, ids: &[St
             names.entry(table).or_insert_with(|| current.clone());
         }
     }
-    for id in ids {
-        let Some(group) = classified.get(id) else {
+    // A cell the operation left at a place of its table is what it was there,
+    // though another shift moved it to that place: a heading shifted out of
+    // the row costs the cells under it theirs.
+    let kept: Vec<(String, Group)> = classified
+        .iter()
+        .filter_map(|(id, group)| {
+            let table = names.get(group.table.as_deref()?)?;
+            let current = groups.get(&id)?;
+            let there = current.table.as_ref() == Some(table)
+                && current.description.is_none()
+                && group.description.is_none();
+            there.then(|| {
+                let mut group = group.clone();
+                group.table = Some(table.clone());
+                (id.to_string(), group)
+            })
+        })
+        .collect();
+    for (id, group) in kept {
+        groups.insert(&id, group);
+    }
+    let mut whole: foldhash::HashSet<Arc<str>> = foldhash::HashSet::default();
+    for (id, origin) in returned {
+        let mut restored = match (classified.get(id), origin) {
+            (Some(group), _) => group.clone(),
+            (None, None) => continue,
+            (None, Some(origin)) => {
+                let table = origins.get(origin).and_then(|group| group.table.clone());
+                if table.is_none() {
+                    groups.remove(id);
+                    continue;
+                }
+                Group {
+                    table,
+                    ..Group::default()
+                }
+            }
+        };
+        if let Some(table) = restored.table.as_mut() {
+            if let Some(name) = names.get(&**table) {
+                *table = name.clone();
+            } else {
+                whole.insert(table.clone());
+            }
+        }
+        groups.insert(id, restored);
+    }
+    if whole.is_empty() {
+        return;
+    }
+    for (id, group) in classified.iter() {
+        if group.description.is_some()
+            && group
+                .table
+                .as_deref()
+                .is_some_and(|table| whole.contains(table))
+            && !groups.contains_key(&id)
+        {
+            groups.insert(&id, group.clone());
+        }
+    }
+}
+
+/// Takes the cells of inserted rows out of the tables of `groups` whose rows
+/// of the original lie beside their columns: a shift taken back had reached
+/// out to them, as text beside a table in rows inserted into it. A cell given
+/// back to a row of the original is in the table only where that lies.
+pub(super) fn part_from_tables(groups: &mut Groups) {
+    type Span = (u32, u32);
+    let mut spans: HashMap<Arc<str>, Span> = HashMap::default();
+    let mut inserted: Vec<(String, Arc<str>, u32)> = vec![];
+    for (id, group) in groups
+        .iter()
+        .filter(|(_, group)| group.description.is_none())
+    {
+        let Some((table, (row, column))) = group.table.clone().zip(cell_axes(&id)) else {
             continue;
         };
-        let mut group = group.clone();
-        if let Some(name) = group.table.as_deref().and_then(|table| names.get(table)) {
-            group.table = Some(name.clone());
+        // A column inserted is of no letter of the original.
+        let Ok((column, _)) = excel::coordinate(&format!("{column}1")) else {
+            continue;
+        };
+        if row_number(&row).is_none() {
+            inserted.push((id.to_string(), table, column));
+        } else {
+            let span = spans.entry(table).or_insert((column, column));
+            *span = (span.0.min(column), span.1.max(column));
         }
-        groups.insert(id, group);
+    }
+    for (id, table, column) in inserted {
+        if (spans.get(&table)).is_some_and(|span| !(span.0..=span.1).contains(&column)) {
+            groups.remove(&id);
+        }
     }
 }
 
@@ -2612,9 +2709,11 @@ pub(super) fn encode_grid(
         );
     }
     // Pending insertions inside an existing table stay in that table, the
-    // innermost when tables are nested. Their semantic role needs
-    // interpretation; do not copy a neighbouring header.
+    // innermost when tables are nested. One no lower than the table's last
+    // heading row is a heading, as every cell of the heading rows is; the
+    // role of any other needs interpretation.
     let mut bounds = Bounds::new();
+    let mut last_headings: HashMap<Arc<str>, u64> = HashMap::default();
     // The cells of the body's values and formulas, by row and column identity.
     let mut places: Vec<(&str, &str)> = vec![];
     for value in &grid.values {
@@ -2639,12 +2738,16 @@ pub(super) fn encode_grid(
             .position(column)
             .context("column position missing")?;
         // A title or a note of a table is no part of its records' range.
-        if let Some(table) = groups
+        if let Some(group) = groups
             .get_at(row, column)
             .filter(|group| group.description.is_none())
-            .and_then(|group| group.table.as_deref())
+            && let Some(table) = &group.table
         {
-            let b = bounds.entry(table.to_owned()).or_insert((y, x, y, x));
+            if group.heading {
+                let last = last_headings.entry(table.clone()).or_insert(y);
+                *last = y.max(*last);
+            }
+            let b = bounds.entry(table.to_string()).or_insert((y, x, y, x));
             b.0 = b.0.min(y);
             b.1 = b.1.min(x);
             b.2 = b.2.max(y);
@@ -2689,12 +2792,29 @@ pub(super) fn encode_grid(
         }
     }
     // The innermost table around the insertion takes it.
-    for (id, table) in ids.iter().zip(innermost(&bounds, &points)) {
-        if let Some(table) = table {
+    let tables = innermost(&bounds, &points);
+    let heading = |table: &str, y: u64| last_headings.get(table).is_some_and(|&last| y <= last);
+    // The lowest heading given to each column inserted, which its records
+    // take their key from.
+    let mut labels: HashMap<(&str, u64), (u64, Arc<str>)> = HashMap::default();
+    for ((id, &(y, x)), table) in ids.iter().zip(&points).zip(&tables) {
+        if let Some(table) = table.filter(|table| heading(table, y)) {
+            let label = labels.entry((table, x)).or_insert((y, id.as_str().into()));
+            if y > label.0 {
+                *label = (y, id.as_str().into());
+            }
+        }
+    }
+    for ((id, &(y, x)), table) in ids.iter().zip(&points).zip(&tables) {
+        if let Some(table) = *table {
+            let heading = heading(table, y);
+            let label = labels.get(&(table, x)).filter(|_| !heading);
             groups.insert(
                 id,
                 Group {
                     table: Some(table.into()),
+                    heading,
+                    label: label.map(|(_, label)| label.clone()),
                     ..Group::default()
                 },
             );

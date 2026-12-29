@@ -152,7 +152,7 @@ pub fn convert(office: &mut Office, original: &Path, stage: &Path) -> Result<Con
         "converting a binary Office file requires Windows and desktop {name}; elsewhere save it in Office as an Open XML file"
     );
     let source = stage.join(format!("original.{format}"));
-    fs::copy(original, &source)?;
+    crate::data::copy_original(original, &source)?;
     let output = stage.join("converted");
     let text = |path: &Path| path.to_str().map(String::from).context("non-Unicode path");
     let request = Request::Convert {

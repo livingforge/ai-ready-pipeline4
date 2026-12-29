@@ -134,12 +134,11 @@ pub(super) fn of(
             // A style records the fill a cell has by number, 0 for none.
             let marked = match key {
                 "fill" => style[key].as_u64().is_some_and(|fill| fill != 0),
-                _ => {
-                    style[key] == true
-                        || partial
-                            .iter()
-                            .any(|(mark, ranges)| *mark == key && ranges.iter().any(within))
-                }
+                // A cell bold by its format may have characters that are not.
+                _ => match partial.iter().find(|(mark, _)| *mark == key) {
+                    Some((_, ranges)) => ranges.iter().any(within),
+                    None => style[key] == true,
+                },
             };
             if marked {
                 format.insert(key.into(), json!(true));

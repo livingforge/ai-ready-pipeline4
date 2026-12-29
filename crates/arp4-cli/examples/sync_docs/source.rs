@@ -17,10 +17,18 @@ pub struct Source {
     /// The names of the tests and of the tools beside the program, which the
     /// documents name too; none where the tests are not distributed.
     tools: Option<BTreeSet<String>>,
+    /// The program with its tests as they are written; none where the tests
+    /// are not distributed.
+    whole: Option<String>,
     /// How many tests there are, and how many of them an ordinary run leaves
     /// out.
     tests: Option<(u64, u64)>,
+    /// The codes the integration tests see in the answers.
+    answered: BTreeSet<String>,
 }
+
+/// The file that routes the diagnostics of `spec check` to who repairs them.
+const REPAIRS: &str = "specifications/validation.rs";
 
 /// Diagnostics of `spec check`, who repairs them and the fields to repair.
 pub type Repair = (Vec<String>, String, Vec<String>);
@@ -38,10 +46,12 @@ impl Source {
             files.insert(name, program_text(&fs::read_to_string(&path)?));
         }
         let tests = root.join("crates/arp4-cli/tests");
-        let (tools, tests) = if tests.is_dir() {
+        let answered = answered_codes(&tests)?;
+        let (tools, tests, whole) = if tests.is_dir() {
             let function = Regex::new(r"\bfn ([a-z0-9_]+)")?;
             let mut names = BTreeSet::new();
             let (mut count, mut ignored) = (0, 0);
+            let mut whole = String::new();
             let examples = root.join("crates/arp4-cli/examples");
             for folder in [folder, tests, examples.clone()] {
                 for path in super::files_below(&folder, "rs")? {
@@ -55,6 +65,7 @@ impl Source {
                         };
                         count += of("#[test]");
                         ignored += of("#[ignore");
+                        whole.push_str(&text);
                     }
                     names.extend(path.file_stem().map(|s| s.to_string_lossy().into_owned()));
                 }
@@ -64,14 +75,16 @@ impl Source {
                     names.extend(path.file_stem().map(|s| s.to_string_lossy().into_owned()));
                 }
             }
-            (Some(names), Some((count, ignored)))
+            (Some(names), Some((count, ignored)), Some(whole))
         } else {
-            (None, None)
+            (None, None, None)
         };
         Ok(Self {
             files,
             tools,
             tests,
+            whole,
+            answered,
         })
     }
 
@@ -84,6 +97,8 @@ impl Source {
                 .collect(),
             tools: Some(BTreeSet::new()),
             tests: None,
+            answered: BTreeSet::new(),
+            whole: Some(files.iter().map(|(_, text)| *text).collect()),
         }
     }
 
@@ -92,6 +107,15 @@ impl Source {
             .get(file)
             .map(String::as_str)
             .with_context(|| format!("no source file {file}"))
+    }
+
+    /// Whether the program or a test of it writes `text` as a string of its
+    /// own. Without the tests it is not told, and taken to be so.
+    pub fn writes(&self, text: &str) -> bool {
+        let quoted = format!("\"{text}\"");
+        self.whole
+            .as_ref()
+            .is_none_or(|whole| whole.contains(&quoted))
     }
 
     /// The modules of the program: those of its root, and the parts of the
@@ -260,7 +284,7 @@ impl Source {
     /// Who puts each diagnostic of a specification right, and the fields to
     /// change: the arms of the match in specifications/validation.rs.
     pub fn repairs(&self) -> Result<Vec<Repair>> {
-        let file = "specifications/validation.rs";
+        let file = REPAIRS;
         let text = self.file(file)?;
         let (_, rest) = text
             .split_once("let (action, fields): (&str, &[&str]) = match code {")
@@ -284,7 +308,7 @@ impl Source {
         // A code is the member `code`, or the first argument of a function
         // that makes a refusal, whichever name the module gives it.
         let given = Regex::new(
-            r#"(?:"code"\s*:\s*|\["code"\]\s*=\s*json!\(\s*|\b(?:rejection|refusal|refuse|issue)\(\s*)"([a-z][a-z0-9_]*)""#,
+            r#"(?:"code"\s*:\s*|\["code"\]\s*=\s*json!\(\s*|\b(?:rejection|refusal|refuse|issue|response::error)\(\s*|\b(?:self|losses)\.add(?:_many)?\(\s*)"([a-z][a-z0-9_]*)""#,
         )?;
         // A code given a name is used by it: `pub const TEXT_NOT_UTF8: &str`.
         let named =
@@ -310,6 +334,23 @@ impl Source {
                 }
             }
         }
+        // Those a function of several outcomes gives are routed there by name.
+        if self.files.contains_key(REPAIRS) {
+            for code in self.repairs()?.into_iter().flat_map(|(codes, ..)| codes) {
+                codes.entry(code).or_default().insert(REPAIRS.to_owned());
+            }
+        }
+        let unread: Vec<_> = self
+            .answered
+            .iter()
+            .filter(|code| !codes.contains_key(*code))
+            .map(String::as_str)
+            .collect();
+        ensure!(
+            unread.is_empty(),
+            "the tests see codes the list of codes leaves out: {}. Write each where its refusal is made as a text of its own, not put together, in a form `codes` of sync_docs/source.rs reads",
+            unread.join(", ")
+        );
         Ok(codes)
     }
 
@@ -334,6 +375,20 @@ impl Source {
         }
         Ok(Some(words))
     }
+}
+
+/// The codes the integration tests in `folder` compare a member `code` of an
+/// answer with; none where the tests are not distributed.
+fn answered_codes(folder: &Path) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    if folder.is_dir() {
+        let compared = Regex::new(r#"\["code"\]\s*(?:,|==)\s*"([a-z][a-z0-9_]*)""#)?;
+        for path in super::files_below(folder, "rs")? {
+            let text = fs::read_to_string(&path)?;
+            found.extend(compared.captures_iter(&text).map(|code| code[1].to_owned()));
+        }
+    }
+    Ok(found)
 }
 
 /// `text` without its test module and its line comments, whose names are no
@@ -463,6 +518,16 @@ mod tests {
         assert_eq!(
             codes.keys().map(String::as_str).collect::<Vec<_>>(),
             ["not_read", "other_code", "taken_place"]
+        );
+        // A code the tests see and the list leaves out is told.
+        let mut source = source;
+        source.answered.insert("put_together".into());
+        assert!(
+            source
+                .codes()
+                .unwrap_err()
+                .to_string()
+                .contains("put_together")
         );
         assert_eq!(
             source.between("a.rs", "let state =", ";").unwrap(),

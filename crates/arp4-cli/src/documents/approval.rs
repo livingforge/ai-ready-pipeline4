@@ -20,12 +20,14 @@ impl Store {
     /// Records that `approved_by` approves writing the reviewed edits of the
     /// document `id`, as they are now, to its original.
     pub fn approve(&self, id: &str, approved_by: &str) -> Result<Value> {
-        nonempty(approved_by)?;
+        nonempty(
+            "--approved-by",
+            approved_by,
+            "the name of the person who approves",
+        )?;
+        self.ensure_exportable(id)?;
         let inspected = self.inspect(&self.document(id)?, true)?;
-        ensure!(
-            inspected.source_current,
-            "source changed; re-import before approval"
-        );
+        self.ensure_original(&inspected)?;
         let approved_at_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
@@ -73,23 +75,28 @@ impl Store {
         Err(Rejection(json!({
             "code": "approval_required",
             "message": format!(
-                "apply_approval of .arp/config.yml is person, and {found}: ask the user to run `arp4 documents approve {id} --approved-by <their name>` in their own terminal, and wait; the command asks them to confirm and does not run from an agent's shell"
+                "apply_approval of .arp/config.yml is person, and {found}: ask the user to run `{}` in their own terminal, and wait; the command asks them to confirm and does not run from an agent's shell",
+                suggest("documents approve", &[id], "--approved-by <their name>")
             ),
             "document_id": id,
         }))
         .into())
     }
 
-    /// Removes the approval of the document `id`, which the apply it allowed
-    /// has used.
-    pub(super) fn spend_approval(&self, id: &str) -> Result<()> {
+    /// Removes the approval of the document `id`, which the apply it allows
+    /// uses up, with the `changes` of that apply: one that fails leaves the
+    /// original as it was approved.
+    pub(super) fn spend_approval(&self, changes: &mut Transaction, id: &str) -> Result<()> {
         let path = self.approval_path(id)?;
         if path.is_file() {
-            fs::remove_file(&path)?;
-            if let Some(folder) = path.parent() {
-                crate::data::remove_empty_directories(folder, &self.arp);
-            }
+            changes.remove(&path, "use up the approval")?;
         }
+        Ok(())
+    }
+
+    /// Removes the folder of the approvals once it holds none.
+    pub(super) fn forget_spent_approvals(&self) -> Result<()> {
+        crate::data::remove_empty_directories(&under(&self.arp, "approvals")?, &self.arp);
         Ok(())
     }
 }

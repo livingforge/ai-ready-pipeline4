@@ -106,6 +106,47 @@ impl Workflow {
         }
         self.store.compact(&live)
     }
+    /// Keeps `replies/<document>.json` the current extraction of each document:
+    /// repairs, links and merged parts change it after it was submitted, and
+    /// a correction starts from it. `update --reply` and `init --reply` of
+    /// another run take it as it is.
+    pub(super) fn write_replies(&self) -> Result<()> {
+        let written = self.store.managed("status-cache/replies.json")?;
+        let before: BTreeMap<String, String> = fs::read(&written)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut now = BTreeMap::new();
+        let mut changed = false;
+        for (document, digest) in obj(&self.state.replies)? {
+            let digest = s(digest)?;
+            let path = self.store.managed(&format!("replies/{document}.json"))?;
+            now.insert(document.clone(), digest.to_owned());
+            if before.get(document).is_some_and(|known| known == digest) && path.is_file() {
+                continue;
+            }
+            crate::data::replace_cache(
+                &path,
+                &serde_json::to_vec_pretty(&self.store.json(digest)?)?,
+            )?;
+            changed = true;
+        }
+        for document in before
+            .keys()
+            .filter(|document| !now.contains_key(*document))
+        {
+            let path = self.store.managed(&format!("replies/{document}.json"))?;
+            if path.is_file() {
+                fs::remove_file(&path)?;
+            }
+            crate::data::remove_empty_directories(path.parent().unwrap(), &self.store.root);
+            changed = true;
+        }
+        if changed {
+            crate::data::replace_cache(&written, &serde_json::to_vec(&now)?)?;
+        }
+        Ok(())
+    }
     /// Terminal state for open issues: publish a draft for a human decision
     /// instead of halting. Formal export stays limited to complete runs.
     pub(super) fn needs_decision(
@@ -113,16 +154,29 @@ impl Workflow {
         root: &Path,
         input: &Path,
         model: &Path,
-        reviewed: bool,
     ) -> Result<Value> {
         let design = root.join("design.draft.md");
         crate::semantic_operations::render(input, model, &design, true)?;
         let report = read(&root.join("design.draft.md.report.json"))?;
         self.state.status = WorkflowStatus::NeedsDecision;
+        // What the review of the model lacks is told by `reviewed`, and what
+        // it found is among the run's own findings.
+        let (review, issues): (Vec<Value>, Vec<Value>) = report["validation"]["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .partition(|issue| issue["repair"]["action"] == "review");
+        let reviewed = report["validation"]["coverage"]["global_reviewed"] == true
+            && review
+                .iter()
+                .all(|issue| issue["code"] != "missing_semantic_audit");
+        let mut concerns = json!(self.concerns(None, &issues)?);
+        self.name_sources(&mut concerns)?;
         let open = json!({"reason":self.state.escalation["reason"],"reviewed":reviewed,
-            "concerns":self.concerns(None, report["validation"]["issues"].as_array().map(Vec::as_slice).unwrap_or_default())?,
+            "concerns":concerns,
             "references":self.reference_paths(),
-            "next_action":"Decide each open issue. Correct the extraction with update --reply <corrected-extraction.json> on the same root, or keep the draft. Formal export requires a complete run."});
+            "next_action":"Decide each open issue. To correct an extraction, copy replies/<document>.json in the workflow root (the current extraction, with the repairs and links made in this run), correct the copy, and use update --reply <copy> on the same root; or keep the draft. Formal export requires a complete run."});
         let mut drafts = Map::new();
         drafts.insert(
             "design.draft.md".into(),
@@ -294,7 +348,7 @@ mod tests {
         .unwrap();
         flow.state.escalation = json!({"reason":"stalled_diagnostics"});
         let status = flow
-            .needs_decision(&work, &input_path, &model_path, false)
+            .needs_decision(&work, &input_path, &model_path)
             .unwrap();
         assert_eq!(status["status"], "needs_decision");
         assert!(flow.state.tasks.is_empty());

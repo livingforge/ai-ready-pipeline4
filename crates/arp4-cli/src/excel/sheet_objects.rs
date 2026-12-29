@@ -7,6 +7,11 @@
 use super::*;
 use std::sync::LazyLock;
 
+/// The attributes naming the cells a form control is linked to, in its
+/// properties, and those of an ActiveX control (`controlPr`), in its sheet.
+pub(super) const LINKED_CELLS: [&str; 4] = ["fmlaLink", "fmlaRange", "fmlaTxbx", "fmlaGroup"];
+pub(super) const CONTROLLED_CELLS: [&str; 2] = ["linkedCell", "listFillRange"];
+
 /// The VML drawing of a worksheet's form controls and notes, as opposed to
 /// the one of its header and footer (`legacyDrawingHF`).
 fn vml_drawing(
@@ -85,7 +90,29 @@ fn move_object_anchors(worksheet: &str, operations: &[StructuralOperation]) -> R
     splice(worksheet, edits, "anchor")
 }
 
-fn xml_unescape(text: &str) -> String {
+/// Moves the cells the attributes `names` of `node`, of the part `original` on
+/// `sheet`, name.
+pub(super) fn move_cells_named(
+    original: &str,
+    node: Node<'_, '_>,
+    names: &[&str],
+    sheet: &str,
+    moves: &Moves<'_>,
+    attributes: &mut AttributeEdits,
+) -> Result<()> {
+    for name in names {
+        let Some(formula) = node.attribute(*name).filter(|formula| !formula.is_empty()) else {
+            continue;
+        };
+        let rewritten = moves.rewrite(formula, Some(sheet))?;
+        if rewritten != formula {
+            attributes.set(original, node, name, &rewritten)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn xml_unescape(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -95,9 +122,10 @@ fn xml_unescape(text: &str) -> String {
 
 /// Rewrites a VML drawing, read as text since Excel writes HTML-like
 /// markup (`<br>`) into it. Linked cells and ranges (`FmlaLink`, `FmlaRange`,
-/// `FmlaTxbx`) follow `moves` as formulas of `sheet`; with `operations` on
-/// `sheet`, anchors move and a note follows its cell or goes with it. In VML
-/// Excel writes `MoveWithCells` and `SizeWithCells` for an object that does
+/// `FmlaTxbx`, `FmlaGroup`) and the cells a linked picture shows (`FmlaPict`)
+/// follow `moves` as formulas of `sheet`; with `operations` on `sheet`,
+/// anchors move and a note follows its cell or goes with it. In VML Excel
+/// writes `MoveWithCells` and `SizeWithCells` for an object that does
 /// *not* move or size with cells.
 fn rewrite_vml(
     original: &str,
@@ -112,7 +140,7 @@ fn rewrite_vml(
         LazyLock::new(|| regex::Regex::new(r#"ObjectType\s*=\s*["']([^"']*)["']"#).unwrap());
     static FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"<x:(Anchor|Row|Column|FmlaLink|FmlaRange|FmlaTxbx)>([^<]*)</x:(?:Anchor|Row|Column|FmlaLink|FmlaRange|FmlaTxbx)>",
+            r"<x:(Anchor|Row|Column|FmlaLink|FmlaRange|FmlaTxbx|FmlaGroup|FmlaPict)>([^<]*)</x:(?:Anchor|Row|Column|FmlaLink|FmlaRange|FmlaTxbx|FmlaGroup|FmlaPict)>",
         )
         .unwrap()
     });
@@ -300,14 +328,7 @@ pub(super) fn relocate_sheet_objects(
             let doc = xml(original.as_bytes())?;
             let root = doc.root_element();
             let mut attributes = AttributeEdits::default();
-            for attribute in ["fmlaLink", "fmlaRange", "fmlaTxbx"] {
-                if let Some(formula) = root.attribute(attribute) {
-                    let rewritten = moves.rewrite(formula, Some(name))?;
-                    if rewritten != formula {
-                        attributes.set(original, root, attribute, &rewritten)?;
-                    }
-                }
-            }
+            move_cells_named(original, root, &LINKED_CELLS, name, moves, &mut attributes)?;
             let rewritten = apply_edits(original, attributes.into_edits().collect(), vec![])?;
             if rewritten != original {
                 patched.insert(properties, rewritten.into_bytes());
@@ -331,9 +352,11 @@ mod tests {
             count: 1,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }];
         let moves = Moves::new(&operations, BTreeMap::new());
         let shape = |id: &str, data: &str| format!(r#"<v:shape id="{id}">{data}</v:shape>"#);
@@ -357,6 +380,16 @@ mod tests {
                 shape("c", &note(2, "<x:FmlaLink>$A$4</x:FmlaLink>"))
             )
         );
+        // An old linked picture (Excel's Camera) shows cells by a formula.
+        let picture = |cells: &str| {
+            shape(
+                "p",
+                &format!(
+                    r#"<x:ClientData ObjectType="Pict"><x:FmlaPict>{cells}</x:FmlaPict></x:ClientData>"#
+                ),
+            )
+        };
+        assert_eq!(rewrite(&picture("S!$A$5:$B$6")), picture("S!$A$4:$B$5"));
         // A shape holding an edited control before the note goes as a whole.
         let control = format!(r#"<x:ClientData ObjectType="Drop">{link}</x:ClientData>"#);
         assert_eq!(

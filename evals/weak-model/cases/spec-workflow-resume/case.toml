@@ -1,5 +1,5 @@
 description = "Asked to carry on a started spec workflow, in a project with the workflow agents: the parent hands the extraction to the worker and the reviews to the independent reviewer through handoff, confirms each by receipt, and reads none of the task material itself."
-expect_skill = "arp4"
+expect_skill = "arp4-spec"
 setup = [
     ["skills", "install", "--agent", "claude", "--custom-agents", "spec"],
     ["documents", "init"],

@@ -136,17 +136,14 @@ impl Body<'_> {
 
     fn block(&mut self, block: &Block) {
         match block {
-            Block::Text(text) => {
+            Block::Text(held) => {
+                let text = held.text();
                 if !text.trim().is_empty() {
-                    self.paragraph(text, None, "");
+                    self.paragraph(&text, None, "");
                 }
             }
             Block::Formula(formula) => {
-                self.losses.add(
-                    "formula_as_text",
-                    "a formula is written as its text: the cells it names are not where the original has them",
-                );
-                self.paragraph(formula, None, CODE);
+                self.paragraph(&formula.text(), None, CODE);
             }
             Block::Table(table) => self.table(table),
             Block::Picture(picture) => self.picture(picture),
@@ -159,21 +156,14 @@ impl Body<'_> {
                 };
                 self.paragraph(&format!("{mark} {}", checkbox.text), None, "");
             }
-            Block::Object("drawing") => self
-                .losses
-                .add("drawing_left_out", "a drawing holding no text is left out"),
-            Block::Object(_) => self.losses.add(
-                "object_left_out",
-                "a chart or a picture the content reads nothing of is left out",
-            ),
-            Block::Blank => {}
+            Block::Object(_) | Block::Blank => {}
         }
     }
 
     fn table(&mut self, table: &Table) {
         if let Some(title) = &table.title {
             self.xml
-                .push_str(&paragraph(title, None, "<w:keepNext/>", BOLD));
+                .push_str(&paragraph(&title.text(), None, "<w:keepNext/>", BOLD));
         }
         if !table.columns.is_empty() {
             let texts: Vec<Vec<(String, bool)>> = table
@@ -184,13 +174,7 @@ impl Body<'_> {
                     row.cells
                         .iter()
                         .map(|cell| {
-                            let mut text = plain(&cell.value);
-                            if cell.formula() {
-                                self.losses.add(
-                                    "formula_as_text",
-                                    "a formula is written as its text: the cells it names are not where the original has them",
-                                );
-                            }
+                            let mut text = cell.held.text();
                             // A record under another is told by a mark
                             // before its first value.
                             if under > 0 && !text.is_empty() && !cell.repeated {
@@ -202,11 +186,13 @@ impl Body<'_> {
                         .collect()
                 })
                 .collect();
-            let headers = table.headed();
+            let headers: Option<Vec<String>> = table
+                .headed()
+                .map(|headers| headers.into_iter().map(|header| header.text).collect());
             self.grid(headers.as_deref(), &texts);
         }
         for note in &table.notes {
-            self.paragraph(note, Some("Note"), "");
+            self.paragraph(&note.text(), Some("Note"), "");
         }
     }
 
@@ -394,10 +380,6 @@ impl Body<'_> {
     }
 
     fn diagram(&mut self, diagram: &Diagram) {
-        self.losses.add(
-            "diagram_as_text",
-            "the shapes of a diagram are written as a list of their texts and the lines joining them, not drawn",
-        );
         self.xml
             .push_str(&paragraph("図形のまとまり", None, "<w:keepNext/>", BOLD));
         fn under(body: &mut Body<'_>, diagram: &Diagram, around: Option<&str>, depth: usize) {

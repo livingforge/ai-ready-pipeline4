@@ -230,7 +230,7 @@ pub fn parse_shape_operations(values: &[Value]) -> Result<Vec<ShapeOperation>> {
         let id = string(&value["id"])?;
         identifier(id)?;
         ensure!(
-            !string(&value["reason"])?.trim().is_empty(),
+            !crate::data::blank(string(&value["reason"])?),
             "operation reason required"
         );
         let slide = string(&value["slide"])?.to_owned();
@@ -1613,7 +1613,12 @@ pub(super) fn drop_unused_images(
                 .map(file),
         );
     }
-    images.retain(|image| !named.contains(&file(image)) && parts.contains_key(image));
+    images.retain(|image| !named.contains(&file(image)));
+    // An image given and dropped by the operations is not in the original.
+    images.retain(|image| {
+        patched.remove(image);
+        parts.contains_key(image)
+    });
     let types = "[Content_Types].xml";
     if let Some(bytes) = patched.get(types).or_else(|| parts.get(types)) {
         let (text, encoding) = part_text(bytes)?;

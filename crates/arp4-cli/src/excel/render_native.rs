@@ -40,7 +40,7 @@ struct Request {
 }
 
 /// A range of a sheet drawn to an image, and where what was drawn, or what
-/// failed, is written. With `rows`, only those rows and the table's heading
+/// failed, is written. With `rows`, only those rows and the `heading` rows
 /// above them are drawn, the rows between them hidden; `range` then names
 /// the columns drawn at least.
 #[derive(Deserialize)]
@@ -48,6 +48,8 @@ struct Place {
     sheet: String,
     range: Option<String>,
     rows: Option<Vec<u32>>,
+    /// The rows of the headings of the tables `rows` are in, drawn too.
+    heading: Vec<u32>,
     /// Grow the range to what a reader sees of it (`SheetPlace::widen`).
     widen: bool,
     output: String,
@@ -69,9 +71,6 @@ struct Shown {
 /// The columns from A a place of rows draws when the sheet's cells go
 /// further right, unless its range asks for more.
 const ROW_COLUMNS: i32 = 30;
-
-/// The most rows of a heading drawn above the rows of a place.
-const HEADING_ROWS: u32 = 3;
 
 struct RenderMutex(Handle);
 impl RenderMutex {
@@ -597,7 +596,7 @@ fn render_range(
     })()
     .context(Stage("sheet"))?;
     if let Some(rows) = &place.rows {
-        let shown = show_rows(excel, &sheet, place, rows).context(Stage("rows"))?;
+        let shown = show_rows(&sheet, place, rows).context(Stage("rows"))?;
         let outcome = draw(
             excel,
             scratch,
@@ -865,14 +864,9 @@ fn range_of(sheet: &IDispatch, address: &str) -> Result<IDispatch> {
 }
 
 /// Hides the rows of `sheet` between the `changed` rows of `place`, keeping
-/// them and the heading of their table above them shown: the cells to draw,
+/// them and the heading rows of the place shown: the cells to draw,
 /// from column A to the right of the sheet's cells or of the place's range.
-fn show_rows(
-    excel: &IDispatch,
-    sheet: &IDispatch,
-    place: &Place,
-    changed: &[u32],
-) -> Result<Shown> {
+fn show_rows(sheet: &IDispatch, place: &Place, changed: &[u32]) -> Result<Shown> {
     let mut changed = changed.to_vec();
     changed.sort_unstable();
     changed.dedup();
@@ -885,9 +879,8 @@ fn show_rows(
         !get(sheet, "ProtectContents")?.boolean()?,
         "The sheet is protected, so the rows between the changed rows cannot be hidden to draw them alone; render ranges of the sheet with --range."
     );
-    let heading: Vec<u32> = heading_rows(excel, sheet, first)
-        .into_iter()
-        .filter(|row| *row < first)
+    let heading: Vec<u32> = (place.heading.iter().copied())
+        .filter(|row| changed.binary_search(row).is_err())
         .collect();
     let mut rows: Vec<u32> = heading.iter().chain(&changed).copied().collect();
     rows.sort_unstable();
@@ -945,62 +938,6 @@ fn show_rows(
         band,
         visible,
     })
-}
-
-/// The rows of the heading of the table holding `row`: the header of the
-/// Excel table holding it, the row of the sheet's filter, the rows its panes
-/// freeze, or the first row of its cells, whichever the sheet has first.
-fn heading_rows(excel: &IDispatch, sheet: &IDispatch, row: u32) -> Vec<u32> {
-    let table = || -> Result<Option<u32>> {
-        let tables = prop(sheet, "ListObjects")?;
-        for index in 1..=get(&tables, "Count")?.int()? {
-            let table = item(&tables, Arg::Int(index))?;
-            let (_, top, _, bottom) = bounds(&prop(&table, "Range")?)?;
-            if (top as u32..=bottom as u32).contains(&row)
-                && get(&table, "ShowHeaders")?.boolean()?
-            {
-                return Ok(Some(
-                    get(&prop(&table, "HeaderRowRange")?, "Row")?.int()? as u32
-                ));
-            }
-        }
-        Ok(None)
-    };
-    let filter = || -> Result<Option<u32>> {
-        if !get(sheet, "AutoFilterMode")?.boolean()? {
-            return Ok(None);
-        }
-        Ok(Some(
-            get(&prop(&prop(sheet, "AutoFilter")?, "Range")?, "Row")?.int()? as u32,
-        ))
-    };
-    let frozen = || -> Result<Vec<u32>> {
-        let window = prop(excel, "ActiveWindow")?;
-        let split = get(&window, "SplitRow")?.int()?;
-        if !get(&window, "FreezePanes")?.boolean()? || split <= 0 {
-            return Ok(vec![]);
-        }
-        let top = get(&item(&prop(&window, "Panes")?, Arg::Int(1))?, "ScrollRow")?.int()?;
-        let last = (top + split - 1) as u32;
-        Ok((top as u32..=last)
-            .skip((split as u32).saturating_sub(HEADING_ROWS) as usize)
-            .collect())
-    };
-    if let Ok(Some(row)) = table() {
-        return vec![row];
-    }
-    if let Ok(Some(row)) = filter() {
-        return vec![row];
-    }
-    if let Ok(rows) = frozen()
-        && !rows.is_empty()
-    {
-        return rows;
-    }
-    prop(sheet, "UsedRange")
-        .and_then(|used| get(&used, "Row")?.int())
-        .map(|row| vec![row as u32])
-        .unwrap_or_default()
 }
 
 /// The addresses of whole rows, such as "14:14,27:28", that cover `rows` in
@@ -1296,6 +1233,7 @@ mod tests {
             sheet: "S".into(),
             range: Some("A1:B2".into()),
             rows: None,
+            heading: vec![],
             widen: false,
             output: String::new(),
             result: String::new(),

@@ -1078,8 +1078,8 @@ pub(super) fn regenerate_mappings(
         }
     }
     // A page given its first formulas or values, as a sheet an operation
-    // adds empty, has their block, which an entry names as it names the
-    // blocks of the extraction.
+    // adds empty or a Word page without text, has their block, which an entry
+    // names as it names the blocks of the extraction.
     let named_blocks: BTreeSet<(&str, &str)> = entries
         .iter(extraction)
         .zip(&keep)
@@ -1088,7 +1088,7 @@ pub(super) fn regenerate_mappings(
         .collect::<Result<_>>()?;
     for (page, (grid, _)) in &by_id {
         for block in ["formulas", "table-1"] {
-            if workbook
+            if (workbook || block == "table-1")
                 && grid.titles.contains_key(block)
                 && !named_blocks.contains(&(*page, block))
             {
@@ -1126,7 +1126,13 @@ pub(super) fn shown_origin(
 }
 
 /// The lists of mappings.yml, left out when empty.
-const LISTS: [&str; 4] = ["entries", "omissions", "operations", "value_edits"];
+const LISTS: [&str; 5] = [
+    "entries",
+    "omissions",
+    "operations",
+    "value_edits",
+    super::deleted_values::LIST,
+];
 
 /// Stored `mappings` with the empty lists [`stored_mappings`] leaves out in
 /// place. A correction journal left out is made again by inspection.
@@ -1146,12 +1152,14 @@ pub(super) fn read_mappings(path: &Path) -> Result<Value> {
 
 /// The bytes stored for `mappings` at `path`: without empty lists, nor a
 /// correction journal that records nothing, not even how an import carried
-/// it, which is made again for the extraction it is read with.
+/// it, which is made again for the extraction it is read with, nor what a
+/// deletion no longer pending took out.
 pub(super) fn stored_mappings(path: &Path, mappings: &Value) -> Result<Vec<u8>> {
     let mut stored = mappings.clone();
     let members = stored
         .as_object_mut()
         .context("mappings must be an object")?;
+    super::deleted_values::drop_done(members);
     members.retain(|key, value| {
         !(LISTS.contains(&key.as_str()) && value.as_array().is_some_and(Vec::is_empty))
     });

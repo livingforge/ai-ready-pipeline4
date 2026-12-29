@@ -13,7 +13,10 @@ pub(super) struct PlanningContext {
 
 pub(super) struct ReviewPlan {
     pub(super) tasks: Vec<Task>,
+    /// The reviews of the packets as they are, those that ended in findings
+    /// still open included.
     pub(super) accepted: Vec<PathBuf>,
+    /// Whether a packet has no review, or one that ended in such findings.
     pub(super) unreviewed: bool,
 }
 
@@ -484,6 +487,12 @@ impl Workflow {
                 );
             }
             let known = known.as_ref().unwrap();
+            let mut accept = |digest: &Value| -> Result<()> {
+                let path = root.join(format!("accepted-{i}.json"));
+                self.store.materialize(s(digest)?, &path)?;
+                review_paths.push(path);
+                Ok(())
+            };
             match cached {
                 Some((digest, review))
                     if arr(&review["findings"])?
@@ -491,17 +500,18 @@ impl Workflow {
                         .all(|f| f["action"] == "improvement") =>
                 {
                     self.validate(&task, &review)?;
-                    let path = root.join(format!("accepted-{i}.json"));
-                    self.store.materialize(s(&digest)?, &path)?;
-                    review_paths.push(path);
+                    accept(&digest)?;
                 }
                 // The packet is unchanged and every finding it produced is still
                 // open: another review of it can only repeat those findings.
-                Some((_, review))
-                    if arr(&review["findings"])?
-                        .iter()
-                        .all(|f| finding_known(f, known)) =>
+                // What it audited is audited.
+                Some((digest, review))
+                    if unresolved && reviewed_before
+                        || arr(&review["findings"])?
+                            .iter()
+                            .all(|f| finding_known(f, known)) =>
                 {
+                    accept(&digest)?;
                     unreviewed = true;
                 }
                 _ if unresolved && reviewed_before => unreviewed = true,
@@ -535,7 +545,7 @@ impl Workflow {
             self.state.review_plan.clone(),
         )?;
         if unresolved {
-            return self.needs_decision(root, input_path, &reviewed, true);
+            return self.needs_decision(root, input_path, &reviewed);
         }
         ensure!(
             review_report.ready,
@@ -862,7 +872,8 @@ mod tests {
             .store
             .json(run.flow.state.drafts["open-issues.json"].as_str().unwrap())
             .unwrap();
-        assert_eq!(open["reviewed"], false);
+        // Its reviews were made: what they found is what is left to decide.
+        assert_eq!(open["reviewed"], true);
         assert_eq!(open["concerns"][0]["finding"]["message"], "ambiguous");
     }
 

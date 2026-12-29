@@ -1282,6 +1282,56 @@ fn quoted_sheet(name: &str) -> String {
     format!("'{}'", name.replace('\'', "''"))
 }
 
+/// Functions that read cells their arguments do not name, or what is not in
+/// the cells, such as which rows are hidden.
+const READING_OTHERWISE: [&str; 9] = [
+    "AGGREGATE",
+    "CELL",
+    "GETPIVOTDATA",
+    "INDIRECT",
+    "INFO",
+    "OFFSET",
+    "SHEET",
+    "SHEETS",
+    "SUBTOTAL",
+];
+
+/// The structured references of `formula` when its text names every cell it
+/// reads, by these and by its references. None where it may read others: by
+/// a defined name, a function such as `INDIRECT`, or a range between places
+/// it computes (`A1:INDEX(…)`).
+pub(super) fn reads_only_named(formula: &str) -> Option<Vec<&str>> {
+    if formula.is_empty() || defined_names(formula).next().is_some() {
+        return None;
+    }
+    let mut structured = vec![];
+    let (mut after_colon, mut joined, mut closed) = (false, false, false);
+    for token in Tokens::of(formula) {
+        let token = token.ok()?;
+        match token {
+            Token::Space => continue,
+            // The place of the cell after it.
+            Token::Place(_) => {
+                closed = false;
+                continue;
+            }
+            Token::Function(name, _)
+                if after_colon || READING_OTHERWISE.contains(&bare_function(name).as_str()) =>
+            {
+                return None;
+            }
+            Token::Open if after_colon => return None,
+            Token::Operator(":") if closed || joined => return None,
+            Token::Structured(text) => structured.push(text),
+            _ => {}
+        }
+        joined = after_colon;
+        after_colon = matches!(token, Token::Operator(":"));
+        closed = matches!(token, Token::Close);
+    }
+    Some(structured)
+}
+
 /// The defined names `formula` uses.
 pub(super) fn defined_names(formula: &str) -> impl Iterator<Item = &str> {
     Tokens::of(formula)

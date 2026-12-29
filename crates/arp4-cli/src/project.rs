@@ -26,16 +26,34 @@ pub fn discover(start: &Path) -> Result<PathBuf> {
 }
 
 pub fn open(root: &Path) -> Result<PathBuf> {
-    let root = crate::data::canonicalize(root)?;
+    let root = crate::data::project_folder(root)?;
     let config = read(&under(&root, ".arp/config.yml")?, Some("project-config"))?;
-    under(
-        &root,
-        config["sources"].as_str().context("sources required")?,
-    )?;
+    configured_sources(&root, &config)?;
     project_picture_folders(&root, &config)?;
     Exclusion::of(&config)?;
     AssetLimits::of(&config)?;
     Ok(root)
+}
+
+/// The sources folder of the project at `root`, as its configuration
+/// `config` names it.
+fn configured_sources(root: &Path, config: &Value) -> Result<PathBuf> {
+    let sources = config["sources"].as_str().context("sources required")?;
+    ensure_outside_metadata(sources, "sources of .arp/config.yml")?;
+    under(root, sources)
+}
+
+/// Refuses `folder`, a path from the project root that `what` names, in the
+/// folder of ARP's records or that of Git, which hold no originals.
+fn ensure_outside_metadata(folder: &str, what: &str) -> Result<()> {
+    let first = folder.split('/').next().unwrap_or(folder);
+    ensure!(
+        ![".arp", ".git"]
+            .iter()
+            .any(|metadata| first.eq_ignore_ascii_case(metadata)),
+        "{what} must be outside ARP/Git metadata (.arp, .git): {folder}"
+    );
+    Ok(())
 }
 
 /// The originals below the sources folder that are not documents, by the
@@ -322,10 +340,7 @@ fn project_picture_folders(root: &Path, config: &Value) -> Result<Vec<PathBuf>> 
         .iter()
         .map(|folder| {
             let folder = folder.as_str().context("picture folder must be a string")?;
-            ensure!(
-                !folder.starts_with(".arp") && !folder.starts_with(".git"),
-                "picture_folders must be outside ARP/Git metadata: {folder}"
-            );
+            ensure_outside_metadata(folder, "picture_folders")?;
             under(root, folder).with_context(|| {
                 format!("picture folder {folder} of .arp/config.yml must lie inside the project; give a folder outside it in .arp/local.yml")
             })
@@ -345,10 +360,7 @@ pub fn page_pictures(page: &Path) -> Result<(Vec<PathBuf>, AssetLimits)> {
         let path = under(root, ".arp/config.yml")?;
         if path.is_file() {
             let config = read(&path, Some("project-config"))?;
-            let mut folders = vec![under(
-                root,
-                config["sources"].as_str().context("sources required")?,
-            )?];
+            let mut folders = vec![configured_sources(root, &config)?];
             folders.extend(project_picture_folders(root, &config)?);
             let local = under(root, ".arp/local.yml")?;
             if local.is_file() {
@@ -396,21 +408,45 @@ pub fn agent_read_format(start: &Path) -> Result<AgentFormat> {
     Ok(AgentFormat::default())
 }
 
+/// The folder `given` names for the originals, as the configuration records
+/// it: its path from the project root `root`, names joined by `/`. A shell
+/// completes it to `docs/` or `.\docs\`. Refused when no originals can lie
+/// there. Writes nothing, and `root` need not exist.
+pub fn sources_folder(root: &Path, given: &str) -> Result<String> {
+    let path = given.replace('\\', "/");
+    let names: Vec<&str> = path
+        .split('/')
+        .filter(|name| !name.is_empty() && *name != ".")
+        .collect();
+    let absolute = Path::new(given).is_absolute() || path.starts_with('/');
+    let itself = names.is_empty() && !path.starts_with('/')
+        || absolute && crate::data::canonicalize(given).is_ok_and(|given| given == root);
+    ensure!(
+        !itself,
+        "the originals cannot lie in the project root itself: --sources names a folder below it. Put them in one, such as {DEFAULT_SOURCES}/, whose originals documents import takes without init"
+    );
+    ensure!(
+        !absolute,
+        "--sources takes the path of the folder from the project root, which it lies below: {given}"
+    );
+    let sources = names.join("/");
+    under(root, &sources)?;
+    ensure_outside_metadata(&sources, "sources")?;
+    Ok(sources)
+}
+
 pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let root = crate::data::canonicalize(root)?;
+    let sources = &sources_folder(&root, sources)?;
     let folder = under(&root, sources)?;
-    ensure!(
-        !sources.starts_with(".arp/") && sources != ".arp" && !sources.starts_with(".git"),
-        "sources must be outside ARP/Git metadata"
-    );
     // Document IDs are paths below this folder, so it exists before the first import.
     fs::create_dir_all(&folder)?;
     let config = under(&root, ".arp/config.yml")?;
     if config.exists() {
         open(&root)?;
         ensure!(
-            read(&config, None)?["sources"] == sources,
+            read(&config, None)?["sources"] == sources.as_str(),
             "sources already configured"
         );
     } else {
@@ -437,7 +473,7 @@ pub fn init(root: &Path, sources: &str) -> Result<PathBuf> {
     }
     // Originals and records are verified byte for byte, so Git must not convert
     // their line endings. These deeper files override the repository's own settings.
-    for folder in [".arp", sources] {
+    for folder in [".arp", sources.as_str()] {
         ensure_lines(
             &under(&root, &format!("{folder}/.gitattributes"))?,
             &["* -text"],
@@ -492,6 +528,46 @@ const LOCK_FILES: &str = "/*.lock";
 /// The line of `.arp/.gitignore` that keeps the operation log out of Git. A
 /// project that shares its log has `!/log/` after it.
 pub const LOG_FOLDER: &str = "/log/";
+
+/// Refuses `out`, a file a command is asked to write, below the `.arp` folder
+/// of a project but in its `cache` and `work`: the other folders hold the
+/// records ARP manages, and a file of another among them makes the document
+/// it stands in invalid. `out` is read from the working directory and need
+/// not exist.
+pub fn ensure_outside_records(out: &Path) -> Result<()> {
+    use std::path::Component;
+    let absolute = std::env::current_dir()?.join(out);
+    let mut existing = absolute.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            // No drive or share of that name: writing says so.
+            None => return Ok(()),
+        }
+    }
+    let mut resolved = crate::data::canonicalize(existing)?;
+    for component in absolute.strip_prefix(existing)?.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    let mut below = resolved.components().map(Component::as_os_str);
+    if below.any(|name| name.eq_ignore_ascii_case(".arp")) {
+        let free = |name: &std::ffi::OsStr| {
+            name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case("work")
+        };
+        ensure!(
+            below.next().is_some_and(free) && below.next().is_some(),
+            "--out {} is among the records ARP manages in .arp; write to .arp/cache/<name>, or outside .arp",
+            out.display()
+        );
+    }
+    Ok(())
+}
 
 /// Takes the lock at `path` for this process until the returned file is
 /// closed, or fails with `busy` while another process holds it.
@@ -648,6 +724,41 @@ mod tests {
         assert!(crate::ocr::Engine::of(&json!({"ocr_engine": "other"})).is_err());
         assert_eq!(config["agent_read_format"], json!(AgentFormat::default()));
         assert!(Exclusion::of(&config).unwrap().0.is_empty());
+    }
+
+    /// Folders named alike are none of ARP's or Git's own, and the same
+    /// folders are refused wherever they are given.
+    #[test]
+    fn folders_of_metadata_hold_no_originals_or_pictures() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::data::canonicalize(temp.path()).unwrap();
+        for (folder, taken) in [
+            (".arp", false),
+            (".arp/documents", false),
+            (".ARP", false),
+            (".git", false),
+            (".github", true),
+            (".arpx", true),
+            ("docs/.git", true),
+        ] {
+            let given = sources_folder(&root, folder);
+            assert_eq!(given.is_ok(), taken, "{folder}");
+            let mut config = initial_config("docs").unwrap();
+            for key in ["sources", "picture_folders"] {
+                let value = match key {
+                    "sources" => json!(folder),
+                    _ => json!([folder]),
+                };
+                let before = std::mem::replace(&mut config[key], value);
+                write(&root.join(".arp/config.yml"), &config).unwrap();
+                let opened = open(&root);
+                assert_eq!(opened.is_ok(), taken, "{key}: {folder}");
+                if let Err(error) = opened {
+                    assert!(format!("{error:#}").contains("metadata"), "{error:#}");
+                }
+                config[key] = before;
+            }
+        }
     }
 
     #[test]

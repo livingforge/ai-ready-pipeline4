@@ -1,6 +1,6 @@
 //! Shared semantic operations used by the CLI and persistent workflow.
 //! File publication and validation have one implementation for both callers.
-use crate::data::{encoded, hash, immutable, read};
+use crate::data::{encoded, hash, immutable, read, read_as};
 use crate::{semantic, specifications as spec};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ pub fn assemble(input: &Path, reply: &[PathBuf], actor: &str, out: &Path) -> Res
     let input = spec::load_input(input)?;
     let replies = reply
         .iter()
-        .map(|p| Ok(serde_json::from_value(read(p, None)?)?))
+        .map(|p| read_as(p))
         .collect::<Result<Vec<_>>>()?;
     let (model, catalog, plan) = semantic::assemble(&input, replies, actor)?;
     let report = spec::assess(&input, &model)?;
@@ -41,7 +41,7 @@ pub fn apply_reviews(
     let input = spec::load_input(input)?;
     let reviews = review
         .iter()
-        .map(|p| Ok(serde_json::from_value(read(p, None)?)?))
+        .map(|p| read_as(p))
         .collect::<Result<Vec<_>>>()?;
     let mut model = spec::load_model(model)?;
     if let Some(plan) = plan {
@@ -58,18 +58,10 @@ pub fn apply_reviews(
             });
         }
     }
-    let model = semantic::apply_reviews(
-        &input,
-        model,
-        &serde_json::from_value(read(catalog, None)?)?,
-        reviews,
-        reviewer,
-    )?;
+    let model = semantic::apply_reviews(&input, model, &read_as(catalog)?, reviews, reviewer)?;
     let report = spec::assess(&input, &model)?;
     let model_value = serde_json::to_value(&model)?;
-    let catalog_value = serde_json::to_value(serde_json::from_value::<crate::registry::Catalog>(
-        read(catalog, None)?,
-    )?)?;
+    let catalog_value = serde_json::to_value(read_as::<crate::registry::Catalog>(catalog)?)?;
     let receipt = encoded(
         &json!({"model_hash":hash(&encoded(&model_value)),"catalog_hash":hash(&encoded(&catalog_value)),"reviewer":reviewer,"coverage":report.coverage.clone(),"assurance":report.assurance}),
     );
@@ -102,7 +94,7 @@ pub fn finalize(
         None,
     )?;
     let model = spec::load_model(model)?;
-    let catalog: crate::registry::Catalog = serde_json::from_value(read(catalog, None)?)?;
+    let catalog: crate::registry::Catalog = read_as(catalog)?;
     ensure!(
         receipt["model_hash"] == hash(&encoded(&serde_json::to_value(&model)?))
             && receipt["catalog_hash"] == hash(&encoded(&serde_json::to_value(&catalog)?)),
@@ -112,7 +104,7 @@ pub fn finalize(
         model.review.as_ref().is_some_and(|r| r.global) && spec::assess(&input, &model)?.ready,
         "reviewed model must pass validation before initial ID assignment"
     );
-    let plan: crate::specification_ids::Plan = serde_json::from_value(read(plan, None)?)?;
+    let plan: crate::specification_ids::Plan = read_as(plan)?;
     ensure!(
         plan.retire.is_empty()
             && plan

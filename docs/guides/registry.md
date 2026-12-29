@@ -68,7 +68,7 @@ arp4 spec registry render
 arp4 spec registry preflight --input input-all.json --model model.json --catalog catalog.json --project kotonoha
 ```
 
-`preflight` はモデル検証（`model_validation`）、ID台帳（`identity_ledger`）、プロジェクト名（`project`）、分類メタデータ（`catalog_actor`・`catalog_reason`）、分類キー（`classification_keys`）の各ゲートを個別に返す。正本import（`registry_import`）のゲートは、ほかのゲートがすべて通ったときだけ実行して結果に加える。いずれかのゲートが通らなければ `ready: false`・`ok: false`・終了コード2を返す。`registry init` は最初の不整合で停止するため、既存の自動処理や運用確認では `preflight` の結果を保存する。
+`preflight` は未登録（`registry_absent`。正本がすでにあれば `init` は拒否され、更新は `apply` で行う）、モデル検証（`model_validation`）、ID台帳（`identity_ledger`）、プロジェクト名（`project`）、分類メタデータ（`catalog_actor`・`catalog_reason`）、分類キー（`classification_keys`）の各ゲートを個別に返す。正本import（`registry_import`）のゲートは、ほかのゲートがすべて通ったときだけ実行して結果に加える。いずれかのゲートが通らなければ `ready: false`・`ok: false`・終了コード2を返す。`registry init` は最初の不整合で停止するため、既存の自動処理や運用確認では `preflight` の結果を保存する。応答は全ゲートの成否と理由を返し、モデルの問題は種類別の件数、分類キーの過不足は先頭の20件と総数で示す。問題の一覧は `spec check`、出典ごとの網羅状況を含む全体は `--full` で確認する。
 
 保存先は `.arp/registry/` に固定する。初期状態は全件 proposed（提案）。AI監査や元の ready を承認に転用しない。
 既存の verification は原文照合手順として保持し、実装受入条件 acceptance は別に記述する。
@@ -124,18 +124,18 @@ arp4 spec registry render
 対象・属性・条件を正規化した同一論点の値の不一致は conflict_candidates として表示し、矛盾する項目の同時承認を拒否する。論点と値の比べ方は `spec check` と同じ（[仕様モデル](../reference/specifications.md)）で、連続する空白と大文字小文字だけを正規化し、composed 条件は根拠の引用で比べる。
 意味上の同義語や条件の包含関係まで推論するものではない。
 未解決事項は `resolve_issues: {"既存の課題文":"確認者と確認結果を含む解決理由"}` で解決を記録する。
-`add_issues` で新たな課題を登録すると、既存の承認済み項目を再確認待ちへ戻す。
+`add_issues: ["課題文"]` で新たな課題を登録すると、既存の承認済み項目を再確認待ちへ戻す。
 
 廃止は `retire: ["REQ-000005"]`。廃止項目は削除せず残し、同じIDを復活させない。
 分割・統合は新規項目と旧項目の廃止を同じ変更に含め、理由を記録する。
-旧項目を参照する仕様のリンク変更も明示する。廃止項目へ依存する仕様は再承認できない。
+旧項目を参照する仕様のリンク変更も明示する。廃止した要件だけを参照する項目は、`render` が生成する対応表（`appendices/traceability.md`）に一覧で示す。廃止項目へ依存する仕様は再承認できない。
 
 ## 運用上の範囲
 
 - 現在版を同じ場所で更新する。過去版のディレクトリを増やさず、変更をGitへコミットする。ARPは自動コミットしない。
 - 一時ディレクトリで新しい現在版を作成し、切り替える。通常完了時は旧コピーを削除する。
 - `base_hash` と保存時の再照合、更新ロックで古い基準からの変更を拒否する。管理外ファイルを含むregistryは置き換えない。
-- `render` は固定キャッシュを再生成する。生成物が手編集されている場合や管理外ファイルがある場合は拒否する。
+- `render` は固定キャッシュを再生成する。生成物が手編集されている場合や管理外ファイルがある場合は、そのファイル名を示して拒否する。生成物が欠けているだけなら作り直す。
 - 参照されなくなった抽出入力は現在版から削除する。過去の根拠は過去のGitコミットで確認する。
 - `apply --input` で追加した入力が、既存の入力から記録が引用しているすべての出典を同じ内容（出典のID・文書・位置・本文・context）で持ち、それらの文書の版・構造要件・構造解釈・結合範囲も同じなら、その記録の evidence の snapshot を新しい入力へ付け替える。古い入力は参照されなくなって削除されるため、入力の数は変更の回数ではなく現在の取り込みの数に応じる。引用の範囲と文字列、出典の版は変わらないので承認は維持し、付け替えた記録のIDを registry.json の `last_change.repointed` に残す。出典の本文や文書の版が変わった場合は付け替えず、古い根拠のまま残る。初回登録の判断記録（archive の judgments）が参照する入力は付け替えない。付け替えた記録ファイルは evidence の行が書き換わるため、`git diff` に表示される。
 - `documents move` で原本を移動すると、移動する文書を含む入力を新しい文書IDで取り込んだ場合と同じ入力（出典のIDは文書IDと位置のハッシュなので新しいIDになる）に置き換え、引用している記録の evidence と出典IDを付け替える。文書の版と引用する文字列は変わらないので承認は維持し、旧ID→新IDを `last_change.moved_documents`、付け替えた記録を `last_change.repointed` に残す。`documents remove` で削除した文書を引用する記録は応答の `registry_entries` に示されるので、廃止または根拠の差し替えを `apply` で行う。

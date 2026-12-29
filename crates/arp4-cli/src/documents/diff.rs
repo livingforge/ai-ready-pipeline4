@@ -56,6 +56,17 @@ fn compare(before: &Value, after: &Value, path: &str, out: &mut Vec<Value>) {
 }
 
 impl Store {
+    /// Refuses the comparison of the proposal of `id` with an adopted document
+    /// that can no longer be read, with the commands that go on without it.
+    pub(super) fn ensure_proposal_comparable(&self, id: &str) -> Result<()> {
+        match self.lost_comparison(id)? {
+            None => Ok(()),
+            Some((message, next)) => Err(Rejection(
+                json!({"code":"extraction_missing","message":message,"next_actions":next}),
+            )
+            .into()),
+        }
+    }
     /// How the text extraction `after` changes the passages of the adopted
     /// document at `current`, with the registry records citing them: the
     /// source_impact of a proposal. None unless both are text extractions.
@@ -268,6 +279,7 @@ fn semantic_changes(
                         "to",
                         "style_from",
                         "style_rows",
+                        "style_above",
                         "merges",
                         "range",
                         "shift",
@@ -477,19 +489,25 @@ impl Store {
         let changed;
         let pairs = if let Some(id) = proposal {
             let p = self.proposal(id)?;
+            self.ensure_proposal_comparable(id)?;
             let after = self.inspect_records(&p, false, false)?.0.extraction;
             let plan = read(&p.join("proposal.json"), Some("proposal"))?;
             let current = self.document(string(&plan["document_id"])?)?;
-            changed = self.fingerprint(&current)? != plan["base"].as_str().map(str::to_owned);
+            let held = self.fingerprint(&current)?;
+            changed = !self.holds_base(&current, held.as_deref(), &plan)?;
             source_impact = self.source_impact(&current, &after)?;
             vec![("current_to_proposal", Some(current), Some(p))]
         } else {
-            let current = self.document(document.context("document or proposal required")?)?;
+            let id = document.context("document or proposal required")?;
+            let current = self.structure_dir(id, false)?;
             self.inspect_records(&current, false, false)?;
             let relative = current
                 .strip_prefix(&self.root)?
                 .to_string_lossy()
                 .replace('\\', "/");
+            let no_baseline = |why: &str| -> anyhow::Error {
+                Rejection(json!({"code":"no_git_baseline","message":format!("documents diff <document> compares the document with the last Git commit, and {why}. To see what is pending without it, use documents operations list <document> and documents export <document> (the plan, without --out); then go on to documents review; to compare later, commit the .arp folder to Git before editing")})).into()
+            };
             let git = |args: &[&str]| -> Result<Vec<u8>> {
                 let output = std::process::Command::new("git")
                     .arg("-C")
@@ -498,7 +516,11 @@ impl Store {
                     .output()
                     .context("Git is required for document history")?;
                 if !output.status.success() {
-                    return Err(Rejection(json!({"code":"no_git_baseline","message":"documents diff --document compares the document with the last Git commit, and the project folder is no Git repository or holds no commit of the document. Without Git, see what is pending with documents operations list <document> and documents export <document> (the plan, without --out), then go on to documents review; to compare later, commit the .arp folder to Git before editing"})).into());
+                    let told = String::from_utf8_lossy(&output.stderr);
+                    return Err(no_baseline(&format!(
+                        "the project folder is no Git repository or has no commit ({})",
+                        told.lines().next().unwrap_or("git failed")
+                    )));
                 }
                 Ok(output.stdout)
             };
@@ -512,6 +534,12 @@ impl Store {
                 "--",
                 &relative,
             ])?;
+            // Compared with nothing, the whole document would read as added.
+            if tree.is_empty() {
+                return Err(no_baseline(&format!(
+                    "that commit holds no document {id}: it was imported since, or moved since from another ID"
+                )));
+            }
             for path in tree
                 .split(|byte| *byte == 0)
                 .filter(|path| !path.is_empty())
@@ -525,10 +553,10 @@ impl Store {
                     || name == "document.yml"
                     || name == "layout.yml"
                 {
-                    let raw = git(&["show", &format!("HEAD:{path}")])?;
+                    let raw = git(&["show", &format!("HEAD:./{path}")])?;
                     before.insert(name.to_owned(), DiffFile::Text(String::from_utf8(raw)?));
                 } else if name.starts_with("assets/") {
-                    let raw = git(&["show", &format!("HEAD:{path}")])?;
+                    let raw = git(&["show", &format!("HEAD:./{path}")])?;
                     before.insert(name.to_owned(), DiffFile::Hash(hash(&raw)));
                 }
             }
@@ -542,7 +570,12 @@ impl Store {
                     .strip_prefix(&self.root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                let raw = String::from_utf8(git(&["show", &format!("HEAD:./{file}")])?)?;
+                let raw = git(&["show", &format!("HEAD:./{file}")]).map_err(|_| {
+                    no_baseline(&format!(
+                        "that commit holds the document {id} without its extraction {file}"
+                    ))
+                })?;
+                let raw = String::from_utf8(raw)?;
                 before.extend(unkept_pictures(&raw)?);
                 before.insert("extraction.json".to_owned(), DiffFile::Text(raw));
             }

@@ -83,21 +83,30 @@ impl Store {
             // left out, as Excel does opening the workbook.
             let recalculate = report["requires_excel_recalculation"] == true;
             let rows = place.rows.map(parse_rows).transpose()?;
+            let headings = match &rows {
+                Some(rows) => Headings::read(&candidate, &[sheet])?.over(sheet, rows),
+                None => Headings::default().over(sheet, &[]),
+            };
             let (png, rendered) = excel::render(
                 &candidate,
                 &excel::SheetPlace {
                     sheet,
                     range: place.range,
                     rows: rows.as_deref(),
+                    heading: &headings.rows,
                     widen: false,
                 },
                 timeout,
                 recalculate,
-            )?;
+            )
+            .map_err(|error| {
+                let place = Some((sheet, rows.is_some()));
+                Rejection(unrendered(&error, id, &candidate, place))
+            })?;
             result["recalculated"] = json!(recalculate);
             result["sheet"] = json!(sheet);
             match &rows {
-                Some(rows) => drawn_rows(&mut result, rows, &rendered),
+                Some(rows) => drawn_rows(&mut result, rows, &headings, &rendered),
                 None => result["range"] = rendered["range"].clone(),
             }
             png
@@ -110,7 +119,8 @@ impl Store {
                 !crate::document_source::HTML_FORMATS.contains(&extension.as_str()),
                 "{HTML_UNRENDERED}"
             );
-            let pdf = pdf_of(&candidate, &extension, bytes, timeout)?;
+            let pdf = pdf_of(&candidate, &extension, bytes, timeout)
+                .map_err(|error| Rejection(unrendered(&error, id, &candidate, None)))?;
             let rendered =
                 crate::pdf_render::render(&pdf, place.page, crate::pdf_render::READ, timeout)?;
             result["page"] = json!(place.page);
@@ -128,6 +138,17 @@ impl Store {
     /// for another document its first pages. A place that cannot be rendered
     /// is listed under `failures`, with why, and the export stands.
     pub fn render_export(&self, candidate: &Path, report: &Value, timeout: u64) -> Value {
+        let id = report["document_id"].as_str().unwrap_or("<document>");
+        // The command rendering a place left out.
+        let render = |place: &str| render_command(id, candidate, place);
+        // A place that was not rendered, with why.
+        let failure = |mut place: Value, error: &anyhow::Error| {
+            let sheet = place["sheet"].as_str();
+            let sheet = sheet.map(|sheet| (sheet, place["rows"].is_string()));
+            let error = unrendered(error, id, candidate, sheet);
+            place["error"] = error;
+            place
+        };
         let extension = candidate
             .extension()
             .unwrap_or_default()
@@ -149,30 +170,46 @@ impl Store {
             let recalculate = report["requires_excel_recalculation"] == true;
             let places = changed_places(report);
             let (drawn, left) = places.split_at(places.len().min(RENDERED_PLACES));
-            let requested: Vec<excel::SheetPlace> = drawn
+            let alone: Vec<&str> = drawn
                 .iter()
-                .map(|place| excel::SheetPlace {
-                    sheet: &place.sheet,
-                    range: place.range.as_deref(),
-                    rows: place.rows.as_deref(),
-                    widen: true,
-                })
+                .filter(|place| place.rows.is_some())
+                .map(|place| place.sheet.as_str())
                 .collect();
             // The places are drawn in one Excel; the worker tells each
             // place's failure, and one that keeps Excel from drawing any
             // fails them all.
-            let rendered = if requested.is_empty() {
-                Ok(vec![])
-            } else {
-                excel::render_places(candidate, &requested, timeout, recalculate)
-            };
+            let rendered = Headings::read(candidate, &alone).and_then(|headings| {
+                let headings: Vec<RowHeadings> = drawn
+                    .iter()
+                    .map(|place| headings.over(&place.sheet, place.rows.as_deref().unwrap_or(&[])))
+                    .collect();
+                let requested: Vec<excel::SheetPlace> = drawn
+                    .iter()
+                    .zip(&headings)
+                    .map(|(place, headings)| excel::SheetPlace {
+                        sheet: &place.sheet,
+                        range: place.range.as_deref(),
+                        rows: place.rows.as_deref(),
+                        heading: &headings.rows,
+                        widen: true,
+                    })
+                    .collect();
+                let rendered = if requested.is_empty() {
+                    vec![]
+                } else {
+                    excel::render_places(candidate, &requested, timeout, recalculate)?
+                };
+                Ok(rendered.into_iter().zip(headings).collect::<Vec<_>>())
+            });
             match rendered {
                 Ok(rendered) => {
-                    for (index, (changed, rendered)) in drawn.iter().zip(rendered).enumerate() {
+                    for (index, (changed, (rendered, headings))) in
+                        drawn.iter().zip(rendered).enumerate()
+                    {
                         let mut place = changed.described();
                         match rendered.and_then(|(png, rendered)| {
                             match &changed.rows {
-                                Some(rows) => drawn_rows(&mut place, rows, &rendered),
+                                Some(rows) => drawn_rows(&mut place, rows, &headings, &rendered),
                                 None => place["range"] = rendered["range"].clone(),
                             }
                             save_png(&image(index), &png, &mut place)
@@ -192,7 +229,7 @@ impl Store {
             if !left.is_empty() {
                 result["unrendered"] = json!({
                     "places":left.iter().map(ChangedPlace::described).collect::<Vec<_>>(),
-                    "render":format!("{} more places with changed cells are not rendered; render one with documents render <document> --candidate {} --sheet <sheet> and its --range <range> or --rows <rows> --out <new .png>", left.len(), candidate.display()),
+                    "render":format!("{} more places with changed cells are not rendered; render one with {} and its --range <range> or --rows <rows>", left.len(), render("--sheet <sheet>")),
                 });
             }
             return result;
@@ -214,6 +251,7 @@ impl Store {
                         pages = rendered.pages;
                         save_png(&image(page as usize - 1), &rendered.png, &mut place)
                     });
+            page += 1;
             match rendered {
                 Ok(()) => images.push(place),
                 Err(error) => {
@@ -221,13 +259,13 @@ impl Store {
                     break;
                 }
             }
-            page += 1;
         }
         let mut result = json!({"images":images,"failures":failures,"pages":pages});
-        if pages > RENDERED_PAGES {
+        // Those past the most drawn, or past one that failed.
+        if page <= pages {
             result["unrendered_pages"] = json!(format!(
-                "pages {}..{pages} are not rendered; render one with documents render --candidate <file> --page <page> --out <png>",
-                RENDERED_PAGES + 1
+                "pages {page}..{pages} are not rendered; render one with {}",
+                render("--page <page>")
             ));
         }
         result
@@ -453,9 +491,67 @@ fn parse_rows(text: &str) -> Result<Vec<u32>> {
     Ok(rows)
 }
 
+/// The rows of the column headings over the rows of some sheets of a
+/// candidate, as the tables ARP reads in the file give them: after rows were
+/// inserted or sheets renamed too, they are those of the file drawn.
+#[derive(Default)]
+struct Headings(Vec<(String, crate::document_structure::HeadingRows)>);
+
+/// The headings over the rows of a place drawn alone.
+struct RowHeadings {
+    /// The heading rows of the tables the rows are in.
+    rows: Vec<u32>,
+    /// The rows under no heading: the image shows none for them, or that of
+    /// a table they are not in.
+    without: Vec<u32>,
+}
+
+impl Headings {
+    /// Reads the workbook `candidate` whole, once for all its `sheets`; not
+    /// at all for none.
+    fn read(candidate: &Path, sheets: &[&str]) -> Result<Self> {
+        if sheets.is_empty() {
+            return Ok(Self::default());
+        }
+        let (read, _) = Source::open(candidate)?.into_extraction()?;
+        let mut found = vec![];
+        for sheet in &read {
+            let name = sheet["name"].as_str().unwrap_or_default();
+            if sheets.iter().any(|asked| excel::same_name(asked, name)) {
+                found.push((
+                    name.to_owned(),
+                    crate::document_structure::heading_rows(sheet)?,
+                ));
+            }
+        }
+        Ok(Self(found))
+    }
+
+    /// The headings over `rows` of `sheet`.
+    fn over(&self, sheet: &str, rows: &[u32]) -> RowHeadings {
+        let mut heading = BTreeSet::new();
+        let mut without = vec![];
+        let found = (self.0.iter()).find(|(name, _)| excel::same_name(name, sheet));
+        for row in rows {
+            let over = found.map_or_else(BTreeSet::new, |(_, found)| found.over(*row));
+            if over.is_empty() {
+                without.push(*row);
+            }
+            heading.extend(over);
+        }
+        // A heading changed itself is under none, and is no other's row.
+        without.retain(|row| !heading.contains(row));
+        RowHeadings {
+            rows: heading.into_iter().collect(),
+            without,
+        }
+    }
+}
+
 /// Writes to `place` what the renderer drew of `rows`: its columns, the
-/// heading rows it drew above them, and the rows.
-fn drawn_rows(place: &mut Value, rows: &[u32], rendered: &Value) {
+/// heading rows it drew above them, the rows, and those of them under no
+/// heading.
+fn drawn_rows(place: &mut Value, rows: &[u32], headings: &RowHeadings, rendered: &Value) {
     let range = rendered["range"].as_str().unwrap_or_default();
     let letters =
         |cell: &str| -> String { cell.chars().take_while(char::is_ascii_alphabetic).collect() };
@@ -470,16 +566,67 @@ fn drawn_rows(place: &mut Value, rows: &[u32], rendered: &Value) {
         .collect();
     place["heading_rows"] = json!(rows_text(&heading));
     place["rows"] = json!(rows_text(rows));
+    if !headings.without.is_empty() {
+        place["rows_without_heading"] = json!(rows_text(&headings.without));
+    }
 }
 
-/// A place that was not rendered, with why: the rejection the renderer gave,
-/// or its error.
-fn failure(mut place: Value, error: &anyhow::Error) -> Value {
-    match rejection(error) {
-        Some(rejection) => place["error"] = rejection.clone(),
-        None => place["error"] = json!({"message":format!("{error:#}")}),
+/// The command that renders `place` of `candidate`, an export of the
+/// document `id`, to a new image.
+fn render_command(id: &str, candidate: &Path, place: &str) -> String {
+    suggest(
+        "documents render",
+        &[id],
+        &format!(
+            "{} --out <new .png> {place}",
+            option("--candidate", &candidate.to_string_lossy())
+        ),
+    )
+}
+
+/// Why a place of `candidate` was not rendered, for a workbook one of `sheet`
+/// with whether its rows were to be drawn alone: the rejection the renderer
+/// gave, or its error, always with the way to an image or to do without one
+/// in `recovery`.
+fn unrendered(
+    error: &anyhow::Error,
+    id: &str,
+    candidate: &Path,
+    sheet: Option<(&str, bool)>,
+) -> Value {
+    let mut payload = match rejection(error) {
+        Some(rejection) => rejection.clone(),
+        None => json!({"code":"render_failed","message":format!("{error:#}")}),
+    };
+    if payload["code"] == "render_budget_exceeded" {
+        let (sheet, rows) = sheet.unwrap_or(("<sheet>", false));
+        let command = |place: &str| {
+            let place = format!("{} {place}", option("--sheet", sheet));
+            render_command(id, candidate, &place)
+        };
+        let recovery = if rows {
+            // The tiles hold the rows between those drawn too.
+            let members = payload.as_object_mut().unwrap();
+            members.remove("tiles");
+            members.remove("tiles_needed");
+            format!(
+                "The rows drawn alone are too large together for one image: run {} for fewer of them at a time.",
+                command("--rows <rows>")
+            )
+        } else {
+            format!(
+                "{} Run {} for each; with --rows <changed rows> in place of --range it draws those rows alone, under their headings.",
+                payload["recovery"].as_str().unwrap_or_default(),
+                command("--range <tile>")
+            )
+        };
+        payload["recovery"] = json!(recovery);
+    } else if payload["recovery"].is_null() {
+        payload["recovery"] = json!(
+            "ARP made no image of it, for what `message` says: open the exported file yourself, or have the user open it, and look at the changed places there."
+        );
     }
-    place
+    payload
 }
 
 /// The PDF of a candidate: a PDF as it is, a Word or PowerPoint document as
@@ -605,6 +752,98 @@ mod tests {
         assert_eq!(
             places[2].described(),
             json!({"sheet":"顧客","range":"A2:D12"})
+        );
+    }
+
+    /// Rows drawn alone are drawn under the headings of their own tables: not
+    /// the title above them, nor the filter or first row of another table.
+    #[test]
+    fn rows_alone_take_the_headings_of_their_own_tables() {
+        const BOLD: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellXfs count="2"><xf/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>"#;
+        // The heading of the second table is bold: the filter names no other.
+        let text = |at: &str, bold: u32, text: &str| {
+            format!(r#"<c r="{at}" s="{bold}" t="inlineStr"><is><t>{text}</t></is></c>"#)
+        };
+        let mut content = "<sheetData>".to_owned();
+        for row in 1..=200u32 {
+            let (a, b) = (format!("A{row}"), format!("B{row}"));
+            let number = format!(r#"<c r="{b}"><v>{row}</v></c>"#);
+            let cells = match row {
+                1 => text(&a, 0, "品名") + &text(&b, 0, "数量"),
+                62 => text(&a, 1, "コード") + &text(&b, 1, "単価"),
+                // A row without a value, within the filter.
+                45 => String::new(),
+                2..60 => text(&a, 0, &format!("品{row}")) + &number,
+                63..190 => text(&a, 0, &format!("C{row}")) + &number,
+                200 => text(&a, 0, "注記"),
+                _ => continue,
+            };
+            content += &format!(r#"<row r="{row}">{cells}</row>"#);
+        }
+        content += r#"</sheetData><autoFilter ref="A1:B59"/>"#;
+        let temp = tempfile::tempdir().unwrap();
+        let book = temp.path().join("b.xlsx");
+        let package = crate::excel::test_workbook::Package::content(&content).styles(BOLD);
+        fs::write(&book, package.bytes()).unwrap();
+        let headings = Headings::read(&book, &["S"]).unwrap();
+        let over = |rows: &[u32]| {
+            let over = headings.over("S", rows);
+            (rows_text(&over.rows), rows_text(&over.without))
+        };
+        assert_eq!(over(&[5, 40]), ("1".into(), String::new()));
+        assert_eq!(over(&[70, 180]), ("62".into(), String::new()));
+        assert_eq!(over(&[5, 70]), ("1, 62".into(), String::new()));
+        assert_eq!(over(&[1, 5, 200]), ("1".into(), "200".into()));
+        assert_eq!(over(&[200]), (String::new(), "200".into()));
+        // The filter goes on past a row without a value, and past its end no
+        // heading is known.
+        assert_eq!(over(&[45, 46]), ("1".into(), String::new()));
+        // Excel opens a sheet by its name in any case.
+        assert_eq!(headings.over("s", &[70]).rows, [62]);
+        // The reply tells the rows the image shows under a heading not theirs.
+        let mut place = json!({});
+        let rendered = json!({"range":"A1:B200","heading_rows":[1]});
+        drawn_rows(
+            &mut place,
+            &[5, 200],
+            &headings.over("S", &[5, 200]),
+            &rendered,
+        );
+        assert_eq!(
+            place,
+            json!({"columns":"A:B","heading_rows":"1","rows":"5, 200","rows_without_heading":"200"})
+        );
+    }
+
+    /// Whatever kept a place from being rendered, its failure has a code and
+    /// says what to do, in commands that run as they are.
+    #[test]
+    fn a_failure_says_how_to_go_on_with_the_command_of_the_document() {
+        let candidate = Path::new("C:/p/.arp/cache/export/受 注.xlsx");
+        let plain = unrendered(&anyhow::anyhow!("no Word here"), "a.docx", candidate, None);
+        assert_eq!(plain["code"], "render_failed");
+        assert_eq!(plain["message"], "no Word here");
+        assert!(
+            plain["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("open the exported file")
+        );
+        let over = Rejection(
+            json!({"code":"render_budget_exceeded","tiles":["A1:C9"],"recovery":"Tiles."}),
+        );
+        let over = over.into();
+        let rows = unrendered(&over, "受注.xlsx", candidate, Some(("大", true)));
+        assert_eq!(rows.get("tiles"), None);
+        assert!(
+            (rows["recovery"].as_str().unwrap())
+                .contains("--sheet 大 --rows <rows> for fewer of them"),
+            "{rows}"
+        );
+        let over = unrendered(&over, "受注.xlsx", candidate, Some(("大", false)));
+        assert_eq!(
+            over["recovery"],
+            "Tiles. Run arp4 documents render 受注.xlsx --candidate \"C:/p/.arp/cache/export/受 注.xlsx\" --out <new .png> --sheet 大 --range <tile> for each; with --rows <changed rows> in place of --range it draws those rows alone, under their headings."
         );
     }
 

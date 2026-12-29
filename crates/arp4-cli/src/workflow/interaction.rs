@@ -1,5 +1,6 @@
 //! Read-only interactive views. Agents never need to decode prompt strings or objects.
 use super::*;
+use crate::suggested::word;
 
 /// Normalize transport wrapping only; never repair JSON or alter source strings.
 pub(super) fn parse_reply(bytes: &[u8]) -> Result<Value> {
@@ -18,13 +19,23 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Result<Value> {
     } else {
         text
     };
-    parse(text.as_bytes())
+    let reply =
+        parse(text.as_bytes()).context("a reply is one JSON object, and this is no JSON")?;
+    ensure!(
+        reply.is_object(),
+        "a reply is one JSON object, and this is {}",
+        match reply {
+            Value::Array(_) => "a list",
+            _ => "a single value",
+        }
+    );
+    Ok(reply)
 }
 
 pub(super) fn reply_input(path: Option<&Path>, inline: Option<&str>) -> Result<Value> {
     match (path, inline) {
         (Some(path), None) => super::command::read_reply(path),
-        (None, Some(text)) => parse_reply(text.as_bytes()),
+        (None, Some(text)) => parse_reply(text.as_bytes()).context("--json"),
         _ => anyhow::bail!("provide exactly one of --reply or --json"),
     }
 }
@@ -42,6 +53,16 @@ const SECTIONS: [&str; 11] = [
     "draft",
     "reply_template",
 ];
+
+/// The most diagnostics of a refused reply that `receipt` lists.
+const RECEIPT_DIAGNOSTICS: usize = 20;
+
+/// What the submission `entry` was refused with, as `history` shows it too.
+pub(super) fn recorded_error(entry: &Value) -> Value {
+    entry["error"].as_str().map_or(Value::Null, |error| {
+        serde_json::from_str(error).unwrap_or_else(|_| json!({"message":error}))
+    })
+}
 
 impl Workflow {
     pub(super) fn recorded_task_id(&self, id: &str) -> Result<String> {
@@ -124,7 +145,7 @@ impl Workflow {
         let root = if crate::data::plain(&working) == crate::data::plain(repository) {
             ".".to_owned()
         } else {
-            format!("\"{}\"", repository.display())
+            word(&repository.display().to_string())
         };
         let mut assignment = self.summary(task);
         let members = assignment.as_object_mut().unwrap();
@@ -172,7 +193,7 @@ impl Workflow {
             .iter()
             .rev()
             .find(|s| s["task"] == id);
-        Ok(json!({
+        let mut receipt = json!({
             "task_id":id,
             "stage":task.map(|t| json!(t.stage)).or_else(|| latest.map(|s| s["stage"].clone())),
             "state":task.map(|t| json!(t.state)).unwrap_or(json!("retired")),
@@ -181,8 +202,41 @@ impl Workflow {
             "actor":latest.map(|s| &s["actor"]),
             "origin":latest.map(|s| &s["origin"]),
             "workflow_status":self.state.status,
-            "meaning":"Latest recorded submission only; null means not submitted. Acceptance does not establish semantic correctness or publication approval."
-        }))
+            "meaning":"Latest recorded submission only; null means not submitted. Acceptance does not establish semantic correctness or publication approval. error is why the latest reply or provider call was not accepted."
+        });
+        // Why the task is not accepted: what it was last refused or failed
+        // with, or for a retired task what its last submission was.
+        let refused = latest.filter(|entry| entry["accepted"] == false);
+        let mut error = match task {
+            Some(task) if !task.diagnostics.is_null() => task.diagnostics.clone(),
+            Some(_) => Value::Null,
+            None => refused.map_or(Value::Null, recorded_error),
+        };
+        if let Some(diagnostics) = error.get_mut("diagnostics").and_then(Value::as_array_mut)
+            && diagnostics.len() > RECEIPT_DIAGNOSTICS
+        {
+            let omitted = diagnostics.len() - RECEIPT_DIAGNOSTICS;
+            diagnostics.truncate(RECEIPT_DIAGNOSTICS);
+            error["diagnostics_omitted"] = json!(omitted);
+        }
+        if !error.is_null() {
+            receipt["error"] = error;
+        }
+        let failure = match task {
+            Some(task) => json!(task.failure_class),
+            None if latest.is_none() => self
+                .state
+                .runs
+                .iter()
+                .rev()
+                .find(|run| run["task"] == id)
+                .map_or(Value::Null, |run| run["failure_class"].clone()),
+            None => Value::Null,
+        };
+        if !failure.is_null() {
+            receipt["failure_class"] = failure;
+        }
+        Ok(receipt)
     }
 
     /// What `next` returns: enough to pick the task and start reading. The usage
@@ -296,6 +350,7 @@ impl Workflow {
                 }
             }
         }
+        self.name_sources(&mut context)?;
         // Persisted packets remain complete for validation and context expansion.
         // Each piece of evidence has one owner in the agent-facing view.
         if stage == Stage::Repair {
@@ -304,11 +359,12 @@ impl Workflow {
         if stage == Stage::Link {
             context = Value::Null;
         }
-        let scope = if task.scope.is_some() {
+        let mut scope = if task.scope.is_some() {
             self.artifact(&task.scope)?
         } else {
             Value::Null
         };
+        self.name_sources(&mut scope)?;
         let references = self.references()?;
         let (instructions, schema, contract) = self.contract(task)?;
         let (instructions, schema) = match reader {
@@ -390,24 +446,8 @@ impl Workflow {
                 fields.insert(key.clone(), value.clone());
             }
         }
-        // Registered names are mechanical metadata. Preserve explicit definitions
-        // so conflicting names still reach validation; never guess a new module.
         if task.stage == Stage::Extract {
-            let vocabulary = self.module_vocabulary()?;
-            let referenced: Vec<String> = fields
-                .get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item["classification"]["module"].as_str().map(str::to_owned))
-                .collect();
-            if let Some(modules) = fields.get_mut("modules").and_then(Value::as_object_mut) {
-                for slug in referenced {
-                    if let Some(name) = vocabulary.get(&slug) {
-                        modules.entry(slug).or_insert_with(|| name.clone());
-                    }
-                }
-            }
+            name_modules(&mut fields, &self.module_vocabulary()?);
         }
         Ok(Value::Object(fields))
     }
@@ -527,6 +567,27 @@ impl Workflow {
     }
 }
 
+/// Defines in an extraction reply the modules its items refer to that
+/// `vocabulary` names. Registered names are mechanical metadata: explicit
+/// definitions stay, so that conflicting names still reach validation, and a
+/// new module is never guessed.
+pub(super) fn name_modules(fields: &mut Map<String, Value>, vocabulary: &Value) {
+    let referenced: Vec<String> = fields
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["classification"]["module"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(modules) = fields.get_mut("modules").and_then(Value::as_object_mut) {
+        for slug in referenced {
+            if let Some(name) = vocabulary.get(&slug) {
+                modules.entry(slug).or_insert_with(|| name.clone());
+            }
+        }
+    }
+}
+
 /// Who a task is laid out for.
 #[derive(Clone, Copy)]
 pub(super) enum Reader<'a> {
@@ -582,15 +643,9 @@ fn executable_word(binary: &Path, working: &Path) -> (String, bool) {
     } else {
         text
     };
-    if !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_alphanumeric() || "/._-:".contains(c))
-    {
-        (text, false)
-    } else {
-        (format!("\"{text}\""), true)
-    }
+    let written = word(&text);
+    let quoted = written != text;
+    (written, quoted)
 }
 
 #[cfg(test)]

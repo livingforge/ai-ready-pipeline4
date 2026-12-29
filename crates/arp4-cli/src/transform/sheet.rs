@@ -1,12 +1,18 @@
 //! A new Excel workbook of a document's content: a worksheet for each page,
 //! its elements one under another from column A, each table a grid of its
 //! records under bold headings with the value of a category merged down the
-//! records it heads. Numbers and booleans are written as such.
+//! records it heads. Numbers and booleans are written as such, under the
+//! number formats of their cells.
 use super::package::{self, Package, escape};
-use super::{Block, Diagram, Document, Line, Losses, Picture, Table, plain};
+use super::{Block, Diagram, Document, Held, Line, Losses, Picture, Table};
+use crate::excel::number_format;
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+
+/// The most UTF-16 units Excel takes as the text of a cell.
+const LONGEST: usize = 32_767;
 
 /// The formats of the cells, as places among the `cellXfs` of [`STYLES`].
 const PLAIN: usize = 0;
@@ -17,28 +23,83 @@ const CELL: usize = 3;
 const DEEPEST: usize = 3;
 const NOTE: usize = 7;
 
-/// A worksheet as it is filled: its rows, the merges and the widest text
-/// of each column.
+/// The parts of `text` a cell takes each, broken where a line ends if a line
+/// ends in what fits, and else between two characters.
+fn parts(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n");
+    let mut parts = vec![];
+    let (mut start, mut units, mut line) = (0, 0, None);
+    for (at, c) in text.char_indices() {
+        if units + c.len_utf16() > LONGEST {
+            // The line break itself is what parts the cells.
+            let end = line.unwrap_or(at);
+            parts.push(text[start..end].to_owned());
+            start = line.map_or(end, |end| end + 1);
+            units = text[start..at].encode_utf16().count();
+            line = None;
+        }
+        if c == '\n' && at > start {
+            line = Some(at);
+        }
+        units += c.len_utf16();
+    }
+    parts.push(text[start..].to_owned());
+    parts
+}
+
+/// A worksheet as it is filled: its rows, the merges and how many texts of
+/// it a cell did not take whole.
 #[derive(Default)]
 struct Sheet {
-    rows: Vec<Vec<(usize, Value, usize)>>,
+    rows: Vec<Vec<(usize, Held, usize)>>,
     merges: Vec<String>,
+    cut: usize,
 }
 
 impl Sheet {
-    /// Adds a row of the values `values` from column A in the format `style`.
-    fn row(&mut self, values: Vec<Value>, style: usize) {
-        self.rows.push(
+    /// Adds a row of the values `values` from column A, each in its style. A
+    /// text longer than a cell takes is cut and counted.
+    fn styled(&mut self, values: Vec<(Held, usize)>) {
+        let mut row = Vec::with_capacity(values.len());
+        for (column, (mut held, style)) in values.into_iter().enumerate() {
+            // Only a text of more bytes can have more units.
+            if let Value::String(text) = &held.value
+                && text.len() > LONGEST
+            {
+                let mut parts = parts(text);
+                self.cut += usize::from(parts.len() > 1);
+                held.value = Value::String(parts.swap_remove(0));
+            }
+            row.push((column, held, style));
+        }
+        self.rows.push(row);
+    }
+
+    /// Adds a row of the texts `values` from column A in the format `style`.
+    fn row(&mut self, values: Vec<String>, style: usize) {
+        self.styled(
             values
                 .into_iter()
-                .enumerate()
-                .map(|(column, value)| (column, value, style))
+                .map(|text| (Held::string(text), style))
                 .collect(),
         );
     }
 
+    /// Adds the value `held` in a row of its own: a text longer than a cell
+    /// takes goes on in the rows under it.
+    fn held(&mut self, held: &Held, style: usize) {
+        match &held.value {
+            Value::String(text) if text.len() > LONGEST => {
+                for part in parts(text) {
+                    self.row(vec![part], style);
+                }
+            }
+            _ => self.styled(vec![(held.clone(), style)]),
+        }
+    }
+
     fn text(&mut self, text: &str, style: usize) {
-        self.row(vec![Value::String(text.to_owned())], style);
+        self.held(&Held::string(text), style);
     }
 
     fn blank(&mut self) {
@@ -111,6 +172,7 @@ pub(super) fn write(document: &Document, losses: &mut Losses) -> Result<Vec<u8>>
     );
     let mut sheets = String::new();
     let mut relationships = vec![];
+    let mut styles = Styles::default();
     // A workbook holds a worksheet at least.
     let empty = super::Page {
         label: "Sheet1".into(),
@@ -147,7 +209,7 @@ pub(super) fn write(document: &Document, losses: &mut Losses) -> Result<Vec<u8>>
         ));
         package.xml(
             &format!("xl/worksheets/sheet{n}.xml"),
-            &worksheet(&filled(page, losses)),
+            &worksheet(&filled(page, losses), &mut styles, document.date1904),
         );
     }
     types.push_str("</Types>");
@@ -161,15 +223,21 @@ pub(super) fn write(document: &Document, losses: &mut Losses) -> Result<Vec<u8>>
         "_rels/.rels",
         &[("rId1".into(), "officeDocument", "xl/workbook.xml".into())],
     );
+    // A date is written as the number the original counts it by.
+    let dates = if document.date1904 {
+        r#"<workbookPr date1904="1"/>"#
+    } else {
+        ""
+    };
     package.xml(
         "xl/workbook.xml",
         &format!(
-            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{}"><sheets>{sheets}</sheets></workbook>"#,
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{}">{dates}<sheets>{sheets}</sheets></workbook>"#,
             package::RELATIONSHIPS
         ),
     );
     package.relationships("xl/_rels/workbook.xml.rels", &relationships);
-    package.xml("xl/styles.xml", STYLES);
+    package.xml("xl/styles.xml", &styles.xml());
     package.finish()
 }
 
@@ -178,25 +246,19 @@ fn filled(page: &super::Page, losses: &mut Losses) -> Sheet {
     let mut sheet = Sheet::default();
     for block in &page.blocks {
         match block {
-            Block::Text(text) => {
-                if !text.trim().is_empty() {
-                    sheet.text(text, PLAIN);
+            Block::Text(held) => {
+                if !held.text().trim().is_empty() {
+                    sheet.held(held, PLAIN);
                 }
             }
-            Block::Formula(formula) => {
-                losses.add(
-                    "formula_as_text",
-                    "a formula is written as its text: the cells it names are not where the original has them",
-                );
-                sheet.text(formula, PLAIN);
-            }
+            Block::Formula(formula) => sheet.held(formula, PLAIN),
             Block::Table(table) => {
                 sheet.blank();
-                table_rows(&mut sheet, table, losses);
+                table_rows(&mut sheet, table);
                 sheet.blank();
             }
             Block::Picture(picture) => picture_rows(&mut sheet, picture, losses),
-            Block::Diagram(diagram) => diagram_rows(&mut sheet, diagram, losses),
+            Block::Diagram(diagram) => diagram_rows(&mut sheet, diagram),
             Block::Checkbox(checkbox) => {
                 let mark = match checkbox.checked {
                     Some(true) => "☑",
@@ -205,29 +267,37 @@ fn filled(page: &super::Page, losses: &mut Losses) -> Sheet {
                 };
                 sheet.text(&format!("{mark} {}", checkbox.text), PLAIN);
             }
-            Block::Object("drawing") => {
-                losses.add("drawing_left_out", "a drawing holding no text is left out")
-            }
-            Block::Object(_) => losses.add(
-                "object_left_out",
-                "a chart or a picture the content reads nothing of is left out",
-            ),
+            Block::Object(_) => {}
             Block::Blank => sheet.blank(),
         }
     }
     while sheet.rows.last().is_some_and(Vec::is_empty) {
         sheet.rows.pop();
     }
+    losses.add_many(
+        "text_cut",
+        "a text in a table is longer than an Excel cell takes (32,767 characters) and is cut there",
+        sheet.cut,
+    );
     sheet
 }
 
-fn table_rows(sheet: &mut Sheet, table: &Table, losses: &mut Losses) {
+fn table_rows(sheet: &mut Sheet, table: &Table) {
     if let Some(title) = &table.title {
-        sheet.text(title, BOLD);
+        sheet.held(title, BOLD);
     }
     if !table.columns.is_empty() {
         if let Some(headers) = table.headed() {
-            sheet.row(headers.into_iter().map(Value::String).collect(), HEADING);
+            // A heading alone over a column keeps its value, as a year.
+            sheet.styled(
+                headers
+                    .into_iter()
+                    .map(|header| {
+                        let own = header.own.unwrap_or_else(|| Held::string(header.text));
+                        (own, HEADING)
+                    })
+                    .collect(),
+            );
         }
         let first = sheet.rows.len();
         for row in &table.rows {
@@ -235,31 +305,24 @@ fn table_rows(sheet: &mut Sheet, table: &Table, losses: &mut Losses) {
             let cells = row
                 .cells
                 .iter()
-                .enumerate()
-                .map(|(column, cell)| {
-                    if cell.formula() {
-                        losses.add(
-                            "formula_as_text",
-                            "a formula is written as its text: the cells it names are not where the original has them",
-                        );
-                    }
+                .map(|cell| {
                     // A record under another has its first value set in.
                     let mut style = CELL;
-                    if under > 0 && !cell.value.is_null() && !cell.repeated {
+                    if under > 0 && !cell.held.value.is_null() && !cell.repeated {
                         style = CELL + under.min(DEEPEST);
                         under = 0;
                     }
                     // The value a category repeats is that of the merged
                     // cell over it.
-                    let value = if cell.repeated {
-                        Value::Null
+                    let held = if cell.repeated {
+                        Held::default()
                     } else {
-                        cell.value.clone()
+                        cell.held.clone()
                     };
-                    (column, value, style)
+                    (held, style)
                 })
                 .collect();
-            sheet.rows.push(cells);
+            sheet.styled(cells);
         }
         // The cells a category's value is repeated over, merged with it.
         for column in 0..table.columns.len() {
@@ -286,16 +349,14 @@ fn table_rows(sheet: &mut Sheet, table: &Table, losses: &mut Losses) {
         }
     }
     for note in &table.notes {
-        sheet.text(note, NOTE);
+        sheet.held(note, NOTE);
     }
 }
 
 fn line_rows(sheet: &mut Sheet, lines: &[Line]) {
     for line in lines {
-        let mut row = vec![Value::String(line.line.clone())];
-        if let Some(on) = &line.text {
-            row.push(Value::String(on.clone()));
-        }
+        let mut row = vec![line.line.clone()];
+        row.extend(line.text.clone());
         sheet.row(row, PLAIN);
     }
 }
@@ -312,31 +373,27 @@ fn picture_rows(sheet: &mut Sheet, picture: &Picture, losses: &mut Losses) {
     }
     // A line of the text a row, its cells parted by tabs.
     for row in super::picture_rows(&picture.text) {
-        sheet.row(
-            row.into_iter()
-                .map(|cell| Value::String(cell.to_owned()))
-                .collect(),
-            PLAIN,
-        );
+        sheet.row(row.into_iter().map(str::to_owned).collect(), PLAIN);
     }
     for table in &picture.tables {
         sheet.blank();
         for row in table {
-            sheet.row(row.iter().cloned().map(Value::String).collect(), CELL);
+            sheet.row(row.clone(), CELL);
         }
         sheet.blank();
     }
     if let Some(chart) = &picture.chart {
         sheet.blank();
-        let mut headers = vec![Value::String("系列".into())];
-        headers.extend(chart.categories.iter().cloned().map(Value::String));
+        let mut headers = vec!["系列".to_owned()];
+        headers.extend(chart.categories.iter().cloned());
         sheet.row(headers, HEADING);
         for (name, values) in &chart.series {
-            let mut row = vec![Value::String(name.clone())];
+            let mut row = vec![(Held::string(name.clone()), CELL)];
             row.extend(
-                (0..chart.categories.len()).map(|i| values.get(i).cloned().unwrap_or(Value::Null)),
+                (0..chart.categories.len())
+                    .map(|i| (values.get(i).map(Held::of).unwrap_or_default(), CELL)),
             );
-            sheet.row(row, CELL);
+            sheet.styled(row);
         }
         sheet.blank();
     }
@@ -346,36 +403,20 @@ fn picture_rows(sheet: &mut Sheet, picture: &Picture, losses: &mut Losses) {
     }
     for (around, shapes) in &picture.contains {
         for shape in shapes {
-            sheet.row(
-                vec![Value::String(around.clone()), Value::String(shape.clone())],
-                PLAIN,
-            );
+            sheet.row(vec![around.clone(), shape.clone()], PLAIN);
         }
     }
     for (label, list) in [("印", &picture.marks), ("取り消し線", &picture.struck)] {
         for entry in list {
-            sheet.row(
-                vec![
-                    Value::String(label.to_owned()),
-                    Value::String(entry.clone()),
-                ],
-                PLAIN,
-            );
+            sheet.row(vec![label.to_owned(), entry.clone()], PLAIN);
         }
     }
 }
 
-fn diagram_rows(sheet: &mut Sheet, diagram: &Diagram, losses: &mut Losses) {
-    losses.add(
-        "diagram_as_text",
-        "the shapes of a diagram are written as a list of their texts and the lines joining them, not drawn",
-    );
+fn diagram_rows(sheet: &mut Sheet, diagram: &Diagram) {
     sheet.blank();
     sheet.row(
-        ["図形", "種類", "囲む図形"]
-            .into_iter()
-            .map(|heading| Value::String(heading.to_owned()))
-            .collect(),
+        ["図形", "種類", "囲む図形"].map(str::to_owned).to_vec(),
         HEADING,
     );
     let text_of = |key: &str| {
@@ -392,16 +433,13 @@ fn diagram_rows(sheet: &mut Sheet, diagram: &Diagram, losses: &mut Losses) {
         let text = shape.text.trim();
         sheet.row(
             vec![
-                Value::String(if text.is_empty() {
+                if text.is_empty() {
                     shape.key.clone()
                 } else {
                     text.to_owned()
-                }),
-                Value::String(shape.kind.clone()),
-                shape
-                    .inside
-                    .as_deref()
-                    .map_or(Value::Null, |key| Value::String(text_of(key))),
+                },
+                shape.kind.clone(),
+                shape.inside.as_deref().map(text_of).unwrap_or_default(),
             ],
             CELL,
         );
@@ -414,8 +452,8 @@ fn diagram_rows(sheet: &mut Sheet, diagram: &Diagram, losses: &mut Losses) {
     sheet.blank();
 }
 
-/// The XML of the worksheet `sheet`.
-fn worksheet(sheet: &Sheet) -> String {
+/// The XML of the worksheet `sheet`, the formats of its cells among `styles`.
+fn worksheet(sheet: &Sheet, styles: &mut Styles, date1904: bool) -> String {
     let columns = sheet
         .rows
         .iter()
@@ -426,11 +464,11 @@ fn worksheet(sheet: &Sheet) -> String {
     // it asks, a text outside a table running over the cells beside it.
     let mut widths = vec![0.0f64; columns];
     for row in &sheet.rows {
-        for (column, value, style) in row {
+        for (column, held, style) in row {
             if matches!(*style, PLAIN | BOLD | NOTE) {
                 continue;
             }
-            let longest = plain(value).lines().map(package::ems).fold(0.0, f64::max);
+            let longest = held.text().lines().map(package::ems).fold(0.0, f64::max);
             widths[*column] = widths[*column].max(longest);
         }
     }
@@ -458,8 +496,22 @@ fn worksheet(sheet: &Sheet) -> String {
             continue;
         }
         let _ = write!(xml, r#"<row r="{}">"#, n + 1);
-        for (column, value, style) in row {
+        for (column, held, style) in row {
             let at = format!("{}{}", column_name(*column), n + 1);
+            let value = &held.value;
+            // A formula is a text here, and a format showing nothing of the
+            // value would lose it.
+            let style = &match &held.format {
+                Some(code)
+                    if !held.formula
+                        && !number_format::display(value, code, date1904)
+                            .trim()
+                            .is_empty() =>
+                {
+                    styles.under(*style, code)
+                }
+                _ => *style,
+            };
             let style = if *style == PLAIN {
                 String::new()
             } else {
@@ -481,11 +533,11 @@ fn worksheet(sheet: &Sheet) -> String {
                 Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {
                     let _ = write!(xml, r#"<c r="{at}"{style}><v>{number}</v></c>"#);
                 }
-                other => {
+                _ => {
                     let _ = write!(
                         xml,
                         r#"<c r="{at}"{style} t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
-                        escape(&plain(other).replace("\r\n", "\n"))
+                        escape(&super::plain(value).replace("\r\n", "\n"))
                     );
                 }
             }
@@ -504,11 +556,150 @@ fn worksheet(sheet: &Sheet) -> String {
     xml
 }
 
-const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font><font><b/><sz val="11"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font><font><sz val="9"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="8"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1" indent="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1" indent="2"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1" indent="3"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+/// The cell formats [`PLAIN`] to [`NOTE`], as the attributes after the
+/// number format of each and what it holds.
+const FORMATS: [(&str, &str); 8] = [
+    (r#"fontId="0" fillId="0" borderId="0" xfId="0""#, r#""#),
+    (
+        r#"fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1""#,
+        r#""#,
+    ),
+    (
+        r#"fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1""#,
+        r#"<alignment vertical="center" wrapText="1"/>"#,
+    ),
+    (
+        r#"fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1""#,
+        r#"<alignment vertical="top" wrapText="1"/>"#,
+    ),
+    (
+        r#"fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1""#,
+        r#"<alignment vertical="top" wrapText="1" indent="1"/>"#,
+    ),
+    (
+        r#"fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1""#,
+        r#"<alignment vertical="top" wrapText="1" indent="2"/>"#,
+    ),
+    (
+        r#"fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1""#,
+        r#"<alignment vertical="top" wrapText="1" indent="3"/>"#,
+    ),
+    (
+        r#"fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1""#,
+        r#""#,
+    ),
+];
+
+/// The cell formats of a workbook: [`FORMATS`], and those of them a cell
+/// shows its value in under a number format.
+#[derive(Default)]
+struct Styles {
+    /// The format each is made of, and the ID of its number format.
+    made: Vec<(usize, usize)>,
+    /// The place of each among the `cellXfs`, by format and code.
+    places: HashMap<(usize, String), usize>,
+    /// The number formats defined, by code, their IDs from 164 on.
+    codes: Vec<String>,
+}
+
+impl Styles {
+    /// The cell format `format` showing numbers under `code`.
+    fn under(&mut self, format: usize, code: &str) -> usize {
+        if let Some(place) = self.places.get(&(format, code.to_owned())) {
+            return *place;
+        }
+        let id = built_in(code).unwrap_or_else(|| {
+            let defined = self.codes.iter().position(|defined| defined == code);
+            164 + defined.unwrap_or_else(|| {
+                self.codes.push(code.to_owned());
+                self.codes.len() - 1
+            })
+        });
+        self.made.push((format, id));
+        let place = FORMATS.len() + self.made.len() - 1;
+        self.places.insert((format, code.to_owned()), place);
+        place
+    }
+
+    fn xml(&self) -> String {
+        let mut xml = String::from(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        );
+        if !self.codes.is_empty() {
+            let _ = write!(xml, r#"<numFmts count="{}">"#, self.codes.len());
+            for (n, code) in self.codes.iter().enumerate() {
+                let _ = write!(
+                    xml,
+                    r#"<numFmt numFmtId="{}" formatCode="{}"/>"#,
+                    164 + n,
+                    escape(code)
+                );
+            }
+            xml.push_str("</numFmts>");
+        }
+        xml.push_str(
+            r#"<fonts count="3"><font><sz val="11"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font><font><b/><sz val="11"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font><font><sz val="9"/><name val="游ゴシック"/><family val="3"/><charset val="128"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
+        );
+        let formats = (0..FORMATS.len()).map(|format| (format, 0));
+        let _ = write!(
+            xml,
+            r#"<cellXfs count="{}">"#,
+            FORMATS.len() + self.made.len()
+        );
+        for (format, id) in formats.chain(self.made.iter().copied()) {
+            let (attributes, held) = FORMATS[format];
+            let applied = if id == 0 {
+                ""
+            } else {
+                r#" applyNumberFormat="1""#
+            };
+            let _ = write!(
+                xml,
+                r#"<xf numFmtId="{id}"{applied} {attributes}>{held}</xf>"#
+            );
+        }
+        xml.push_str(
+            r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#,
+        );
+        xml
+    }
+}
+
+/// The ID of the number format `code` every Excel has: not one of those it
+/// shows differently by language, but for the date and the currency each
+/// shows its own way, as in the original.
+fn built_in(code: &str) -> Option<usize> {
+    static IDS: std::sync::LazyLock<HashMap<String, usize>> = std::sync::LazyLock::new(|| {
+        let codes: HashMap<usize, String> = serde_json::from_str(include_str!(
+            "../../../../contracts/excel-number-formats.json"
+        ))
+        .expect("the built-in number formats");
+        codes
+            .into_iter()
+            .filter(|(id, _)| matches!(id, 0..=22 | 37..=49))
+            .map(|(id, code)| (code, id))
+            .collect()
+    });
+    IDS.get(code).copied()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_text_is_parted_where_excel_takes_it() {
+        let whole = "あ".repeat(LONGEST);
+        assert_eq!(parts(&whole), [whole.as_str()]);
+        // A character of two units is not parted.
+        let wide = format!("{}😀い", "あ".repeat(LONGEST - 1));
+        assert_eq!(parts(&wide), [&"あ".repeat(LONGEST - 1), "😀い"]);
+        let lines = format!("1\r\n{}\n{}", "b".repeat(20_000), "c".repeat(20_000));
+        assert_eq!(
+            parts(&lines),
+            [format!("1\n{}", "b".repeat(20_000)), "c".repeat(20_000)]
+        );
+    }
 
     #[test]
     fn sheet_names_are_those_excel_takes() {

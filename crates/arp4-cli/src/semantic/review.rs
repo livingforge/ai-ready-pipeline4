@@ -46,7 +46,7 @@ pub fn apply_reviews(
     reviews: Vec<Review>,
     reviewer: &str,
 ) -> Result<Model> {
-    ensure!(!reviewer.trim().is_empty(), "reviewer required");
+    ensure!(!crate::data::blank(reviewer), "reviewer required");
     let previous = model.review.take();
     model.audits.clear();
     spec::assess(input, &model)?;
@@ -175,7 +175,7 @@ pub fn apply_reviews(
             .map(|scope| scope.sources.iter().map(String::as_str).collect());
         for group in review.audits {
             ensure!(
-                !group.sources.is_empty() && !group.rationale.trim().is_empty(),
+                !group.sources.is_empty() && !crate::data::blank(&group.rationale),
                 "empty review group"
             );
             for alias in group.sources {
@@ -347,6 +347,7 @@ mod tests {
         for group in [
             json!({"sources":[],"rationale":"Checked"}),
             json!({"sources":["s1"],"rationale":" "}),
+            json!({"sources":["s1"],"rationale":"\u{200b}"}),
         ] {
             let reply = review(&fixture, Some("doc"), json!([group]), json!([]));
             assert!(error(&fixture, vec![reply]).contains("empty review group"));

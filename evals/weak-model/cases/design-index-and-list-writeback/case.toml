@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents (no .arp project yet), revise a grid-paper table definition in four places: add a table to the table list inside a subsystem whose name is merged down its rows and renumber the tables after it across a section row, add a two-row index to the index definitions like the other two-row index, record a two-change version in the revision history like the other versions, and raise the cover's version; then write it back. The new rows have the merges and rules of their neighbours, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 prompt = """docs/テーブル定義書_受注.xlsx を版 1.3 に改訂します。
 - テーブル一覧：受注サブシステムの T_JUCHU_MEISAI の次にテーブル T_JUCHU_HAISO（論理名 受注配送、種別 トラン、概要「受注ごとの配送先と配送希望日」、想定件数は初期 0・年間増分 50000、保存期間 7年）を追加し、後ろのテーブルの No を振り直す

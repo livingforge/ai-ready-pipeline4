@@ -21,7 +21,17 @@ fn read(path: &Path) -> String {
 /// `skills install` gives for the shells the project chose. Rendering it here
 /// refuses a mistaken one at build time.
 fn manuscript(path: &Path) -> String {
-    let text = read(path);
+    let mut text = read(path);
+    // `{{include:<name>}}` on a line of its own is a text several skills
+    // share, written once in surface/shared.
+    while let Some(at) = text.find("{{include:") {
+        let end = at + text[at..].find("}}").expect("an include is closed") + 2;
+        let name = &text[at + "{{include:".len()..end - 2];
+        let shared = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("../../surface/shared")
+            .join(format!("{name}.md"));
+        text.replace_range(at..end, &read(&shared));
+    }
     if let Err(e) = shell_examples::render(&text, shell_examples::Shells::Both) {
         panic!("{}: {e}", path.display());
     }
@@ -78,7 +88,7 @@ fn main() {
         ("github", ".github/skills"),
         ("codex", ".agents/skills"),
     ] {
-        for skill in ["arp4"] {
+        for skill in ["arp4", "arp4-edit", "arp4-spec"] {
             let dir = root.join("surface/skills").join(skill);
             println!("cargo:rerun-if-changed={}", dir.display());
             let read = |name: &str| read(&dir.join(name));

@@ -41,8 +41,7 @@ impl Store {
     pub fn view(&self, id: &str, proposal: bool, format: ViewFormat) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
         if format == ViewFormat::Markdown {
-            let inspected = self.inspect(&dir, false)?;
-            return self.view_markdown(id, proposal, &dir, &inspected);
+            return self.view_markdown(id, proposal, &dir);
         }
         // An HTML page is laid out first, as nothing else is held yet, and
         // only how browsers set off its blocks is kept: laid out last, it
@@ -67,12 +66,10 @@ impl Store {
         };
         let (mut inspected, kept) = self.inspect_layout(&dir, false, &Planned::new(), &keep)?;
         let source_path = string(&inspected.meta["source"]["path"])?.to_owned();
-        ensure!(
-            inspected.source_current,
-            "the original {source_path} changed or is missing since it was imported; run documents import {source_path}, then view again"
-        );
+        self.ensure_original(&inspected)?;
         let shapes = shapes.transpose()?;
-        let content = shown(&inspected)?;
+        let unknown = self.unknown_results(&dir, &inspected, true)?;
+        let content = shown(&inspected, &unknown)?;
         // The content holds the values and fonts now; the readings and the
         // page read none of the entries.
         inspected.release_content();
@@ -109,59 +106,94 @@ impl Store {
         // The page is written as it is made: held whole, it took the room of
         // its parts once more.
         crate::data::replace_cache_streamed(&out, |file| page.write(&document, file))?;
-        Ok(json!({"state":"saved","document_id":id,"view":out,
-            "pages":inspected.extraction.sheets.len(),"differences":differences}))
+        let mut saved = json!({"state":"saved","document_id":id,"view":out,
+            "pages":inspected.extraction.sheets.len(),"differences":differences});
+        if document.operations > 0 {
+            // A proposal has no export of its own.
+            let first = if proposal {
+                "once the proposal is adopted, "
+            } else {
+                ""
+            };
+            saved["not_drawn"] = json!({"operations":document.operations,
+            "message":format!(
+                "the view draws the original where it lies, with the values and fonts of the content: the recorded operations (documents operations list) are not drawn, neither formats and rules nor pictures, shapes and moved or deleted rows; the values of inserted rows and columns are listed after each page. To see the document with them, {first}{} writes and renders it",
+                suggest("documents export", &[id], "--reviewer <your-own-name> --out")
+            )});
+        }
+        Ok(saved)
     }
 
     /// The Markdown view of the document in `dir`: its content in reading
     /// order, the images named by their files among its records, and the
     /// values and fonts the content changes listed after its pages.
-    fn view_markdown(
-        &self,
-        id: &str,
-        proposal: bool,
-        dir: &Path,
-        inspected: &Inspection,
-    ) -> Result<Value> {
-        let document = self.read_through(id, dir, inspected)?;
-        let content = shown(inspected)?;
-        let note = |shown: &Shown| {
+    fn view_markdown(&self, id: &str, proposal: bool, dir: &Path) -> Result<Value> {
+        let (inspected, layout) = self.inspect_laid_out(dir)?;
+        let inspected = &inspected;
+        let operations = excel_operations(inspected)?;
+        let telling = self.telling(dir, inspected, &operations)?;
+        let document = self.read_through(id, dir, inspected, &layout, &telling)?;
+        let content = shown(inspected, &HashMap::default())?;
+        let note = |shown: &Shown, original: Option<String>| {
             let mut note = vec![];
-            if let Some(original) = &shown.original {
-                note.push(format!("原本: {}", crate::transform::plain(original)));
+            if let Some(original) = original {
+                note.push(format!("原本: {original}"));
             }
             if shown.font_changed {
                 note.push("フォントを変更".to_owned());
             }
             note.join(" / ")
         };
-        // The cells changed, by sheet and address as text, then the shapes.
-        let mut cells = vec![];
+        // The cells changed, by sheet and row, each where it is now, then the
+        // shapes. One an operation deletes since is not in the document.
+        let mut changes = vec![];
         for (sheet, held) in &content.cells {
+            let mut cells = vec![];
             for (column, row, shown) in held.iter() {
-                if shown.changed() {
-                    cells.push((
-                        (sheet, format!("{}{row}", excel::column_name(column)?)),
-                        shown,
-                    ));
+                if !shown.changed() {
+                    continue;
                 }
+                let original = format!("{}{row}", excel::column_name(column)?);
+                let Some(at) = telling.map.map_point(sheet, &original)? else {
+                    continue;
+                };
+                cells.push((at, original, shown));
+            }
+            cells.sort_by_key(|((column, row), ..)| (*row, *column));
+            for ((column, row), original, shown) in cells {
+                let place = format!("{}{row}", excel::column_name(column)?);
+                let value = telling.told(sheet, (column, row), &shown.value, shown.formula)?;
+                let before = shown.original.as_ref().map(|before| {
+                    telling
+                        .formats
+                        .cells
+                        .get(sheet, &original)
+                        .and_then(|cell| {
+                            excel::number_format::told(
+                                before,
+                                cell.number_format(),
+                                telling.date1904,
+                            )
+                        })
+                        .unwrap_or_else(|| crate::transform::plain(before))
+                });
+                changes.push(crate::transform::Change {
+                    place: format!("{sheet} {place}"),
+                    value,
+                    note: note(shown, before),
+                });
             }
         }
-        cells.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let shapes = content
-            .shapes
-            .iter()
-            .filter(|(_, shown)| shown.changed())
-            .map(|((sheet, place), shown)| ((sheet, place.clone()), shown));
-        let changes: Vec<crate::transform::Change> = cells
-            .into_iter()
-            .chain(shapes)
-            .map(|((sheet, place), shown)| crate::transform::Change {
-                place: format!("{sheet} {place}"),
-                value: crate::transform::plain(&shown.value),
-                note: note(shown),
-            })
-            .collect();
+        for ((sheet, place), shown) in &content.shapes {
+            if shown.changed() {
+                let before = shown.original.as_ref();
+                changes.push(crate::transform::Change {
+                    place: format!("{sheet} {place}"),
+                    value: crate::transform::plain(&shown.value),
+                    note: note(shown, before.map(|before| crate::transform::plain(before))),
+                });
+            }
+        }
         let out = self.view_path(id, proposal, ViewFormat::Markdown)?;
         // From the folder of the view up to `.arp`, then down to the records.
         let depth = out
@@ -188,13 +220,50 @@ impl Store {
             "pages":document.pages.len(),"differences":changes.len()}))
     }
 
+    /// The inspection of the document in `dir` with its layout, which its
+    /// content pages are read through by.
+    fn inspect_laid_out(&self, dir: &Path) -> Result<(Inspection, Layout)> {
+        let keep = inspection::Keep {
+            layout: true,
+            ..inspection::Keep::default()
+        };
+        let (inspected, kept) = self.inspect_layout(dir, false, &Planned::new(), &keep)?;
+        Ok((inspected, kept.layout.context("layout kept")?))
+    }
+
+    /// The number formats of the blank cells of the original of `inspected`,
+    /// not read yet; none when that original has changed or is missing.
+    pub(super) fn blank_formats(&self, inspected: &Inspection) -> BlankCells {
+        let path = inspected.meta["source"]["path"]
+            .as_str()
+            .filter(|_| inspected.source_current)
+            .and_then(|path| under(&self.root, path).ok());
+        BlankCells::Unread(path)
+    }
+
+    /// What a reader is told of the content of `inspected`, in `dir`, after
+    /// the `operations`, all it has.
+    fn telling<'a>(
+        &self,
+        dir: &Path,
+        inspected: &'a Inspection,
+        operations: &'a (Vec<excel::StructuralOperation>, Vec<excel::FormatOperation>),
+    ) -> Result<Telling<'a>> {
+        let unknown = self.unknown_results(dir, inspected, false)?;
+        let mut telling = Telling::new(dir, inspected, operations, self.blank_formats(inspected))?;
+        telling.unknown = held_places(inspected, &unknown)?;
+        Ok(telling)
+    }
+
     /// The document in `dir` as its content pages give it, in the order a
-    /// reader goes through them.
-    pub(super) fn read_through(
+    /// reader goes through them, each formula and value as `telling` tells it.
+    fn read_through(
         &self,
         id: &str,
         dir: &Path,
         inspected: &Inspection,
+        layout: &Layout,
+        telling: &Telling<'_>,
     ) -> Result<crate::transform::Document> {
         let source = string(&inspected.meta["source"]["path"])?;
         let format = source
@@ -204,13 +273,19 @@ impl Store {
         // The sheets of the extraction by name: their order and state.
         let mut sheets: HashMap<&str, (usize, bool)> = HashMap::default();
         for (n, sheet) in inspected.extraction.sheets.iter().enumerate() {
-            sheets.insert(string(&sheet["name"])?, (n, sheet["state"] == "hidden"));
+            let hidden = sheet["state"]
+                .as_str()
+                .is_some_and(|state| state != "visible");
+            sheets.insert(string(&sheet["name"])?, (n, hidden));
         }
         let mut pages = vec![];
-        for file in inspected.page_files.values() {
+        for (page, file) in &inspected.page_files {
             let text = fs::read_to_string(dir.join(file))
                 .with_context(|| format!("read the content page {file}"))?;
-            let content = crate::document_body::Content::read(&text)
+            let mut content = crate::document_body::Content::read(&text)
+                .with_context(|| format!("content page {file}"))?;
+            content.elements = telling
+                .page(page, layout.sheet(page)?, content.elements)
                 .with_context(|| format!("content page {file}"))?;
             let name = content
                 .fields
@@ -241,6 +316,7 @@ impl Store {
             id: id.to_owned(),
             source: source.to_owned(),
             pages: ordered,
+            date1904: telling.date1904,
         })
     }
 
@@ -249,8 +325,10 @@ impl Store {
     /// and returns what the format left out. Nothing else is written.
     pub fn transform(&self, id: &str, proposal: bool, format: &str, out: &Path) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false)?;
-        let document = self.read_through(id, &dir, &inspected)?;
+        let (inspected, layout) = self.inspect_laid_out(&dir)?;
+        let operations = excel_operations(&inspected)?;
+        let telling = self.telling(&dir, &inspected, &operations)?;
+        let document = self.read_through(id, &dir, &inspected, &layout, &telling)?;
         let written = crate::transform::write(&document, format, &dir)?;
         if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
@@ -275,19 +353,7 @@ impl Store {
     pub fn views(&self, named: &[String], proposal: bool, format: ViewFormat) -> Result<Value> {
         let adopted: BTreeSet<String> = self.ids("documents", None)?.into_iter().collect();
         let proposed: BTreeSet<String> = self.ids("changes", None)?.into_iter().collect();
-        let known: BTreeSet<&String> = adopted.union(&proposed).collect();
-        let below = |scope: &str| -> Vec<&String> {
-            known
-                .iter()
-                .filter(|id| {
-                    scope.is_empty()
-                        || id
-                            .strip_prefix(scope)
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
-                .copied()
-                .collect()
-        };
+        let known: BTreeSet<String> = adopted.union(&proposed).cloned().collect();
         let mut failed = vec![];
         let mut targets: Vec<(&String, bool)> = vec![];
         if named.is_empty() {
@@ -302,68 +368,17 @@ impl Store {
             targets.extend(
                 known
                     .iter()
-                    .filter(|id| !proposal || proposed.contains(**id))
-                    .map(|id| (*id, proposal || !adopted.contains(*id))),
+                    .filter(|id| !proposal || proposed.contains(*id))
+                    .map(|id| (id, proposal || !adopted.contains(id))),
             );
         }
         for name in named {
-            let typed = name.replace('\\', "/");
-            let typed = typed.trim_start_matches("./").trim_end_matches('/');
-            let mut found = if typed.is_empty() {
-                vec![]
-            } else {
-                below(typed)
-            };
-            // The original as import is given it: its path from the project
-            // root or from the sources folder, or its absolute path.
-            let original = if found.is_empty() {
-                self.resolve(Path::new(name)).ok()
-            } else {
-                None
-            };
-            if let Some((_, id)) = &original {
-                found = below(id);
-            }
-            if found.is_empty() {
-                let reason = if known.is_empty() {
-                    "no document is imported; run documents import <original or folder> --adopt"
-                        .to_owned()
-                } else if let Some(reason) = original
-                    .as_ref()
-                    .and_then(|(_, id)| self.superseded_reason(id))
-                {
-                    reason
-                } else if let Some((path, _)) = original.filter(|(path, _)| path.is_file()) {
-                    format!(
-                        "the original is not imported; run documents import {} --adopt, then view",
-                        path.strip_prefix(&self.root)
-                            .unwrap_or(&path)
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                    )
-                } else {
-                    // The documents of that file name, in whatever folder.
-                    let file = typed.rsplit('/').next().unwrap_or(typed).to_lowercase();
-                    let near: Vec<&str> = known
-                        .iter()
-                        .filter(|id| id.rsplit('/').next().unwrap_or(id).to_lowercase() == file)
-                        .map(|id| id.as_str())
-                        .take(5)
-                        .collect();
-                    if near.is_empty() {
-                        super::no_such_id(typed)
-                    } else {
-                        format!(
-                            "no document or folder of that ID; the documents of that name are {}",
-                            near.join(", ")
-                        )
-                    }
-                };
-                failed.push(json!({"document_id":name,"reason":reason}));
+            let Some(scope) = self.scope_among(name, &known) else {
+                failed.push(json!({"document_id":name,"reason":self.no_scope(name)?.0}));
                 continue;
-            }
+            };
             let before = targets.len();
-            for id in found {
+            for id in known.iter().filter(|id| super::within(id, &scope)) {
                 let shown = proposal || !adopted.contains(id);
                 if proposed.contains(id) || !proposal {
                     targets.push((id, shown));
@@ -391,7 +406,7 @@ impl Store {
                     views.push(view);
                 }
                 Err(error) => {
-                    failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                    failed.push(import::failure(id, &error));
                 }
             }
         }
@@ -675,9 +690,315 @@ fn plain_text(value: &Value) -> String {
     }
 }
 
+/// The operations recorded on a workbook that move its cells, and those that
+/// format them; none for a document of another format.
+pub(super) fn excel_operations(
+    inspected: &Inspection,
+) -> Result<(Vec<excel::StructuralOperation>, Vec<excel::FormatOperation>)> {
+    if !identity::is_excel(&inspected.extraction) {
+        return Ok(Default::default());
+    }
+    let recorded = inspected.mappings["operations"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let sheets = &inspected.extraction.sheets;
+    Ok((
+        excel::parse_operations(recorded, sheets)?,
+        excel::parse_format_operations(recorded, sheets)?,
+    ))
+}
+
+/// The block, row and column a content page holds a value at.
+type HeldAt = (String, String, String);
+
+/// The number formats of the cells of an original that hold nothing. Few
+/// documents have a value put into one, so the original is opened for the
+/// first that is asked for.
+pub(super) enum BlankCells {
+    Unread(Option<PathBuf>),
+    Read(Option<Box<excel::ShownFormats<'static>>>),
+}
+
+impl BlankCells {
+    /// The number format of the blank cell `at` of `sheet`, `General` when
+    /// the original is not there to be read.
+    fn format(&mut self, sheet: &str, at: (u32, u32)) -> Result<String> {
+        if let Self::Unread(path) = self {
+            let read = path
+                .take()
+                .map(|path| -> Result<_> {
+                    let raw = crate::data::read_original(&path)?;
+                    Ok(Box::new(excel::ShownFormats::of_file(&raw)?))
+                })
+                .transpose()?;
+            *self = Self::Read(read);
+        }
+        match self {
+            Self::Read(Some(formats)) => Ok(formats.of(sheet, at)?.unwrap_or("General").to_owned()),
+            _ => Ok("General".to_owned()),
+        }
+    }
+}
+
+/// The number formats the cells of a workbook have after its operations,
+/// read of the extraction, and of the original for cells holding nothing.
+pub(super) struct NumberFormatsNow<'a> {
+    traced: excel::NumberFormats<'a>,
+    cells: CellsByPlace<'a>,
+    blank: std::cell::RefCell<BlankCells>,
+    /// The sheet of the original each copied one was made of.
+    copied: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> NumberFormatsNow<'a> {
+    /// Those of the workbook `inspected` after the `structural` and format
+    /// operations, all it has. Reads every cell: made once for a document.
+    pub(super) fn new(
+        inspected: &'a Inspection,
+        (structural, formats): &'a (Vec<excel::StructuralOperation>, Vec<excel::FormatOperation>),
+        blank: BlankCells,
+    ) -> Result<Self> {
+        Ok(Self {
+            traced: excel::NumberFormats::new(structural, formats)?,
+            cells: CellsByPlace::new(&inspected.extraction)?,
+            blank: std::cell::RefCell::new(blank),
+            copied: inspected.mappings["operations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|operation| operation["kind"] == "copy_sheet")
+                .filter_map(|copy| Some((copy["name"].as_str()?, copy["from"].as_str()?)))
+                .collect(),
+        })
+    }
+
+    /// The number format of the cell the operations leave at `at`.
+    pub(super) fn of(&self, sheet: &str, at: (u32, u32)) -> Result<Cow<'a, str>> {
+        Ok(match self.traced.of(sheet, at)? {
+            excel::FormatSource::Given(code) => Cow::Borrowed(code),
+            excel::FormatSource::Cell(column, row) => {
+                let cell = if column == 0 || row == 0 {
+                    None
+                } else {
+                    let address = format!("{}{row}", excel::column_name(column)?);
+                    self.cells.get(sheet, &address)
+                };
+                match cell {
+                    Some(cell) => Cow::Borrowed(cell.number_format()),
+                    None => {
+                        let sheet = self.copied.get(sheet).copied().unwrap_or(sheet);
+                        Cow::Owned(self.blank.borrow_mut().format(sheet, (column, row))?)
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// What a reader is told of the values of a document beside what its content
+/// pages write: the formulas with their references where the cells they name
+/// are now, and the numbers, dates and texts as their number formats show
+/// them.
+struct Telling<'a> {
+    map: excel::CoordinateMap<'a>,
+    formats: NumberFormatsNow<'a>,
+    formulas: HashMap<(String, String), ShownFormula>,
+    date1904: bool,
+    /// The formulas told otherwise than written, by page and place.
+    moved: HashMap<&'a str, HashMap<HeldAt, String>>,
+    /// The number format of each value one shows otherwise, with what a
+    /// reader is told where that differs from the value, by page and place.
+    shown: HashMap<&'a str, HashMap<HeldAt, (String, Option<String>)>>,
+    /// The results that are not known now, which are told as nothing: a
+    /// formula is told as it is written.
+    unknown: HeldPlaces,
+}
+
+impl<'a> Telling<'a> {
+    /// What the content of `inspected`, in `dir`, holds after `operations`.
+    /// Reads every entry: made once for a document.
+    fn new(
+        dir: &Path,
+        inspected: &'a Inspection,
+        operations: &'a (Vec<excel::StructuralOperation>, Vec<excel::FormatOperation>),
+        blank: BlankCells,
+    ) -> Result<Self> {
+        let (structural, _) = operations;
+        let mut telling = Self {
+            map: excel::CoordinateMap::new(structural),
+            formats: NumberFormatsNow::new(inspected, operations, blank)?,
+            formulas: if structural.is_empty() {
+                HashMap::default()
+            } else {
+                shown_formulas(dir, inspected, structural)?
+            },
+            date1904: inspected.extraction["date1904"] == true,
+            moved: HashMap::default(),
+            shown: HashMap::default(),
+            unknown: HashMap::default(),
+        };
+        if !identity::is_excel(&inspected.extraction) {
+            return Ok(telling);
+        }
+        for (index, entry) in inspected.entries().enumerate() {
+            let Some(field) = inspected.content.get(index) else {
+                continue;
+            };
+            // The formula of an array is not written back, and moves as others.
+            let own = matches!(entry.writeback()?, "formula" | "new_formula");
+            let formula = own || entry.block()? == "formulas";
+            // Nothing is told otherwise of a formula while no cell moves,
+            // nor of a value that is neither a number nor a text.
+            if formula && structural.is_empty()
+                || !matches!(field.value, Value::Number(_) | Value::String(_))
+            {
+                continue;
+            }
+            let (Some(target), Some(position)) = (entry.target()?, entry.position()?) else {
+                continue;
+            };
+            let (sheet, at) = match &target {
+                MappingTarget::Cell { sheet, cell } => {
+                    (*sheet, telling.map.map_point(sheet, cell)?)
+                }
+                MappingTarget::InsertionRow { sheet, .. }
+                | MappingTarget::InsertionColumn { sheet, .. } => {
+                    let sheet = *sheet;
+                    let address = target.shown_at(structural)?;
+                    let at = address.map(|a| excel::cell_coordinate(&a)).transpose()?;
+                    (sheet, at)
+                }
+                MappingTarget::Shape { .. } => continue,
+            };
+            let Some(at) = at else {
+                continue;
+            };
+            let page = entry.page()?;
+            let place = (
+                entry.block()?.to_owned(),
+                position.row.to_owned(),
+                position.column.to_owned(),
+            );
+            if formula {
+                let told = match field.value.as_str() {
+                    Some(text) if !own => {
+                        let text = text.strip_prefix('=').unwrap_or(text);
+                        format!("={}", excel::rewrite_formula(text, sheet, structural)?)
+                    }
+                    _ => telling.told(sheet, at, &field.value, true)?,
+                };
+                if field.value != *told {
+                    telling.moved.entry(page).or_default().insert(place, told);
+                }
+                continue;
+            }
+            let format = telling.formats.of(sheet, at)?;
+            if format.is_empty() || format.eq_ignore_ascii_case("general") {
+                continue;
+            }
+            let told = excel::number_format::told(&field.value, &format, telling.date1904);
+            if field.value.is_number() || told.is_some() {
+                let shown = (format.into_owned(), told);
+                telling.shown.entry(page).or_default().insert(place, shown);
+            }
+        }
+        Ok(telling)
+    }
+
+    /// What a reader is told of `value`, which the cell the operations leave
+    /// at `at` of `sheet` holds, as a formula or not.
+    fn told(&self, sheet: &str, at: (u32, u32), value: &Value, formula: bool) -> Result<String> {
+        if formula {
+            let address = format!("{}{}", excel::column_name(at.0)?, at.1);
+            if let Some(shown) = self.formulas.get(&(sheet.to_owned(), address)) {
+                return Ok(format!("={}", shown.now));
+            }
+            return Ok(crate::transform::plain(value));
+        }
+        Ok(
+            excel::number_format::told(value, &self.formats.of(sheet, at)?, self.date1904)
+                .unwrap_or_else(|| crate::transform::plain(value)),
+        )
+    }
+
+    /// The elements `written` of the content page `page`, laid out by
+    /// `sheet`, with what is told of their values beside them.
+    fn page(
+        &self,
+        page: &str,
+        sheet: &LayoutSheet,
+        written: Vec<crate::document_body::BodyElement>,
+    ) -> Result<Vec<crate::document_body::BodyElement>> {
+        use crate::document_body::Item;
+        use crate::transform::Held;
+        let lookup = identity::SheetLookup::new(sheet, page);
+        let (moved, shown) = (self.moved.get(page), self.shown.get(page));
+        let unknown = self.unknown.get(page);
+        let diagrams = diagrams::of(sheet)?;
+        let mut told =
+            crate::document_body::retold(written, &sheet.metadata, &diagrams, |item, value| {
+                let formula = match item {
+                    Item::Element(element) => element["type"] == "formula",
+                    Item::Cell(cell) => cell.get("formula").is_some(),
+                };
+                let any = if formula {
+                    moved.is_some()
+                } else {
+                    shown.is_some() || unknown.is_some()
+                };
+                let place = if any {
+                    match lookup.binding(item.id()?)? {
+                        Ok((block, row, column)) => lookup
+                            .place(&block, &row, &column)?
+                            .map(|(row, column)| (block, row, column)),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let Some(place) = place else {
+                    return Ok(Held::mark(value, formula, None));
+                };
+                if formula {
+                    let told = moved.and_then(|moved| moved.get(&place));
+                    let value = told.map_or(value, |told| json!(told));
+                    return Ok(Held::mark(value, true, None));
+                }
+                if unknown.is_some_and(|unknown| unknown.contains(&place)) {
+                    return Ok(Value::Null);
+                }
+                Ok(Held::mark(
+                    value,
+                    false,
+                    shown.and_then(|shown| shown.get(&place)),
+                ))
+            })?;
+        // A table names its columns by their identities: the letters they had
+        // when imported, and for an inserted one its operation, also once
+        // that is written to the original.
+        let mut letters = HashMap::default();
+        for (id, column) in sheet.axis("columns").iter() {
+            if let Some(position) = column.position {
+                let letter = excel::column_name(u32::try_from(position)?)?;
+                if letter != id.as_str() {
+                    letters.insert(id.as_str(), letter);
+                }
+            }
+        }
+        if !letters.is_empty() {
+            for element in told.iter_mut().filter(|element| element.kind == "table") {
+                crate::transform::name_columns(&mut element.value, &letters);
+            }
+        }
+        Ok(told)
+    }
+}
+
 /// The values and fonts the content of `inspected` gives the cells and
 /// shapes of its original, each with the original's where it differs.
-fn shown(inspected: &Inspection) -> Result<Content> {
+/// The results of `unknown` ([`Store::unknown_results`]) are told as such,
+/// those of rows and columns deleted too, which the content has no more.
+fn shown(inspected: &Inspection, unknown: &HashMap<String, HashSet<String>>) -> Result<Content> {
     let cells = CellsByPlace::new(&inspected.extraction)?;
     let mut shapes = BTreeMap::new();
     for sheet in &inspected.extraction.sheets {
@@ -700,6 +1021,9 @@ fn shown(inspected: &Inspection) -> Result<Content> {
     let mut content = Content::default();
     // The values of the cells of each sheet, by the column and row of each.
     let mut held: BTreeMap<String, Placed<Shown>> = BTreeMap::new();
+    let mut gone: HashMap<&str, HashSet<&str>> = (unknown.iter())
+        .map(|(sheet, cells)| (&**sheet, cells.iter().map(|cell| &**cell).collect()))
+        .collect();
     let mut hold = |sheet: &str, cell: &str, shown: Shown| -> Result<()> {
         let place = excel::cell_coordinate(cell)?;
         match held.get_mut(sheet) {
@@ -717,10 +1041,20 @@ fn shown(inspected: &Inspection) -> Result<Content> {
         };
         let value = field.value.clone();
         let font = field.font.clone();
-        match (
-            entry["writeback"].as_str(),
-            mapping_target(&entry["target"])?,
-        ) {
+        // The formula of an array is not written back, and is one no less.
+        let writeback = match entry["writeback"].as_str() {
+            Some("excluded") if entry["block"] == "formulas" => Some("formula"),
+            writeback => writeback,
+        };
+        let is_unknown =
+            |sheet: &str, cell: &str| unknown.get(sheet).is_some_and(|cells| cells.contains(cell));
+        let target = mapping_target(&entry["target"])?;
+        if let Some(MappingTarget::Cell { sheet, cell }) = &target
+            && let Some(gone) = gone.get_mut(&**sheet)
+        {
+            gone.remove(&**cell);
+        }
+        match (writeback, target) {
             (Some("formula"), Some(MappingTarget::Cell { sheet, cell })) => {
                 let before = cells
                     .get(sheet, cell)
@@ -733,6 +1067,7 @@ fn shown(inspected: &Inspection) -> Result<Content> {
                     Shown {
                         original: before.filter(|before| *before != value).map(Box::new),
                         formula: true,
+                        unknown: is_unknown(sheet, cell),
                         value,
                         font,
                         font_changed,
@@ -750,7 +1085,12 @@ fn shown(inspected: &Inspection) -> Result<Content> {
                     Shown {
                         original: (before != value).then(|| Box::new(before.to_json())),
                         formula: entry["writeback"] == "new_formula",
-                        value,
+                        unknown: is_unknown(sheet, cell),
+                        value: if is_unknown(sheet, cell) {
+                            Value::Null
+                        } else {
+                            value
+                        },
                         font,
                         font_changed,
                     },
@@ -764,6 +1104,7 @@ fn shown(inspected: &Inspection) -> Result<Content> {
                     Shown {
                         original: (*before != value).then(|| Box::new(before.clone())),
                         formula: false,
+                        unknown: false,
                         value,
                         font,
                         font_changed,
@@ -789,6 +1130,23 @@ fn shown(inspected: &Inspection) -> Result<Content> {
             }),
             _ => {}
         }
+    }
+    let gone = (gone.into_iter())
+        .flat_map(|(sheet, cells)| cells.into_iter().map(move |cell| (sheet, cell)));
+    for (sheet, cell) in gone {
+        let formula = cells.get(sheet, cell).and_then(|cell| cell.formula());
+        hold(
+            sheet,
+            cell,
+            Shown {
+                original: None,
+                formula: formula.is_some(),
+                unknown: true,
+                value: formula.map_or(Value::Null, |text| json!(format!("={text}"))),
+                font: None,
+                font_changed: false,
+            },
+        )?;
     }
     content.cells = held
         .into_iter()
@@ -843,7 +1201,117 @@ impl<'a> CellsByPlace<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sheet_edit::Position;
+    use super::super::test_project::*;
     use super::*;
+
+    /// A result the original holds is told as the value now by no reading once
+    /// a cell it is calculated from is given another: a formula is told as it
+    /// is written, and a cell an array formula fills as holding nothing. One
+    /// nothing changed is told on.
+    #[test]
+    fn a_result_a_pending_edit_makes_another_is_told_as_none() {
+        let project = Project::workbook(&arrays());
+        let store = &project.store;
+        let view = |format| {
+            let view = store.view(BOOK, false, format).unwrap();
+            let text = fs::read_to_string(view["view"].as_str().unwrap()).unwrap();
+            (view["differences"].as_u64().unwrap(), text)
+        };
+        // An array formula is no difference of itself.
+        let (differences, html) = view(ViewFormat::Html);
+        assert_eq!(differences, 0);
+        assert!(html.contains("<span>14</span>") && html.contains("<span>要</span>"));
+        project
+            .values(json!([{"sheet":"S","cell":"A3","before":7,"after":1}]))
+            .unwrap();
+        // Read first, when no other reading has kept what is not known.
+        let (elements, _) = store.elements_on(BOOK, false, &[]).unwrap();
+        let elements = elements.to_string();
+        assert!(
+            !elements.contains(r#""value":14"#) && elements.contains(r#""value":72"#),
+            "{elements}"
+        );
+        let (differences, html) = view(ViewFormat::Html);
+        assert_eq!(differences, 1);
+        for (held, told) in [
+            ("10", false),
+            ("14", false),
+            ("要", true),
+            ("72", true),
+            ("=IF(A3&gt;3,&quot;要&quot;,&quot;不要&quot;)", true),
+            ("=IF(A2&gt;3,&quot;要&quot;,&quot;不要&quot;)", false),
+        ] {
+            assert_eq!(
+                html.contains(&format!("<span>{held}</span>")),
+                told,
+                "{held}"
+            );
+        }
+        let (_, markdown) = view(ViewFormat::Markdown);
+        let written = project.temp.path().join("written.md");
+        store.transform(BOOK, false, "md", &written).unwrap();
+        for text in [&markdown, &fs::read_to_string(&written).unwrap()] {
+            assert!(!text.contains("14") && text.contains("72"), "{text}");
+        }
+        let read = project.read("S");
+        assert!(
+            !read.iter().any(|cell| cell.starts_with("B3=")) && read.contains(&"E3=72".to_owned()),
+            "{read:?}"
+        );
+
+        // The rows beside an insertion tell their formulas, where they are.
+        let planned = |id: &str, row: &str| {
+            let after = Position::After(row.to_owned());
+            project.insert_rows(id, after, 1).unwrap()["neighbors"].take()
+        };
+        assert_eq!(planned("first", "4")["above"]["values"]["E"], Value::Null);
+        assert_eq!(
+            planned("second", "1")["below"]["values"],
+            json!({"A":5,"B":"=A3:A4*2","C":"=IF(A3>3,\"要\",\"不要\")","E":"={1;2;3}"}),
+        );
+        let (_, markdown) = view(ViewFormat::Markdown);
+        assert!(markdown.contains("`=A3:A4*2`"), "{markdown}");
+
+        // Which results are left the changed original does not tell.
+        let project = Project::workbook(&arrays());
+        project
+            .values(json!([{"sheet":"S","cell":"A3","before":7,"after":1}]))
+            .unwrap();
+        fs::write(project.original(BOOK), book("<sheetData/>").bytes()).unwrap();
+        let read = project.read("S");
+        assert!(!read.iter().any(|cell| cell.contains("72")), "{read:?}");
+    }
+
+    /// The page shows the rows the edits delete, whose results nothing tells
+    /// any more: their formulas are shown as they are written.
+    #[test]
+    fn a_formula_of_a_row_deleted_is_shown_itself() {
+        let project = Project::workbook(&book(
+            r#"<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1"><f>A1+1</f><v>4</v></c></row><row r="2"><c r="A2"><v>5</v></c></row><row r="3"><c r="B3"><f>A1*2</f><v>76</v></c></row></sheetData>"#,
+        ));
+        project
+            .values(json!([{"sheet":"S","cell":"A1","before":3,"after":1}]))
+            .unwrap();
+        project.delete_rows("op", "3", 1).unwrap();
+        let view = project.store.view(BOOK, false, ViewFormat::Html).unwrap();
+        let html = fs::read_to_string(view["view"].as_str().unwrap()).unwrap();
+        assert!(!html.contains("<span>76</span>"), "{html}");
+        assert!(html.contains("<span>=A1*2</span>"), "{html}");
+    }
+
+    /// A formula the original holds no result for, as one export wrote, is
+    /// shown as it is written.
+    #[test]
+    fn a_formula_without_a_result_is_shown_itself() {
+        let project = Project::workbook(&book(
+            r#"<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1"><f>A1*2</f></c></row></sheetData>"#,
+        ));
+        let view = project.store.view(BOOK, false, ViewFormat::Html).unwrap();
+        let html = fs::read_to_string(view["view"].as_str().unwrap()).unwrap();
+        assert_eq!(view["differences"], 0);
+        assert!(html.contains("<span>=A1*2</span>"), "{html}");
+    }
 
     /// The places of a body are those of its elements as the page lists
     /// them, with what its diagrams and check boxes hold, as the page reads.

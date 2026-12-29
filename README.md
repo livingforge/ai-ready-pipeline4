@@ -15,7 +15,7 @@ arp4 skills install --root <project>
 arp4 documents init --root <project>
 ```
 
-`<project>` は、文書を管理するプロジェクトのパスに置き換えます。`skills install` は、標準では Codex・Claude Code・GitHub Copilot 向けのスキルをまとめて導入します。いずれか一つだけ導入する場合は、`--agent codex`、`--agent claude`、`--agent github` のいずれかを付けます。導入するスキルは `arp4` の1つです。担当へ委任する作業（構造解釈の整理、要件・仕様の抽出）を行うプロジェクトだけ、`--custom-agents structure`・`--custom-agents spec` でカスタム Agent を加えます。スキルが示すコマンドは標準では PowerShell と bash の両方の形で、エージェントが一方のシェルしか使わない場合は `--shell powershell` か `--shell bash` でその形だけにできます。
+`<project>` は、文書を管理するプロジェクトのパスに置き換えます。`skills install` は、標準では Codex・Claude Code・GitHub Copilot 向けのスキルをまとめて導入します。いずれか一つだけ導入する場合は、`--agent codex`、`--agent claude`、`--agent github` のいずれかを付けます。導入するスキルは、資料を探す・読む・比べる・取り込む `arp4`、資料を直して原本へ反映する `arp4-edit`、要件・仕様のworkflowを進める `arp4-spec` の3つで、エージェントが依頼に合うものを読み込みます。担当へ委任する作業（構造解釈の整理、要件・仕様の抽出）を行うプロジェクトだけ、`--custom-agents structure`・`--custom-agents spec` でカスタム Agent を加えます。スキルが示すコマンドは標準では PowerShell と bash の両方の形で、エージェントが一方のシェルしか使わない場合は `--shell powershell` か `--shell bash` でその形だけにできます。
 
 新しい版に更新したときは、実行ファイルを置き換えてから `arp4 upgrade --root <project>` で変わる内容を確認し、`arp4 upgrade --root <project> --apply` で反映します。スキルとカスタム Agent は実行ファイルに含まれているので、`.claude/` や `.github/` などのフォルダーをコピーして更新しないでください。コピーでは、新しい版でなくなったファイルが残ります。
 

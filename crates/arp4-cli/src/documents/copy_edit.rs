@@ -2,9 +2,7 @@
 //! pastes it: the values and formulas, those relative references move by the
 //! distance pasted, as value edits, and the formats and merges as a
 //! `copy_cells` operation written on export, recorded together.
-use super::format_edit::{
-    SheetOperation, given_id, recorded_again, sheet_not_found, unchanged_content,
-};
+use super::format_edit::{SheetOperation, given_id, recorded_again, unchanged_content};
 use super::sheet_edit::{base_changed, rejection};
 use super::value_edit::Beside;
 use super::*;
@@ -20,6 +18,8 @@ pub struct CopyRequest {
     pub formats: bool,
     /// Copy the values and formulas.
     pub values: bool,
+    /// With the formats, copy the links, notes and validations too.
+    pub objects: bool,
     pub id: Option<String>,
     pub reason: String,
     pub base: Option<String>,
@@ -101,10 +101,7 @@ fn sheet_index(inspected: &Inspection, sheet: &str) -> Result<usize> {
     sheets
         .iter()
         .position(|candidate| candidate["name"] == sheet)
-        .ok_or_else(|| {
-            let names: Vec<_> = sheets.iter().map(|sheet| sheet["name"].clone()).collect();
-            sheet_not_found(sheet, &names)
-        })
+        .ok_or_else(|| sheet_not_found(sheet, sheets, &inspected.mappings["operations"]))
 }
 
 impl CopyPlaces {
@@ -132,6 +129,18 @@ impl CopyPlaces {
             self.0.apply(&format, &[])?;
         }
         Ok(())
+    }
+
+    /// The merge the cells of `text` are all in without its top left cell, or
+    /// with `first` the merge hiding the first of them: what such cells carry
+    /// is not of the cell the merge shows. None of what is no range.
+    pub(super) fn hiding(&self, text: &str, first: bool) -> Option<Bounds> {
+        let (columns, rows) = bounds(text).ok()?;
+        let corner = (columns.0, rows.0);
+        self.0.hiding(corner)?;
+        let merge = self.0.widened((corner.0, corner.0), (corner.1, corner.1));
+        let within = columns.1 <= merge.0.1 && rows.1 <= merge.1.1;
+        (first || within).then_some(merge)
     }
 
     /// The range `text` with the whole of every merge it takes part of; none
@@ -279,6 +288,19 @@ impl PastedEdits {
             && refusal["target"].is_object()
         {
             refusal["target"] = json!({"sheet":edit["sheet"],"cell":address});
+            // It speaks of an edit's after, which a copy has none of.
+            if refusal["code"] == "value_type_mismatch"
+                && let Some(expected) = refusal["message"]
+                    .as_str()
+                    .and_then(|message| message.strip_prefix("after must be "))
+                    .and_then(|expected| expected.split([',', ';']).next())
+            {
+                refusal["message"] = json!(format!(
+                    "the copy writes {} into {}!{address}, which takes {expected} as the original holds it; leave the cell out of the range and the target, copy only the formats there (--formats-only), or copy it in Excel",
+                    edit["after"],
+                    edit["sheet"].as_str().unwrap_or_default(),
+                ));
+            }
         }
         error
     }
@@ -560,6 +582,13 @@ impl CopyRequest {
         }
     }
 
+    /// Tells in the `operation` recorded that it copies formats alone.
+    pub(super) fn mark(&self, operation: &mut Value) {
+        if self.formats && !self.objects {
+            operation["formats_only"] = json!(true);
+        }
+    }
+
     /// Refuses a request that copies nothing.
     pub(super) fn copies(&self) -> Result<()> {
         if !self.formats && !self.values {
@@ -594,12 +623,7 @@ impl Store {
     ) -> Result<Value> {
         edit.copies()?;
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -612,7 +636,7 @@ impl Store {
             ));
         }
         let place = CopyPlaces::new(&inspected, &edit.sheet)?.place(edit)?;
-        if edit.reason.trim().is_empty() {
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         let recorded = array(&inspected.mappings["operations"])?;
@@ -623,6 +647,7 @@ impl Store {
         let mut operation = edit.header().operation(&op_id);
         operation["range"] = json!(place.range);
         operation["to"] = json!(place.to);
+        edit.mark(&mut operation);
         if let Some(existing) = recorded.iter().find(|o| o["id"] == op_id.as_str()) {
             let mut report = recorded_again(existing, &operation)?;
             report["content"] = json!(inspected.fingerprint);
@@ -648,6 +673,7 @@ impl Store {
                 |_, operation| {
                     operation["range"] = json!(place.range);
                     operation["to"] = json!(place.to);
+                    edit.mark(operation);
                     Ok(())
                 },
                 |values, inspected| {
@@ -671,6 +697,8 @@ impl Store {
         };
         let beside = Beside {
             operations: added,
+            // The values go with the operation when it is taken back.
+            operation: edit.formats.then_some(op_id.as_str()),
             copied: true,
             ..Beside::default()
         };
@@ -693,6 +721,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sheet_edit::{Axis, EditKind, Position};
     use super::super::test_project::*;
     use super::*;
 
@@ -703,6 +732,7 @@ mod tests {
             to: to.into(),
             formats: true,
             values: true,
+            objects: true,
             id: Some("c".into()),
             reason: "test".into(),
             base: None,
@@ -720,9 +750,11 @@ mod tests {
             count: 2,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let key = |place, operations: &[_]| keys_at("S", place, operations).unwrap();
         let rows = [inserted(excel::OperationKind::InsertRows, 3)];
@@ -779,6 +811,51 @@ mod tests {
             ]
         );
         assert_eq!(project.read("S"), project.shown("S"));
+    }
+
+    /// Columns are not moved apart that a pending copy is of, or that a
+    /// pending formula reads: the refusal names it.
+    #[test]
+    fn a_column_move_parting_what_a_copy_took_is_refused_by_its_name() {
+        let text = cells(&[("A1", "1"), ("B1", "2"), ("C1", "3"), ("D1", "4")]);
+        let move_a_after = |project: &Project, column: &str| {
+            let moved = EditKind::Move {
+                from: "A".into(),
+                count: 1,
+                position: Position::After(column.into()),
+            };
+            let edit = sheet_edit("moved", Axis::Columns, moved);
+            project.store.edit_sheet(BOOK, false, &edit)
+        };
+        let project = Project::workbook(&book(&text));
+        project
+            .store
+            .copy_cells(BOOK, false, &copy("A1:B1", "A5"))
+            .unwrap();
+        let before = project.files();
+        let refusal = refused(move_a_after(&project, "C"));
+        assert_eq!(refusal["code"], "structural_edit_unsupported");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(
+            message.contains("the cells A1:B1 of the pending operation c;"),
+            "{message}"
+        );
+        assert!(project.files() == before);
+        let project = Project::workbook(&book(&text));
+        project
+            .values(json!([{"sheet":"S","cell":"E1","before":null,"after":"=SUM(A1:B1)","formula":true}]))
+            .unwrap();
+        let refusal = refused(move_a_after(&project, "C"));
+        assert_eq!(refusal["code"], "structural_edit_unsupported");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("the new formula of S!E1"), "{message}");
+        // A copy of one column goes with it.
+        let project = Project::workbook(&book(&text));
+        project
+            .store
+            .copy_cells(BOOK, false, &copy("A1", "A5"))
+            .unwrap();
+        move_a_after(&project, "C").unwrap();
     }
 
     #[test]
@@ -857,6 +934,15 @@ mod tests {
         let message = refusal["message"].as_str().unwrap();
         assert!(message.contains("B3 holds a value"), "{message}");
         assert!(message.contains("edit it in Excel"), "{message}");
+        // A text does not go onto a number either, and is told of as a copy.
+        let refusal = refused(project.store.copy_cells(BOOK, false, &copy("A2", "B3")));
+        assert_eq!(refusal["code"], "value_type_mismatch");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(
+            message.contains("writes \"りんご\" into S!B3, which takes a number"),
+            "{message}"
+        );
+        assert!(message.contains("--formats-only"), "{message}");
         assert!(project.files() == before);
         // A value given to a cell the original leaves empty is cleared, and
         // the formula then taken.

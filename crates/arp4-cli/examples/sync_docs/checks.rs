@@ -25,6 +25,13 @@ const OTHER_NAMES: [&str; 4] = [
     "test_data",
 ];
 
+/// The files of a project a person writes, and the contract each is read by.
+const PROJECT_FILES: [(&str, &str); 3] = [
+    (".arp/config.yml", "project-config"),
+    (".arp/local.yml", "project-local-config"),
+    (".arp/ocr-words.yml", "ocr-words"),
+];
+
 /// A handwritten document and its text.
 pub struct Document {
     pub file: String,
@@ -128,7 +135,8 @@ pub fn broken_anchors(root: &Path, documents: &[Document]) -> Result<Vec<String>
     Ok(wrong)
 }
 
-/// The examples that the contracts or the commands refuse: the operations of
+/// The examples that the contracts or the commands refuse: YAML that is not
+/// read, the files of `.arp` a block begins by naming, the operations of
 /// mappings.yml, the steps of a plan, and the calls of `run` in a script.
 pub fn refused_examples(documents: &[Document], tree: &Tree) -> Result<Vec<String>> {
     let call = Regex::new(r#"\brun\("([a-z -]+)"((?:, *[a-z_]+=[^,()]+)*)\)"#)?;
@@ -136,9 +144,39 @@ pub fn refused_examples(documents: &[Document], tree: &Tree) -> Result<Vec<Strin
     let mut wrong = Vec::new();
     for document in documents {
         for block in yaml_blocks(&document.text) {
-            let Ok(value) = arp4_cli::data::parse(&block, false) else {
-                continue;
+            let value = match arp4_cli::data::parse(&block, false) {
+                Ok(value) => value,
+                Err(error) => {
+                    let begins = block.lines().next().unwrap_or_default();
+                    wrong.push(format!(
+                        "{}: the YAML beginning `{begins}` is not read: {error:#}",
+                        document.file
+                    ));
+                    continue;
+                }
             };
+            if let Some((_, contract)) = PROJECT_FILES
+                .iter()
+                .find(|(file, _)| block.lines().next().is_some_and(|line| line.contains(file)))
+            {
+                // An example shows the settings it is about.
+                let mut example = value.clone();
+                let given = arp4_cli::schemas();
+                for (name, usual) in [("schema_version", "1"), ("sources", "docs")] {
+                    let required = given[contract]["required"].as_array();
+                    if required.is_some_and(|all| all.iter().any(|one| one == name))
+                        && example.get(name).is_none()
+                    {
+                        example[name] = serde_json::json!(usual);
+                    }
+                }
+                if let Err(error) = arp4_cli::data::validate(contract, &example) {
+                    wrong.push(format!(
+                        "{}: an example of {contract}: {error:#}",
+                        document.file
+                    ));
+                }
+            }
             for (key, contract) in [("operations", "mappings"), ("steps", "edit-steps")] {
                 if value.get(key).is_none_or(|list| !list.is_array()) {
                     continue;
@@ -160,7 +198,9 @@ pub fn refused_examples(documents: &[Document], tree: &Tree) -> Result<Vec<Strin
                 continue;
             };
             for given in option.captures_iter(&found[2]) {
-                if !options.contains(&given[1].replace('_', "-")) {
+                // `from_` is --from: from is a word of Python.
+                let given_as = given[1].strip_suffix('_').unwrap_or(&given[1]);
+                if !options.contains(&given_as.replace('_', "-")) {
                     wrong.push(format!(
                         "{}: `{path}` takes no {}: {}",
                         document.file, &given[1], &found[0]
@@ -247,13 +287,13 @@ pub fn unexplained(documents: &[Document], source: &Source) -> Result<Vec<String
         CLI,
         "\n## 書式の変更\n",
         "\n## 手順書による一括編集\n",
-        source.texts("documents/format_edit.rs", "EDGES")?,
+        source.texts("documents/option_values.rs", "EDGES")?,
     )?;
     explained(
         CLI,
         "\n| export（outあり） |",
         "\n| apply |",
-        source.firsts("main.rs", "REMEDIES")?,
+        source.firsts("documents/export.rs", "FORM_REMEDIES")?,
     )?;
     let mut states = source.between(
         "documents/inspection.rs",
@@ -268,10 +308,10 @@ pub fn unexplained(documents: &[Document], source: &Source) -> Result<Vec<String
         states.clone(),
     )?;
     explained(
-        "surface/skills/arp4/references/writeback.md",
+        "surface/skills/arp4-edit/references/writeback.md",
         "`form_differences` に並べる",
         "\n- 利用者がその違いを求めたとき",
-        source.firsts("main.rs", "REMEDIES")?,
+        source.firsts("documents/export.rs", "FORM_REMEDIES")?,
     )?;
     explained(
         "docs/guides/documents.md",
@@ -370,6 +410,53 @@ fn values_of(contract: &serde_json::Value, pointer: &str) -> Result<Vec<String>>
         .pointer(pointer)
         .with_context(|| format!("no {pointer} in the contract"))?;
     Ok(serde_json::from_value(values.clone())?)
+}
+
+/// The contracts of the documents neither the program nor a test of what it
+/// answers names: those of a format it no longer reads or writes, which the
+/// reference would still publish.
+pub fn unused_contracts(names: &[&str], source: &Source) -> Vec<String> {
+    let unused = names.iter().filter(|name| !source.writes(name));
+    unused
+        .map(|name| {
+            format!(
+                "contracts/: nothing in the program reads or writes the contract {name}; delete it"
+            )
+        })
+        .collect()
+}
+
+/// The options and arguments the help and the reference show without a word
+/// on what they take.
+pub fn undescribed(command: &clap::Command) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut pending = vec![(command, String::new())];
+    while let Some((command, path)) = pending.pop() {
+        for argument in command.get_arguments() {
+            if !argument.is_hide_set()
+                && argument.get_help().is_none()
+                && argument.get_long_help().is_none()
+            {
+                wrong.push(format!(
+                    "cli.rs: {argument} of `{}` has no description: say what it takes, with its unit or form, in a comment `///` over it",
+                    path.trim_start()
+                ));
+            }
+        }
+        for child in command.get_subcommands() {
+            if !child.is_hide_set() && child.get_name() != "help" {
+                if child.get_about().is_none() && child.get_long_about().is_none() {
+                    wrong.push(format!(
+                        "cli.rs: `{}` has no description: say what it does in a comment `///` over it",
+                        format!("{path} {}", child.get_name()).trim_start()
+                    ));
+                }
+                pending.push((child, format!("{path} {}", child.get_name())));
+            }
+        }
+    }
+    wrong.sort();
+    wrong
 }
 
 /// What a document for developing ARP is to name one by one and does not:
@@ -518,6 +605,31 @@ mod tests {
     }
 
     #[test]
+    fn an_option_without_a_description_is_found() {
+        let mut command = clap::Command::new("arp4").subcommand(
+            clap::Command::new("doctor")
+                .arg(clap::Arg::new("told").long("told").help("Told"))
+                .arg(clap::Arg::new("left").long("left")),
+        );
+        command.build();
+        let found = undescribed(&command);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("--left") && found[0].contains("`doctor`"));
+        assert!(
+            found[1].contains("`doctor` has no description"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_contract_nothing_in_the_program_names_is_found() {
+        let source = Source::of(&[("a.rs", "fn f() { read(path, Some(\"review\")) }")]);
+        let found = unused_contracts(&["review", "old"], &source);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("contract old"), "{found:?}");
+    }
+
+    #[test]
     fn an_anchor_is_that_of_a_heading() {
         assert_eq!(anchor(" 永続IDの採番"), "永続idの採番");
         assert_eq!(anchor("`a` と b-c（d）"), "a-と-b-cd");
@@ -540,6 +652,22 @@ mod tests {
         assert!(!names("`preview`・`view_model`", "view"));
         assert!(names("`versions-*` は", "versions-ask-current"));
         assert!(!names("`versions-*` は", "history-ask"));
+    }
+
+    #[test]
+    fn a_setting_the_program_does_not_read_is_found() {
+        let refused = |text: &str| {
+            let text = format!("```yaml\n{text}\n```");
+            refused_examples(&document(&text), &Tree::new()).unwrap()
+        };
+        assert!(refused("# .arp/config.yml\n# usual: reviewer\napply_approval: person").is_empty());
+        let beside = refused("# .arp/config.yml\napply_approval: person   # usual: reviewer");
+        assert!(beside[0].contains("line of its own"), "{beside:?}");
+        assert_eq!(
+            refused("# .arp/config.yml\napply_approval: anyone").len(),
+            1
+        );
+        assert_eq!(refused("# .arp/local.yml\nsources: docs").len(), 1);
     }
 
     #[test]

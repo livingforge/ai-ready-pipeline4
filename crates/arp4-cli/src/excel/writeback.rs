@@ -86,6 +86,16 @@ impl Workbook {
                 "ActiveX controls (their linked cells can be held in binary parts)".to_owned(),
             );
         }
+        for sheet in &self.sheets {
+            let name = string(&sheet["name"])?;
+            if !sheet_operations(name, operations).is_empty()
+                && !related_parts(&self.parts, string(&sheet["part"])?, "/tableSingleCells")?
+                    .is_empty()
+            {
+                reasons.push(format!("cells of '{name}' mapped to XML elements"));
+            }
+        }
+        reasons.extend(self.outside_references(operations)?);
         if reasons.len() == 1 && !unaccepted.is_empty() {
             return Err(VbaNotUpdated {
                 operations: unaccepted,
@@ -98,6 +108,44 @@ impl Workbook {
             reasons.join("; ")
         );
         Ok(())
+    }
+
+    /// The cells `operations` move that a query parameter of a data
+    /// connection reads, or that are published as a web page: neither is
+    /// written again. Reads the sheets that publish any whole.
+    fn outside_references(&self, operations: &[StructuralOperation]) -> Result<Vec<String>> {
+        let moved = |reference: &str, sheet: Option<&str>| {
+            rewrite_references(reference, sheet, operations).map_or(true, |now| now != reference)
+        };
+        let mut reasons = vec![];
+        if let Some(connections) = self.parts.get("xl/connections.xml") {
+            for node in xml(connections)?.descendants() {
+                if node.has_tag_name((NS, "parameter"))
+                    && let Some(cell) = node.attribute("cell")
+                    && moved(cell, None)
+                {
+                    reasons.push(format!("a data connection reading a parameter from {cell}"));
+                }
+            }
+        }
+        for sheet in &self.sheets {
+            let name = string(&sheet["name"])?;
+            let part = &self.parts[string(&sheet["part"])?];
+            if sheet_operations(name, operations).is_empty()
+                || !std::str::from_utf8(part)?.contains("webPublishItem")
+            {
+                continue;
+            }
+            for node in xml(part)?.descendants() {
+                if node.has_tag_name((NS, "webPublishItem"))
+                    && let Some(range) = node.attribute("sourceRef")
+                    && moved(range, Some(name))
+                {
+                    reasons.push(format!("the web page published from {range} of '{name}'"));
+                }
+            }
+        }
+        Ok(reasons)
     }
 
     /// Whether one of `changes` writes a header or totals label of a table.
@@ -130,11 +178,13 @@ impl Workbook {
     }
 
     /// Whether any cell holds a formula, whose cached result a change can make stale.
-    fn has_formulas(&self) -> bool {
-        self.cells
-            .iter()
-            .flatten()
-            .any(|cell| cell.kind == CellKind::Formula)
+    pub(super) fn has_formulas(&self) -> bool {
+        (0..self.cells.len()).any(|sheet| self.sheet_has_formulas(sheet))
+    }
+
+    /// Whether the sheet at the place `sheet` holds a formula.
+    pub(super) fn sheet_has_formulas(&self, sheet: usize) -> bool {
+        (self.cells[sheet].iter()).any(|cell| cell.kind == CellKind::Formula)
     }
 
     pub fn patch(&self, destination: &Path, changes: &[Value]) -> Result<Value> {
@@ -182,13 +232,7 @@ impl Workbook {
         formulas: &[Value],
         shapes: &[Value],
     ) -> Result<Value> {
-        ensure!(
-            !self
-                .parts
-                .keys()
-                .any(|n| n.to_lowercase().starts_with("_xmlsignatures/")),
-            "signed Excel cannot be modified"
-        );
+        crate::document_source::ensure_unsigned(self.parts.keys())?;
         let formula_edits = self.formula_edits(formulas)?;
         let mut updates: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
         let cells = cells_by_address(self);
@@ -235,6 +279,11 @@ impl Workbook {
                 continue;
             }
             let source = std::str::from_utf8(&self.parts[part])?;
+            let unfilled = match recalc {
+                true => without_filled(source, s)?,
+                false => None,
+            };
+            let source = unfilled.as_deref().unwrap_or(source);
             let edited = formula_edits
                 .get(name)
                 .map(|edits| edit_formulas(source, name, edits))
@@ -274,7 +323,7 @@ impl Workbook {
                     part.to_owned(),
                     splice(original, edits, "cell")?.into_bytes(),
                 );
-            } else if edited.is_some() {
+            } else if edited.is_some() || unfilled.is_some() {
                 patched.insert(part.to_owned(), original.as_bytes().to_vec());
             }
         }
@@ -301,11 +350,15 @@ impl Workbook {
                     .collect();
                 // Compared by their digests, so that one copy of the sheet is
                 // held at a time.
-                let invariants = |text: &[u8]| -> Result<String> {
-                    invariants_digest(std::str::from_utf8(text)?, &values, &formulas, recalc)
+                let invariants = |text: &str| invariants_digest(text, &values, &formulas, recalc);
+                let before = std::str::from_utf8(&self.parts[part])?;
+                let unfilled = match recalc {
+                    true => without_filled(before, sheet)?,
+                    false => None,
                 };
                 ensure!(
-                    invariants(&self.parts[part])? == invariants(after)?,
+                    invariants(unfilled.as_deref().unwrap_or(before))?
+                        == invariants(std::str::from_utf8(after)?)?,
                     "non-edited worksheet content changed: {part}"
                 );
                 self.ensure_runs_kept(part, after, &values, &shared)?;
@@ -384,13 +437,7 @@ impl Workbook {
             image_operations.is_empty() || !assets.is_empty(),
             "image operations require image assets"
         );
-        ensure!(
-            !self
-                .parts
-                .keys()
-                .any(|n| n.to_lowercase().starts_with("_xmlsignatures/")),
-            "signed Excel cannot be modified"
-        );
+        crate::document_source::ensure_unsigned(self.parts.keys())?;
         let merging = super::parse_merge_operations(operation_values, &self.sheets)?;
         let mut merges = BTreeMap::new();
         for sheet in &self.sheets {
@@ -527,17 +574,22 @@ impl Workbook {
                 .map(|bytes| std::str::from_utf8(bytes))
                 .transpose()?,
         );
-        for sheet in &self.sheets {
+        for (index, sheet) in self.sheets.iter().enumerate() {
             let name = string(&sheet["name"])?;
             let sheet_operations = operations_by_sheet.remove(name).unwrap_or_default();
             let sheet_changes = changes_by_sheet.remove(name).unwrap_or_default();
             let part = string(&sheet["part"])?;
             let part_text = std::str::from_utf8(&self.parts[part])?;
+            let unfilled = match recalc {
+                true => without_filled(part_text, sheet)?,
+                false => None,
+            };
+            let unfilled = unfilled.as_deref().unwrap_or(part_text);
             let edited = formula_edits
                 .get(name)
-                .map(|edits| edit_formulas(part_text, name, edits))
+                .map(|edits| edit_formulas(unfilled, name, edits))
                 .transpose()?;
-            let source = edited.as_deref().unwrap_or(part_text);
+            let source = edited.as_deref().unwrap_or(unfilled);
             let unshared = if rewriting {
                 unshare_formulas(source, name, &moves, !sheet_operations.is_empty())?
             } else {
@@ -549,6 +601,10 @@ impl Workbook {
                     rewrite_unmoved_sheet(original, name, &moves)?
                 } else {
                     original.to_owned()
+                };
+                let rewritten = match recalc && self.sheet_has_formulas(index) {
+                    true => without_results(&rewritten)?.unwrap_or(rewritten),
+                    false => rewritten,
                 };
                 if rewritten != part_text {
                     patched.insert(part.to_owned(), rewritten.into_bytes());
@@ -1012,6 +1068,11 @@ impl Workbook {
                 .flat_map(|v| v.keys().map(String::as_str))
                 .collect();
             let before = std::str::from_utf8(&self.parts[part])?;
+            let unfilled = match recalc {
+                true => without_filled(before, sheet)?,
+                false => None,
+            };
+            let before = unfilled.as_deref().unwrap_or(before);
             let edits = WorksheetEdits {
                 values: &values,
                 formulas: &formulas,
@@ -1235,6 +1296,7 @@ fn invariants_digest(
 }
 
 /// Compare everything except explicitly edited values/formulas and stale caches.
+/// The type of an edited cell (`t`) is that of the value or result it held.
 /// Cell attributes and non-value children, row heights, column widths, merges,
 /// print settings and all unedited cell markup remain part of the comparison.
 fn worksheet_invariants(
@@ -1250,9 +1312,7 @@ fn worksheet_invariants(
         if values.contains(address) || formulas.contains(address) {
             let attributes: BTreeMap<_, _> = cell
                 .attributes()
-                .filter(|a| {
-                    !(values.contains(address) && a.namespace().is_none() && a.name() == "t")
-                })
+                .filter(|a| !(a.namespace().is_none() && a.name() == "t"))
                 .map(|a| ((a.namespace().unwrap_or(""), a.name()), a.value()))
                 .collect();
             let retained: String = cell
@@ -1359,7 +1419,7 @@ impl WorksheetEdits<'_> {
                 !(a.namespace().is_none()
                     && (node.has_tag_name((NS, "dimension")) && a.name() == "ref"
                         || node.has_tag_name((NS, "c"))
-                            && self.values.contains(address)
+                            && (self.values.contains(address) || self.formulas.contains(address))
                             && a.name() == "t"))
             })
             .map(|a| ((a.namespace().unwrap_or(""), a.name()), a.value()))
@@ -1598,8 +1658,83 @@ fn ensure_read_back(
     Ok(())
 }
 
+/// The worksheet `text`, whose cells are where `sheet` has them, without the
+/// values of the cells its array formulas and data tables fill beside the one
+/// holding the formula, which are results as well; none when it holds none.
+fn without_filled(text: &str, sheet: &Value) -> Result<Option<String>> {
+    let ranges = sheet["computed"].as_array().map_or(&[][..], Vec::as_slice);
+    // One of a single cell fills no other.
+    let several = |range: &&Value| range["range"].as_str().is_some_and(|r| r.contains(':'));
+    let ranges: Vec<&Value> = ranges.iter().filter(several).collect();
+    let filled = FilledRanges::new(&json!({"name":sheet["name"],"computed":ranges}), &[])?;
+    if filled.is_empty() {
+        return Ok(None);
+    }
+    let mut edits = vec![];
+    pieces(text, |piece| {
+        for cell in piece.doc.descendants().filter(|n| {
+            n.has_tag_name((NS, "c")) && n.parent().is_some_and(|p| p.has_tag_name((NS, "row")))
+        }) {
+            let at = coordinate(cell.attribute("r").context("missing address")?)?;
+            if child(cell, "f").is_some() || filled.at(at).is_none() {
+                continue;
+            }
+            let held: Vec<_> = (cell.children())
+                .filter(|n| n.has_tag_name((NS, "v")) || n.has_tag_name((NS, "is")))
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            // A cell without its value has none of a type.
+            let opening = opening_range(piece.text, cell)?;
+            let untyped = remove_xml_attribute(&piece.text[opening.clone()], "t")?;
+            edits.push((piece.at(opening)?, untyped));
+            for value in held {
+                edits.push((piece.at(value.range())?, String::new()));
+            }
+        }
+        Ok(())
+    })?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    splice(text, edits, "cell").map(Some)
+}
+
+/// The worksheet `text` without the results of its formulas, as those of a
+/// workbook edited are stale; none when it holds none.
+pub(super) fn without_results(text: &str) -> Result<Option<String>> {
+    let mut computed = vec![];
+    if text.contains("array") || text.contains("dataTable") {
+        pieces(text, |piece| {
+            computed.extend(super::import::computed_formulas(piece.doc.descendants())?);
+            Ok(())
+        })?;
+    }
+    let unfilled = without_filled(text, &json!({"name":"","computed":computed}))?;
+    let whole = text;
+    let text = unfilled.as_deref().unwrap_or(whole);
+    let mut edits = vec![];
+    pieces(text, |piece| {
+        for cell in piece.doc.descendants().filter(|n| {
+            n.has_tag_name((NS, "c")) && n.parent().is_some_and(|p| p.has_tag_name((NS, "row")))
+        }) {
+            if child(cell, "f").is_some()
+                && let Some(cache) = child(cell, "v")
+            {
+                edits.push((piece.at(cache.range())?, String::new()));
+            }
+        }
+        Ok(())
+    })?;
+    if edits.is_empty() {
+        return Ok(unfilled);
+    }
+    splice(text, edits, "cell").map(Some)
+}
+
 /// Asks Excel to recalculate every formula, since the cached results ARP
-/// removed or left behind are stale. `fullCalcOnLoad` asks for one full
+/// removed were stale. `fullCalcOnLoad` asks for one full
 /// calculation when Excel opens the book; `forceFullCalc` would make every
 /// later calculation full as well, so it is not set. The workbook's own
 /// calculation settings (iteration for intended circular references,
@@ -1709,13 +1844,19 @@ impl<'s> SharedBorders<'s> {
     }
 }
 
+/// Areas of a sheet with the format each gives its cells.
+pub(super) type FormatAreas<'f> = Vec<(Area, &'f str)>;
+
 /// The formatting Excel gives a cell ARP creates: an inserted row's cell is
 /// formatted like the cell of the row's `style_from` and an inserted column's
 /// like the cell to its left; otherwise the row's format applies, then the
 /// column's.
 pub(super) struct CellFormats<'a> {
     cells: BTreeMap<(u32, u32), String>,
+    /// The formats of the rows that have one.
+    rows: BTreeMap<u32, String>,
     columns: Vec<(u32, u32, String)>,
+    recorded: &'a [StructuralOperation],
     operations: Vec<&'a StructuralOperation>,
     inserted_columns: InsertedIntervals,
     /// The original `style_from` row of each inserted row that names one.
@@ -1742,7 +1883,9 @@ impl<'a> CellFormats<'a> {
         let own: Vec<_> = operations.iter().collect();
         let mut formats = Self {
             cells: BTreeMap::new(),
+            rows: BTreeMap::new(),
             columns,
+            recorded: operations,
             inserted_columns: InsertedIntervals::new(&own, false),
             operations: own,
             templates: BTreeMap::new(),
@@ -1756,13 +1899,34 @@ impl<'a> CellFormats<'a> {
     /// Reads the formats of the cells under `data`, the rows of the sheet or
     /// a part of them.
     pub(super) fn add_rows(&mut self, data: Node<'_, '_>) -> Result<()> {
-        for cell in data.descendants().filter(|n| n.has_tag_name((NS, "c"))) {
-            if let (Some(address), Some(style)) = (cell.attribute("r"), cell.attribute("s")) {
-                let (column, row) = coordinate(address)?;
-                self.cells.insert((row, column), style.to_owned());
+        for line in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
+            let own = super::painting::row_format(&line);
+            if let (Some(number), Some(style)) = (line.attribute("r"), own) {
+                self.rows.insert(number.parse()?, style.to_string());
+            }
+            // A cell without a format shows the default one, whatever its
+            // line gives those left out.
+            let lined = own.is_some() || self.columns_give();
+            for cell in line.children().filter(|n| n.has_tag_name((NS, "c"))) {
+                let style = cell.attribute("s").or(lined.then_some("0"));
+                if let (Some(address), Some(style)) = (cell.attribute("r"), style) {
+                    let (column, row) = coordinate(address)?;
+                    self.cells.insert((row, column), style.to_owned());
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether a column gives the cells left out of it a format.
+    fn columns_give(&self) -> bool {
+        self.columns.iter().any(|(_, _, style)| style != "0")
+    }
+
+    /// Whether the lines of the original give cells left out a format, so
+    /// that one of the default format is written.
+    pub(super) fn lines_give(&self) -> bool {
+        !self.rows.is_empty() || self.columns_give()
     }
 
     /// Formats the inserted final `row` like the original row `style_from`.
@@ -1777,9 +1941,10 @@ impl<'a> CellFormats<'a> {
         let Some(&from) = self.templates.get(&row) else {
             return vec![];
         };
+        let lined = self.rows.contains_key(&from) || self.columns_give();
         self.cells
             .range((from, 0)..=(from, u32::MAX))
-            .filter(|(_, style)| style.as_str() != "0")
+            .filter(|(_, style)| lined || style.as_str() != "0")
             .map(|((_, column), style)| (*column, style.as_str()))
             .collect()
     }
@@ -1791,11 +1956,13 @@ impl<'a> CellFormats<'a> {
         let Some(source_row) = self.source_row(row) else {
             return vec![];
         };
+        let lined = self.rows.contains_key(&source_row) || self.columns_give();
         self.inserted_columns
-            .inheriting()
+            .positions()
             .filter_map(|column| {
-                let style = self.cells.get(&(source_row, self.source_column(column)?))?;
-                (style != "0").then_some((column, style.as_str()))
+                let from = formatted_position(column, &self.operations, false)?;
+                let style = self.cells.get(&(source_row, from))?;
+                (lined || style != "0").then_some((column, style.as_str()))
             })
             .collect()
     }
@@ -1804,20 +1971,15 @@ impl<'a> CellFormats<'a> {
     /// `row`, the format of the cell after the inserted columns: Excel keeps
     /// only the borders the cells on both sides draw alike.
     pub(super) fn after_inserted_column(&self, row: u32, column: u32) -> Option<&str> {
-        self.inserted_columns.inherited_from(column)?;
         let next = self.inserted_columns.end_of(column)?;
         let source_row = self.source_row(row)?;
         let next = original_position(next, &self.operations, false)?;
         Some(
             self.cells
                 .get(&(source_row, next))
+                .or_else(|| self.rows.get(&source_row))
                 .map(String::as_str)
-                .or_else(|| {
-                    self.columns
-                        .iter()
-                        .find(|(min, max, _)| (*min..=*max).contains(&next))
-                        .map(|(_, _, style)| style.as_str())
-                })
+                .or_else(|| self.column_style(next))
                 .unwrap_or("0"),
         )
     }
@@ -1830,37 +1992,106 @@ impl<'a> CellFormats<'a> {
             .or_else(|| original_position(row, &self.operations, true))
     }
 
-    /// The original column a final one is, or takes its format from.
-    fn source_column(&self, column: u32) -> Option<u32> {
-        original_position(column, &self.operations, false).or_else(|| {
-            self.inserted_columns
-                .inherited_from(column)
-                .and_then(|from| original_position(from, &self.operations, false))
-        })
-    }
-
     pub(super) fn style(&self, row: &RowOutput, column: u32) -> Option<String> {
-        let source_column = self.source_column(column);
+        let source_column = formatted_position(column, &self.operations, false);
         let source_row = self.source_row(row.number);
         if let (Some(source_row), Some(source_column)) = (source_row, source_column)
             && let Some(style) = self.cells.get(&(source_row, source_column))
         {
             return Some(style.clone());
         }
+        self.line_style(row, column)
+    }
+
+    /// The format of a cell of no own format in the final `row`: the row's,
+    /// or else the column's.
+    pub(super) fn line_style(&self, row: &RowOutput, column: u32) -> Option<String> {
         if let Some(style) = row.custom_style() {
             return Some(style);
         }
-        let source_column = source_column?;
+        self.column_style(formatted_position(column, &self.operations, false)?)
+            .map(str::to_owned)
+    }
+
+    /// The format of a cell the operations left no cell at in the final `row`
+    /// and `column` of a sheet they shift cells of within a band: that of the
+    /// place it comes from, which goes with it.
+    pub(super) fn shifted_style(&self, row: u32, column: u32) -> Option<String> {
+        let (column, row) = FormatPlace::of((column, row), self.recorded);
+        self.cells
+            .get(&(row, column))
+            .or_else(|| self.rows.get(&row))
+            .map(String::as_str)
+            .or_else(|| self.column_style(column))
+            .map(str::to_owned)
+    }
+
+    /// The formats the original rows and columns give the cells left out of
+    /// them, as areas: those of the rows that have one, and of all columns.
+    pub(super) fn lines(&self) -> (FormatAreas<'_>, FormatAreas<'_>) {
+        let mut rows: FormatAreas<'_> = vec![];
+        for (&row, style) in &self.rows {
+            match rows.last_mut() {
+                Some((area, held)) if *held == style && area.last_row() + 1 == row => {
+                    area.rows = Some((area.first_row(), row));
+                }
+                _ => rows.push((Area::of((1, MAX_COLUMN), (row, row)), style)),
+            }
+        }
+        let mut columns = vec![];
+        let mut next = 1;
+        let mut held: Vec<_> = self.columns.iter().collect();
+        held.sort_by_key(|(min, _, _)| *min);
+        for (min, max, style) in held {
+            if next < *min {
+                columns.push((Area::of((next, min - 1), (1, MAX_ROW)), "0"));
+            }
+            let (min, max) = ((*min).max(next), (*max).min(MAX_COLUMN));
+            if min <= max {
+                columns.push((Area::of((min, max), (1, MAX_ROW)), style.as_str()));
+                next = max + 1;
+            }
+        }
+        if next <= MAX_COLUMN {
+            columns.push((Area::of((next, MAX_COLUMN), (1, MAX_ROW)), "0"));
+        }
+        (rows, columns)
+    }
+
+    /// The format the original column `column` gives the cells left out of it.
+    fn column_style(&self, column: u32) -> Option<&str> {
         self.columns
             .iter()
-            .find(|(min, max, _)| (*min..=*max).contains(&source_column))
-            .map(|(_, _, style)| style.clone())
+            .find(|(min, max, _)| (*min..=*max).contains(&column))
+            .map(|(_, _, style)| style.as_str())
     }
 }
 
 #[cfg(test)]
 mod preservation_tests {
     use super::*;
+
+    #[test]
+    fn lines_inserted_beside_a_cell_of_the_default_format_take_that_one() {
+        let sheet = format!(
+            r#"<worksheet xmlns="{NS}"><cols><col min="2" max="2" width="9" style="7"/></cols><sheetData><row r="1" s="6" customFormat="1"><c r="A1"/><c r="B1" s="6"/></row><row r="2"><c r="B2"/></row></sheetData></worksheet>"#
+        );
+        let doc = Document::parse(&sheet).unwrap();
+        let values = [
+            json!({"id":"c","sheet":"S","kind":"insert_columns","at":2,"count":1,"reason":"r"}),
+            json!({"id":"d","sheet":"S","kind":"insert_columns","at":4,"count":1,"reason":"r"}),
+        ];
+        let sheets = [json!({"name":"S"})];
+        let operations = parse_operations(&values, &sheets).unwrap();
+        let mut formats = CellFormats::read(doc.root_element(), &operations).unwrap();
+        assert_eq!(formats.inserted_column_cells(1), [(2, "0"), (4, "6")]);
+        assert_eq!(formats.inserted_column_cells(2), [(4, "0")]);
+        assert_eq!(formats.after_inserted_column(2, 4), Some("0"));
+        // Past the last cell of a row its format goes on.
+        assert_eq!(formats.after_inserted_column(1, 4), Some("6"));
+        formats.template(3, 2);
+        assert_eq!(formats.template_cells(3), [(2, "0")]);
+    }
 
     #[test]
     fn worksheet_projection_detects_layout_and_unedited_value_changes() {

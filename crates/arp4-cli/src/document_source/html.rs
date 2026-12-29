@@ -609,6 +609,20 @@ impl Layout {
             })
             .collect();
         spans.sort_unstable();
+        // Where the block elements start and end: text on the two sides of
+        // one of these is no text of one line.
+        let mut edges: Vec<usize> = (0..tree.nodes.len())
+            .filter(|node| BLOCK.contains(&tree.name(*node)))
+            .flat_map(|node| {
+                let range = tree.nodes[node].range();
+                [range.start, range.end]
+            })
+            .collect();
+        edges.sort_unstable();
+        let parted = |from: usize, to: usize| {
+            let next = edges.partition_point(|edge| *edge < from);
+            edges.get(next).is_some_and(|edge| *edge <= to)
+        };
         // The block holding `at`, else the first after it.
         let block_at = |at: usize| {
             let next = spans.partition_point(|(start, _, _)| *start <= at);
@@ -668,24 +682,24 @@ impl Layout {
             if pictures.is_empty() && !linking {
                 continue;
             }
-            // The nearest block of the block element holding the element.
-            let container = tree
-                .ancestors(node)
+            // The block element holding the element, which a block with a
+            // picture of its own (its background) is itself.
+            let container = std::iter::once(node)
+                .chain(tree.ancestors(node))
                 .find(|a| BLOCK.contains(&tree.name(*a)))
                 .map_or(0..usize::MAX, |a| tree.nodes[a].range());
+            // The block whose line the element is on; for one by itself, the
+            // next block of what holds it, or the one before.
             let next = spans.partition_point(|(start, _, _)| *start <= range.start);
-            let around = next
-                .checked_sub(1)
-                .map(|k| spans[k])
-                .filter(|(start, _, _)| container.contains(start))
-                .or_else(|| {
-                    spans
-                        .get(next)
-                        .copied()
-                        .filter(|(start, _, _)| container.contains(start))
-                });
+            let within = |(start, _, _): &(usize, usize, usize)| container.contains(start);
+            let before = next.checked_sub(1).map(|k| spans[k]).filter(within);
+            let around = before
+                .filter(|(_, end, _)| !parted(*end, range.start))
+                .or_else(|| spans.get(next).copied().filter(within))
+                .or(before);
             if !pictures.is_empty() {
-                // A picture by itself is the next block's, or the last one's.
+                // One in an element without text is the next block's, or the
+                // last one's.
                 let index = around
                     .map(|(_, _, index)| index)
                     .or_else(|| block_at(range.start))
@@ -1958,8 +1972,9 @@ impl Layout {
     /// `operations` (row insertions and deletions, in order) do. A new row
     /// copies the element it takes its format from (the row above it, or
     /// `style_from`) with the text `values` gives it, next to the rows around
-    /// it that share its parent; a table or list whose rows are all deleted is
-    /// deleted.
+    /// it that share its parent, or where the row it was put beside was when
+    /// all of those are deleted; a table or list whose rows are all deleted,
+    /// with no new row in it, is deleted.
     fn restructure(
         &self,
         tree: &Tree,
@@ -1982,12 +1997,15 @@ impl Layout {
         }
         let (before_rows, after_rows) = word::original_neighbors(&placed);
         let mut insertions: BTreeMap<usize, String> = BTreeMap::new();
+        // The elements all rows of which new rows replace.
+        let mut replaced: BTreeSet<usize> = BTreeSet::new();
         let texts = word::RowTexts::new(values);
         for (index, entry) in placed.iter().enumerate() {
             let Placed::Inserted {
                 operation,
                 offset,
                 template,
+                beside,
             } = entry
             else {
                 continue;
@@ -2085,6 +2103,11 @@ impl Layout {
                         .and_then(sibling)
                         .map(|n| tree.nodes[n].range().start)
                 })
+                .or_else(|| {
+                    let at = tree.nodes[sibling(*beside)?].range().end;
+                    replaced.extend(parent);
+                    Some(at)
+                })
                 .with_context(|| {
                     format!(
                         "a {} copied from row {template} has no place next to the rows around it; choose --style-from a row of the same list, table or section",
@@ -2113,6 +2136,13 @@ impl Layout {
                         entry.0 += 1;
                         entry.1 += usize::from(kept.contains(&row));
                     }
+                }
+            }
+        }
+        for parent in replaced {
+            for container in std::iter::once(parent).chain(tree.ancestors(parent)) {
+                if let Some((_, kept)) = inside.get_mut(&container) {
+                    *kept += 1;
                 }
             }
         }
@@ -2190,6 +2220,7 @@ impl Layout {
                     operation,
                     offset,
                     template,
+                    ..
                 } => {
                     let columns = match &self.row(*template).kind {
                         RowKind::TableRow { cells, .. } => cells
@@ -2508,9 +2539,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         }
     }
 
@@ -2591,6 +2624,33 @@ mod tests {
                 json!({"name":"gone","range":"A4"}),
             ]
         );
+    }
+
+    #[test]
+    fn a_picture_is_of_the_line_it_is_on_or_else_of_the_next_block_beside_it() {
+        for (html, address) in [
+            ("<p>one</p><p>two <img src=x></p><p>three</p>", "A2"),
+            ("<p>one</p><img src=x><p>two</p>", "A2"),
+            ("<p>one</p><p><img src=x></p><p>two</p>", "A2"),
+            (
+                "<div>one</div><section><p>two</p></section><img src=x><section><p>three</p></section>",
+                "A3",
+            ),
+            // The last of what holds it.
+            ("<section><p>one</p><img src=x></section><p>two</p>", "A1"),
+            (
+                "<table><tr><td>a<br><img src=x></td><td>b</td></tr></table>",
+                "A1",
+            ),
+            ("<p>one</p><img src=x>", "A1"),
+            // A block's own background is its own.
+            (
+                "<p>one</p><div style=\"background-image:url('x')\">two</div>",
+                "A2",
+            ),
+        ] {
+            assert_eq!(laid(html).images[0]["address"], address, "{html}");
+        }
     }
 
     #[test]
@@ -3333,6 +3393,39 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "<h1>T</h1><ul><li id=a class=k>one</li><li>two</li></ul><p>end</p>"
         );
+    }
+
+    /// A new row takes the place of the only rows of its list, table or
+    /// section, which stays.
+    #[test]
+    fn a_new_row_replaces_all_rows_of_its_parent() {
+        let html = "<p>前</p><ul class=k><li>項目</li></ul><table><tr><th>名前</tr></table><div><p>本文</p></div><p>後</p>";
+        let replaced = |html: &str, at, first| {
+            let insert = StructuralOperation {
+                style_from: None,
+                ..operation(OperationKind::InsertRows, at, 1)
+            };
+            let deleted = operation(OperationKind::DeleteRows, first, 1);
+            let values = InsertedText::from([(("op".into(), 0, "A".into()), "新".into())]);
+            patch(
+                html.as_bytes(),
+                &[&insert, &deleted],
+                &BTreeMap::new(),
+                &values,
+            )
+            .map(|out| String::from_utf8(out).unwrap())
+        };
+        for (row, before, after) in [
+            (2, "<li>項目</li>", "<li>新</li>"),
+            (3, "<tr><th>名前</tr>", "<tr><th>新</th></tr>"),
+            (4, "<p>本文</p>", "<p>新</p>"),
+        ] {
+            assert_eq!(
+                replaced(html, row + 1, row).unwrap(),
+                html.replace(before, after)
+            );
+        }
+        assert_eq!(replaced("<p>全</p>", 2, 1).unwrap(), "<p>新</p>");
     }
 
     #[test]

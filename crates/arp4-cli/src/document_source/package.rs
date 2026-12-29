@@ -5,7 +5,7 @@
 //! central directory is rewritten in memory before the zip crate sees it; the
 //! entry data and the original file stay untouched.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     borrow::Cow,
     io::{Cursor, Read, Seek},
@@ -48,7 +48,15 @@ pub(crate) fn office_package(raw: &[u8]) -> Result<Cow<'_, [u8]>> {
 }
 
 pub(crate) fn office_archive(raw: &[u8]) -> Result<ZipArchive<Cursor<Cow<'_, [u8]>>>> {
-    Ok(ZipArchive::new(Cursor::new(office_package(raw)?))?)
+    open_package(office_package(raw)?)
+}
+
+/// The archive of `package`, the bytes [`office_package`] gives; a file that
+/// is none is refused as no Office file, which its extension says it is.
+pub(crate) fn open_package<T: AsRef<[u8]>>(package: T) -> Result<ZipArchive<Cursor<T>>> {
+    ZipArchive::new(Cursor::new(package)).context(
+        "the file is no Office document of its extension: it is damaged or another kind of file; open it in Office, save it anew and import that",
+    )
 }
 
 /// The declared uncompressed size of all entries. The zip crate's own total
@@ -388,6 +396,23 @@ mod tests {
             assert!(extra.starts_with(&field(0xCAFE, b"kept")), "{extra:?}");
             assert!(zip64 || extra.len() == 8, "{extra:?}");
         }
+    }
+
+    /// Whether an original is signed is read from the package Office reads: one
+    /// import takes is not refused for its directory once it is edited.
+    #[test]
+    fn a_signature_is_looked_for_as_office_reads_the_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pptx");
+        let unsigned = |parts: &[Entry]| {
+            std::fs::write(&path, package(parts, false)).unwrap();
+            crate::document_source::ensure_original_unsigned(&path)
+        };
+        let mut parts = unread_extra_fields();
+        unsigned(&parts).unwrap();
+        parts.push(entry(b"_xmlsignatures\\origin.sigs", b""));
+        let refusal = unsigned(&parts).unwrap_err().to_string();
+        assert!(refusal.contains("digitally signed"), "{refusal}");
     }
 
     #[test]

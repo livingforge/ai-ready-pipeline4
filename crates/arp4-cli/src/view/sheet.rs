@@ -161,6 +161,7 @@ fn grid(
     // What the sheet's conditional formats and table styles lay over its
     // cells, by the values the cells show.
     let over = super::overlay::laid(look, date1904, &|c, r| match content.get(&(c, r)) {
+        Some(shown) if shown.unknown => Val::Empty,
         Some(shown) if !(shown.formula && shown.original.is_none()) => Val::of(&shown.value, false),
         _ => cells.get(&(c, r)).map_or(Val::Empty, |cell| {
             let value = cell.value().to_json();
@@ -697,6 +698,7 @@ fn grid(
         // the value, at the left of the cell.
         let mut inner = runs(
             font,
+            emphasis,
             look.scripts.get(&(c, r)).map_or(&[], |s| s.as_slice()),
             &text,
             shown.is_none_or(|s| s.original.is_none()),
@@ -834,7 +836,8 @@ enum Kind {
 }
 
 /// The text a cell shows and its kind: the content's value, in the cell's
-/// number format; a formula the content leaves as it is shows its result. A
+/// number format; a formula the content leaves as it is shows its result, or
+/// itself where that is not known or not saved, as a changed one does. A
 /// number is fitted to the `room` the cell has.
 fn display(
     cell: Option<Cell<'_>>,
@@ -845,8 +848,9 @@ fn display(
 ) -> (String, Kind, Option<&'static str>) {
     let format = own_format.unwrap_or_else(|| cell.map_or("General", |c| c.number_format()));
     let value = match shown {
-        Some(shown) if shown.formula && shown.original.is_none() => {
-            cell.map(|c| c.value().to_json()).unwrap_or(Value::Null)
+        Some(shown) if shown.formula && shown.original.is_none() && !shown.unknown => {
+            let result = cell.map(|c| c.value().to_json());
+            (result.filter(|result| !result.is_null())).unwrap_or_else(|| shown.value.clone())
         }
         Some(shown) => shown.value.clone(),
         None => cell.map(|c| c.value().to_json()).unwrap_or(Value::Null),
@@ -956,12 +960,20 @@ fn japanese_format(id: u32) -> Option<&'static str> {
 }
 
 /// The HTML of `text` with the parts of it the cell's font gives fonts of
-/// their own (`runs`, by the characters they cover) each in its own, and
+/// their own (`runs`, by the characters they cover) each in its own, those
+/// with a mark the others lack (`partial` of `style`) so marked, and
 /// the parts set above or below the line (`scripts`) so; plain when there
-/// are neither or the text is not the one they were read for.
-fn runs(font: &Value, scripts: &[(usize, usize, bool)], text: &str, original: bool) -> String {
+/// are none or the text is not the one they were read for.
+fn runs(
+    font: &Value,
+    style: &Value,
+    scripts: &[(usize, usize, bool)],
+    text: &str,
+    original: bool,
+) -> String {
     let fonts: &[Value] = font["runs"].as_array().map_or(&[], Vec::as_slice);
-    if !original || (fonts.is_empty() && scripts.is_empty()) {
+    let partial = style["partial"].as_object();
+    if !original || (fonts.is_empty() && partial.is_none() && scripts.is_empty()) {
         return escape(text);
     }
     let chars: Vec<char> = text.chars().collect();
@@ -997,6 +1009,48 @@ fn runs(font: &Value, scripts: &[(usize, usize, bool)], text: &str, original: bo
             (false, false) => {}
         }
         cover(start as usize, end as usize, &css);
+    }
+    // The characters a mark in part is on.
+    let marked = |mark: &str| {
+        partial
+            .and_then(|partial| partial.get(mark)?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|at| Some((at[0].as_u64()? as usize, at[1].as_u64()? as usize)))
+    };
+    // A cell bold by its format has characters that are not.
+    if style["bold"] == true && marked("bold").next().is_some() {
+        cover(0, chars.len(), "font-weight:normal;");
+    }
+    for (mark, css) in [
+        ("bold", "font-weight:bold;"),
+        ("italic", "font-style:italic;"),
+    ] {
+        for (start, end) in marked(mark) {
+            cover(start, end, css);
+        }
+    }
+    // A line under and one through a character are one property.
+    let mut lined = vec![[false; 2]; chars.len()];
+    for (line, mark) in ["underline", "strike"].into_iter().enumerate() {
+        for (start, end) in marked(mark) {
+            for on in lined.iter_mut().take(end).skip(start) {
+                on[line] = true;
+            }
+        }
+    }
+    for (at, [under, through]) in lined.into_iter().enumerate() {
+        if !under && !through {
+            continue;
+        }
+        let through = through || style["strike"] == true;
+        let under = under || style["underline"] == true;
+        match (under, through) {
+            (true, true) => cover(at, at + 1, "text-decoration:underline line-through;"),
+            (true, false) => cover(at, at + 1, "text-decoration:underline;"),
+            (false, true) => cover(at, at + 1, "text-decoration:line-through;"),
+            (false, false) => {}
+        }
     }
     for &(start, end, above) in scripts {
         cover(
@@ -1449,7 +1503,7 @@ mod tests {
             {"start":1,"end":3,"bold":true,"underline":true,"strike":true},
             {"start":3,"end":4,"italic":false,"strike":true}]});
         assert_eq!(
-            runs(&font, &[], "a<bcd", true),
+            runs(&font, &Value::Null, &[], "a<bcd", true),
             concat!(
                 r#"a<span style="font-weight:bold;text-decoration:underline line-through;">&lt;b</span>"#,
                 r#"<span style="font-style:normal;text-decoration:line-through;">c</span>d"#
@@ -1458,15 +1512,38 @@ mod tests {
         // Characters are counted, not bytes, and a run past the end ends
         // with the text.
         assert_eq!(
-            runs(&Value::Null, &[(1, 2, true), (3, 9, false)], "面2積3", true),
+            runs(
+                &Value::Null,
+                &Value::Null,
+                &[(1, 2, true), (3, 9, false)],
+                "面2積3",
+                true
+            ),
             concat!(
                 r#"面<span style="vertical-align:super;font-size:70%;">2</span>積"#,
                 r#"<span style="vertical-align:sub;font-size:70%;">3</span>"#
             )
         );
         // A text other than the one they were read for is plain.
-        assert_eq!(runs(&font, &[(0, 1, true)], "a<b", false), "a&lt;b");
-        assert_eq!(runs(&Value::Null, &[], "a&b", true), "a&amp;b");
+        assert_eq!(
+            runs(&font, &Value::Null, &[(0, 1, true)], "a<b", false),
+            "a&lt;b"
+        );
+        assert_eq!(
+            runs(&Value::Null, &Value::Null, &[], "a&b", true),
+            "a&amp;b"
+        );
+        // A cell bold by its format of which some characters are not, and
+        // others are struck through.
+        let style = json!({"bold":true,"strike":false,"partial":{"bold":[[1,3]],"strike":[[2,3]]}});
+        assert_eq!(
+            runs(&Value::Null, &style, &[], "abc", true),
+            concat!(
+                r#"<span style="font-weight:normal;">a</span>"#,
+                r#"<span style="font-weight:normal;font-weight:bold;">b</span>"#,
+                r#"<span style="font-weight:normal;font-weight:bold;text-decoration:line-through;">c</span>"#,
+            )
+        );
     }
 
     /// Columns 50 and rows 10 pixels wide and high.

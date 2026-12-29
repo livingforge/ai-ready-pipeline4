@@ -1,5 +1,5 @@
 description = "Fill the 10 rows of one customer in a 2,000-row ledger and write the original back: every such row is filled over the table's columns, and no other cell changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"], ["documents", "import", "docs/ledger.xlsx", "--adopt"]]
 prompt = """docs/ledger.xlsx の「受注明細」シートで、顧客コード C0032 の受注 10 件の行（A列からG列まで）を、すべて黄色（FFFF00）で塗りつぶして、原本のファイルにも反映してください。"""
 timeout_seconds = 1500

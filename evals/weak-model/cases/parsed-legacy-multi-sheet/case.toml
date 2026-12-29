@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise an old-style design document across three sheets: delete an item row of a striped, double-ruled item definition and renumber the items, change another item's digits and edit pattern and mark it in the left margin like the other revision marks, add a line to a table drawn with box-drawing characters, and change two cells of a horizontal report list; then write it back. The stripes keep alternating, the drawn rules stay aligned, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
 check_case = "legacy-multi-sheet-writeback"

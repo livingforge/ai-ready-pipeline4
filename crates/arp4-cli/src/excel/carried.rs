@@ -9,7 +9,8 @@ use super::cell_objects::{
     Writing, bounds, insert_member, meets, member_place, prefix_of, subtract, xml_text,
 };
 use super::made_tables::{SheetFilter, Tables};
-use super::rules::{formula_places, from_corner};
+use super::references::{before, map_parts, neighborhood, shift_relative};
+use super::rules::{Course, formula_places, from_corner};
 use super::*;
 use foldhash::{HashMap, HashSet};
 use std::ops::Range;
@@ -38,7 +39,7 @@ fn edited(text: &str, mut edits: Edits, what: &str) -> Result<String> {
 /// without going over all. They are apart by height: those of class `k` reach
 /// less than 2^k rows below their first, so one whole column among single
 /// cells does not have the search start at the top of the sheet.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Placed {
     classes: BTreeMap<u32, BTreeMap<(u32, usize), Area>>,
 }
@@ -88,6 +89,12 @@ impl Placed {
     }
 }
 
+/// Whether the top left cell of `other` is in `area`.
+fn holds_corner(area: Area, other: Area) -> bool {
+    let ((c0, c1, r0, r1), (column, _, row, _)) = (bounds(area), bounds(other));
+    (c0..=c1).contains(&column) && (r0..=r1).contains(&row)
+}
+
 /// The error of the first range that could not be read, which refuses what
 /// clears cells.
 fn ensure_readable(unreadable: Option<&String>) -> Result<()> {
@@ -104,10 +111,19 @@ fn shared(area: Area, other: Area) -> Area {
 }
 
 /// The cells `area` shares with the cells `source`, where a copy of those put
-/// at the top left of `target` has them.
+/// at `target` has them. Where one row or column of `source` stands for all
+/// of `target`, they are over all of it.
 pub(super) fn pasted(area: Area, source: Area, target: Area) -> Result<Area> {
     let (down, right) = away(source, target);
-    shifted(shared(area, source), down, right)
+    let mut place = shifted(shared(area, source), down, right)?;
+    let line = |span: Option<(u32, u32)>| span.is_some_and(|(first, last)| first == last);
+    if line(source.columns) {
+        place.columns = target.columns;
+    }
+    if line(source.rows) {
+        place.rows = target.rows;
+    }
+    Ok(place)
 }
 
 /// How many rows down and columns right of `source` `target` starts.
@@ -313,20 +329,72 @@ enum Element {
     Added(String),
 }
 
+/// What a link tells beside its cells and its URL.
+#[derive(Clone, Default)]
+pub(super) struct LinkText {
+    /// Where in the workbook it goes.
+    pub(super) location: Option<String>,
+    pub(super) tooltip: Option<String>,
+    /// The text of its cell as the link was made, which Excel writes.
+    pub(super) display: Option<String>,
+}
+
 struct Link {
-    element: Element,
-    area: Option<Area>,
-    location: Option<String>,
-    tooltip: Option<String>,
+    /// The elements writing it: one for each of its parts.
+    elements: Vec<Element>,
+    /// Its cells when it was given, and how many of the row and column
+    /// operations of the workbook were recorded by then.
+    given: Option<(Area, usize)>,
+    /// Where the operations since leave them.
+    parts: Vec<Area>,
+    /// The first of them among the parts of all links.
+    first: usize,
+    text: LinkText,
     relationship: Option<String>,
     gone: bool,
 }
 
-/// The links of a worksheet.
+/// What a link cleared off some of its cells leaves.
+struct Cut {
+    /// The cells that keep it, as they were when it was cleared.
+    rest: Vec<Area>,
+    text: LinkText,
+    relationship: Option<String>,
+    /// Whether no other link is of its relationship.
+    last: bool,
+}
+
+/// When an operation was recorded, among the row and column operations of the
+/// workbook.
+#[derive(Clone, Copy)]
+pub(super) struct Moment<'c> {
+    /// The sheet it is of.
+    pub(super) sheet: &'c str,
+    /// All of them, and how many were recorded before it.
+    pub(super) structural: &'c [StructuralOperation],
+    pub(super) preceding: usize,
+}
+
+/// The links of a worksheet. A row inserted between two cells of a link is
+/// linked, but one beside a cell it was cleared from is not, so each link is
+/// cut as its cells were when that was recorded, and moved on from there.
 #[derive(Default)]
 struct Links {
+    /// The row and column operations of the sheet, each with its place among
+    /// those of the workbook.
+    own: Vec<(usize, StructuralOperation)>,
+    /// Whether `own` and what the links of the worksheet held before is read.
+    traced: bool,
     items: Vec<Link>,
+    /// The parts of the links, and the link each is of.
     placed: Placed,
+    owners: Vec<usize>,
+    /// How many links are of each relationship.
+    uses: HashMap<String, usize>,
+    /// The merges of the sheet, each with its cells in the original where it
+    /// is one of them: rows deleted since leave no trace on the merge itself.
+    merges: Vec<(Area, Option<Area>)>,
+    merged: Placed,
     unreadable: Option<String>,
     list: Option<List>,
     /// How many links the list holds.
@@ -338,6 +406,17 @@ struct Links {
 impl Links {
     fn read(text: &str, root: Node<'_, '_>) -> Result<Self> {
         let mut links = Self::default();
+        for node in child(root, "mergeCells")
+            .into_iter()
+            .flat_map(|list| list.children())
+            .filter(|n| n.has_tag_name((NS, "mergeCell")))
+        {
+            // One over no cells hides none.
+            if let Ok(area) = Area::parse(node.attribute("ref").unwrap_or_default().trim()) {
+                links.merged.add(links.merges.len(), area);
+                links.merges.push((area, None));
+            }
+        }
         let Some(list) = child(root, "hyperlinks") else {
             return Ok(links);
         };
@@ -357,10 +436,15 @@ impl Links {
                 }
             };
             links.push(Link {
-                element: Element::Read(node.range()),
-                area,
-                location: node.attribute("location").map(str::to_owned),
-                tooltip: node.attribute("tooltip").map(str::to_owned),
+                elements: vec![Element::Read(node.range())],
+                given: area.map(|area| (area, 0)),
+                parts: area.into_iter().collect(),
+                first: 0,
+                text: LinkText {
+                    location: node.attribute("location").map(str::to_owned),
+                    tooltip: node.attribute("tooltip").map(str::to_owned),
+                    display: node.attribute("display").map(str::to_owned),
+                },
                 relationship: node.attribute((REL, "id")).map(str::to_owned),
                 gone: false,
             });
@@ -369,45 +453,233 @@ impl Links {
         Ok(links)
     }
 
-    fn push(&mut self, link: Link) {
-        if let Some(area) = link.area {
-            self.placed.add(self.items.len(), area);
+    /// Reads how the operations `at` counts moved the links of the worksheet
+    /// from where the workbook `original` they were written to holds them.
+    fn trace(&mut self, original: &Workbook, at: Moment<'_>) -> Result<()> {
+        if self.traced {
+            return Ok(());
+        }
+        self.traced = true;
+        self.own = at
+            .structural
+            .iter()
+            .enumerate()
+            .filter(|(_, operation)| operation.sheet.to_lowercase() == at.sheet.to_lowercase())
+            .map(|(index, operation)| (index, operation.clone()))
+            .collect();
+        if self.own.is_empty() || self.items.is_empty() {
+            return Ok(());
+        }
+        let part = original
+            .sheets
+            .iter()
+            .find(|held| held["name"] == at.sheet)
+            .with_context(|| format!("sheet {} is missing", at.sheet))?;
+        let text = std::str::from_utf8(&original.parts[string(&part["part"])?])?;
+        let doc = xml(text.as_bytes())?;
+        let origin = Self::read(text, doc.root_element())?;
+        self.trace_merges(origin.merges)?;
+        let mut held = std::mem::take(&mut self.items).into_iter();
+        let mut left = 0;
+        self.placed = Placed::default();
+        self.owners.clear();
+        for origin in origin.items {
+            let parts = match origin.given {
+                Some((area, _)) => map_parts(area, self.since(0), false)?,
+                None => vec![],
+            };
+            let count = if origin.given.is_some() {
+                parts.len()
+            } else {
+                1
+            };
+            let written: Vec<Link> = held.by_ref().take(count).collect();
+            ensure!(
+                written.len() == count && written.iter().flat_map(|link| &link.parts).eq(&parts),
+                "the links of {} cannot be told apart after its operations; apply the operations recorded before changing its links",
+                at.sheet
+            );
+            let mut elements = vec![];
+            let mut relationship = None;
+            for link in written {
+                elements.extend(link.elements);
+                relationship = link.relationship;
+            }
+            if elements.is_empty() {
+                continue;
+            }
+            // Counted once for all its elements.
+            if let Some(uses) = relationship.as_ref().and_then(|id| self.uses.get_mut(id)) {
+                *uses -= count;
+            }
+            left += 1;
+            self.push(Link {
+                elements,
+                relationship,
+                parts,
+                ..origin
+            });
+        }
+        self.left = left;
+        ensure!(
+            held.next().is_none(),
+            "the links of {} cannot be told apart after its operations; apply the operations recorded before changing its links",
+            at.sheet
+        );
+        Ok(())
+    }
+
+    /// Finds which merges are those of the original. One left with a single
+    /// cell is no merge any more, and is taken in as what it was.
+    fn trace_merges(&mut self, held: Vec<(Area, Option<Area>)>) -> Result<()> {
+        let mut places: HashMap<_, usize> = (self.merges.iter().enumerate())
+            .map(|(index, (area, _))| (bounds(*area), index))
+            .collect();
+        for (origin, _) in held {
+            let Some(&area) = map_parts(origin, self.since(0), false)?.first() else {
+                continue;
+            };
+            let (c0, c1, r0, r1) = bounds(area);
+            if let Some(index) = places.remove(&(c0, c1, r0, r1)) {
+                self.merges[index].1 = Some(origin);
+            } else if (c0, r0) == (c1, r1) {
+                self.merged.add(self.merges.len(), area);
+                self.merges.push((area, Some(origin)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The cells of a merge once `count` operations of the workbook were
+    /// recorded; none when they were inserted later.
+    fn merge_then(&self, index: usize, count: usize) -> Result<Option<Area>> {
+        let (area, origin) = self.merges[index];
+        let Some(origin) = origin else {
+            return Ok(before(area, self.since(count)));
+        };
+        let until = self.own.partition_point(|(index, _)| *index < count);
+        let until = self.own[..until].iter().map(|(_, operation)| operation);
+        Ok(map_parts(origin, until, false)?.first().copied())
+    }
+
+    /// The operations of the sheet recorded after the first `count` of the
+    /// workbook.
+    fn since(&self, count: usize) -> impl DoubleEndedIterator<Item = &StructuralOperation> {
+        let from = self.own.partition_point(|(index, _)| *index < count);
+        self.own[from..].iter().map(|(_, operation)| operation)
+    }
+
+    /// The links with a cell in `area` once `count` operations of the
+    /// workbook were recorded, each with the parts it was in then.
+    fn meeting(&self, area: Area, count: usize) -> Result<Vec<(usize, Vec<Area>)>> {
+        let mut met = vec![];
+        let near = self.placed.meeting(neighborhood(area, self.since(count)));
+        let near: BTreeSet<usize> = near.into_iter().map(|id| self.owners[id]).collect();
+        for index in near {
+            let Some((given, after)) = self.items[index].given else {
+                continue;
+            };
+            let from = self.own.partition_point(|(index, _)| *index < after);
+            let to = self
+                .own
+                .partition_point(|(index, _)| *index < count)
+                .max(from);
+            let until = self.own[from..to].iter().map(|(_, operation)| operation);
+            let parts = map_parts(given, until, false)?;
+            if parts.iter().any(|part| meets(*part, area)) {
+                met.push((index, parts));
+            }
+        }
+        Ok(met)
+    }
+
+    fn push(&mut self, mut link: Link) {
+        link.first = self.owners.len();
+        for area in &link.parts {
+            self.placed.add(self.owners.len(), *area);
+            self.owners.push(self.items.len());
+        }
+        if let Some(id) = &link.relationship {
+            *self.uses.entry(id.clone()).or_default() += 1;
         }
         self.items.push(link);
         self.left += 1;
     }
 
-    /// Takes away the links meeting `area`, returning their relationships.
-    fn clear(&mut self, area: Area) -> Result<Vec<String>> {
+    /// Takes away the links meeting `area` once `count` operations of the
+    /// workbook were recorded, returning what each leaves. A merge whose top
+    /// left cell is in it is cleared whole: the cells it hides show no link
+    /// of their own.
+    fn clear(&mut self, area: Area, count: usize) -> Result<Vec<Cut>> {
         ensure_readable(self.unreadable.as_ref())?;
-        let mut relationships = vec![];
-        for index in self.placed.meeting(area) {
+        let met = self.meeting(area, count)?;
+        let mut cut = vec![];
+        if met.is_empty() {
+            return Ok(cut);
+        }
+        let mut hidden = Placed::default();
+        let mut merges = vec![];
+        for merge in self.merged.meeting(neighborhood(area, self.since(count))) {
+            if let Some(merge) = self.merge_then(merge, count)?
+                && holds_corner(area, merge)
+            {
+                hidden.add(merges.len(), merge);
+                merges.push(merge);
+            }
+        }
+        for (index, parts) in met {
+            let mut rest: Vec<Area> = vec![];
+            for part in parts {
+                let mut left = subtract(part, area);
+                if !left.is_empty() {
+                    for merge in hidden.meeting(part) {
+                        left = left
+                            .iter()
+                            .flat_map(|kept| subtract(*kept, merges[merge]))
+                            .collect();
+                    }
+                }
+                rest.extend(left);
+            }
             let link = &mut self.items[index];
             link.gone = true;
-            if let Some(area) = link.area {
-                self.placed.remove(index, area);
+            for (id, part) in (link.first..).zip(&link.parts) {
+                self.placed.remove(id, *part);
             }
-            relationships.extend(link.relationship.take());
+            let relationship = link.relationship.take();
+            let last = relationship.as_ref().is_some_and(|id| {
+                let uses = self.uses.entry(id.clone()).or_default();
+                *uses = uses.saturating_sub(1);
+                *uses == 0
+            });
+            cut.push(Cut {
+                rest,
+                text: link.text.clone(),
+                relationship,
+                last,
+            });
             self.left -= 1;
             if self.left == 0 && self.dropped.is_none() {
                 self.dropped = self.list.take().map(|list| list.range);
             }
         }
-        Ok(relationships)
+        Ok(cut)
     }
 
     fn write(self, place: usize, prefix: &str, edits: &mut Edits) {
         let mut added = String::new();
         for link in self.items {
-            match link.element {
-                // Those of a list that went go with it.
-                Element::Read(range) if link.gone => {
-                    if self.dropped.is_none() {
-                        edits.push((range, String::new()));
+            for element in link.elements {
+                match element {
+                    // Those of a list that went go with it.
+                    Element::Read(range) if link.gone => {
+                        if self.dropped.is_none() {
+                            edits.push((range, String::new()));
+                        }
                     }
+                    Element::Added(element) if !link.gone => added.push_str(&element),
+                    _ => {}
                 }
-                Element::Added(element) if !link.gone => added.push_str(&element),
-                _ => {}
             }
         }
         edits.extend(self.dropped.map(|range| (range, String::new())));
@@ -423,6 +695,8 @@ impl Links {
 struct Piece {
     area: Area,
     rule: usize,
+    /// How it was given, unless the worksheet held it.
+    course: Option<usize>,
     /// The piece it was cut from, and its place among the parts.
     parent: Option<(usize, usize)>,
     cut: Option<Vec<usize>>,
@@ -460,6 +734,7 @@ enum RuleElement {
 }
 
 /// A rule taken apart to be written elsewhere.
+#[derive(Clone)]
 struct Written {
     opening: String,
     parts: Vec<Part>,
@@ -501,6 +776,10 @@ struct Rules {
     main: Option<usize>,
     /// The conditional formats of the extension list.
     extension: Option<List>,
+    /// How the rules added were given, and then those the original holds,
+    /// one for each rule read, once a copy asks for them.
+    courses: Vec<Course>,
+    read: Option<Vec<Course>>,
     /// The rules that went since [`Rules::taken`] was asked.
     taken: Vec<usize>,
     changed: bool,
@@ -570,7 +849,7 @@ impl Rules {
                 extended,
                 formulas: formula_places(node),
             };
-            rules.push(element, list, areas);
+            rules.push(element, list, areas, None);
         }
         Ok(rules)
     }
@@ -585,26 +864,40 @@ impl Rules {
         Ok(self.lists.len() - 1)
     }
 
-    fn add_piece(&mut self, rule: usize, area: Area, parent: Option<(usize, usize)>) -> usize {
+    fn add_piece(
+        &mut self,
+        rule: usize,
+        area: Area,
+        course: Option<usize>,
+        parent: Option<(usize, usize)>,
+    ) -> usize {
         let id = self.pieces.len();
         self.placed.add(id, area);
         self.pieces.push(Piece {
             area,
             rule,
+            course,
             parent,
             cut: None,
         });
         id
     }
 
-    fn push(&mut self, element: RuleElement, list: Option<usize>, areas: Vec<Area>) {
+    fn push(
+        &mut self,
+        element: RuleElement,
+        list: Option<usize>,
+        areas: Vec<Area>,
+        course: Option<Course>,
+    ) {
+        let course = course.map(|course| self.add_course(course));
         let rule = self.rules.len();
         let base = areas
             .first()
             .map(|area| (area.first_column(), area.first_row()));
         let pieces: Vec<usize> = areas
             .into_iter()
-            .map(|area| self.add_piece(rule, area, None))
+            .map(|area| self.add_piece(rule, area, course, None))
             .collect();
         if let Some(list) = list {
             self.lists[list].left += 1;
@@ -620,8 +913,13 @@ impl Rules {
         });
     }
 
-    /// Adds the rule written as `written` over `areas`.
-    fn add(&mut self, written: Written, areas: Vec<Area>) {
+    fn add_course(&mut self, course: Course) -> usize {
+        self.courses.push(course);
+        self.courses.len() - 1
+    }
+
+    /// Adds the rule written as `written` over `areas`, given as `course`.
+    fn add(&mut self, written: Written, areas: Vec<Area>, course: Course) {
         self.changed = true;
         let Written {
             opening,
@@ -633,13 +931,14 @@ impl Rules {
             rest,
             extended,
         };
-        self.push(element, self.main, areas);
+        self.push(element, self.main, areas, Some(course));
     }
 
-    /// Has the rule `rule` cover `areas` too.
-    fn extend(&mut self, rule: usize, areas: Vec<Area>) {
+    /// Has the rule `rule` cover `areas` too, given as `course`.
+    fn extend(&mut self, rule: usize, areas: Vec<Area>, course: Course) {
+        let course = Some(self.add_course(course));
         for area in areas {
-            let piece = self.add_piece(rule, area, None);
+            let piece = self.add_piece(rule, area, course, None);
             let rule = &mut self.rules[rule];
             rule.pieces.push(piece);
             rule.left += 1;
@@ -649,20 +948,23 @@ impl Rules {
     }
 
     /// The rules covering cells of `area`, in their order, each with its
-    /// ranges there in the order it lists them.
-    fn covering(&self, area: Area) -> Vec<(usize, Vec<Area>)> {
-        let mut found: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    /// ranges there in the order it lists them; `apart`, those of a rule
+    /// given at different times each by themselves, with how they were given.
+    fn covering(&self, area: Area, apart: bool) -> Vec<(usize, Option<usize>, Vec<Area>)> {
+        let mut found: BTreeMap<(usize, Option<usize>), Vec<usize>> = BTreeMap::new();
         for id in self.placed.meeting(area) {
-            found.entry(self.pieces[id].rule).or_default().push(id);
+            let Piece { rule, course, .. } = self.pieces[id];
+            let course = course.filter(|_| apart);
+            found.entry((rule, course)).or_default().push(id);
         }
         found
             .into_iter()
-            .map(|(rule, mut pieces)| {
+            .map(|((rule, course), mut pieces)| {
                 if pieces.len() > 1 {
                     pieces.sort_by_cached_key(|id| self.listed_at(*id));
                 }
                 let areas = pieces.iter().map(|id| self.pieces[*id].area).collect();
-                (rule, areas)
+                (rule, course, areas)
             })
             .collect()
     }
@@ -771,7 +1073,10 @@ impl Rules {
         ensure_readable(self.unreadable.as_ref())?;
         for id in self.placed.meeting(area) {
             let Piece {
-                area: whole, rule, ..
+                area: whole,
+                rule,
+                course,
+                ..
             } = self.pieces[id];
             self.placed.remove(id, whole);
             self.changed = true;
@@ -786,7 +1091,7 @@ impl Rules {
             let kept: Vec<usize> = kept
                 .into_iter()
                 .enumerate()
-                .map(|(place, area)| self.add_piece(rule, area, Some((id, place))))
+                .map(|(place, area)| self.add_piece(rule, area, course, Some((id, place))))
                 .collect();
             let index = rule;
             let rule = &mut self.rules[rule];
@@ -811,6 +1116,78 @@ impl Rules {
             }
         }
         Ok(())
+    }
+
+    /// The formulas the `rule`, given as `course` unless the worksheet held
+    /// it, was read by from the cell `from` of `sheet` after `after` of
+    /// `operations`; none where it did not cover it. `original` is the
+    /// workbook the operations were written to, `name` the rules' element.
+    fn read_from(
+        &mut self,
+        (rule, course): (usize, Option<usize>),
+        from: (u32, u32),
+        (sheet, name): (&str, &str),
+        (operations, after): (&[StructuralOperation], usize),
+        original: &Workbook,
+    ) -> Result<Option<Vec<String>>> {
+        let course = match course {
+            Some(course) => &mut self.courses[course],
+            None => {
+                if self.read.is_none() {
+                    let read = Self::courses_read(original, sheet, name, operations)?;
+                    let held = self
+                        .rules
+                        .iter()
+                        .take_while(|rule| matches!(rule.element, RuleElement::Read { .. }))
+                        .count();
+                    ensure!(
+                        read.len() == held,
+                        "the rules of {sheet} cannot be told apart after its operations; apply the operations recorded before copying its cells"
+                    );
+                    self.read = Some(read);
+                }
+                self.read
+                    .as_mut()
+                    .and_then(|read| read.get_mut(rule))
+                    .context("a rule of the worksheet lost")?
+            }
+        };
+        course.read_from(from, after, sheet, operations)
+    }
+
+    /// The course of each rule element of `sheet` once `operations` are
+    /// written to the workbook `original`, in the order it holds them.
+    fn courses_read(
+        original: &Workbook,
+        sheet: &str,
+        name: &str,
+        operations: &[StructuralOperation],
+    ) -> Result<Vec<Course>> {
+        let part = original
+            .sheets
+            .iter()
+            .find(|held| held["name"] == sheet)
+            .with_context(|| format!("sheet {sheet} is missing"))?;
+        let text = std::str::from_utf8(&original.parts[string(&part["part"])?])?;
+        let doc = xml(text.as_bytes())?;
+        let held = Self::read(text, doc.root_element(), name)?;
+        let own = super::references::sheet_operations(sheet, operations);
+        let apart = super::worksheet::rules_written_whole(&own);
+        let mut courses = vec![];
+        for rule in &held.rules {
+            let RuleElement::Read { formulas, .. } = &rule.element else {
+                continue;
+            };
+            let formulas = formulas.iter().map(|(_, text, _)| text.clone()).collect();
+            let course = Course::new(held.areas(rule), formulas, 0);
+            let elements = if apart {
+                course.clone().written(sheet, operations)?.len()
+            } else {
+                usize::from(!course.clone().ends(sheet, operations)?)
+            };
+            courses.extend(std::iter::repeat_n(course, elements));
+        }
+        Ok(courses)
     }
 
     /// The ranges `rule` is left with, in the order it lists them.
@@ -1227,13 +1604,13 @@ impl Sheet {
 
     /// Adds the conditional format `written` over `areas` with the priorities
     /// it gives.
-    fn add_format(&mut self, written: Written, areas: Vec<Area>) {
+    fn add_format(&mut self, written: Written, areas: Vec<Area>, course: Course) {
         for part in &written.parts {
             if let Part::Priority(priority) = part {
                 *self.numbered.entry(*priority).or_default() += 1;
             }
         }
-        self.formats.add(written, areas);
+        self.formats.add(written, areas, course);
     }
 
     /// Lists the table part of the relationship `id`.
@@ -1911,10 +2288,50 @@ fn next_shape_id(vml: &str) -> u32 {
 
 /// A link of cells copied, with the range it is pasted to.
 struct CopiedLink {
-    range: String,
-    location: Option<String>,
+    area: Area,
     url: Option<String>,
-    tooltip: Option<String>,
+    text: LinkText,
+}
+
+/// Cells copied, and where the operations recorded since leave them.
+#[derive(Clone, Copy)]
+pub(super) struct Copying<'c> {
+    /// The sheet of the cells.
+    pub(super) sheet: &'c str,
+    /// The cells copied, and the first one pasted to, when it was recorded.
+    pub(super) recorded: Area,
+    pub(super) to: Area,
+    /// The cells copied as they are now.
+    pub(super) source: Area,
+    /// The cells pasted as they are now, and those inserted beside them.
+    pub(super) pieces: &'c [super::references::Piece],
+    /// Copy the conditional formats alone, as Excel pastes formats: the links,
+    /// notes and validations of the place stay.
+    pub(super) formats_only: bool,
+    /// The row and column operations of the workbook, and how many of them
+    /// were recorded before the copy.
+    pub(super) structural: &'c [StructuralOperation],
+    pub(super) preceding: usize,
+}
+
+impl<'c> Copying<'c> {
+    fn moment(&self) -> Moment<'c> {
+        Moment {
+            sheet: self.sheet,
+            structural: self.structural,
+            preceding: self.preceding,
+        }
+    }
+
+    /// The cells pasted to, when it was recorded.
+    fn place(&self) -> Area {
+        let (c0, c1, r0, r1) = bounds(self.recorded);
+        let (column, row) = (self.to.first_column(), self.to.first_row());
+        Area {
+            columns: Some((column, column + c1 - c0)),
+            rows: Some((row, row + r1 - r0)),
+        }
+    }
 }
 
 /// A rule of cells copied, as it is pasted.
@@ -1925,6 +2342,7 @@ struct CopiedRule {
     extended: Option<usize>,
     written: Written,
     areas: Vec<Area>,
+    course: Course,
 }
 
 /// The identities a copy gives its conditional formats: the two halves Excel
@@ -1975,6 +2393,8 @@ impl Identities {
 /// needs it.
 pub(super) struct Carried<'w, 'a> {
     pub(super) writing: &'w mut Writing<'a>,
+    /// The workbook the row and column operations were written to.
+    original: &'w Workbook,
     sheets: BTreeMap<String, Sheet>,
     /// The notes of the worksheets, none for one without.
     notes: BTreeMap<String, Option<Notes>>,
@@ -1983,9 +2403,10 @@ pub(super) struct Carried<'w, 'a> {
 }
 
 impl<'w, 'a> Carried<'w, 'a> {
-    pub(super) fn new(writing: &'w mut Writing<'a>) -> Self {
+    pub(super) fn new(writing: &'w mut Writing<'a>, original: &'w Workbook) -> Self {
         Self {
             writing,
+            original,
             sheets: BTreeMap::new(),
             notes: BTreeMap::new(),
             differential: None,
@@ -2001,10 +2422,29 @@ impl<'w, 'a> Carried<'w, 'a> {
         self.sheets.get_mut(part).context("worksheet missing")
     }
 
-    pub(super) fn clear_links(&mut self, part: &str, area: Area) -> Result<()> {
-        let cleared = self.sheet(part)?.links.clear(area)?;
-        for id in cleared {
-            self.relations(part)?.remove(&id);
+    /// The links of the worksheet, which the operation recorded `at` changes.
+    fn links(&mut self, part: &str, at: Moment<'_>) -> Result<&mut Links> {
+        let original = self.original;
+        let links = &mut self.sheet(part)?.links;
+        links.trace(original, at)?;
+        Ok(links)
+    }
+
+    /// Takes the links off `area` as it was `at` that moment: the other cells
+    /// of a link reaching out of it keep theirs.
+    pub(super) fn clear_links(&mut self, part: &str, at: Moment<'_>, area: Area) -> Result<()> {
+        for cut in self.links(part, at)?.clear(area, at.preceding)? {
+            let mut url = None;
+            if let Some(id) = &cut.relationship {
+                let relations = self.relations(part)?;
+                url = relations.targets.get(id).cloned();
+                if cut.last {
+                    relations.remove(id);
+                }
+            }
+            for area in cut.rest {
+                self.add_link(part, at, area, url.as_deref(), &cut.text)?;
+            }
         }
         Ok(())
     }
@@ -2020,34 +2460,54 @@ impl<'w, 'a> Carried<'w, 'a> {
             .context("relationships missing")
     }
 
+    /// Links `area` as it was `at` that moment.
     pub(super) fn add_link(
         &mut self,
         part: &str,
-        range: &str,
-        location: Option<&str>,
+        at: Moment<'_>,
+        area: Area,
         url: Option<&str>,
-        tooltip: Option<&str>,
+        text: &LinkText,
     ) -> Result<()> {
-        let mut attributes = format!(r#" ref="{}""#, xml_attr(range));
+        let links = self.links(part, at)?;
+        let parts = map_parts(area, links.since(at.preceding), false)?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut attributes = String::new();
         let relationship = url
             .map(|url| self.relations(part)?.add(HYPERLINK, url, true))
             .transpose()?;
         if let Some(id) = &relationship {
             attributes.push_str(&format!(r#" xmlns:r="{REL}" r:id="{}""#, xml_attr(id)));
         }
-        if let Some(location) = location {
-            attributes.push_str(&format!(r#" location="{}""#, xml_attr(location)));
-        }
-        if let Some(tooltip) = tooltip {
-            attributes.push_str(&format!(r#" tooltip="{}""#, xml_attr(tooltip)));
+        for (name, value) in [
+            ("location", &text.location),
+            ("tooltip", &text.tooltip),
+            ("display", &text.display),
+        ] {
+            if let Some(value) = value {
+                attributes.push_str(&format!(r#" {name}="{}""#, xml_attr(value)));
+            }
         }
         let sheet = self.sheet(part)?;
-        let element = format!("<{}hyperlink{attributes}/>", sheet.prefix()?);
+        let prefix = sheet.prefix()?;
+        let elements = parts
+            .iter()
+            .map(|part| {
+                let range = part.render()?;
+                Ok(Element::Added(format!(
+                    r#"<{prefix}hyperlink ref="{}"{attributes}/>"#,
+                    xml_attr(&range)
+                )))
+            })
+            .collect::<Result<_>>()?;
         sheet.links.push(Link {
-            element: Element::Added(element),
-            area: Some(Area::parse(range)?),
-            location: location.map(str::to_owned),
-            tooltip: tooltip.map(str::to_owned),
+            elements,
+            given: Some((area, at.preceding)),
+            parts,
+            first: 0,
+            text: text.clone(),
             relationship,
             gone: false,
         });
@@ -2063,13 +2523,14 @@ impl<'w, 'a> Carried<'w, 'a> {
     }
 
     /// Adds the validation `rule` over `areas`, its formulas `formulas` as
-    /// seen from the first.
+    /// seen from the first, given as `course`.
     pub(super) fn add_validation(
         &mut self,
         part: &str,
         areas: Vec<Area>,
         rule: &Value,
         formulas: &[String],
+        course: Course,
     ) -> Result<()> {
         let sheet = self.sheet(part)?;
         let prefix = sheet.prefix()?;
@@ -2109,18 +2570,20 @@ impl<'w, 'a> Carried<'w, 'a> {
             parts: rest,
             extended: false,
         };
-        sheet.validations.add(written, areas);
+        sheet.validations.add(written, areas, course);
         Ok(())
     }
 
     /// Adds a conditional format over `areas` ahead of the others, as Excel
-    /// puts it, its formulas `formulas` as seen from the first.
+    /// puts it, its formulas `formulas` as seen from the first, given as
+    /// `course`.
     pub(super) fn add_conditional_format(
         &mut self,
         part: &str,
         areas: Vec<Area>,
         rule: &Value,
         formulas: &[String],
+        course: Course,
     ) -> Result<()> {
         let differential = match &mut self.differential {
             Some(differential) => differential,
@@ -2162,81 +2625,81 @@ impl<'w, 'a> Carried<'w, 'a> {
             parts: rest,
             extended: false,
         };
-        sheet.add_format(written, areas);
+        sheet.add_format(written, areas, course);
         Ok(())
     }
 
-    /// Copies what the cells of `source` carry to the place of its size at
-    /// the top left of `target`, as Excel pastes them, and returns that
-    /// place: what it holds gives way; a rule whose relative references would
-    /// read other cells there is written as its own, from its new place.
-    pub(super) fn copy(&mut self, part: &str, source: Area, target: Area) -> Result<Area> {
-        let (down, right) = away(source, target);
-        let dest = shifted(source, down, right)?;
-        // The part of a range in the cells copied, where it is pasted.
-        let pasted = |area: Area| pasted(area, source, target);
-        // All the cells copied carry is read before the place pasted to is
-        // cleared: the two may share cells.
-        let links = self.links_copied(part, source, pasted)?;
-        let rules = self.rules_copied(part, source, (down, right), pasted)?;
-        let notes: Vec<(String, String, String)> = match self.notes(part)? {
-            Some(notes) => {
-                ensure_readable(notes.unreadable.as_ref())?;
-                notes
-                    .placed
-                    .meeting(source)
-                    .into_iter()
-                    .filter_map(|index| Some((&notes.notes[index], notes.notes[index].area?)))
-                    .map(|(note, area)| {
-                        let cell = pasted(area)?.render()?;
-                        Ok((cell, note.text.clone(), note.author.clone()))
-                    })
-                    .collect::<Result<_>>()?
+    /// Pastes what the cells of `copying` carry, as Excel does: what the
+    /// place holds gives way. Cells inserted since beside cells pasted take
+    /// their rules, as Excel extends them.
+    pub(super) fn copy(&mut self, part: &str, copying: &Copying<'_>) -> Result<()> {
+        // All is read before any is pasted: the cells copied may be among
+        // those pasted to.
+        let mut rules = self.rules_copied(part, copying)?;
+        if copying.formats_only {
+            rules.retain(|rule| rule.formats);
+            for piece in copying.pieces {
+                self.clear_conditional_formats(part, piece.area())?;
             }
-            _ => vec![],
-        };
-        self.clear_links(part, dest)?;
-        self.clear_notes(part, dest)?;
-        self.clear_validations(part, dest)?;
-        self.clear_conditional_formats(part, dest)?;
+            return self.add_copied(part, rules);
+        }
+        // The links go as the cells were then, as they are moved on from there.
+        let at = copying.moment();
+        let (recorded, place) = (copying.recorded, copying.place());
+        let links = self.links_copied(part, at, recorded, |area| pasted(area, recorded, place))?;
+        self.clear_links(part, at, place)?;
+        let mut held = vec![];
+        for piece in copying.pieces.iter().filter(|piece| !piece.inserted()) {
+            let (source, target) = (piece.copied_from(copying.source), piece.area());
+            let pasted = |area: Area| pasted(area, source, target);
+            let Some(notes) = self.notes(part)? else {
+                continue;
+            };
+            ensure_readable(notes.unreadable.as_ref())?;
+            for index in notes.placed.meeting(source) {
+                let note = &notes.notes[index];
+                if let Some(area) = note.area {
+                    let cell = pasted(area)?.render()?;
+                    held.push((cell, note.text.clone(), note.author.clone()));
+                }
+            }
+        }
+        for piece in copying.pieces {
+            let target = piece.area();
+            self.clear_notes(part, target)?;
+            self.clear_validations(part, target)?;
+            self.clear_conditional_formats(part, target)?;
+        }
         for link in links {
-            self.add_link(
-                part,
-                &link.range,
-                link.location.as_deref(),
-                link.url.as_deref(),
-                link.tooltip.as_deref(),
-            )?;
+            self.add_link(part, at, link.area, link.url.as_deref(), &link.text)?;
         }
         self.add_copied(part, rules)?;
-        for (cell, text, author) in notes {
+        for (cell, text, author) in held {
             self.set_note(part, &cell, &text, &author)?;
         }
-        Ok(dest)
+        Ok(())
     }
 
     fn links_copied(
         &mut self,
         part: &str,
+        at: Moment<'_>,
         source: Area,
         pasted: impl Fn(Area) -> Result<Area>,
     ) -> Result<Vec<CopiedLink>> {
-        let links = &self.sheet(part)?.links;
+        let links = self.links(part, at)?;
         ensure_readable(links.unreadable.as_ref())?;
-        let mut copied: Vec<CopiedLink> = links
-            .placed
-            .meeting(source)
-            .into_iter()
-            .filter_map(|index| Some((&links.items[index], links.items[index].area?)))
-            .map(|(link, area)| {
-                Ok(CopiedLink {
-                    range: pasted(area)?.render()?,
-                    location: link.location.clone(),
+        let mut copied = vec![];
+        for (index, parts) in links.meeting(source, at.preceding)? {
+            let link = &links.items[index];
+            for held in parts.into_iter().filter(|held| meets(*held, source)) {
+                copied.push(CopiedLink {
+                    area: pasted(held)?,
                     url: link.relationship.clone(),
-                    tooltip: link.tooltip.clone(),
-                })
-            })
-            .collect::<Result<_>>()?;
+                    text: link.text.clone(),
+                });
+            }
+        }
         for link in &mut copied {
             if let Some(id) = link.url.take() {
                 link.url = self.relations(part)?.targets.get(&id).cloned();
@@ -2245,64 +2708,117 @@ impl<'w, 'a> Carried<'w, 'a> {
         Ok(copied)
     }
 
-    fn rules_copied(
-        &mut self,
-        part: &str,
-        source: Area,
-        (down, right): (i64, i64),
-        pasted: impl Fn(Area) -> Result<Area>,
-    ) -> Result<Vec<CopiedRule>> {
+    /// The rules of the cells copied, as the operations recorded since leave
+    /// them where they were pasted. A rule reads the cells it read when it was
+    /// copied, wherever those are now, so it is pasted as it was then, and
+    /// moved on.
+    fn rules_copied(&mut self, part: &str, copying: &Copying<'_>) -> Result<Vec<CopiedRule>> {
+        let Copying {
+            sheet: name,
+            source,
+            structural,
+            preceding,
+            ..
+        } = *copying;
+        let later = preceding < structural.len();
+        let original = self.original;
+        let (down, right) = away(copying.recorded, copying.to);
+        let (rows_since, columns_since) = away(source, copying.recorded);
         let sheet = self.sheet(part)?;
         let prefix = sheet.prefix.clone().unwrap_or_default();
         let mut copied = vec![];
-        let mut identities =
-            Identities::new(part, source, sheet.formats.rules.len(), (down, right));
+        let mut identities: Vec<Identities> = vec![];
+        let formats_held = sheet.formats.rules.len();
         for formats in [false, true] {
-            let rules = if formats {
-                &sheet.formats
+            let (rules, element) = if formats {
+                (&mut sheet.formats, "conditionalFormatting")
             } else {
-                &sheet.validations
+                (&mut sheet.validations, "dataValidation")
             };
             ensure_readable(rules.unreadable.as_ref())?;
-            for (rule, areas) in rules.covering(source) {
+            for (rule, course, areas) in rules.covering(source, later) {
                 let (Some(base), Some(first)) = (rules.rules[rule].base, areas.first()) else {
                     continue;
                 };
                 // Relative references read from the cell the rule is seen from.
                 let first = shared(*first, source);
-                let rows_by = i64::from(first.first_row()) - i64::from(base.1) + down;
-                let columns_by = i64::from(first.first_column()) - i64::from(base.0) + right;
-                let areas = areas
-                    .into_iter()
-                    .map(&pasted)
-                    .collect::<Result<Vec<Area>>>()?;
-                let cells = sqref(&areas)?;
-                let mut written = rules.parts(&sheet.text, rule, &prefix)?;
-                let mut same = true;
-                for part in &mut written.parts {
-                    match part {
-                        Part::Formula(formula, _) => {
-                            let moved =
-                                super::references::shift_relative(formula, rows_by, columns_by)?;
-                            same &= moved == *formula;
-                            *formula = moved;
+                let rows_by = i64::from(first.first_row()) - i64::from(base.1);
+                let columns_by = i64::from(first.first_column()) - i64::from(base.0);
+                let written = rules.parts(&sheet.text, rule, &prefix)?;
+                let mut formulas = vec![];
+                if later {
+                    let then = shifted(first, rows_since, columns_since)?;
+                    let from = (then.first_column(), then.first_row());
+                    let read = rules.read_from(
+                        (rule, course),
+                        from,
+                        (name, element),
+                        (structural, preceding),
+                        original,
+                    )?;
+                    let Some(read) = read else {
+                        continue;
+                    };
+                    for formula in read {
+                        formulas.push(shift_relative(&formula, down, right)?);
+                    }
+                } else {
+                    for part in &written.parts {
+                        if let Part::Formula(formula, _) = part {
+                            let seen = shift_relative(formula, rows_by, columns_by)?;
+                            formulas.push(shift_relative(&seen, down, right)?);
                         }
-                        Part::Text(text) if formats => *text = identities.renewed(text),
-                        Part::Cells(held) => held.clone_from(&cells),
-                        _ => {}
                     }
                 }
-                if !written.extended {
-                    written.opening = set_xml_attribute(&written.opening, "sqref", &cells)?;
+                let ranges = areas
+                    .into_iter()
+                    .map(|area| {
+                        let area = shared(area, source);
+                        shifted(area, rows_since + down, columns_since + right)
+                    })
+                    .collect::<Result<Vec<Area>>>()?;
+                let course = Course::new(ranges, formulas, preceding);
+                let left = course.clone().written(name, structural)?;
+                for (index, (areas, formulas)) in left.into_iter().enumerate() {
+                    if identities.len() == index {
+                        identities.push(Identities::new(
+                            &format!("{part} {index}"),
+                            copying.recorded,
+                            formats_held,
+                            (down, right),
+                        ));
+                    }
+                    let cells = sqref(&areas)?;
+                    let mut written = written.clone();
+                    let mut same = true;
+                    let mut formulas = formulas.into_iter();
+                    for part in &mut written.parts {
+                        match part {
+                            Part::Formula(formula, _) => {
+                                let moved = formulas.next().context("a formula of a rule lost")?;
+                                same &= moved == *formula;
+                                *formula = moved;
+                            }
+                            Part::Text(text) if formats => {
+                                *text = identities[index].renewed(text);
+                            }
+                            Part::Cells(held) => held.clone_from(&cells),
+                            _ => {}
+                        }
+                    }
+                    if !written.extended {
+                        written.opening = set_xml_attribute(&written.opening, "sqref", &cells)?;
+                    }
+                    copied.push(CopiedRule {
+                        formats,
+                        // A validation reading the same cells from the copies
+                        // covers them too, as Excel extends it.
+                        extended: (same && !formats).then_some(rule),
+                        written,
+                        areas,
+                        course: course.clone(),
+                    });
                 }
-                copied.push(CopiedRule {
-                    formats,
-                    // A validation reading the same cells from the copies
-                    // covers them too, as Excel extends it.
-                    extended: (same && !formats).then_some(rule),
-                    written,
-                    areas,
-                });
             }
         }
         Ok(copied)
@@ -2315,13 +2831,13 @@ impl<'w, 'a> Carried<'w, 'a> {
                 .extended
                 .filter(|rule| !sheet.validations.rules[*rule].gone)
             {
-                sheet.validations.extend(extended, rule.areas);
+                sheet.validations.extend(extended, rule.areas, rule.course);
                 continue;
             }
             // Its base goes from the cells copied to its new place; the
             // formulas of one the same everywhere stay as they are.
             if !rule.formats {
-                sheet.validations.add(rule.written, rule.areas);
+                sheet.validations.add(rule.written, rule.areas, rule.course);
                 continue;
             }
             // The copies are evaluated after the rules they copy.
@@ -2334,7 +2850,7 @@ impl<'w, 'a> Carried<'w, 'a> {
                 last += 1;
                 last
             })?;
-            sheet.add_format(written, rule.areas);
+            sheet.add_format(written, rule.areas, rule.course);
         }
         Ok(())
     }
@@ -2346,18 +2862,28 @@ impl<'w, 'a> Carried<'w, 'a> {
         text: &str,
         author: &str,
     ) -> Result<()> {
-        if !matches!(self.notes.get(part), Some(Some(_))) {
-            // Making the parts of its notes changes the worksheet.
-            self.settle(part)?;
-            let parts = note_parts(self.writing, part, true)?.context("note parts")?;
-            let notes = Notes::read(self.writing, part, parts)?;
-            self.notes.insert(part.to_owned(), Some(notes));
-        }
+        self.make_notes(part)?;
         self.notes
             .get_mut(part)
             .and_then(Option::as_mut)
             .context("note parts")?
             .set(cell, text, author)
+    }
+
+    /// Makes the parts of the notes of the sheet `part` where it has none.
+    /// They change the worksheet itself, so they are made before anything
+    /// else of it is read.
+    pub(super) fn make_notes(&mut self, part: &str) -> Result<()> {
+        if !matches!(self.notes.get(part), Some(Some(_))) {
+            ensure!(
+                !self.sheets.contains_key(part),
+                "the notes of {part} are made after its rules were read"
+            );
+            let parts = note_parts(self.writing, part, true)?.context("note parts")?;
+            let notes = Notes::read(self.writing, part, parts)?;
+            self.notes.insert(part.to_owned(), Some(notes));
+        }
+        Ok(())
     }
 
     /// The notes of the sheet `part`.
@@ -2375,18 +2901,6 @@ impl<'w, 'a> Carried<'w, 'a> {
         self.notes(part)?.map_or(Ok(()), |notes| notes.clear(area))
     }
 
-    /// Writes what is held of the sheet `part`, for what changes its parts
-    /// themselves; the next operation on it reads them again.
-    fn settle(&mut self, part: &str) -> Result<()> {
-        if let Some(sheet) = self.sheets.remove(part) {
-            sheet.write(self.writing, part)?;
-        }
-        if let Some(Some(notes)) = self.notes.remove(part) {
-            notes.write(self.writing)?;
-        }
-        Ok(())
-    }
-
     /// Writes all that is held.
     pub(super) fn finish(mut self) -> Result<()> {
         let parts: BTreeSet<String> = self
@@ -2396,7 +2910,12 @@ impl<'w, 'a> Carried<'w, 'a> {
             .cloned()
             .collect();
         for part in parts {
-            self.settle(&part)?;
+            if let Some(sheet) = self.sheets.remove(&part) {
+                sheet.write(self.writing, &part)?;
+            }
+            if let Some(Some(notes)) = self.notes.remove(&part) {
+                notes.write(self.writing)?;
+            }
         }
         if let Some(differential) = self.differential {
             differential.write(self.writing)?;

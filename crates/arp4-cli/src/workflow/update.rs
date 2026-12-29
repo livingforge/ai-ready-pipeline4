@@ -1,13 +1,31 @@
 use super::*;
 
 impl Workflow {
+    /// Takes new input, extraction replies, regions or references. Returns,
+    /// for each document whose extraction a given reply replaced, what it
+    /// changed in it. The state is as it was when it fails.
     pub(super) fn update(
         &mut self,
         input: Option<PathBuf>,
         replies: Vec<PathBuf>,
         regions: Option<PathBuf>,
         references: Vec<PathBuf>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Value>> {
+        let before = self.state.clone();
+        let result = self.update_from(&before, input, replies, regions, references);
+        if result.is_err() {
+            self.state = before;
+        }
+        result
+    }
+    fn update_from(
+        &mut self,
+        before: &WorkflowState,
+        input: Option<PathBuf>,
+        replies: Vec<PathBuf>,
+        regions: Option<PathBuf>,
+        references: Vec<PathBuf>,
+    ) -> Result<Vec<Value>> {
         ensure!(
             self.state.status != WorkflowStatus::Complete,
             "completed initial generation is immutable; use registry for canonical updates"
@@ -20,14 +38,14 @@ impl Workflow {
                 .any(|t| t.state == TaskState::Running),
             "recover interrupted runs before update"
         );
-        let before = self.state.clone();
         let declared = regions
             .as_ref()
             .map(|path| read(path))
             .transpose()?
             .unwrap_or(self.store.json(&self.state.regions)?);
         if let Some(input) = input {
-            let input = crate::data::canonicalize(input)?;
+            let input = crate::data::canonicalize(&input)
+                .with_context(|| format!("cannot read {}", input.display()))?;
             let captured = read(&input)?;
             let current = crate::specifications::load_input(&input)?;
             let previous: crate::specifications::Input =
@@ -61,18 +79,51 @@ impl Workflow {
                 }
             }
         }
-        let mut docs = BTreeSet::new();
-        for path in replies {
-            let reply = command::read_reply(&path)?;
-            let input = serde_json::from_value(self.store.json(&self.state.input)?)?;
-            let packet = crate::semantic::packet(&input, s(&reply["document"])?)?;
-            let reply =
-                self.expand_payload(reply, &BTreeSet::from([s(&packet["packet"])?.to_owned()]))?;
-            let doc = s(&reply["document"])?;
-            ensure!(docs.insert(doc.to_owned()), "duplicate reply");
-            self.state.replies[doc] = json!(self.store.put_json(&reply)?);
-            if let Some(plans) = self.state.incremental.as_object_mut() {
-                plans.remove(doc);
+        let given = self.given_replies(&replies)?;
+        // What is replaced names no module any more.
+        for reply in &given {
+            if let Some(i) = reply.task {
+                self.state.tasks[i].state = TaskState::Pending;
+                self.state.tasks[i].reply = None;
+            } else {
+                self.state
+                    .replies
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&reply.document);
+            }
+        }
+        let given = self.named_modules(given)?;
+        let mut updated = Vec::new();
+        let mut saved = Vec::new();
+        for reply in given {
+            let value = Value::Object(reply.fields);
+            let digest = json!(self.store.put_json(&value)?);
+            let base = match reply.task {
+                Some(i) => json!(before.tasks[i].reply),
+                None => before.replies[&reply.document].clone(),
+            };
+            if let Some(i) = reply.task {
+                let task = self.state.tasks[i].clone();
+                self.validate(&task, &value)?;
+                self.state.tasks[i].state = TaskState::Complete;
+                self.state.tasks[i].reply = digest.as_str().map(str::to_owned);
+                self.state.extraction_cache[&task.id] = digest.clone();
+            } else {
+                self.state.replies[&reply.document] = digest.clone();
+                if let Some(plans) = self.state.incremental.as_object_mut() {
+                    plans.remove(&reply.document);
+                }
+            }
+            if base != digest {
+                let old = match base.as_str() {
+                    Some(base) => self.store.json(base)?,
+                    None => Value::Null,
+                };
+                updated.push(changes(&reply.document, &old, &value));
+                if reply.task.is_some() {
+                    saved.push((reply.document, base, value));
+                }
             }
         }
         if let Some(path) = regions {
@@ -81,16 +132,30 @@ impl Workflow {
         if !references.is_empty() {
             self.state.references = self.load_references(&references)?;
         }
+        let restarts = before.input != self.state.input
+            || before.replies != self.state.replies
+            || before.regions != self.state.regions
+            || before.references != self.state.references;
         ensure!(
-            before.input != self.state.input
-                || before.replies != self.state.replies
-                || before.regions != self.state.regions
-                || before.references != self.state.references,
+            restarts || !saved.is_empty(),
             "no input changes; failed calls require explicit retry or corrected reply"
         );
-        if let Err(error) = self.validate_replies(&self.state.replies) {
-            self.state = before;
-            return Err(error);
+        self.validate_replies(&self.state.replies)?;
+        for (document, base, reply) in saved {
+            self.record_submission(
+                &json!({"stage":"update","document":document,"base":base}),
+                &reply,
+                &json!({"actor":"external","reason":"Externally updated extraction","origin":"external"}),
+                true,
+                None,
+            )?;
+        }
+        if !restarts {
+            // Only saved replies of tasks not applied yet were corrected: the
+            // other tasks go on as they are.
+            self.unblock();
+            self.save()?;
+            return Ok(updated);
         }
         for (doc, digest) in obj(&self.state.replies)?.clone() {
             if before.replies[&doc] != digest {
@@ -134,8 +199,292 @@ impl Workflow {
         self.state.reviewed_replies = Value::Null;
         self.state.review_findings = Value::Null;
         self.state.unresolved = Value::Null;
-        self.save()
+        self.save()?;
+        Ok(updated)
     }
+
+    /// The extraction replies in the files `paths`, which `init` or `update`
+    /// was given, completed as `submit` completes a reply: `document` is that
+    /// of an input of one document, and `packet` the document's current one.
+    /// A packet given names the text the reply was made from, by its digest or
+    /// by the reference a run gave for it, and must be the current text.
+    pub(super) fn given_replies(&self, paths: &[PathBuf]) -> Result<Vec<Given>> {
+        if paths.is_empty() {
+            return Ok(vec![]);
+        }
+        let indexed = self.indexed_input()?;
+        let documents: BTreeSet<&str> = indexed
+            .get()
+            .input
+            .sources
+            .iter()
+            .map(|source| source.document.as_str())
+            .collect();
+        let listed = || {
+            let shown: Vec<&str> = documents.iter().copied().take(LISTED_DOCUMENTS).collect();
+            let more = documents.len() - shown.len();
+            format!(
+                "{}{}",
+                shown.join(", "),
+                if more == 0 {
+                    String::new()
+                } else {
+                    format!(" and {more} more")
+                }
+            )
+        };
+        // The extraction tasks of each document.
+        let mut tasks: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, task) in self.state.tasks.iter().enumerate() {
+            if task.stage == Stage::Extract
+                && let Some(document) = &task.document
+            {
+                tasks.entry(document).or_default().push(i);
+            }
+        }
+        let mut others = BTreeMap::new();
+        // The packet of each document and its extraction tasks, made once for
+        // the replies of all its parts.
+        let mut current: BTreeMap<String, (Value, Vec<(usize, Value)>)> = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        let mut given = Vec::new();
+        for path in paths {
+            let name = path.display();
+            let reply = command::read_reply(path)?;
+            let Value::Object(mut fields) = reply else {
+                anyhow::bail!("{name}: an extraction reply is a JSON object");
+            };
+            let document = match (fields.get("document"), documents.len()) {
+                (Some(Value::String(document)), _) => document.clone(),
+                (None | Some(Value::Null), 1) => (*documents.first().unwrap()).to_owned(),
+                _ => anyhow::bail!(
+                    "{name}: document must name the document the reply extracts, one of {}",
+                    listed()
+                ),
+            };
+            ensure!(
+                documents.contains(document.as_str()),
+                "{name}: the input holds no document {document}; it holds {}",
+                listed()
+            );
+            if !current.contains_key(&document) {
+                let whole = crate::semantic::packet_in(indexed.get(), &document)?["packet"].clone();
+                // Those of the document as it is now.
+                let mut own = Vec::new();
+                for &i in tasks.get(document.as_str()).into_iter().flatten() {
+                    let packet = self.artifact(&self.state.tasks[i].packet)?;
+                    if packet["packet"] == whole || packet["parent_packet"] == whole {
+                        own.push((i, packet["packet"].clone()));
+                    }
+                }
+                current.insert(document.clone(), (whole, own));
+            }
+            let (whole, extractions) = &current[&document];
+            let packet = match fields.get("packet") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(reference)) => {
+                    let digest = self.referred_digest(reference, &mut others)?;
+                    Some(json!(digest.with_context(|| format!(
+                        "{name}: no run in .arp/work/workflow/ gave the packet reference {reference}; leave packet out to have the reply checked against the current text of {document}"
+                    ))?))
+                }
+                Some(_) => anyhow::bail!("{name}: packet must be a string"),
+            };
+            let (packet, task) =
+                self.extraction_replied(&name.to_string(), &document, extractions, whole, packet)?;
+            ensure!(
+                taken.insert((document.clone(), task)),
+                "{name}: another file gives a reply for the same extraction of {document}"
+            );
+            fields.insert("document".into(), json!(document));
+            fields.insert("packet".into(), packet);
+            given.push(Given {
+                document,
+                fields,
+                task,
+            });
+        }
+        Ok(given)
+    }
+
+    /// The packet of a reply file given for `document` and the saved task
+    /// whose reply it corrects; None when it replies to the whole document.
+    /// `extractions` are the extraction tasks of the document, each with its
+    /// packet, `whole` is the packet of the whole document and `packet` that
+    /// of the file, if it has one.
+    fn extraction_replied(
+        &self,
+        name: &str,
+        document: &str,
+        extractions: &[(usize, Value)],
+        whole: &Value,
+        packet: Option<Value>,
+    ) -> Result<(Value, Option<usize>)> {
+        let tasks: Vec<(usize, &Task, &Value)> = extractions
+            .iter()
+            .map(|(i, own)| (*i, &self.state.tasks[*i], own))
+            .collect();
+        let parts = tasks.iter().any(|(_, task, _)| task.partition.is_some());
+        let is_saved = |task: &Task| task.state == TaskState::Complete;
+        let read = |task: &Task| {
+            format!(
+                "read --task {} --pointer reply_template",
+                self.short_id(task)
+            )
+        };
+        let chosen = match &packet {
+            Some(packet) => tasks.iter().find(|(_, _, own)| *own == packet),
+            // The one that has a reply to correct.
+            None => {
+                let mut saved = tasks.iter().filter(|(_, task, _)| is_saved(task));
+                let first = saved.next();
+                ensure!(
+                    saved.next().is_none(),
+                    "{name}: {document} is extracted in {} parts; add the packet of the part the reply is for, as {} gives it",
+                    tasks.len(),
+                    first.map(|(_, task, _)| read(task)).unwrap_or_default()
+                );
+                first
+            }
+        };
+        if let Some((i, task, own)) = chosen {
+            if is_saved(task) {
+                return Ok(((*own).clone(), Some(*i)));
+            }
+            ensure!(
+                *own == whole,
+                "{name}: this part of {document} has no accepted reply to correct yet; submit the reply to its task, {}",
+                self.short_id(task)
+            );
+        }
+        let packet = packet.unwrap_or_else(|| whole.clone());
+        ensure!(
+            packet != *whole || !parts,
+            "{name}: {document} is being extracted in {} parts, which a reply for the whole document would drop; correct a part (its packet: {}), or the whole once every part is accepted",
+            tasks.len(),
+            tasks
+                .first()
+                .map(|(_, task, _)| read(task))
+                .unwrap_or_default()
+        );
+        if packet != *whole {
+            return Err(crate::data::Rejection(json!({"code":"reply_validation_failed","document":document,
+                "diagnostics":[{"code":"stale_packet","path":"/packet",
+                    "message":format!("{name} replies to another text of {document}, or to a part of it")}],
+                "next_action":"Compare the reply with the current text. When it still holds, leave packet out: the reply is checked against the current text."}))
+            .into());
+        }
+        Ok((packet, None))
+    }
+
+    /// `given` with the names of the modules their items refer to, which other
+    /// replies of the run or of `given` define.
+    pub(super) fn named_modules(&self, mut given: Vec<Given>) -> Result<Vec<Given>> {
+        let mut vocabulary = self.module_vocabulary()?;
+        for reply in &given {
+            for (slug, name) in reply
+                .fields
+                .get("modules")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                vocabulary
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(slug.clone())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        for reply in &mut given {
+            interaction::name_modules(&mut reply.fields, &vocabulary);
+        }
+        Ok(given)
+    }
+}
+
+/// The most documents a refusal lists.
+const LISTED_DOCUMENTS: usize = 10;
+/// The most items of each kind that [`changes`] lists.
+const LISTED_ITEMS: usize = 50;
+
+/// An extraction reply given to `init` or `update` as a file.
+pub(super) struct Given {
+    pub(super) document: String,
+    pub(super) fields: Map<String, Value>,
+    /// The saved task whose reply it corrects; None for the whole document.
+    task: Option<usize>,
+}
+
+/// What `new`, the extraction of `document`, has in place of `old`: the keys
+/// of the items added and removed, the fields of each item changed, and the
+/// other parts changed. A repair or link that `new` lacks is among them.
+fn changes(document: &str, old: &Value, new: &Value) -> Value {
+    if old.is_null() {
+        return json!({"document":document,"new":true});
+    }
+    let items = |reply: &Value| -> BTreeMap<String, Value> {
+        reply["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| Some((item["key"].as_str()?.to_owned(), item.clone())))
+            .collect()
+    };
+    let differing = |old: &Value, new: &Value| -> Vec<String> {
+        let names = |value: &Value| -> BTreeSet<String> {
+            value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        names(old)
+            .union(&names(new))
+            .filter(|key| old.get(key.as_str()) != new.get(key.as_str()))
+            .cloned()
+            .collect()
+    };
+    let (before, after) = (items(old), items(new));
+    let added: Vec<Value> = after
+        .keys()
+        .filter(|key| !before.contains_key(*key))
+        .map(|key| json!(key))
+        .collect();
+    let removed: Vec<Value> = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .map(|key| json!(key))
+        .collect();
+    let changed: Vec<Value> = after
+        .iter()
+        .filter_map(|(key, item)| {
+            let fields = differing(before.get(key)?, item);
+            (!fields.is_empty()).then(|| json!({"key":key,"fields":fields}))
+        })
+        .collect();
+    let other: Vec<Value> = differing(old, new)
+        .into_iter()
+        .filter(|key| !["items", "packet", "document"].contains(&key.as_str()))
+        .map(Value::from)
+        .collect();
+    let mut result = json!({"document":document});
+    for (name, mut list) in [
+        ("added", added),
+        ("removed", removed),
+        ("changed", changed),
+        ("other", other),
+    ] {
+        if list.len() > LISTED_ITEMS {
+            result[format!("{name}_omitted")] = json!(list.len() - LISTED_ITEMS);
+            list.truncate(LISTED_ITEMS);
+        }
+        if !list.is_empty() {
+            result[name] = json!(list);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -196,9 +545,9 @@ mod tests {
     fn a_reply_given_twice_is_refused() {
         let mut run = extracted(false);
         let path = reply_file(&run, "doc", extraction("doc", true));
-        assert_eq!(
-            refusal(&mut run, vec![path.clone(), path]),
-            "duplicate reply"
+        assert!(
+            refusal(&mut run, vec![path.clone(), path])
+                .ends_with("another file gives a reply for the same extraction of doc")
         );
     }
 

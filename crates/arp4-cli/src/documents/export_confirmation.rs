@@ -22,16 +22,23 @@ impl Store {
         layout_reviewed: bool,
         form_differences_accepted: bool,
     ) -> Result<(Vec<u8>, Value)> {
-        ensure!(
-            layout_reviewed,
-            "layout is unconfirmed; open the images export rendered (or the exported file), check the changed places and the layout around them, then apply with --layout-reviewed"
-        );
-        nonempty(reviewer)?;
-        nonempty(reason)?;
+        if !layout_reviewed {
+            return Err(Rejection(json!({"code":"layout_unconfirmed","message":
+                "layout is unconfirmed; open the images export rendered (or the exported file), check the changed places and the layout around them, then apply with --layout-reviewed"
+            }))
+            .into());
+        }
+        nonempty("--reviewer", reviewer, "who looked at the layout")?;
         let Some((report_path, report_bytes, report)) = self.latest_export(id, inspected)? else {
-            anyhow::bail!(
-                "no export of {id} as it stands: run `documents export {id} --reviewer <your-own-name> --out` and open the images it renders, then apply"
+            let export = suggest(
+                "documents export",
+                &[id],
+                "--reviewer <your-own-name> --out",
             );
+            return Err(Rejection(json!({"code":"not_exported","message":format!(
+                "no export of {id} as it stands: run `{export}` and open the images it renders, then apply"
+            ),"next_actions":[export]}))
+            .into());
         };
         let name = report_path.file_name().unwrap().to_string_lossy();
         let candidate = report_path.with_file_name(name.strip_suffix(".report.json").unwrap());
@@ -71,12 +78,13 @@ impl Store {
             .filter(|differences| !differences.is_empty() && !form_differences_accepted)
         {
             let message = format!(
-                "the export no longer keeps the form of the original in {}: put them right and export again (inserted_row_unlike: take back the format laid over the inserted row with documents operations remove, or lay the look of like_row over it with documents cells copy --formats-only; values_shifted_down, values_shifted_up: write the values back as they were and insert or delete the row with documents rows insert or rows delete; bottom_line_above_inserted_rows: the table's bottom line stays under line_under_row, the last record, above the rows inserted after it; take the insertion back with documents operations remove and insert again with --style-from line_under_row, which moves the line under the new rows; font_unlike_column: the text written into the empty cell `cell` is not in the font of the values of its column around it, `like_cell`; give it their look with documents format <document> --sheet <sheet> --range <cell> --from <like_cell>, or documents cells copy --range <like_cell> --to <cell> --formats-only to take its merge too). Only when the user asked for that difference, apply with --form-differences-accepted and say so in --reason",
+                "the export no longer keeps the form of the original in {}: put them right and export again. {} Only when the user asked for that difference, apply with --form-differences-accepted and say so in --reason",
                 if differences.len() == 1 {
                     "1 place".to_owned()
                 } else {
                     format!("{} places", differences.len())
-                }
+                },
+                super::export::form_remedies(differences),
             );
             return Err(Rejection(
                 json!({"code":"form_differs","message":message,"form_differences":differences}),
@@ -128,6 +136,31 @@ impl Store {
         id: &str,
         inspected: &Inspection,
     ) -> Result<Option<(PathBuf, Vec<u8>, Value)>> {
+        self.export_reported(id, &inspected.fingerprint, |report| {
+            report["complete"] == true
+                && report["source_sha256"] == inspected.meta["source"]["sha256"]
+        })
+    }
+
+    /// Whether the original of the document `id` with the hash `sha` is an
+    /// export of the document as it stands, put in its place without apply.
+    pub(super) fn original_is_export(&self, id: &str, sha: &str) -> Result<bool> {
+        let Some(content) = self.fingerprint(&self.document(id)?)? else {
+            return Ok(false);
+        };
+        let export = self.export_reported(id, &content, |report| report["output_sha256"] == sha)?;
+        Ok(export.is_some())
+    }
+
+    /// The path, the bytes and the report, of the latest export of the
+    /// document `id` with the `content` whose report `is` one asked for,
+    /// among those in .arp/cache/export.
+    fn export_reported(
+        &self,
+        id: &str,
+        content: &str,
+        is: impl Fn(&Value) -> bool,
+    ) -> Result<Option<(PathBuf, Vec<u8>, Value)>> {
         let mut reports = vec![];
         let mut folders = vec![self.arp.join("cache/export")];
         while let Some(folder) = folders.pop() {
@@ -152,10 +185,9 @@ impl Store {
                 continue;
             };
             if report["written"] == true
-                && report["complete"] == true
                 && report["document_id"] == id
-                && report["content"] == inspected.fingerprint
-                && report["source_sha256"] == inspected.meta["source"]["sha256"]
+                && report["content"] == content
+                && is(&report)
             {
                 return Ok(Some((path, bytes, report)));
             }

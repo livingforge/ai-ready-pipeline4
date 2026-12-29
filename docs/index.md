@@ -54,7 +54,7 @@ docs/
 | [Excel 組み込み表示形式](reference/excel-number-formats.md) | `contracts/excel-number-formats.json` |
 | [仕様モデル契約](reference/model-contract.md) | `contracts/specification-schema.json` |
 | [意味抽出・レビュー返信契約](reference/semantic-contract.md) | `crates/arp4-cli/src/semantic_contract.rs` とモデルスキーマ |
-| [スキルの案内とコマンドの対応](reference/skill-coverage.md) | `surface/skills`・`surface/agents` の本文と clap 定義 |
+| [スキルの案内とコマンドの対応](reference/skill-coverage.md) | `surface/skills`・`surface/agents`・`surface/shared` の本文と clap 定義 |
 | [workflowの使用量と指摘の契約](reference/workflow-reports.md) | `contracts/workflow-reports.json` |
 
 <!-- generated:reference-pages:end -->

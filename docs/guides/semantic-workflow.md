@@ -22,7 +22,7 @@ JSON表示にする場合は `json` に変更します。設定の正式な列�
 
 ## 開始と続行
 
-対話型の親Agentはarp4スキルからカスタムAgentへ委任します。タスクごとの新規起動を避け、役割別の担当を上限付きで再利用します。導入とホスト別の配置は [カスタムAgentによる委任](custom-agents.md) を参照してください。
+対話型の親Agentはarp4-specスキルからカスタムAgentへ委任します。タスクごとの新規起動を避け、役割別の担当を上限付きで再利用します。導入とホスト別の配置は [カスタムAgentによる委任](custom-agents.md) を参照してください。
 
 ### 対話型Agentから続行する
 
@@ -47,7 +47,7 @@ arp4 spec workflow --root C:/my-project submit --task <ID> --reply reply.json --
 arp4 spec workflow --root C:/my-project status --summary
 ```
 
-handoffは予約を行いません。親が同じtaskの重複割当を防ぎます。receiptは最終提出の受理可否を返し、未提出ならnullです。引退したtaskも照会できます。受理成功は意味的な正解や公開承認を保証しません。
+handoffは予約を行いません。親が同じtaskの重複割当を防ぎます。receiptは最終提出の受理可否を返し、未提出ならnullです。受理されていなければ、拒否の理由を `error`（診断は先頭20件。残りは `diagnostics_omitted` に件数）に、失敗の分類を `failure_class` に添えます。引退したtaskも照会できます。受理成功は意味的な正解や公開承認を保証しません。
 
 `next` は読み取り専用で最初のpendingタスクの概要（task_ref・段階・状態・文書・一括読み取りコマンド）を `next` に返し、取得による占有やモデル呼び出しは行いません。`inspect --task <ID>` は同じ概要に監査用の64桁ID、作業ルート、節の一覧と操作ガイドを加えます。本文とschemaを重複表示しません。本文・契約はreadで取得します。workflowの --full は使用できません。
 
@@ -122,8 +122,8 @@ arp4 spec workflow --run-id experiment status
 実行IDは英数字・ハイフン・アンダースコアを使います。実行履歴は途中再開や診断用のローカルデータで、文書の版履歴はGitが担当します。
 `work/` と `cache/` はGit対象外です。共有する要件・仕様・判断は `spec registry init` で `.arp/registry/` に移し、原本とともにコミットしてください。
 
-正常完了した場合のみ固定出力を更新し、手編集や管理対象外ファイルがあれば上書きを拒否します。
-`export` は保存された成果物ハッシュを検証して再公開します。`status` や `inspect` は固定出力を変更しません。
+実行を完了させたコマンド（submit・advance・update・run・recoverなど）が固定出力を更新します。手編集や管理対象外ファイルがあれば上書きせず、応答の `publication`（`state: refused`）に理由を返します。提出の受理と実行の完了は変わりません。編集したファイルを移してから `export` で公開します。
+`export` は保存された成果物ハッシュを検証して再公開し、公開できなければ失敗します。`status` や `inspect` は固定出力を変更しません。完了した実行の内容が固定出力になければ、`status` が `publication`（`state: not_published`）で示します。
 入力・返信などCLI引数の相対パスは起動位置が基準です。
 
 `init` と `advance` はモデルを呼ばず、次の作業までローカル処理だけを進めます。`run` は指定回数までモデルを呼び、返信の検証・修正適用・再構築・必要なレビューの選択を行います。途中で回数上限に達したら同じ `run` で続行できます。`--max-budget-usd` は**１呼び出しごと**のrunnerの停止設定で、実行全体の予算ではありません。`--max-calls` の既定値は1、修正回数の上限は `--max-rounds`（既定値は生成CLIリファレンス参照）です。上限は `init` または最後の `update` からのrepair/restructureの適用回数に対して数え、`update` で0に戻ります。`status.round` はその適用回数、`status.rounds_remaining` は残り回数です。文書別の `repair_rounds` は計測値で、独立した予算ではありません。上限後も必要な修正確認を行い、内容の誤りなどが残れば `needs_decision` として草稿と残件を出します。`advance` の再実行では再開せず、情報を追加した `update` で再開します。品質・推論トークンの総量を保証する設定ではありません。
@@ -132,7 +132,7 @@ Markdown・テキストの参照資料（ADR、運用手順など）は `init --
 
 Markdown・テキスト・CSV・TSV自体から要件・仕様を抽出する場合は、`documents import` で正式な原本として取り込み、その文書のフォルダ（`.arp/documents/<文書ID>`）を `spec capture --extraction` に渡します。packetの各行の `position` には種類・見出し・原本の行/バイト範囲を保持します。再取込候補のdiffで出典の対応と再レビュー対象を確認できます。[文書操作](documents.md)を参照してください。
 
-既存の抽出返信がある場合は `init --reply a.reply.json b.reply.json` で取り込めます。現在のCLIが作るpacketと一致する返信だけが使えます。入力データや原本はコピーの変更ではなく、内容ハッシュで固定します。CLIバイナリの変更も検出し、別バージョンの検証結果を混ぜません。バイナリの内容ハッシュはrunの `status-cache/binary.json` に保存し、実行ファイルの版・パス・サイズ・更新時刻のどれかが変わったときだけ計算し直します。これらを保ったまま中身だけ差し替えたバイナリは検出できません。
+既存の抽出返信がある場合は `init --reply a.reply.json b.reply.json` で取り込めます。submitした返信と、以前の実行の `replies/<文書ID>.json`（修正・関連付けを反映した現在の抽出）が使えます。`packet` は省くか、同じプロジェクトの実行の `read` が返した参照のまま渡します。省くと今の原文に対して検証し、付けると今の原文への返信であることも確かめて、違えば `stale_packet` で拒否します。`document` は文書が1つなら省けます。入力データや原本はコピーの変更ではなく、内容ハッシュで固定します。CLIバイナリの変更も検出し、別バージョンの検証結果を混ぜません。バイナリの内容ハッシュはrunの `status-cache/binary.json` に保存し、実行ファイルの版・パス・サイズ・更新時刻のどれかが変わったときだけ計算し直します。これらを保ったまま中身だけ差し替えたバイナリは検出できません。
 
 モデル以外の実行環境で処理する場合も同じ状態管理が使えます。
 
@@ -199,7 +199,7 @@ restructureは `{"defer":{"kind":"information_required","reason":"具体的な�
 
 レビュータスクの `context.escalation.concerns` に、その文書に関係する既知の残件と理由が入ります。文書を限定できない残件は全担当に供給します。抽出が誤りなら修正内容を指摘として返し、通常の修正に戻ります。抽出が原文に忠実で診断が検証器の限界なら、その診断への指摘は返しません。
 
-レビュー後も未解決の事項が残る場合、同じモデルを再レビューせず `status: needs_decision` で終了します。作業ルートの `draft/` に `design.draft.md`（草稿）、`design.draft.report.json`、`open-issues.json`（未解決の診断・指摘・レビュー済みか）を出力します。`needs_decision` は `ok: true` ですが正式な export・publish はできません。人が判断して `update --reply` で抽出を訂正すると、escalationは無効になり通常の修正・レビューから再開します。抽出やレビュー指摘が変わった場合も同様です。
+レビュー後も未解決の事項が残る場合、同じモデルを再レビューせず `status: needs_decision` で終了します。作業ルートの `draft/` に `design.draft.md`（草稿）、`design.draft.report.json`、`open-issues.json`（未解決の診断・指摘と、必要なレビューがすべて行われたかを示す `reviewed`）を出力します。`needs_decision` は `ok: true` ですが正式な export・publish はできません。人が判断したら、作業ルートの `replies/<文書ID>.json` の写しを訂正して `update --reply` に渡します。escalationは無効になり通常の修正・レビューから再開します。`update --reply` は文書の抽出全体を置き換えるため、最初に提出した返信を渡すと、受理済みの修正・関連付けも消えます。応答の `updated` が、文書ごとに追加・削除・変更した項目を示します。抽出やレビュー指摘が変わった場合も同様です。
 
 ## 大きなシートをさらに分割する
 
@@ -222,7 +222,7 @@ restructureは `{"defer":{"kind":"information_required","reason":"具体的な�
 
 region計画のsourcesは文書の全出典をちょうど１回ずつ覆う必要があります。未知の参照、重複、欠落、古いpacketは拒否します。contextには同じ文書の出典を指定します。共通文脈の選択が意味的に十分かどうかは独立レビューで確認します。レビュー計画で対象外を指定した場合もregion計画は全文を保持し、レビュータスクの作成時に対象外出典をsourcesからcontextへ移します。対象がなくなるregionには独立監査タスクを作りません。
 
-`spec check`、`assemble`、`review-apply` の `coverage` には、出典ごとの `matrix` が含まれます。各行は原文文字数、引用で覆われた文字数、未覆い範囲、意味監査の有無を示します。網羅性の集計は機械判定に任せ、意味上の正しさはレビュー結果として別に扱います。
+`spec check`、`assemble`、`review-apply` の応答の `coverage` は件数だけを返します。出典ごとの行 `matrix` は、`spec check --out` の診断、`review-apply` が保存する `.semantic-review.json`、`--full` の応答にあります。各行は原文文字数、引用で覆われた文字数、未覆い範囲、意味監査の有無を示します。網羅性の集計は機械判定に任せ、意味上の正しさはレビュー結果として別に扱います。
 
 この区切りは修正とレビューの両方で使います。修正は対象のregionと共通文脈だけを受け取り、別範囲が必要なら追加要求を返せます。レビューではsourcesだけを監査し、contextを監査対象に数えません。共通文脈・項目・依存先が変わると該当レビューが失効します。regionを宣言していない文書のレビューは `--review-granularity`（既定adaptive）に従い、文書単位・シート単位（Markdownは節単位）で行います。
 
@@ -258,8 +258,9 @@ arp4 spec workflow --root C:/my-project run --provider claude-code --executable 
 | work/ | モデル実行中の一時ファイル。記録の保存・照合後に重複コピーを除去 |
 | latest/ | 正式生成成功時の設計書・モデル・台帳・分類・改善候補（`improvements.json`）・生成経緯（`provenance.json`）とmanifest |
 | read-cache/ | 回答待ちタスクを `read` でページ分割した結果。タスク・採用返信・参照・表示形式・CLIのいずれかが変わると作り直す。回答待ちでなくなったタスクの分は、次に `read` がページ分割するときに削除。消しても次の `read` で再作成 |
-| status-cache/ | `status` の結果（`--summary` の有無ごとに1件）と、CLIの内容ハッシュ（`binary.json`）。ページ送りのたびに懸念事項・品質・provenanceを作り直さないよう保存し、state.json・実行ディレクトリ・CLIのいずれかが変わると作り直す。消しても次の `status` で再作成 |
+| status-cache/ | `status` の結果（`--summary` の有無ごとに1件）と、CLIの内容ハッシュ（`binary.json`）。ページ送りのたびに懸念事項・品質・provenanceを作り直さないよう保存し、state.json・実行ディレクトリ・CLIのいずれかが変わると作り直す。消しても次の `status` で再作成。`replies/` に書いた内容の控え（`replies.json`）も置く |
 | AGENT_BRIEF.md | 担当Agent向けの共通ブリーフ |
+| replies/ | 文書ごとの現在の抽出（`<文書ID>.json`）。修正・関連付け・分割の統合を反映したもので、写しを訂正して `update --reply` に、または別の実行の `init --reply` に渡せる。編集しても実行には影響しない。他のプログラムが開いているなどで書けなければ、応答の `files`（`state: not_written`）で示し、次の `advance` で書く |
 | unresolved.json | 変更なしのrepair・restructureの保留など、未解決の記録 |
 | draft/ | `needs_decision` 時の草稿・報告・`open-issues.json` |
 
@@ -287,7 +288,7 @@ arp4 spec workflow --root C:/my-project compact
 
 除外範囲と項目の根拠、または除外範囲同士が重なる返信は、個別の `validate-reply` / `submit` で `excluded_span_overlap` として拒否します。診断には文書、競合する項目・JSONパス、文字範囲を含みます。`"s26"` はそのソース全文を指すため、同じセルの記号だけを除外する場合は、根拠を記号と重ならない正確な引用に絞ってください。
 
-受理済みの抽出返信を修正する場合は、`update --reply corrected.reply.json` で修正します。未完了タスクが残っている間、`advance` は受理済み返信だけを部分適用しません。最後の返信を検証するときは他文書も含めて検査するため、診断の文書を確認してください。
+受理済みの抽出返信を修正する場合は、`update --reply corrected.reply.json` で、返信全体を渡して修正します。他のタスクを待っている抽出の修正では、そのタスクの返信だけが置き換わり、残りのタスクはそのまま続きます。分割した文書は、分割ごとの返信（`read --task <ID> --pointer reply_template` の `packet` を付ける）で修正し、統合後は文書全体で修正します。統合前に文書全体の返信を渡すと拒否します。未完了タスクが残っている間、`advance` は受理済み返信だけを部分適用しません。最後の返信を検証するときは他文書も含めて検査するため、診断の文書を確認してください。
 
 既存workflowへの更新は、初期化時と同じバイナリで行います。実行ファイルを差し替えると `binary_hash` の検査で、status・history・inspect・receipt・next・read・export以外の操作（validate-reply・handoffを含む）が拒否されます。修正版バイナリで再検証する場合は、既存workflowを保持し、新しいworkflowへ抽出返信をインポートします。
 

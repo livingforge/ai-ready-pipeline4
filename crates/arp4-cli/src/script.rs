@@ -38,7 +38,7 @@ enum Default {
     False,
 }
 
-const FUNCTIONS: [Function; 6] = [
+const FUNCTIONS: [Function; 7] = [
     Function {
         name: "sheets",
         parameters: &[],
@@ -52,6 +52,11 @@ const FUNCTIONS: [Function; 6] = [
     Function {
         name: "table",
         parameters: &[("sheet", None), ("header", Some(Default::None))],
+        options: false,
+    },
+    Function {
+        name: "date",
+        parameters: &[("value", None)],
         options: false,
     },
     Function {
@@ -232,9 +237,15 @@ pub fn evaluate(
             .rev()
             .find(|frame| frame.filename == name)
             .map(|frame| frame.start.line);
-        let mut payload = json!({"code":"script_failed","message":format!(
-            "the script failed, so nothing is recorded: {}", error.summary()
-        ),"traceback":error.to_string()});
+        let mut message = format!(
+            "the script failed, so nothing is recorded: {}",
+            error.summary()
+        );
+        if message.ends_with("found `from`") {
+            message.push_str("; from is a word of Python: give run the option --from as from_");
+        }
+        let mut payload =
+            json!({"code":"script_failed","message":message,"traceback":error.to_string()});
         if let Some(line) = line {
             payload["line"] = json!(line);
         }
@@ -468,6 +479,9 @@ mod tests {
         assert_eq!(printed(handled, Json::Null), "none\n");
         let (result, _) = run("if:\n", Json::Null);
         assert_eq!(refusal(result)["code"], "script_failed");
+        let (result, _) = run("run('rows delete', sheet='S', from=5)", Json::Null);
+        let message = refusal(result)["message"].to_string();
+        assert!(message.ends_with("as from_\""), "{message}");
     }
 
     /// A refusal of the document fails the script with it, unless the script

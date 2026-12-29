@@ -1,6 +1,6 @@
 # カスタムAgentによる委任
 
-`arp4 skills install --root <project> --agent codex` で、親が使うarp4スキルと用途別の参照資料を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。スキルは `arp4` の1つだけで、構造解釈の進め方も参照資料に含みます。
+`arp4 skills install --root <project> --agent codex` で、親が使うスキル（`arp4`・`arp4-edit`・`arp4-spec`）と用途別の参照資料を配置します。Claude Codeは `--agent claude`、GitHub Copilotは `--agent github`、全形式は `--agent all` です。構造解釈の進め方は `arp4` の参照資料に含みます。
 
 委任先のカスタムAgentは既定では配置しません。資料を読む・探す・直す・原本へ反映する、という使い方では担当へ委任しないため、ホストのAgentの一覧にARPの担当を並べないためです。使う作業に合わせて `--custom-agents` で加えます。
 
@@ -11,13 +11,13 @@
 
 両方は `--custom-agents structure,spec` です。一度加えた担当は、以後の `skills install` と `arp4 upgrade` が指定なしで新しい版にそろえます。担当のファイルを削除すれば、その組は外れたままになります。担当がないまま作業を始めた親は、スキルの案内に従い、利用者の了承を得て同じコマンドで加えます。
 
-設定を再読込したホストで「arp4スキルを使って既存workflowを続行」と依頼します。arp4を新しい版に置き換えたら `arp4 upgrade --root <project> --apply` で、導入済みのホストのスキル・Agentを新しい版にそろえます（[導入手順](install.md)）。モデル・権限・ホストの同時実行設定は変更しません。
+設定を再読込したホストで「arp4-specスキルを使って既存workflowを続行」と依頼します。arp4を新しい版に置き換えたら `arp4 upgrade --root <project> --apply` で、導入済みのホストのスキル・Agentを新しい版にそろえます（[導入手順](install.md)）。モデル・権限・ホストの同時実行設定は変更しません。
 
 | ホスト | 親の入口 | 委任先（`--custom-agents` で加えたもの） |
 | --- | --- | --- |
-| Codex | `.agents/skills/arp4/SKILL.md` | `.codex/agents/arp4-worker.toml`、`arp4-reviewer.toml`、`arp4-structure-worker.toml`、`arp4-structure-reviewer.toml` |
-| Claude Code | `.claude/skills/arp4/SKILL.md` | `.claude/agents/arp4-worker.md`、`arp4-reviewer.md`、`arp4-structure-worker.md`、`arp4-structure-reviewer.md` |
-| GitHub Copilot | `.github/skills/arp4/SKILL.md` | `.github/agents/arp4-worker.agent.md`、`arp4-reviewer.agent.md`、`arp4-structure-worker.agent.md`、`arp4-structure-reviewer.agent.md` |
+| Codex | `.agents/skills/` の `arp4`・`arp4-edit`・`arp4-spec`（それぞれ `SKILL.md`） | `.codex/agents/arp4-worker.toml`、`arp4-reviewer.toml`、`arp4-structure-worker.toml`、`arp4-structure-reviewer.toml` |
+| Claude Code | `.claude/skills/` の `arp4`・`arp4-edit`・`arp4-spec`（それぞれ `SKILL.md`） | `.claude/agents/arp4-worker.md`、`arp4-reviewer.md`、`arp4-structure-worker.md`、`arp4-structure-reviewer.md` |
+| GitHub Copilot | `.github/skills/` の `arp4`・`arp4-edit`・`arp4-spec`（それぞれ `SKILL.md`） | `.github/agents/arp4-worker.agent.md`、`arp4-reviewer.agent.md`、`arp4-structure-worker.agent.md`、`arp4-structure-reviewer.agent.md` |
 
 親をさらにサブAgentにする階層は増やしません。親のスキルから、作成・修正担当と独立レビュー担当を直接呼びます。CLIの `handoff` は `agent` に委任先名を返します。親はホストのカスタムAgent呼出し機能でその名前を選択し、handoffと担当固有のactorを渡します。Agent定義を手作業で毎回プロンプトに貼り付ける必要はありません。
 
@@ -27,9 +27,12 @@
 
 | 配布原稿 | 維持する内容 |
 | --- | --- |
-| `surface/skills/arp4/body.md` | 用途別の入口、親と担当の責務 |
-| `surface/skills/arp4/references/orchestration.md` | workflow実行時の割当・再利用・独立性・完了判断、必要時の計測 |
-| `surface/skills/arp4/references/` のその他 | 原本・設計書・台帳の操作手順とCLI応答の読み方。用途別に分け、親は依頼に該当する資料だけを読む |
+| `surface/skills/arp4/body.md` | 資料を探す・読む・比べる・取り込む・構造を直す作業と、資料をもとに作る・点検する・答える作業の入口 |
+| `surface/skills/arp4-edit/body.md` | 資料を直して原本へ反映する作業の入口 |
+| `surface/skills/arp4-spec/body.md` | 要件・仕様のworkflowの入口、親と担当の責務 |
+| `surface/shared/` | 複数のスキルに同じ文で入る部分（実行ファイルの選び方、読み方、管理データの扱い）。原稿の `{{include:名前}}` の行に、生成時に組み込む |
+| `surface/skills/arp4-spec/references/orchestration.md` | workflow実行時の割当・再利用・独立性・完了判断、必要時の計測 |
+| `surface/skills/*/references/` のその他 | 原本・設計書・台帳の操作手順とCLI応答の読み方。用途別に分け、親は依頼に該当する資料だけを読む |
 | `surface/skills/arp4/references/structure-interpretation.md` | 構造解釈の進行。照合の基準は構造解釈の作成担当の定義に置き、担当を起動できない環境では親がその定義を読む |
 | `surface/agents/*/body.md` | 各担当の判断基準と担当範囲 |
 | `surface/agents/common.md` | handoffからの読取・検証・提出・結果報告（`arp4-worker`・`arp4-reviewer` に組み込む） |

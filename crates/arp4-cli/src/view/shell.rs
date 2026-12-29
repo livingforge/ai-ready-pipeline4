@@ -47,7 +47,7 @@ pub(super) fn shell(
     if document.operations > 0 {
         let _ = write!(
             html,
-            r#"<span class="badge warn" title="表示は原本の配置のままです。操作が加える行・列の値は各ページの末尾に一覧します">未適用の操作 {} 件</span>"#,
+            r#"<span class="badge warn" title="表示は原本の配置のままで、操作は描きません（書式・条件付き書式・図形・画像・行や列の移動と削除など）。操作が加える行・列の値は各ページの末尾に一覧します。操作を反映した見た目は documents export --out で確かめられます">未適用の操作 {} 件</span>"#,
             document.operations
         );
     }

@@ -26,7 +26,7 @@ python -m unittest discover -s evals/weak-model -p "test_*.py"   # 記録解析�
 ## 1回の実行で行うこと
 
 1. リポジトリの外（`%TEMP%`）に文書プロジェクトを作り、ルートに `arp4.exe` を置き、`arp4 skills install --agent claude` で利用者と同じ方法でスキルを導入する（カスタムAgentは既定では入らない）。同じファイルを扱う汎用スキル（`xlsx`・`docx`・`pptx`・`pdf`）も `.claude/skills/` に置く（下の「競合するスキル」）。
-2. ケースの原本を置き、`setup` の arp4 コマンドと、ケースに `setup.py` があればその `setup(run)` を実行し、Git の基準コミットを作る（`git = false` で省略）。
+2. ケースの原本を置き、`setup` の arp4 コマンドと、ケースに `setup.py` があればその `setup(run)` を実行し、Git の基準コミットを作る（`git = false` で省略）。1と2はケースごとに一度だけ行い、各回はその写しで始める。
 3. `claude -p --model <モデル>` を、プロジェクトの設定だけを読み（`--setting-sources project`）、MCPなし、自動メモリなし、Web・定期実行などの道具を禁止して起動する。権限は `dontAsk` で、Bash・PowerShell・ファイル操作・Skill・Agent だけを許可する。**Bash は無制限なので、評価対象のモデルはこのマシンで任意のコマンドを実行できます。**
 4. 記録とプロジェクトを採点する。
 
@@ -63,7 +63,7 @@ claude.ai のアカウントから同期されるスキル（`~/.claude/skills/s
 
 ```toml
 description = "何を確かめるか"
-expect_skill = "arp4"          # 読み込まれるべきスキル。"" はARPのスキルを使わないべき依頼
+expect_skill = "arp4"          # 読み込まれるべきスキル（arp4・arp4-edit・arp4-spec）。"" はARPのスキルを使わないべき依頼
 setup = [["documents", "init"]] # エージェントの前に実行する arp4 の引数
 prompt = """利用者の依頼そのもの"""
 git = true                      # 既定 true
@@ -84,6 +84,8 @@ target = "docs/order.xlsx"                                  # プロジェクト
 設計書（方眼紙）の様式を崩さないかは `form.py` で確かめます。`kept(原本, 結果, inserted={シート: [(この行の後, 行数)]}, deleted={シート: [(最初の行, 行数)]}, changed=..., restyled=...)` は、挿入した行と削除した行を除いて原本のセルの値・書式（罫線は隣のセルと合わせた見た目の線で比べる）・結合・行の高さ・列幅・印刷設定・メモを比べ、`like_row` は挿入した行が手本の行と同じ結合・書式かを、`drawings_kept` は図形・接続線・画像のアンカー（挿入した行の分だけ下がり、削除した行の分だけ上がる）・大きさ・接続先・書式・文字を比べ、`removed` に挙げた図形は消えていることを確かめます（openpyxl は図形を読まないため描画のXMLを直接読みます）。図形・吹き出し・画像・複数の表を1シートに持つ機能設計書の検体は `make_design_fixture.ps1` がデスクトップExcelで作ります。
 
 原本を変えるケースでは、原本の値に加えて `document_problems` も確かめます。ARP を通さず原本を書き換えても値は正しくなりますが、採用データが `source_changed` で止まるため、これで区別できます。複数の原本を置くケースでは、`workbook.only_changed(run, <原本のファイル名>…)` で、頼んだ原本だけが変わったことを確かめます。
+
+資料を手がかりに別の仕事をするケースは `use-` で始まります。販売管理システムの設計書一式（`examples/sales-corpus/資料`。Git にもソース配布物にも含めません）から30文書を取り込み、コードを書く（`use-implement-cancel`・`use-implement-conflict`・`use-implement-absent`）、コードを点検する（`use-check-code`）、変更の影響を洗い出す（`use-impact-list`）、資料を点検する（`use-review-document`）ことを頼みます。依頼文では資料名を挙げません。書いたコードは `sales/` の部品で動かして採点し、回答に「書かれていない」と述べたかは `answers.py` で判定します。
 
 利用者が配布物だけを置いた状態から始めるケースは、`setup` を書かず `git = false` にします。プロジェクトには `arp4.exe`、`skills install` が置く `.claude/` と `.arp/skills.json`、`fixtures` の原本だけがあり、`documents init` もエージェントが行います（`design-check-removal-writeback` などの複合ケース）。
 

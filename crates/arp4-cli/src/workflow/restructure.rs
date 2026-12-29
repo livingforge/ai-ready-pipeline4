@@ -159,7 +159,7 @@ impl Workflow {
         let mut next = self.state.replies.clone();
         if let Some(defer) = value.get("defer") {
             ensure!(
-                !s(&defer["reason"])?.trim().is_empty(),
+                !crate::data::blank(s(&defer["reason"])?),
                 "deferral reason required"
             );
             return Ok(next);
@@ -238,7 +238,7 @@ impl Workflow {
         let mut to = BTreeSet::new();
         for mapping in arr(&value["mapping"])? {
             ensure!(
-                !s(&mapping["reason"])?.trim().is_empty(),
+                !crate::data::blank(s(&mapping["reason"])?),
                 "identity mapping reason required"
             );
             ensure!(

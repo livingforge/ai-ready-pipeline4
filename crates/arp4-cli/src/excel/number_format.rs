@@ -19,6 +19,42 @@ pub fn display(value: &Value, format: &str, date1904: bool) -> String {
     }
 }
 
+/// The text a reader is told for `value` under `format` where that differs
+/// from the value itself: a date or a time as the workbook shows it, and
+/// another number or a text only when what is shown still tells all of it.
+/// None where the value is to be told as it is: a format rounding it, hiding
+/// its sign or not rendered here would lose what a reader cannot look up.
+pub fn told(value: &Value, format: &str, date1904: bool) -> Option<String> {
+    match value {
+        Value::Number(value) => {
+            let x = value.as_f64()?;
+            let format = system(format);
+            if format.is_empty() || format.eq_ignore_ascii_case("general") {
+                return None;
+            }
+            let section = tokens(chosen(x, format).0)?;
+            let shown = number(x, format, date1904)?.trim().to_owned();
+            if section.tokens.iter().any(|t| matches!(t, Token::Date(_))) {
+                return Some(shown).filter(|shown| !shown.is_empty());
+            }
+            let digits: String = shown
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            let mut told: f64 = digits.parse().ok()?;
+            if section.tokens.contains(&Token::Percent) {
+                told /= 100.0;
+            }
+            let signed = x >= 0.0 || shown.contains(['-', '−', '△', '▲', '(']);
+            (signed && (told - x.abs()).abs() <= x.abs() * 1e-12).then_some(shown)
+        }
+        Value::String(value) => {
+            text(value, format).filter(|shown| shown != value && shown.contains(value.as_str()))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Token {
     Literal(String),
@@ -1162,6 +1198,32 @@ mod tests {
         assert_eq!(shown(json!(0.000_12), "0.0E+0"), "1.2E-4");
         assert_eq!(shown(json!(12_345), "##0.0E+0"), "12.3E+3");
         assert_eq!(shown(json!(42), r##""No."0"##), "No.42");
+    }
+
+    #[test]
+    fn a_reader_is_told_no_number_a_format_cuts() {
+        let told = |value: Value, format: &str| told(&value, format, false);
+        for (value, format, expected) in [
+            (json!(46113), "mm-dd-yy", "2026/4/1"),
+            (json!(0.25), "0%", "25%"),
+            (json!(1234567), "#,##0", "1,234,567"),
+            (json!(-1234.5), "#,##0.0;△#,##0.0", "△1,234.5"),
+            (json!(3), "\"第\"0\"回\"", "第3回"),
+            (json!("田中"), "@\"様\"", "田中様"),
+        ] {
+            assert_eq!(told(value, format).as_deref(), Some(expected), "{format}");
+        }
+        for (value, format) in [
+            (json!(0.256), "0%"),
+            (json!(1234567), "#,##0,"),
+            (json!(-5), "0;0"),
+            (json!(12), ";;;"),
+            (json!(12), "General"),
+            (json!("隠す"), ";;;"),
+            (json!(true), "0"),
+        ] {
+            assert_eq!(told(value, format), None, "{format}");
+        }
     }
 
     #[test]

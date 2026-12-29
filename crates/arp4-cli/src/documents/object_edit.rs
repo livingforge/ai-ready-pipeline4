@@ -2,6 +2,7 @@
 //! in mappings.yml after a trial write of every pending change: links,
 //! notes, data validations and conditional formats set on or cleared from a
 //! range. The content stays as it is.
+use super::copy_edit::CopyPlaces;
 use super::format_edit::{SheetOperation, unchanged_content};
 use super::sheet_edit::{Moment, rejection};
 use super::*;
@@ -52,11 +53,19 @@ impl ObjectRequest {
             })?;
             operation["location"] = json!(location);
         }
-        let rule = &self.settings["rule"];
-        if let Some(code) = rule["format"]["number_format"].as_str() {
-            excel::number_format::check(code)
-                .map_err(|error| invalid_rule(format!("--number-format: {error:#}")))?;
+        if let Some(place) = self.settings["url"]
+            .as_str()
+            .and_then(|url| url.trim().strip_prefix('#'))
+        {
+            return Err(rejection(
+                "invalid_operation",
+                format!(
+                    "--url #{place} is a place in this workbook, not an address outside it: give it with {}",
+                    option("--location", place)
+                ),
+            ));
         }
+        let rule = &self.settings["rule"];
         for formula in [&rule["formula1"], &rule["formula2"]]
             .into_iter()
             .chain(rule["formulas"].as_array().into_iter().flatten())
@@ -70,6 +79,33 @@ impl ObjectRequest {
             }
         }
         Ok(())
+    }
+}
+
+impl ObjectRequest {
+    /// Refuses cells a merge of `places` hides, but in `operation` recorded as
+    /// `existing` before the merge was made: what is set on them is not seen,
+    /// and what is seen there is not cleared from them.
+    pub(super) fn ensure_shown(
+        &self,
+        operation: &Value,
+        existing: Option<&Value>,
+        places: &CopyPlaces,
+    ) -> Result<()> {
+        if self.kind == "make_table" || existing == Some(operation) {
+            return Ok(());
+        }
+        let Some((columns, rows)) = places.hiding(&self.range, self.kind == "set_note") else {
+            return Ok(());
+        };
+        let corner =
+            |column, row| -> Result<String> { Ok(format!("{}{row}", excel::column_name(column)?)) };
+        let (first, last) = (corner(columns.0, rows.0)?, corner(columns.1, rows.1)?);
+        let merge = format!("{first}:{last}");
+        Err(Rejection(json!({"code":"merged_non_anchor",
+            "message":format!("{} is hidden in the merge {merge}, which shows what its top left cell {first} holds: give {} to name the merged cell", self.range, option("--range", &merge)),
+            "merge":merge,"cell":first}))
+        .into())
     }
 }
 
@@ -88,7 +124,13 @@ impl Store {
             id,
             proposal,
             &edit.header(),
-            |inspected, operation| edit.settings(operation, &sheet_names(inspected)),
+            |inspected, operation| {
+                edit.settings(operation, &sheet_names(inspected))?;
+                let recorded = array(&inspected.mappings["operations"])?;
+                let existing = recorded.iter().find(|held| held["id"] == operation["id"]);
+                let places = CopyPlaces::new(inspected, &edit.sheet)?;
+                edit.ensure_shown(operation, existing, &places)
+            },
             |values, inspected| {
                 excel::parse_cell_object_operations(values, &inspected.extraction.sheets)
                     .map(|_| ())
@@ -422,6 +464,53 @@ mod tests {
         assert_eq!(sheets[0]["validations"][0]["range"], "B2:B3");
         assert!(sheets[0]["links"].as_array().is_none_or(Vec::is_empty));
         assert_eq!(project.shown("S"), content);
+    }
+
+    /// What cells carry is set on and cleared from the cell a merge shows, not
+    /// those it hides, edits recorded together too and merges made by them.
+    #[test]
+    fn cells_a_merge_hides_are_refused_with_the_merge_to_name() {
+        let merged = format!(
+            r#"{}<mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells>"#,
+            cells(&[("A1", "k"), ("B2", "v"), ("E5", "w")])
+        );
+        let project = Project::workbook(&book(&merged));
+        let store = &project.store;
+        let rule = || json!({"rule":{"type":"list","formula1":"\"1,2\""}});
+        let hidden = [
+            object("set_note", "B3", json!({"text":"注"})),
+            object("set_note", "C3:D5", json!({"text":"注"})),
+            object("set_link", "C2:C3", json!({"location":"S!A1"})),
+            object("clear_links", "C2", json!({})),
+            object("set_validation", "B3", rule()),
+        ];
+        let before = project.files();
+        for edit in &hidden {
+            let one = refused(store.edit_cell_objects(BOOK, false, edit));
+            let setting = CellSetting::Object(Box::new(object(
+                &edit.kind,
+                &edit.range,
+                edit.settings.clone(),
+            )));
+            let mut batch = store.setting_batch(BOOK, false, &setting).unwrap();
+            let added = batch.add(store, &setting, &Unwritten::new());
+            let together = refused(added.map(Option::unwrap_or_default));
+            for refusal in [one, together] {
+                assert_eq!(refusal["code"], "merged_non_anchor", "{refusal}");
+                assert_eq!(refusal["merge"], "B2:C3");
+                assert_eq!(refusal["cell"], "B2");
+                let message = refusal["message"].as_str().unwrap();
+                assert!(message.contains("--range B2:C3"), "{message}");
+            }
+        }
+        assert!(project.files() == before);
+        for edit in [
+            object("set_note", "B2:C3", json!({"text":"注"})),
+            object("set_link", "B2", json!({"location":"S!A1"})),
+            object("set_validation", "C3:D5", rule()),
+        ] {
+            store.edit_cell_objects(BOOK, false, &edit).unwrap();
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Measure paging of a fixed JSON snapshot without running an agent or workflow.
 use agent_format::AgentFormat;
 use anyhow::{Context, Result, ensure};
-use arp4_cli::{agent_format, data};
+use arp4_cli::{agent_format, data, suggested};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

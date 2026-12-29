@@ -25,6 +25,8 @@ pub struct Document {
     /// The original's path in the project.
     pub source: String,
     pub pages: Vec<Page>,
+    /// The original counts its dates from 1904.
+    pub date1904: bool,
 }
 
 /// A page of the content: a sheet, a slide and its notes, a part of a Word
@@ -39,8 +41,8 @@ pub struct Page {
 
 /// An element of a page.
 pub enum Block {
-    Text(String),
-    Formula(String),
+    Text(Held),
+    Formula(Held),
     Table(Table),
     Picture(Box<Picture>),
     Diagram(Diagram),
@@ -50,15 +52,89 @@ pub enum Block {
     Blank,
 }
 
+/// A value of the content, with what the content page alone does not tell of
+/// it: whether it is a formula, and how its number format shows it.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Held {
+    pub value: Value,
+    pub formula: bool,
+    /// The number format of its cell, but for the general one.
+    pub format: Option<String>,
+    /// The value as that format shows it, where a reader is told that.
+    shown: Option<String>,
+}
+
+impl Held {
+    /// The value as a content page gives it: a value alone, or one told by
+    /// [`Held::mark`].
+    pub(crate) fn of(value: &Value) -> Self {
+        let Some(marked) = value.as_object() else {
+            return Self {
+                value: value.clone(),
+                ..Self::default()
+            };
+        };
+        let text = |key: &str| marked.get(key).and_then(Value::as_str).map(str::to_owned);
+        Self {
+            value: marked.get("value").cloned().unwrap_or_default(),
+            formula: marked
+                .get("formula")
+                .is_some_and(|formula| *formula == true),
+            format: text("format"),
+            shown: text("shown"),
+        }
+    }
+
+    /// The text `text`, of no format.
+    pub(crate) fn string(text: impl Into<String>) -> Self {
+        Self {
+            value: Value::String(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// `value` with what is known of it, in the place a content page holds a
+    /// value alone; no value of a page is an object.
+    pub(crate) fn mark(
+        value: Value,
+        formula: bool,
+        shown: Option<&(String, Option<String>)>,
+    ) -> Value {
+        if !formula && shown.is_none() {
+            return value;
+        }
+        let (format, shown) = shown.map_or((None, None), |(f, s)| (Some(f), s.as_ref()));
+        serde_json::json!({"value":value,"formula":formula,"format":format,"shown":shown})
+    }
+
+    /// What a reader is told: the value as its cell shows it, or else as
+    /// text.
+    pub fn text(&self) -> String {
+        self.shown.clone().unwrap_or_else(|| plain(&self.value))
+    }
+
+    /// There is a text to tell.
+    fn told(&self) -> bool {
+        !self.text().is_empty()
+    }
+}
+
+/// A heading over a column of a table.
+pub struct Header {
+    pub text: String,
+    /// The heading itself, where nothing was added to it.
+    pub own: Option<Held>,
+}
+
 /// A table: its title and notes, and its records as rows under `columns`.
 pub struct Table {
-    pub title: Option<String>,
-    pub notes: Vec<String>,
+    pub title: Option<Held>,
+    pub notes: Vec<Held>,
     /// The heading records as the content writes them, upper first: each
     /// heading by its key, the name of the column it stands in or of the
     /// first and the last of those it is over (`B:C`), in the order of the
     /// columns.
-    pub headings: Vec<Vec<(String, Value)>>,
+    pub headings: Vec<Vec<(String, Held)>>,
     /// The name of each column, the key the records give its values, or
     /// nothing over the marks of a record.
     pub columns: Vec<String>,
@@ -76,19 +152,10 @@ pub struct Row {
 /// A cell of a row.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Cell {
-    pub value: Value,
+    pub held: Held,
     /// The value is a category's, written once over the records it heads
     /// and repeated here for a record after the first.
     pub repeated: bool,
-}
-
-impl Cell {
-    /// The value is a formula, written `=…`.
-    pub fn formula(&self) -> bool {
-        self.value
-            .as_str()
-            .is_some_and(|text| text.starts_with('='))
-    }
 }
 
 /// What is read of a picture, or recorded of a group of drawings.
@@ -264,8 +331,8 @@ pub(crate) fn page(label: String, hidden: bool, content: Content) -> Result<Page
 fn block(element: BodyElement) -> Result<Block> {
     let value = element.value;
     Ok(match element.kind {
-        "text" => Block::Text(plain(&value)),
-        "formula" => Block::Formula(plain(&value)),
+        "text" => Block::Text(Held::of(&value)),
+        "formula" => Block::Formula(Held::of(&value)),
         "table" => Block::Table(table(value)?),
         "blank" => Block::Blank,
         "image" if value.is_object() => Block::Picture(Box::new(picture(&value))),
@@ -374,74 +441,47 @@ fn picture(read: &Value) -> Picture {
     }
 }
 
-/// A node of a table's tree with what its list gives it: each node of
-/// `blank_records` as the empty nodes it stands for, and the formulas
-/// filled down over a node in their places.
+/// A node of a table's tree.
 struct Node {
-    values: Vec<(String, Value)>,
-    marks: Vec<Value>,
+    values: Vec<(String, Held)>,
+    marks: Vec<Held>,
     children: Vec<Node>,
 }
 
-/// The nodes of the list `list` of a table body.
+/// The nodes of the list `list` of a table body, in which each record is
+/// written out ([`crate::document_body::retold`]).
 fn nodes(list: &Value) -> Result<Vec<Node>> {
-    let mut read = vec![];
-    // The formulas being filled down: the key, the formula of the node it
-    // starts at, and the nodes it has still to fill.
-    let mut fills: Vec<(String, String, usize, usize)> = vec![];
-    for written in list.as_array().context("table rows must be a list")? {
-        let members = written.as_object().context("table node must be a map")?;
-        let blank = match members.get("blank_records") {
-            Some(count) => usize::try_from(count.as_u64().context("blank_records must count")?)?,
-            None => 0,
-        };
-        for _ in 0..blank.max(1) {
+    list.as_array()
+        .context("table rows must be a list")?
+        .iter()
+        .map(|written| {
             let mut node = Node {
                 values: vec![],
                 marks: vec![],
                 children: vec![],
             };
-            if blank == 0 {
-                for (key, value) in members {
-                    match key.as_str() {
-                        "marks" => node.marks = value.as_array().cloned().unwrap_or_default(),
-                        "children" => node.children = nodes(value)?,
-                        "fill_down" | "blank_records" => {}
-                        _ => node.values.push((column_of(key).to_owned(), value.clone())),
+            for (key, value) in written.as_object().context("table node must be a map")? {
+                match key.as_str() {
+                    "marks" => {
+                        node.marks = value
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(Held::of)
+                            .collect()
                     }
+                    "children" => node.children = nodes(value)?,
+                    "fill_down" | "blank_records" => {
+                        bail!("records written together must be written out")
+                    }
+                    _ => node
+                        .values
+                        .push((column_of(key).to_owned(), Held::of(value))),
                 }
             }
-            for (key, formula, distance, _) in &fills {
-                let filled = crate::excel::shift_relative(
-                    formula.trim_start_matches('='),
-                    i64::try_from(*distance)?,
-                    0,
-                )?;
-                node.values.push((
-                    column_of(key).to_owned(),
-                    Value::String(format!("={filled}")),
-                ));
-            }
-            if blank == 0
-                && let Some(started) = members.get("fill_down").and_then(Value::as_object)
-            {
-                for (key, count) in started {
-                    let formula = members
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .with_context(|| format!("fill_down names no formula: {key}"))?;
-                    let count = usize::try_from(count.as_u64().context("fill_down must count")?)?;
-                    fills.push((key.clone(), formula.to_owned(), 0, count));
-                }
-            }
-            for fill in &mut fills {
-                fill.2 += 1;
-            }
-            fills.retain(|fill| fill.2 < fill.3);
-            read.push(node);
-        }
-    }
-    Ok(read)
+            Ok(node)
+        })
+        .collect()
 }
 
 /// Whether `name` is the name of a column of a sheet: `A`, `AB`.
@@ -457,6 +497,44 @@ fn column_of(key: &str) -> &str {
         .map(|(column, _)| column)
         .filter(|column| column_named(column))
         .unwrap_or(key)
+}
+
+/// Names the columns the keys of the table body `table` are of by `letters`,
+/// which has the letters of each whose key is not where it stands now: a
+/// table keeps the key of a column wherever the operations move it.
+pub(crate) fn name_columns(table: &mut Value, letters: &foldhash::HashMap<&str, String>) {
+    let named = |key: &str| {
+        // The column of a value stacked under another in it is told before
+        // the heading (`C(物理名)`), a heading over several by both its ends.
+        let (columns, stacked) = key.split_at(key.find('(').unwrap_or(key.len()));
+        let columns: Vec<&str> = columns
+            .split(':')
+            .map(|column| letters.get(column).map_or(column, String::as_str))
+            .collect();
+        format!("{}{stacked}", columns.join(":"))
+    };
+    fn rename(node: &mut Value, named: &impl Fn(&str) -> String) {
+        if let Some(members) = node.as_object_mut() {
+            *members = std::mem::take(members)
+                .into_iter()
+                .map(|(key, value)| match key.as_str() {
+                    "marks" | "children" => (key, value),
+                    _ => (named(&key), value),
+                })
+                .collect();
+            if let Some(Value::Array(children)) = members.get_mut("children") {
+                children.iter_mut().for_each(|node| rename(node, named));
+            }
+        }
+    }
+    match table.get_mut("columns") {
+        Some(Value::Array(records)) => records.iter_mut().for_each(|node| rename(node, &named)),
+        Some(record) => rename(record, &named),
+        None => {}
+    }
+    if let Some(Value::Array(rows)) = table.get_mut("rows") {
+        rows.iter_mut().for_each(|node| rename(node, &named));
+    }
 }
 
 /// The order of the names of columns: `B` before `AA`.
@@ -485,14 +563,14 @@ fn heading_over(key: &str, column: &str) -> bool {
 /// heads.
 fn table(body: Value) -> Result<Table> {
     let record = |heading: &serde_json::Map<String, Value>| {
-        let mut heading: Vec<(String, Value)> = heading
+        let mut heading: Vec<(String, Held)> = heading
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| (key.clone(), Held::of(value)))
             .collect();
         heading.sort_by(|a, b| by_column(heading_span(&a.0).0, heading_span(&b.0).0));
         heading
     };
-    let headings: Vec<Vec<(String, Value)>> = match body.get("columns") {
+    let headings: Vec<Vec<(String, Held)>> = match body.get("columns") {
         Some(Value::Object(heading)) => vec![record(heading)],
         Some(Value::Array(records)) => records
             .iter()
@@ -545,7 +623,7 @@ fn table(body: Value) -> Result<Table> {
     #[derive(Clone)]
     struct Over {
         at: usize,
-        value: Value,
+        value: Held,
         origin: usize,
         leading: bool,
     }
@@ -565,7 +643,7 @@ fn table(body: Value) -> Result<Table> {
                     .values
                     .iter()
                     .any(|(key, _)| holds(&node.children, key));
-            let placed: Vec<(usize, Value)> = node
+            let placed: Vec<(usize, Held)> = node
                 .values
                 .iter()
                 .filter_map(|(key, value)| {
@@ -596,16 +674,16 @@ fn table(body: Value) -> Result<Table> {
             let mut origins = vec![None; laid.width];
             let mut headed = false;
             for o in over.iter().filter(|o| !o.leading || o.at < first) {
-                cells[o.at].value = o.value.clone();
+                cells[o.at].held = o.value.clone();
                 origins[o.at] = Some(o.origin);
                 headed |= o.leading;
             }
             for (at, value) in placed {
-                cells[at].value = value;
+                cells[at].held = value;
                 origins[at] = (!node.children.is_empty()).then_some(origin);
             }
             for (n, mark) in node.marks.into_iter().enumerate() {
-                cells[laid.keys.len() + n].value = mark;
+                cells[laid.keys.len() + n].held = mark;
             }
             // A record told by the name over it stands beside the record
             // of that name, not under it.
@@ -648,13 +726,13 @@ fn table(body: Value) -> Result<Table> {
         "table rows must be as wide as the columns"
     );
     Ok(Table {
-        title: body.get("title").map(plain).filter(|t| !t.is_empty()),
+        title: body.get("title").map(Held::of).filter(Held::told),
         notes: body["notes"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(plain)
-            .filter(|note| !note.is_empty())
+            .map(Held::of)
+            .filter(Held::told)
             .collect(),
         headings,
         columns,
@@ -665,7 +743,7 @@ fn table(body: Value) -> Result<Table> {
 impl Table {
     /// The headings over the columns, none for a table of no heading
     /// record, whose columns only their names tell.
-    pub fn headed(&self) -> Option<Vec<String>> {
+    pub fn headed(&self) -> Option<Vec<Header>> {
         (!self.headings.is_empty()).then(|| self.headers())
     }
 
@@ -675,16 +753,16 @@ impl Table {
     /// in a table of several heading records (`4月 / 売上`); an upper heading
     /// over none is the one before it, as a heading merged over columns is
     /// written once. A column no heading is over is named by its name.
-    pub fn headers(&self) -> Vec<String> {
-        let text_over = |record: &[(String, Value)], column: &str| -> Option<String> {
+    pub fn headers(&self) -> Vec<Header> {
+        let over_column = |record: &[(String, Held)], column: &str| -> Option<Held> {
             record
                 .iter()
                 .find(|(key, _)| heading_over(key, column))
-                .map(|(_, value)| plain(value))
-                .filter(|text| !text.is_empty())
+                .map(|(_, held)| held.clone())
+                .filter(Held::told)
         };
         // The heading of each column and the heading record it is in.
-        let own: Vec<Option<(usize, String)>> = self
+        let own: Vec<Option<(usize, Held)>> = self
             .columns
             .iter()
             .map(|column| {
@@ -693,47 +771,73 @@ impl Table {
                 }
                 (0..self.headings.len())
                     .rev()
-                    .find_map(|at| Some((at, text_over(&self.headings[at], column)?)))
+                    .find_map(|at| Some((at, over_column(&self.headings[at], column)?)))
             })
             .collect();
+        // How many columns have each text over them.
+        let mut shared: std::collections::HashMap<String, usize> = Default::default();
+        for (_, held) in own.iter().flatten() {
+            *shared.entry(held.text()).or_default() += 1;
+        }
         self.columns
             .iter()
             .zip(&own)
             .map(|(column, own_heading)| {
-                let Some((at, text)) = own_heading else {
-                    return column.clone();
+                let Some((at, held)) = own_heading else {
+                    return Header {
+                        text: column.clone(),
+                        own: None,
+                    };
                 };
+                let text = held.text();
                 let mut parts: Vec<String> = vec![];
                 for record in &self.headings[..*at] {
-                    let over = text_over(record, column).or_else(|| {
-                        record
-                            .iter()
-                            .rev()
-                            .find(|(key, _)| by_column(heading_span(key).0, column).is_le())
-                            .map(|(_, value)| plain(value))
-                            .filter(|text| !text.is_empty())
-                    });
+                    let over = over_column(record, column)
+                        .map(|held| held.text())
+                        .or_else(|| {
+                            record
+                                .iter()
+                                .rev()
+                                .find(|(key, _)| by_column(heading_span(key).0, column).is_le())
+                                .map(|(_, held)| held.text())
+                                .filter(|text| !text.is_empty())
+                        });
                     if let Some(over) = over
                         && parts.last() != Some(&over)
-                        && over != *text
+                        && over != text
                     {
                         parts.push(over);
                     }
                 }
-                let shared = own
-                    .iter()
-                    .flatten()
-                    .filter(|(_, other)| other == text)
-                    .count()
-                    > 1;
-                parts.push(if shared {
-                    format!("{text}({column})")
+                if shared[&text] > 1 {
+                    parts.push(format!("{text}({column})"));
+                } else if parts.is_empty() {
+                    return Header {
+                        text,
+                        own: Some(held.clone()),
+                    };
                 } else {
-                    text.clone()
-                });
-                parts.join(" / ")
+                    parts.push(text);
+                }
+                Header {
+                    text: parts.join(" / "),
+                    own: None,
+                }
             })
             .collect()
+    }
+
+    /// The formulas of the table, each of which a new file holds as text: a
+    /// value repeated down the records it heads counts once.
+    fn formulas(&self) -> usize {
+        let described = self.title.iter().chain(&self.notes);
+        let headings = self.headings.iter().flatten().map(|(_, held)| held);
+        let cells = self.rows.iter().flat_map(|row| &row.cells);
+        described
+            .chain(headings)
+            .chain(cells.filter(|cell| !cell.repeated).map(|cell| &cell.held))
+            .filter(|held| held.formula)
+            .count()
     }
 }
 
@@ -744,9 +848,50 @@ pub struct Losses(Vec<(&'static str, &'static str, usize)>);
 
 impl Losses {
     fn add(&mut self, code: &'static str, message: &'static str) {
+        self.add_many(code, message, 1);
+    }
+
+    fn add_many(&mut self, code: &'static str, message: &'static str, count: usize) {
         match self.0.iter_mut().find(|(c, _, _)| *c == code) {
-            Some(found) => found.2 += 1,
-            None => self.0.push((code, message, 1)),
+            _ if count == 0 => {}
+            Some(found) => found.2 += count,
+            None => self.0.push((code, message, count)),
+        }
+    }
+
+    /// What every format leaves out of `block`, or holds otherwise. Markdown
+    /// (`markdown`) writes a formula as code, as the content holds it, and
+    /// names a picture; the others tell the pictures they place themselves.
+    fn add_block(&mut self, block: &Block, markdown: bool) {
+        let formulas = match block {
+            Block::Formula(_) => 1,
+            Block::Table(table) => table.formulas(),
+            _ => 0,
+        };
+        if !markdown {
+            self.add_many(
+                "formula_as_text",
+                "a formula is written as its text: the cells it names are not where the original has them",
+                formulas,
+            );
+        }
+        match block {
+            Block::Picture(picture) if markdown && picture.asset.is_some() => self.add(
+                "picture_left_out",
+                "a picture is named and not held in the Markdown; what is read of it is written",
+            ),
+            Block::Diagram(_) => self.add(
+                "diagram_as_text",
+                "the shapes of a diagram are written as a list of their texts and the lines joining them, not drawn",
+            ),
+            Block::Object("drawing") => {
+                self.add("drawing_left_out", "a drawing holding no text is left out")
+            }
+            Block::Object(_) => self.add(
+                "object_left_out",
+                "a chart or a picture the content reads nothing of is left out",
+            ),
+            _ => {}
         }
     }
 
@@ -780,6 +925,9 @@ pub fn write(document: &Document, format: &str, assets: &std::path::Path) -> Res
             FORMATS.join(", ")
         ),
     };
+    for block in document.pages.iter().flat_map(|page| &page.blocks) {
+        losses.add_block(block, format == "md");
+    }
     Ok(Written { bytes, losses })
 }
 
@@ -804,8 +952,41 @@ mod tests {
         table
             .rows
             .iter()
-            .map(|row| row.cells.iter().map(|cell| plain(&cell.value)).collect())
+            .map(|row| row.cells.iter().map(|cell| cell.held.text()).collect())
             .collect()
+    }
+
+    fn heads(table: &Table) -> Vec<String> {
+        table.headers().into_iter().map(|head| head.text).collect()
+    }
+
+    /// The columns the operations move are named by the letters they have
+    /// then, in their order, whatever holds their keys.
+    #[test]
+    fn a_table_names_its_columns_where_the_operations_leave_them() {
+        // D is moved before B, and a column is inserted at the end.
+        let letters = [("D", "B"), ("B", "C"), ("C", "D"), ("add-1", "E")]
+            .map(|(key, letter)| (key, letter.to_owned()));
+        let mut body = json!({"columns":[{"A":"品","B:C":"数"},{"B":"今","C":"次"}],
+        "rows":[{"A":"甲","marks":["△"],"children":[
+            {"B":1,"C(物理名)":"next","D":3,"add-1":"新"}]}]});
+        name_columns(&mut body, &letters.into_iter().collect());
+        assert_eq!(
+            body,
+            json!({"columns":[{"A":"品","C:D":"数"},{"C":"今","D":"次"}],
+            "rows":[{"A":"甲","marks":["△"],"children":[
+                {"C":1,"D(物理名)":"next","B":3,"E":"新"}]}]})
+        );
+        let mut single = json!({"columns":{"A":"品","B":"数"},"rows":[{"A":"甲","B":1,"D":2}]});
+        name_columns(
+            &mut single,
+            &[("D", "B".to_owned()), ("B", "C".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        let table = table_of(single);
+        assert_eq!(heads(&table), ["品", "B", "数"]);
+        assert_eq!(texts(&table), [["甲", "2", "1"]]);
     }
 
     #[test]
@@ -814,7 +995,7 @@ mod tests {
             {"A":"ヘッダ","children":[{"B":"得意先コード","C":"CHAR(5)"},{"B":"得意先名"}]},
             {"A":"明細","children":[{"B":"数量","C":"NUMBER(7)"}]}]}));
         assert_eq!(table.columns, ["A", "B", "C"]);
-        assert_eq!(table.headers(), ["区分", "項目名", "型"]);
+        assert_eq!(heads(&table), ["区分", "項目名", "型"]);
         assert_eq!(
             texts(&table),
             [
@@ -857,30 +1038,12 @@ mod tests {
         let table = table_of(json!({"columns":{"A":"作業","B":"工数"},"rows":[
             {"A":"設計","B":10,"children":[{"A":"基本設計","B":4,"marks":["+"]}]}]}));
         assert_eq!(table.columns, ["A", "B", ""]);
-        assert_eq!(table.headers(), ["作業", "工数", ""]);
+        assert_eq!(heads(&table), ["作業", "工数", ""]);
         assert_eq!(texts(&table), [["設計", "10", ""], ["基本設計", "4", "+"]]);
         assert_eq!(
             table.rows.iter().map(|row| row.depth).collect::<Vec<_>>(),
             [0, 1]
         );
-    }
-
-    #[test]
-    fn formulas_filled_down_and_blank_records_are_written_out() {
-        let table = table_of(json!({"columns":{"A":"数量","B":"金額"},"rows":[
-            {"A":1,"B":"=A2*$B$1","fill_down":{"B":4}},
-            {"A":2},
-            {"blank_records":2}]}));
-        assert_eq!(
-            texts(&table),
-            [
-                ["1", "=A2*$B$1"],
-                ["2", "=A3*$B$1"],
-                ["", "=A4*$B$1"],
-                ["", "=A5*$B$1"]
-            ]
-        );
-        assert!(table.rows[3].cells[1].formula());
     }
 
     #[test]
@@ -893,7 +1056,7 @@ mod tests {
         );
         assert_eq!(table.columns, ["A", "B", "C", "D", "E", "AA"]);
         assert_eq!(
-            table.headers(),
+            heads(&table),
             ["備考(A)", "名前", "備考(C)", "D", "空", "AA"]
         );
         assert_eq!(texts(&table), [["a", "n", "c", "d", "", "z"]]);
@@ -901,7 +1064,7 @@ mod tests {
         let merged = table_of(json!({"columns":{"B:C":"データ項目ID","D":"データ項目"},
             "rows":[{"B":"003","C":"00001","D":"市区町村コード"}]}));
         assert_eq!(
-            merged.headers(),
+            heads(&merged),
             ["データ項目ID(B)", "データ項目ID(C)", "データ項目"]
         );
         // An upper heading is over the columns it spans, or else over those
@@ -910,12 +1073,12 @@ mod tests {
             json!({"columns":[{"A:B":"4月","C":"5月"},{"A":"売上","B":"原価","C":"計"}],
             "rows":[{"A":1,"B":2,"C":3}]}),
         );
-        assert_eq!(upper.headers(), ["4月 / 売上", "4月 / 原価", "5月 / 計"]);
+        assert_eq!(heads(&upper), ["4月 / 売上", "4月 / 原価", "5月 / 計"]);
         let unspanned = table_of(
             json!({"columns":[{"A":"4月","C":"5月"},{"A":"売上","B":"原価","C":"計"}],
             "rows":[{"A":1,"B":2,"C":3}]}),
         );
-        assert_eq!(unspanned.headers(), upper.headers());
+        assert_eq!(heads(&unspanned), heads(&upper));
         // A value under a heading stacked in its column is of that column,
         // which the lower heading heads; a column headed only above is
         // headed by that.
@@ -923,7 +1086,7 @@ mod tests {
             "rows":[{"B":1,"C":"受注番号"},{"C(物理名)":"ORDER_NO"}]}));
         assert_eq!(stacked.columns, ["B", "C"]);
         assert_eq!(texts(&stacked), [["1", "受注番号"], ["", "ORDER_NO"]]);
-        assert_eq!(stacked.headers(), ["No", "論理名 / 物理名"]);
+        assert_eq!(heads(&stacked), ["No", "論理名 / 物理名"]);
     }
 
     #[test]
@@ -984,6 +1147,7 @@ mod tests {
                 hidden: false,
                 blocks: vec![Block::Picture(Box::new(read)), Block::Diagram(diagram)],
             }],
+            date1904: false,
         }
     }
 
@@ -1204,6 +1368,21 @@ mod tests {
                 "{expected:?} is not in\n{linked}"
             );
         }
+        // What Markdown holds otherwise is told as of the other formats.
+        let mut left = pictured("a.png");
+        left.pages[0]
+            .blocks
+            .extend([Block::Object("drawing"), Block::Object("chart")]);
+        let written = write(&left, "md", std::path::Path::new("")).unwrap();
+        assert_eq!(
+            codes(&written),
+            [
+                "picture_left_out",
+                "diagram_as_text",
+                "drawing_left_out",
+                "object_left_out"
+            ]
+        );
         // Without the folder a picture is named and not linked.
         let unlinked = markdown(&document, None);
         assert!(unlinked.contains("*（図: a.png）*\n"), "{unlinked}");

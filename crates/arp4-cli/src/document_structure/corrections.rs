@@ -22,7 +22,7 @@ pub(super) fn validate_journal(journal: &Value) -> Result<()> {
     });
     let errors: Vec<_> = VALIDATOR
         .iter_errors(journal)
-        .map(|e| e.to_string())
+        .map(|error| crate::data::Violation::told(&error))
         .collect();
     ensure!(
         errors.is_empty(),
@@ -411,6 +411,11 @@ pub(super) fn record(
     let checked = Structure::from_value(structure.clone())?;
     let extraction_hash = crate::extraction::hash(extraction)?;
     validate_hashed(root, extraction, &extraction_hash, &checked, true)?;
+    for region in array(&structure["regions"])? {
+        if lost_image(root, region)?.is_none() {
+            png(root, string(&region["image"])?)?;
+        }
+    }
     let typed = inferred(root, extraction, &extraction_hash)?.elements;
     let defaults = Defaults::of(&typed);
     let inferred: Vec<Value> = typed.iter().map(Element::to_value).collect();

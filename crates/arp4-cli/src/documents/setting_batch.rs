@@ -46,6 +46,15 @@ impl CellSetting {
         }
     }
 
+    /// Whether the merges of the sheet decide what the edit is of.
+    fn meets_merges(&self) -> bool {
+        match self {
+            CellSetting::Format(edit) => edit.takes_whole_merges(),
+            CellSetting::Object(edit) => edit.kind != "make_table",
+            CellSetting::Copy(_) => true,
+        }
+    }
+
     /// Whether the edit gives cells values.
     pub fn pastes(&self) -> bool {
         matches!(self, CellSetting::Copy(edit) if edit.values)
@@ -56,9 +65,10 @@ impl CellSetting {
     fn settings(&self, operation: &mut Value, sheets: &excel::SheetNames) -> Result<()> {
         match self {
             CellSetting::Format(edit) => edit.settings(operation),
-            CellSetting::Object(edit) => edit.settings(operation, sheets),
-            CellSetting::Copy(_) => Ok(()),
+            CellSetting::Object(edit) => return edit.settings(operation, sheets),
+            CellSetting::Copy(edit) => edit.mark(operation),
         }
+        Ok(())
     }
 }
 
@@ -213,11 +223,12 @@ impl SettingBatch {
         if let CellSetting::Copy(copy) = edit {
             copy.copies()?;
         }
-        if header.reason.trim().is_empty() {
+        if crate::data::blank(header.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         if !self.sheets.contains_key(header.sheet) {
-            return Err(format_edit::sheet_not_found(header.sheet, &self.names));
+            let names = self.names.clone();
+            return Err(Rejection(missing_sheet(header.sheet, names, self.known.values())).into());
         }
         let mut number = self.numbered.get(header.prefix).copied().unwrap_or(0);
         let op_id = match header.id {
@@ -241,25 +252,28 @@ impl SettingBatch {
                 let dir = store.structure_dir(&self.id, self.proposal)?;
                 let inspected = store.open_for_operations(&dir, header.kind, None)?;
                 self.read(&dir, &inspected, header.sheet, copy.values)?;
+                store.leave(&dir, inspected);
             }
             let found = self.places[header.sheet].place(copy)?;
             operation["range"] = json!(found.range);
             operation["to"] = json!(found.to);
             place = Some(found);
-        } else if let CellSetting::Format(format) = edit
-            && format.takes_whole_merges()
-        {
+        } else if edit.meets_merges() {
             if !self.places.contains_key(header.sheet) {
                 let dir = store.structure_dir(&self.id, self.proposal)?;
                 let inspected = store.open_for_operations(&dir, header.kind, None)?;
                 self.read(&dir, &inspected, header.sheet, false)?;
+                store.leave(&dir, inspected);
             }
-            widened = format_edit::widen(
-                format,
-                &mut operation,
-                self.known.get(&op_id),
-                &self.places[header.sheet],
-            )?;
+            let places = &self.places[header.sheet];
+            let existing = self.known.get(&op_id);
+            match edit {
+                CellSetting::Format(format) => {
+                    widened = format_edit::widen(format, &mut operation, existing, places)?;
+                }
+                CellSetting::Object(object) => object.ensure_shown(&operation, existing, places)?,
+                CellSetting::Copy(_) => {}
+            }
         }
         if !matches!(edit, CellSetting::Copy(_))
             && edit.reads()
@@ -275,17 +289,14 @@ impl SettingBatch {
             return format_edit::recorded_again(existing, &operation).map(Some);
         }
         let sheet = &self.sheets[header.sheet];
-        validate(
-            "mappings",
-            &json!({"schema_version":"1","operations":[operation]}),
-        )
-        .and_then(|()| {
-            parsed(
-                std::slice::from_ref(&operation),
-                std::slice::from_ref(sheet),
-            )
-        })
-        .map_err(|error| rejection("invalid_operation", format!("{error:#}")))?;
+        validate_operation(&operation)
+            .and_then(|()| {
+                parsed(
+                    std::slice::from_ref(&operation),
+                    std::slice::from_ref(sheet),
+                )
+            })
+            .map_err(|error| rejection("invalid_operation", format!("{error:#}")))?;
         let mut report = json!({"operation":operation,"state":"written"});
         if let CellSetting::Format(edit) = edit
             && let Some(warning) = wider_than(&self.widths, edit)?
@@ -369,13 +380,12 @@ fn operations(waiting: &[Waiting]) -> Vec<Value> {
 
 /// What only the trial write tells of the edits of a request: the texts it
 /// estimates cut off, the dates written as numbers, the formulas kept as
-/// text, the formats merged and the fonts inserted rows take too.
-const NOTICES: [&str; 5] = [
+/// text and the formats merged.
+const NOTICES: [&str; 4] = [
     "layout_warnings",
     "converted",
     "formula_texts",
     "merged_formats",
-    "shared_fonts",
 ];
 
 /// Gives the notices of `report` on the edits of several commands, whose
@@ -441,6 +451,7 @@ impl Store {
         {
             batch.read(&dir, &inspected, &copy.sheet, copy.values)?;
         }
+        self.leave(&dir, inspected);
         Ok(batch)
     }
 
@@ -519,12 +530,13 @@ impl Store {
         let (mut starts, mut commands) = (vec![], vec![]);
         for (index, edit) in waiting.iter().enumerate() {
             if !edit.pasted.edits.is_empty() {
-                starts.push((edits.len(), edit.reason.as_str()));
+                let operation = edit.operation.as_ref().and_then(|o| o["id"].as_str());
+                starts.push((edits.len(), edit.reason.as_str(), operation));
                 commands.push((edits.len(), index));
                 edits.extend(edit.pasted.edits.iter().cloned());
             }
         }
-        if let Some((_, reason)) = starts.first() {
+        if let Some((_, reason, _)) = starts.first() {
             let request = json!({"base":inspected.fingerprint,
                 "source_sha256":inspected.meta["source"]["sha256"],"actor":ACTOR,
                 "reason":reason,"edits":edits});
@@ -549,8 +561,7 @@ impl Store {
         let checked = self.try_operations(&dir, &planned)?;
         if !dry_run {
             self.commit(&dir, &planned, &inspected.fingerprint)?;
-            let row = self.state_of(&batch.id, &dir, Ok(checked));
-            self.remember_state(&batch.id, &dir, &row);
+            self.written(&batch.id, &dir, checked);
         }
         Ok(vec![])
     }
@@ -568,6 +579,7 @@ mod tests {
             to: to.into(),
             formats,
             values,
+            objects: true,
             id: None,
             reason: format!("{range} → {to}"),
             base: None,
@@ -675,13 +687,16 @@ mod tests {
                     )
                 })
                 .collect();
-            let apart = Project::workbook(&book);
-            if round % 3 == 0 {
-                apart
-                    .insert_rows("rows", Position::After("r2".into()), 2)
-                    .unwrap();
-            }
-            let start = apart.files();
+            let begun = || {
+                let project = Project::workbook(&book);
+                if round % 3 == 0 {
+                    project
+                        .insert_rows("rows", Position::After("r2".into()), 2)
+                        .unwrap();
+                }
+                project
+            };
+            let apart = begun();
             let one_by_one: Vec<String> = edits
                 .iter()
                 .map(|edit| {
@@ -693,13 +708,19 @@ mod tests {
                 .collect();
             // Those a trial write refuses are left out in turn, as a script
             // that catches the refusal is run again.
-            let batched = Project::workbook(&book);
+            let batched = begun();
             let mut without = BTreeMap::new();
             let told = loop {
-                batched.store.restore_files(BOOK, false, &start).unwrap();
-                match together(&batched.store, &edits, &without) {
-                    Ok(told) => break told,
-                    Err((place, code)) => {
+                let mut refused = None;
+                let told = batched.store.edits_as_one(BOOK, false, false, |_| {
+                    together(&batched.store, &edits, &without).map_err(|(place, code)| {
+                        refused = Some((place, code.clone()));
+                        anyhow::anyhow!(code)
+                    })
+                });
+                match refused {
+                    None => break told.unwrap(),
+                    Some((place, code)) => {
                         assert!(without.insert(place, code).is_none());
                     }
                 }
@@ -795,7 +816,10 @@ mod tests {
                 underline: None,
                 fill: None,
                 number_format: None,
-                borders: borders.iter().map(|b| (*b).to_owned()).collect(),
+                borders: borders
+                    .iter()
+                    .map(|b| option_values::border(b).unwrap())
+                    .collect(),
                 row_height: None,
                 column_width: None,
                 merge,

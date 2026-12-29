@@ -251,7 +251,7 @@ pub fn parse_slide_operations(
         let id = string(&value["id"])?;
         identifier(id)?;
         ensure!(
-            !string(&value["reason"])?.trim().is_empty(),
+            !crate::data::blank(string(&value["reason"])?),
             "operation reason required"
         );
         let position = || match (value["after"].as_str(), value["before"].as_str()) {

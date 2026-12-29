@@ -32,7 +32,7 @@ pub fn convert(document: &Path, stage: &Path, timeout: u64) -> Result<Vec<u8>> {
         "rendering a {name} document requires Windows and desktop {name}"
     );
     let source = stage.join(format!("document.{format}"));
-    fs::copy(document, &source)?;
+    crate::data::copy_original(document, &source)?;
     let output = stage.join("document.pdf");
     let request = stage.join("request.json");
     let text = |path: &Path| path.to_str().map(String::from).context("non-Unicode path");

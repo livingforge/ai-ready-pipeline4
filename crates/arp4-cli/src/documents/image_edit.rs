@@ -24,12 +24,7 @@ impl Store {
     /// proposal of `id`, once a trial write of every operation succeeds.
     pub fn add_image(&self, id: &str, proposal: bool, edit: &ImageRequest) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -47,13 +42,8 @@ impl Store {
                 "images are added to Excel workbooks here; use documents shapes add-picture for PowerPoint slides",
             ));
         }
-        if !inspected.source_current {
-            return Err(rejection(
-                "source_changed",
-                "the original changed or is missing; re-import it before adding images",
-            ));
-        }
-        if edit.reason.trim().is_empty() {
+        self.ensure_editable(&inspected)?;
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         let mappings_path = dir.join("mappings.yml");
@@ -85,13 +75,9 @@ impl Store {
             return Err(Rejection(json!({"code":"operation_id_conflict","message":format!("operation {op_id} is already recorded with other settings; choose another --id, or omit --id to have one generated"),"recorded":existing})).into());
         }
         let sheets = &inspected.extraction.sheets;
-        if !sheets
-            .iter()
-            .any(|sheet| sheet["name"] == edit.sheet.as_str())
-        {
-            let names: Vec<_> = sheets.iter().map(|sheet| sheet["name"].clone()).collect();
-            return Err(Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {} in this workbook",edit.sheet),"sheets":names})).into());
-        }
+        ensure_sheet(&inspected, &edit.sheet)?;
+        validate_operation(&operation)
+            .map_err(|error| rejection("invalid_image", format!("{error:#}")))?;
         let mut values = recorded.clone();
         values.push(operation.clone());
         validate(
@@ -99,31 +85,32 @@ impl Store {
             &json!({"schema_version":"1","operations":values}),
         )
         .map_err(|error| rejection("invalid_image", format!("{error:#}")))?;
-        let images = excel::parse_image_operations(&values, sheets)
+        let assets = operation_assets(&values, sheets)
             .map_err(|error| rejection("invalid_image", format!("{error:#}")))?;
-        let assets: Vec<String> = images.iter().map(|o| o.asset.clone()).collect();
         let assets = self
             .image_assets(&dir, &assets)
             .map_err(|error| rejection("invalid_asset", format!("{error:#}")))?;
         // Every operation is written once to a scratch copy, which places the
         // picture the way export will.
-        let source = under(&self.root, source_path)?;
-        let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
-        let preview = stage
-            .path()
-            .join(source.file_name().context("missing filename")?);
-        Source::open(&source)?
-            .patch(
-                &preview,
-                &Edits {
-                    operations: &values,
-                    changes: &[],
-                    formulas: &[],
-                    fonts: &[],
-                    assets: &assets,
-                },
-            )
-            .map_err(|error| rejection("invalid_image", format!("{error:#}")))?;
+        if !self.tried_later() {
+            let source = under(&self.root, source_path)?;
+            let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
+            let preview = stage
+                .path()
+                .join(source.file_name().context("missing filename")?);
+            Source::open(&source)?
+                .patch(
+                    &preview,
+                    &Edits {
+                        operations: &values,
+                        changes: &[],
+                        formulas: &[],
+                        fonts: &[],
+                        assets: &assets,
+                    },
+                )
+                .map_err(|error| rejection("invalid_image", format!("{error:#}")))?;
+        }
         mappings["operations"] = Value::Array(values);
         let mut planned = Planned::new();
         planned.insert(
@@ -142,10 +129,7 @@ impl Store {
         self.commit(&dir, &planned, &inspected.fingerprint)?;
         report["state"] = json!("written");
         report["content"] = json!(result.fingerprint);
-        // The written content was inspected above; its status is made from
-        // that inspection rather than by inspecting the document again.
-        let row = self.state_of(id, &dir, Ok(result));
-        self.remember_state(id, &dir, &row);
+        self.written(id, &dir, result);
         Ok(report)
     }
 }

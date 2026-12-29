@@ -23,7 +23,7 @@ pub(super) struct IndexedInput {
 }
 
 impl IndexedInput {
-    fn get(&self) -> crate::specifications::Indexed<'_> {
+    pub(super) fn get(&self) -> crate::specifications::Indexed<'_> {
         self.index.of(&self.input)
     }
 }
@@ -45,7 +45,13 @@ pub(super) fn validate_usage(value: &Value) -> Result<()> {
         &crate::semantic_contract::workflow_report_schemas()["usage"],
         value,
     )?;
-    ensure!(errors.is_empty(), "invalid measured usage: {errors:?}");
+    if !errors.is_empty() {
+        return Err(crate::data::Rejection(json!({"code":"invalid_usage",
+            "message":"the usage file does not have the form of measured usage",
+            "diagnostics":errors,
+            "next_action":"Write {\"reported_cost_usd\":0.25,\"usage\":{\"input_tokens\":100,\"output_tokens\":20}} with the measured values, and leave out those not measured."}))
+        .into());
+    }
     Ok(())
 }
 
@@ -130,7 +136,7 @@ impl Workflow {
             "a provider run keeps the token usage its provider reported"
         );
         ensure!(
-            !actor.trim().is_empty() && !reason.trim().is_empty(),
+            !crate::data::blank(actor) && !crate::data::blank(reason),
             "a declared cost requires an actor and a reason"
         );
         let id = self.recorded_task_id(task)?;
@@ -222,11 +228,11 @@ impl Workflow {
                     .is_some_and(|code| code.contains("quantity"))
             })
             .collect();
-        Ok(
-            json!({"checked":true,"coverage":{"before":before,"after":after},
+        let mut check = json!({"checked":true,"coverage":{"before":before,"after":after},
             "quantity":{"passed":quantity_diagnostics.is_empty(),"diagnostics":quantity_diagnostics},
-            "independent_semantic_review":"required","meaning":"Coverage checks quoted non-whitespace characters, not completeness or correctness of claims."}),
-        )
+            "independent_semantic_review":"required","meaning":"Coverage checks quoted non-whitespace characters, not completeness or correctness of claims."});
+        self.name_sources(&mut check)?;
+        Ok(check)
     }
 
     /// The `modules` a reply artifact declares, read once per artifact.
@@ -309,7 +315,7 @@ impl Workflow {
     }
 
     /// The workflow input with its index, read once in this process.
-    fn indexed_input(&self) -> Result<Rc<IndexedInput>> {
+    pub(super) fn indexed_input(&self) -> Result<Rc<IndexedInput>> {
         if let Some((digest, input)) = &self.validation_cache.borrow().input
             && *digest == self.state.input
         {
@@ -419,10 +425,9 @@ impl Workflow {
     }
 
     /// Record diagnostic progress; true when the same diagnostics survived three waves.
-    pub(super) fn quality_progress(&mut self, issues: &Value) -> Result<bool> {
-        let mut signature: Vec<String> = arr(issues)?
+    pub(super) fn quality_progress(&mut self, issues: &[Value]) -> Result<bool> {
+        let mut signature: Vec<String> = issues
             .iter()
-            .filter(|i| i["code"] != "missing_semantic_audit")
             .map(|i| json!([i["code"], i["item"], i["items"], i["source"]]).to_string())
             .collect();
         if let Some(findings) = self.state.findings.as_array() {
@@ -450,7 +455,7 @@ impl Workflow {
         }
         let repeated = count.saturating_sub(1);
         self.state.quality = json!({"fingerprints":fingerprints,"fingerprint":digest,"round":round,"issue_count":signature.len(),"unchanged_rounds":repeated,
-            "previous_issue_count":previous["issue_count"],"diagnostics":self.store.put_json(issues)?});
+            "previous_issue_count":previous["issue_count"],"diagnostics":self.store.put_json(&json!(issues))?});
         Ok(repeated >= MOST_UNCHANGED_ROUNDS)
     }
 
@@ -526,6 +531,7 @@ impl Workflow {
     /// Object digests stay in state.json; rejection text is shown as diagnostics.
     pub(super) fn history(&self) -> Result<Value> {
         let mut history = self.provenance()?;
+        self.name_sources(&mut history["quality"])?;
         history["notices"] = self.notices();
         let refs = TaskRefs::new(&self.state.tasks);
         let mut numbers = BTreeMap::<String, usize>::new();
@@ -556,9 +562,9 @@ impl Workflow {
                         row[key] = value.clone();
                     }
                 }
-                if let Some(error) = entry["error"].as_str() {
-                    row["diagnostics"] =
-                        serde_json::from_str(error).unwrap_or_else(|_| json!({"message":error}));
+                let error = interaction::recorded_error(entry);
+                if !error.is_null() {
+                    row["diagnostics"] = error;
                 }
                 row
             })
@@ -642,7 +648,7 @@ impl Workflow {
                     "advance (apply the saved reply locally; no provider call)"
                 }
                 TaskState::Complete if task.stage == Stage::Extract => {
-                    "Saved; waiting for remaining tasks. To correct this extraction, use update --reply <corrected-extraction.json>."
+                    "Saved; waiting for remaining tasks. To correct this extraction, use update --reply <corrected.json>: this task's whole reply again, with document and packet as in read --task <task_ref> --pointer reply_template."
                 }
                 TaskState::Complete => {
                     "Saved; waiting for remaining tasks before advance can apply this reply."
@@ -662,10 +668,10 @@ impl Workflow {
             })
             .collect();
         if self.state.status == WorkflowStatus::NeedsDecision {
-            actions.push(json!({"action":"Open issues remain after repair and independent review. Read draft/open-issues.json and draft/design.draft.md in the workflow root. To correct the extraction use update --reply <corrected-extraction.json> on the same root; otherwise the draft stands and formal export stays unavailable. Do not edit state.json."}));
+            actions.push(json!({"action":"Open issues remain after repair and independent review. Read draft/open-issues.json and draft/design.draft.md in the workflow root. To correct an extraction, copy replies/<document>.json in the workflow root (the current extraction, with the repairs and links made in this run), correct the copy, and use update --reply <copy> on the same root: it replaces the whole extraction, and updated in the response lists what it changed. Otherwise the draft stands and formal export stays unavailable. Do not edit state.json."}));
         }
         if self.state.status == WorkflowStatus::Blocked && actions.is_empty() {
-            actions.push(json!({"action":"Inspect blocked diagnostics and concerns; update --reply <corrected-extraction.json> or update --regions <regions.json>. Keep the same root. Do not edit state.json."}));
+            actions.push(json!({"action":"Inspect blocked diagnostics and concerns; update --reply <corrected copy of replies/<document>.json in the workflow root> or update --regions <regions.json>. Keep the same root. Do not edit state.json."}));
         }
         json!(actions)
     }

@@ -21,6 +21,7 @@ mod screen;
 mod svg;
 
 use crate::document_source::page_layout::unspaced;
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 /// A word read in a picture: its text, where it stands
@@ -91,6 +92,61 @@ pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
         .strip_prefix(b"IHDR")?;
     let number = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
     Some((number(0)?, number(4)?))
+}
+
+/// Checks that `bytes` are a whole PNG picture: its chunks, the header
+/// first, follow one another as written to the end chunk, and their data can
+/// hold the pixels the header states. The pixels themselves are not read.
+pub(crate) fn check_png(bytes: &[u8]) -> Result<()> {
+    let mut rest = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .context("image asset is not a PNG")?;
+    let cut =
+        "image asset is a damaged PNG: it is cut off or changed; save the picture as a PNG again";
+    // The bytes of the pixels, a line having a byte before them.
+    let mut needed: Option<u64> = None;
+    let mut data = 0u64;
+    loop {
+        let (length, after) = rest.split_first_chunk::<4>().context(cut)?;
+        let length = usize::try_from(u32::from_be_bytes(*length))?;
+        let (chunk, after) = after
+            .split_at_checked(length.checked_add(4).context(cut)?)
+            .context(cut)?;
+        let (stated, after) = after.split_first_chunk::<4>().context(cut)?;
+        rest = after;
+        let (kind, body) = chunk.split_at(4);
+        // Readers leave out a damaged chunk they need not know.
+        if kind[0].is_ascii_uppercase() {
+            let mut sum = flate2::Crc::new();
+            sum.update(chunk);
+            ensure!(sum.sum() == u32::from_be_bytes(*stated), cut);
+        }
+        match (kind, needed) {
+            (b"IHDR", None) => {
+                let (width, height) = png_size(bytes)
+                    .filter(|(width, height)| *width > 0 && *height > 0)
+                    .context("image asset is a PNG without a width and height")?;
+                let samples = match body.get(9) {
+                    Some(0 | 3) => 1,
+                    Some(4) => 2,
+                    Some(2) => 3,
+                    Some(6) => 4,
+                    _ => bail!(cut),
+                };
+                let bits = u64::from(*body.get(8).context(cut)?) * samples;
+                let line = (u64::from(width) * bits).div_ceil(8) + 1;
+                needed = Some(line.saturating_mul(u64::from(height)));
+            }
+            (_, None) => bail!(cut),
+            (b"IDAT", _) => data += body.len() as u64,
+            (b"IEND", Some(needed)) => {
+                // Deflate makes at most 1,032 bytes of one.
+                ensure!(data > 0 && needed <= data.saturating_mul(1032), cut);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The width and height a JPEG file states, in pixels: those of its first

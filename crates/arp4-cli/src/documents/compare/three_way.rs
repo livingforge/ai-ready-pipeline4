@@ -150,10 +150,17 @@ impl<'v> Side<'v> {
     fn counts(&mut self, at: usize, cell: usize) -> Result<bool> {
         let change = self.change(at);
         let sheet = change["sheet"].as_str().unwrap_or_default().to_owned();
-        let (column, row) = excel::coordinate(string(&change["cells"][cell][0])?)?;
+        let address = string(&change["cells"][cell][0])?.to_owned();
+        self.follows_on(&sheet, &address)
+    }
+
+    /// Whether a cell is one more than the cell above it, or one less than
+    /// that below it.
+    fn follows_on(&mut self, sheet: &str, address: &str) -> Result<bool> {
+        let (column, row) = excel::coordinate(address)?;
         let mut number = |row: u32| -> Result<Option<i64>> {
             let address = format!("{}{row}", excel::column_name(column)?);
-            let held = self.held(&sheet, &address);
+            let held = self.held(sheet, &address);
             Ok(held.and_then(|held| held.trim_matches('"').parse().ok()))
         };
         let Some(own) = number(row)? else {
@@ -249,6 +256,7 @@ impl<'v> ThreeWay<'v> {
     /// Puts the changes of the two side by side.
     fn run(&mut self) -> Result<()> {
         self.sheets();
+        self.rewritten()?;
         self.columns()?;
         self.removed()?;
         self.cells()?;
@@ -372,6 +380,100 @@ impl<'v> ThreeWay<'v> {
                 }
             }
         }
+    }
+
+    /// Pairs a row one wrote anew in its place with the row the other removed
+    /// and the one it added, where both hold the same: which of the two a
+    /// comparison tells depends on what else changed around the row.
+    fn rewritten(&mut self) -> Result<()> {
+        for turned in [false, true] {
+            let (one, other) = match turned {
+                false => (&mut self.a, &mut self.b),
+                true => (&mut self.b, &mut self.a),
+            };
+            let mut removed = HashMap::default();
+            for at in other.of(&["row_removed"]) {
+                let change = other.change(at);
+                if !change["columns"].is_string() {
+                    removed.insert((other.sheet(change), change["row"].as_u64()), at);
+                }
+            }
+            let mut written = vec![];
+            for at in one.of(&["row_changed"]) {
+                let change = one.change(at);
+                let row = change["row_before"].as_u64().or(change["row"].as_u64());
+                if let Some(gone) = removed.remove(&(one.sheet(change), row)) {
+                    written.push((at, gone));
+                }
+            }
+            if written.is_empty() {
+                continue;
+            }
+            // The texts of a row, its numbers left out: rows are numbered anew.
+            let texts = |held: &[Option<String>]| -> Option<Vec<Option<String>>> {
+                let number = |held: &str| held.trim_matches('"').parse::<f64>().is_ok();
+                let text = |held: &Option<String>| held.clone().filter(|held| !number(held));
+                let texts: Vec<Option<String>> = held.iter().map(text).collect();
+                texts.iter().any(Option::is_some).then_some(texts)
+            };
+            let mut added: HashMap<_, Vec<usize>> = HashMap::default();
+            for at in other.of(&["row_added"]).into_iter().rev() {
+                if let Some(texts) = texts(&other.listed(at)) {
+                    let sheet = other.sheet(other.change(at));
+                    added.entry((sheet, texts)).or_default().push(at);
+                }
+            }
+            let sheets = &one.version.sheets;
+            let all: Vec<usize> = (0..sheets.len()).collect();
+            let mut rows_of: HashMap<(&str, u64), Row<'_>> = HashMap::default();
+            for row in rows(sheets, &all)? {
+                let name = sheets[row.sheet]["name"].as_str().unwrap_or_default();
+                rows_of.insert((name, u64::from(row.row)), row);
+            }
+            for (at, gone) in written {
+                let change = one.change(at);
+                let base = one.sheet(change);
+                let sheet = change["sheet"].as_str().unwrap_or_default().to_owned();
+                let number = change["row"].as_u64().unwrap_or_default();
+                let Some(row) = rows_of.get(&(sheet.as_str(), number)) else {
+                    continue;
+                };
+                let ours: Vec<Option<String>> =
+                    row.cells.iter().map(|(_, cell)| Some(key(*cell))).collect();
+                let Some(texts) = texts(&ours) else {
+                    continue;
+                };
+                let Some(places) = added.get_mut(&(base, texts)) else {
+                    continue;
+                };
+                let Some(new) = places.pop() else { continue };
+                let theirs = other.listed(new);
+                let mut same = true;
+                for (cell, (_, own)) in row.cells.iter().enumerate() {
+                    same &= ours[cell] == theirs[cell]
+                        || (one.follows_on(&sheet, own.address())? && other.counts(new, cell)?);
+                }
+                if !same {
+                    places.push(new);
+                    continue;
+                }
+                let made = [other.changes[gone].take(), other.changes[new].take()];
+                let made = made.into_iter().flatten();
+                let Some(change) = one.changes[at].take() else {
+                    continue;
+                };
+                if turned {
+                    let cells = change["changes"].as_array().into_iter().flatten();
+                    let cells = cells.map(|cell| cell_named(&change["sheet"], cell));
+                    self.agreed.extend(cells);
+                    self.both.extend(made);
+                } else {
+                    self.agreed.extend(made.map(|change| change.to_string()));
+                    self.both.push(change);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The cells one changed in the rows or columns the other removed.

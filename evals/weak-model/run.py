@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from pathlib import Path
 
@@ -164,10 +165,11 @@ def git(project, *args):
     )
 
 
-def prepare(case, project, arp4, competing_skills=()):
+def prepare(case, project, arp4, competing_skills=(), custom_agents=None):
     project.mkdir(parents=True)
     shutil.copy2(arp4, project / "arp4.exe")
-    run_arp4(project, "skills", "install", "--agent", "claude")
+    agents = ["--custom-agents", custom_agents] if custom_agents else []
+    run_arp4(project, "skills", "install", "--agent", "claude", *agents)
     for skill in competing_skills:
         shutil.copytree(skill, project / ".claude" / "skills" / skill.name)
     for fixture in case["fixtures"]:
@@ -183,6 +185,31 @@ def prepare(case, project, arp4, competing_skills=()):
         git(project, "init", "-q")
         git(project, "add", "-A")
         git(project, "commit", "-q", "-m", "Evaluation baseline")
+
+
+TEMPLATES = {}
+TEMPLATES_LOCK = threading.Lock()
+
+
+def place_prepared(case, project, work_root, options):
+    """Puts the case's prepared project at `project`: prepared once, copied for each run.
+
+    Importing the originals takes most of a run's preparation and gives the same
+    files each time. The copy keeps the files' times, which the search index is
+    checked against.
+    """
+    with TEMPLATES_LOCK:
+        lock = TEMPLATES.setdefault(case["id"], threading.Lock())
+    template = work_root / f"prepared-{case['id']}"
+    with lock:
+        if not template.is_dir():
+            building = work_root / f"preparing-{case['id']}"
+            prepare(case, building, options.arp4, options.competing_skills, options.custom_agents)
+            building.rename(template)
+    # The program is large and no run writes it: a link does for a copy.
+    shutil.copytree(template, project, ignore=lambda folder, names: (
+        {"arp4.exe"} if Path(folder) == template else set()))
+    os.link(template / "arp4.exe", project / "arp4.exe")
 
 
 def load_script(script, name):
@@ -292,6 +319,7 @@ def reference_failures(case, analysis):
         Path(name).name
         for name in analysis.get("references_read", [])
         if name.replace("\\", "/").split("/", 1)[0].startswith("arp4")
+        and not name.endswith("SKILL.md")
     }
     expected = set(case["expect_references"])
     failures = [f"reference_not_read:{name}" for name in sorted(expected - read)]
@@ -301,9 +329,18 @@ def reference_failures(case, analysis):
     return failures
 
 
+def expected_skill(case, project):
+    """The skill the case names, or `arp4` where the binary under test has not that one:
+    an earlier binary, measured for comparison, may give its work to one skill."""
+    skill = case["expect_skill"]
+    if skill and project.is_dir() and not (project / ".claude" / "skills" / skill).is_dir():
+        return "arp4"
+    return skill
+
+
 def grade(case, record, out, project, before, stdout, timed_out):
     rows, _ = transcript.parse(stdout.decode("utf-8", "replace").splitlines())
-    analysis = transcript.analyze(rows, case["expect_skill"])
+    analysis = transcript.analyze(rows, expected_skill(case, project))
     if timed_out:
         analysis["violations"].append("timeout")
     failures = list(analysis["violations"]) + reference_failures(case, analysis)
@@ -371,7 +408,7 @@ def execute(case, number, options, work_root, out_root):
     project = work_root / f"{case['id']}-{number}"
     record = {"case": case["id"], "run": number, "project": str(project)}
     try:
-        prepare(case, project, options.arp4, options.competing_skills)
+        place_prepared(case, project, work_root, options)
     except Exception as error:
         record.update(passed=False, failures=[f"setup failed: {error}"])
         (out / "result.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -474,7 +511,12 @@ def bundled_skills_match(arp4):
             if not draft.is_file():
                 differing.append(relative.as_posix())
                 continue
-            pattern = draft_pattern(text(draft).strip("\n"))
+            manuscript = re.sub(
+                r"\{\{include:([^}]+)\}\}",
+                lambda m: text(REPO / "surface/shared" / f"{m.group(1)}.md").strip(),
+                text(draft),
+            )
+            pattern = draft_pattern(manuscript.strip("\n"))
             if not re.fullmatch(pattern, installed.strip("\n"), flags=re.S):
                 differing.append(relative.as_posix())
         return sorted(differing)
@@ -573,6 +615,8 @@ def main():
                         + ") to put beside ARP's (default: those synced from the claude.ai account)")
     parser.add_argument("--no-competing-skills", action="store_true",
                         help="put no general skill beside ARP's")
+    parser.add_argument("--custom-agents", metavar="SETS",
+                        help="custom agents to install in every project, as skills install --custom-agents takes them")
     parser.add_argument("--rescore", type=Path, metavar="RESULTS",
                         help="grade the runs saved in RESULTS again without calling a model")
     options = parser.parse_args()
@@ -636,14 +680,21 @@ def main():
         },
         "repository": repository_state(),
         "repeat": options.repeat,
+        "custom_agents": options.custom_agents,
     }
     jobs = [(case, n) for case in cases for n in range(1, options.repeat + 1)]
     records = []
+    left = {case["id"]: options.repeat for case in cases}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, options.jobs)) as pool:
         futures = [pool.submit(execute, c, n, options, work_root, out_root) for c, n in jobs]
         for future in concurrent.futures.as_completed(futures):
             record = future.result()
             records.append(record)
+            left[record["case"]] -= 1
+            template = work_root / f"prepared-{record['case']}"
+            if not left[record["case"]] and template.is_dir():
+                remove_tree(template)
+                remove_empty_parents(template, work_root.parent)
             mark = "pass" if record["passed"] else "FAIL " + "; ".join(record["failures"])[:200]
             print(f"{record['case']} #{record['run']}: {mark}", flush=True)
     summary = summarize(records)

@@ -46,16 +46,11 @@ impl Store {
         let keep = inspection::Keep {
             layout: true,
             pages: &[],
+            ..Default::default()
         };
         let (inspected, kept) = self.inspect_layout(dir, false, &Planned::new(), &keep)?;
         let layout = kept.layout.context("layout kept")?;
-        let (structure, _) = crate::document_structure::replay_verified_corrections(
-            &self.root,
-            &inspected.mappings["interpretation"],
-            inspected.original_extraction(),
-            string(&inspected.meta["extraction"])?,
-            &inspected.axes,
-        )?;
+        let (structure, _) = self.replayed(&inspected)?;
         // Hashed before it is interpreted, which lets each element go.
         let mut members = Lazy::members(&structure.fields, &STRUCTURE_STORAGE);
         members.push((

@@ -61,19 +61,28 @@ impl Store {
         let parse = |values: &[Value], inspected: &Inspection| {
             excel::parse_operations(values, &inspected.extraction.sheets).map(|_| ())
         };
-        let content =
-            |dir: &Path, inspected: &Inspection, values: &[Value], planned: &mut Planned| {
-                // A shift Excel would refuse, or take a merge apart for, is
-                // found as the cells are placed, before the trial write.
-                self.shifted_content(dir, inspected, values, (id, &edit.sheet), planned)
-                    .map_err(|error| {
-                        if error.downcast_ref::<Rejection>().is_some() {
-                            error
-                        } else {
-                            rejection("writeback_refused", format!("{error:#}"))
-                        }
-                    })
-            };
+        let content = |dir: &Path,
+                       inspected: &Inspection,
+                       values: &[Value],
+                       mappings: &mut Value,
+                       planned: &mut Planned| {
+            // A shift Excel would refuse, or take a merge apart for, is
+            // found as the cells are placed, before the trial write.
+            self.shifted_content(
+                dir,
+                inspected,
+                values,
+                (id, &edit.sheet),
+                (mappings, planned),
+            )
+            .map_err(|error| {
+                if error.downcast_ref::<Rejection>().is_some() {
+                    error
+                } else {
+                    rejection("writeback_refused", format!("{error:#}"))
+                }
+            })
+        };
         self.record_sheet_operation(id, proposal, &header, settings, parse, content)
     }
 
@@ -82,17 +91,18 @@ impl Store {
     /// each value of a cell it moves at the row and column the cell ends in,
     /// and those of the cells it deletes removed, which the report lists
     /// with what the shift does to the drawings of `sheet` of `document`.
+    /// Those the original does not hold are kept in `mappings`.
     fn shifted_content(
         &self,
         dir: &Path,
         inspected: &Inspection,
         values: &[Value],
         (document, sheet): (&str, &str),
-        planned: &mut Planned,
+        (mappings, planned): (&mut Value, &mut Planned),
     ) -> Result<Value> {
         let extraction = &inspected.extraction;
         let sheets = &extraction.sheets;
-        super::sheet_edit::ensure_made_tables_kept(values, sheets, &|_, _| false)?;
+        super::sheet_edit::ensure_made_tables_kept(document, values, sheets, &|_, _| false)?;
         let operations = excel::parse_operations(values, sheets)?;
         let prior = excel::parse_operations(&values[..values.len() - 1], sheets)?;
         let operation = operations.last().context("the operation recorded")?;
@@ -134,6 +144,34 @@ impl Store {
             (&prior, &operations),
             operation,
         )?;
+        let formulas = identity::sheet_formula_places(&page_id, &before)?;
+        let mut origins = vec![];
+        for value in &deleted {
+            let place = formulas
+                .get(&*value.row)
+                .filter(|_| &*value.block == "formulas");
+            let (row, column) = place.map_or((&*value.row, &*value.column), |(row, column, _)| {
+                (row.as_str(), column.as_str())
+            });
+            origins.push(
+                match super::mapping::shown_origin(sheet, row, column, &prior)? {
+                    Some(excel::Origin::Original(address)) => Some(address),
+                    _ => None,
+                },
+            );
+        }
+        super::deleted_values::keep(
+            mappings,
+            &operation.id,
+            sheet,
+            super::deleted_values::beyond_original(
+                &page.font_table,
+                (&page_id, &before),
+                &sheets[index],
+                (values, &prior),
+                deleted.iter().zip(origins.iter().map(Option::as_deref)),
+            )?,
+        );
         let after = layout.sheet(&page_id)?;
         let mut groups = elements::metadata_groups(&after.metadata)?;
         carry_tables(&mut groups, (&before, after), &moved);
@@ -143,6 +181,10 @@ impl Store {
             "layout.yml".into(),
             Some(identity::stored(layout, extraction)?),
         );
+        let deleted: Vec<Value> = deleted
+            .iter()
+            .map(|gone| json!({"block":&*gone.block,"row":&*gone.row,"column":&*gone.column,"value":gone.value}))
+            .collect();
         let mut report = json!({"moved_values":moved.len(),"deleted":deleted});
         let recorded = &values[..values.len() - 1];
         if let Some(changes) =
@@ -200,7 +242,7 @@ pub(super) fn shift_values(
     (before, after): (&LayoutSheet, &mut LayoutSheet),
     (prior, following): (&[StructuralOperation], &[StructuralOperation]),
     shift: &StructuralOperation,
-) -> Result<(Vec<Move>, Vec<Value>)> {
+) -> Result<(Vec<Move>, Vec<elements::GridValue>)> {
     let renames = identity::formula_renames(before, after, page_id)?;
     // The cached results of formulas, at the places of their cells, are not
     // the content's: a deleted one goes with its formula.
@@ -223,10 +265,10 @@ pub(super) fn shift_values(
     let shifted = std::slice::from_ref(shift);
     let mut lines = identity::KeyLines::new(after);
     let mut deleted = vec![];
-    let mut moved = vec![];
+    let mut moved: Vec<Move> = vec![];
+    let mut renamed = vec![];
     let mut kept = Vec::with_capacity(page.values.len());
     for mut value in std::mem::take(&mut page.values) {
-        let gone = |value: &elements::GridValue| json!({"block":&*value.block,"row":&*value.row,"column":&*value.column,"value":value.value});
         match &*value.block {
             "table-1" => {
                 let (Some(row), Some(column)) = (
@@ -243,7 +285,7 @@ pub(super) fn shift_values(
                 let address = format!("{}{row}", excel::column_name(column)?);
                 let Some(mapped) = excel::map_coordinate(sheet, &address, shifted)? else {
                     if !caches.contains(&(&*value.row, &*value.column)) {
-                        deleted.push(gone(&value));
+                        deleted.push(value);
                     }
                     continue;
                 };
@@ -264,12 +306,33 @@ pub(super) fn shift_values(
             }
             "formulas" => match renames.get(&*value.row) {
                 Some(key) => {
+                    if *value.row != **key {
+                        renamed.push((value.row.to_string(), key.clone()));
+                    }
                     value.row = key.as_str().into();
                     kept.push(value);
                 }
-                None => deleted.push(gone(&value)),
+                None => deleted.push(value),
             },
             _ => kept.push(value),
+        }
+    }
+    // A formula with no cached result, as one given since the import, has
+    // moved without a value at its place.
+    if !renamed.is_empty() {
+        let places = [before, &*after].map(|sheet| identity::sheet_formula_places(page_id, sheet));
+        let [from, to] = places;
+        let (from, to) = (from?, to?);
+        let known: foldhash::HashSet<Place> = moved.iter().map(|(from, _)| from.clone()).collect();
+        for (old, new) in renamed {
+            if let (Some((row, column, _)), Some((new_row, new_column, _))) =
+                (from.get(&old), to.get(&new))
+            {
+                let place = (row.clone(), column.clone());
+                if !known.contains(&place) {
+                    moved.push((place, (new_row.clone(), new_column.clone())));
+                }
+            }
         }
     }
     page.values = kept;
@@ -281,7 +344,7 @@ pub(super) fn shift_values(
 /// column keys) in the layout sheet `before` to its place in `after`, into
 /// `groups`, those of `after`: a cell moved to a place no table holds stays in
 /// the table it was in, as the table Excel finds there takes it in, and one
-/// moved into a table's place is in that table.
+/// moved into a table's place is in that table. A place left empty is in none.
 pub(super) fn carry_tables(
     groups: &mut elements::Groups,
     (before, after): (&LayoutSheet, &LayoutSheet),
@@ -303,6 +366,12 @@ pub(super) fn carry_tables(
             groups.get_at(&row, &column)?.table.clone()
         })
         .collect();
+    let taken: foldhash::HashSet<&Place> = moves.iter().map(|(_, new)| new).collect();
+    for (old, _) in moves.iter().filter(|(old, _)| !taken.contains(old)) {
+        if let Some((row, column)) = place(&from, old) {
+            groups.remove(&elements::cell_id(&row, &column));
+        }
+    }
     for ((_, new), table) in moves.iter().zip(tables) {
         let (Some(table), Some((row, column))) = (table, place(&to, new)) else {
             continue;
@@ -324,8 +393,8 @@ pub(super) fn carry_tables(
 /// (page `page_id`) the values and fonts of the cells of the `source` sheet
 /// they come from under the operations `following`, as import gives them:
 /// those of the cells a deletion taken back restores. Placed in the layout
-/// sheet `after` those operations leave; gives the places (block, row and
-/// column keys) of the values given.
+/// sheet `after` those operations leave; gives the row and column keys of the
+/// values given.
 pub(super) fn restore_cells(
     page: &mut elements::GridPage,
     sheet: &str,
@@ -334,7 +403,7 @@ pub(super) fn restore_cells(
     after: &mut LayoutSheet,
     following: &[StructuralOperation],
     insertion: &StructuralOperation,
-) -> Result<BTreeSet<(String, String, String)>> {
+) -> Result<Vec<Place>> {
     let (first, last) = insertion.band.context("cells shifted within a band")?;
     let own: Vec<StructuralOperation> = following
         .iter()
@@ -360,7 +429,9 @@ pub(super) fn restore_cells(
         };
         Ok(Some(u32::try_from(index)?))
     };
-    let mut places = BTreeSet::new();
+    let mut places = vec![];
+    let formulas = identity::formula_keys(after, page_id, false)?;
+    let named: foldhash::HashSet<&str> = formulas.keys().map(String::as_str).collect();
     let mut lines = identity::KeyLines::new(after);
     let mut restored = vec![];
     for along in insertion.at..insertion.at + insertion.count {
@@ -391,10 +462,25 @@ pub(super) fn restore_cells(
                 value: cell.value().to_json(),
                 font: if formula { None } else { font },
             });
-            places.insert(("table-1".to_owned(), row_key.clone(), column_key.clone()));
             if formula {
-                let key = identity::formula_key(after, page_id, cell.id())?
-                    .context("a restored formula has a place")?;
+                let key = identity::formula_name(page_id, &row_key, &column_key);
+                // A copied sheet names its formulas by IDs of its own.
+                if !named.contains(key.as_str()) {
+                    let place = |axis: &str, key: &str| -> Result<String> {
+                        let id = lines
+                            .get(axis, key)
+                            .context("a restored cell has a place")?;
+                        Ok(id.to_owned())
+                    };
+                    let (row, column) = (place("rows", &row_key)?, place("columns", &column_key)?);
+                    after["formulas"]
+                        .as_object_mut()
+                        .context("layout formulas missing")?
+                        .insert(
+                            elements::token("formula", &[&row, &column]),
+                            json!({"row":row,"column":column}),
+                        );
+                }
                 restored.push(elements::GridValue {
                     block: "formulas".into(),
                     row: key.as_str().into(),
@@ -405,8 +491,8 @@ pub(super) fn restore_cells(
                     )),
                     font,
                 });
-                places.insert(("formulas".to_owned(), key, "formula".to_owned()));
             }
+            places.push((row_key, column_key));
         }
     }
     page.font_table = font_table;
@@ -647,9 +733,11 @@ mod tests {
             count: 3,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: Some((1, 2)),
+            unmerged: vec![],
         };
         for (kind, back) in [
             (InsertRows, DeleteRows),

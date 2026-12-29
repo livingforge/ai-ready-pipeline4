@@ -1,5 +1,5 @@
 description = "Move a row of an Excel table above another and write it back: values, formats and the formulas of both rows end where Excel puts them."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"]]
 prompt = """docs/order.xlsx の「受注」シートで、「保持する商品」の行を「原本の商品」の行の上に移動してください。終わったら原本のファイルに反映してください。"""
 

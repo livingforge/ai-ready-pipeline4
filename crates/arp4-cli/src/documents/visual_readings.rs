@@ -51,20 +51,30 @@ fn shown(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether there is anything to read of the visuals of `extraction` under the
+/// correction `journal` of its structure interpretation (null for none).
+pub(super) fn read(extraction: &Extraction, journal: &Value) -> bool {
+    let holds = |list: &Value| list.as_array().is_some_and(|list| !list.is_empty());
+    holds(&extraction["assets"]) || holds(&journal["visuals"])
+}
+
 impl Readings {
-    /// The readings of the visuals of `extraction` under the correction
-    /// `journal` of its structure interpretation (null for none).
+    /// The readings of the visuals of `extraction`, that of the original,
+    /// under the correction `journal` of its structure interpretation (null
+    /// for none). The pictures of a sheet an operation adds, which the
+    /// interpretation does not read, are read as their images are.
     pub(crate) fn of(extraction: &Extraction, journal: &Value) -> Result<Self> {
         let assets = extraction["assets"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let corrected = journal["visuals"]
-            .as_array()
-            .is_some_and(|visuals| !visuals.is_empty());
-        if assets.is_empty() && !corrected {
+        if !read(extraction, journal) {
             return Ok(Self::default());
         }
+        debug_assert!(
+            extraction.sheets.iter().all(|s| s["page"].is_null()),
+            "the interpretation reads the sheets of the original"
+        );
         let mut readings = Self::default();
         // The first asset of each name, as a drawing naming it shows.
         let mut by_path: HashMap<&str, &Value> = HashMap::default();
@@ -142,18 +152,6 @@ impl Readings {
                         "image",
                         image(asset, Some(visual)),
                     )])));
-                continue;
-            }
-            // A sheet an operation adds is not of the original the
-            // interpretation reads: its pictures are read as their images
-            // are, whether or not the extraction given holds the sheet.
-            let added = pointer
-                .strip_prefix("/sheets/")
-                .and_then(|rest| rest.split('/').next())
-                .and_then(|index| index.parse::<usize>().ok())
-                .and_then(|index| extraction.sheets.get(index))
-                .is_some_and(|sheet| sheet["page"].is_string());
-            if added {
                 continue;
             }
             let Some(drawing) = extraction.pointer(pointer) else {

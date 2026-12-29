@@ -86,7 +86,7 @@ pub fn remove(office: &mut Office, original: &Path, stage: &Path) -> Result<Unpr
         "removing IRM or sensitivity label protection requires Windows with desktop {name} signed in to an account allowed to remove it"
     );
     let source = stage.join(format!("protected.{format}"));
-    fs::copy(original, &source)?;
+    crate::data::copy_original(original, &source)?;
     let output = stage.join(format!("unprotected.{format}"));
     let text = |path: &Path| path.to_str().map(String::from).context("non-Unicode path");
     let request = Request::Unprotect {

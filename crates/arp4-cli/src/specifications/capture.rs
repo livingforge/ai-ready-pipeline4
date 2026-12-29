@@ -158,7 +158,7 @@ pub fn capture(paths: &[PathBuf], root: Option<&std::path::Path>) -> Result<Inpu
 }
 
 pub fn load_input(path: &std::path::Path) -> Result<Input> {
-    let input: Input = serde_json::from_value(read(path, None)?)?;
+    let input: Input = crate::data::read_as(path)?;
     ensure!(
         input.schema_version == 1 && !input.sources.is_empty(),
         "invalid input version or empty sources"
@@ -206,15 +206,38 @@ pub fn validate_structure_requirements(input: &Input) -> Result<()> {
     let schema = crate::document_structure::schema();
     jsonschema::validator_for(&schema["$defs"]["capture_structure_requirements"])?
         .validate(&serde_json::to_value(&input.structure_requirements)?)
-        .map_err(|e| anyhow::anyhow!("invalid structure requirements: {e}"))?;
+        .map_err(|error| {
+            let told = crate::data::Violation::told(&error);
+            anyhow::anyhow!("invalid structure requirements: {told}")
+        })?;
+    let mut lacking = vec![];
     for (document, reasons) in &input.structure_requirements {
         if !reasons.is_empty() {
-            let structure = input.structures.get(document).with_context(|| format!(
-                "document {document} requires reviewed structure ({}); run spec structure init/check/review and capture with --root and --document", reasons.join(", ")))?;
-            crate::document_structure::validate_snapshot(document, structure)?;
+            match input.structures.get(document) {
+                Some(structure) => {
+                    crate::document_structure::validate_snapshot(document, structure)?
+                }
+                None => lacking.push((document, reasons)),
+            }
         }
     }
-    Ok(())
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    // The first of them by name: a project may capture hundreds.
+    const NAMED: usize = 10;
+    let mut named: Vec<String> = lacking
+        .iter()
+        .take(NAMED)
+        .map(|(document, reasons)| format!("{document} ({})", reasons.join(", ")))
+        .collect();
+    if lacking.len() > NAMED {
+        named.push(format!("{} more", lacking.len() - NAMED));
+    }
+    Err(crate::data::Rejection(json!({"code":"structure_required",
+        "message":format!("the input needs the reviewed structure of {}: capture again with --root <project> and --document naming each of them, which takes the structure saved with the adopted document. Where none is saved and accepted yet, that command is refused with the steps to it", named.join(", ")),
+        "documents":lacking.iter().map(|(document, _)| document).collect::<Vec<_>>()}))
+    .into())
 }
 pub fn load_model(path: &std::path::Path) -> Result<Model> {
     let value = read(path, None)?;
@@ -222,7 +245,7 @@ pub fn load_model(path: &std::path::Path) -> Result<Model> {
         value["schema_version"] == 1,
         "model schema_version 1 required; regenerate using spec prompt/schema"
     );
-    Ok(serde_json::from_value(value)?)
+    crate::data::formed(path, value)
 }
 
 #[cfg(test)]
@@ -520,10 +543,13 @@ mod tests {
             refused(json!({"doc":["table","table"]}))
                 .starts_with("invalid structure requirements: ")
         );
-        assert_eq!(
-            refused(json!({"doc":["table","image"]})),
-            "document doc requires reviewed structure (table, image); run spec structure init/check/review and capture with --root and --document"
-        );
+        let error =
+            validate_structure_requirements(&input(json!({"doc":["table","image"]}))).unwrap_err();
+        let refusal = crate::data::rejection(&error).unwrap();
+        assert_eq!(refusal["code"], "structure_required");
+        assert_eq!(refusal["documents"], json!(["doc"]));
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("doc (table, image)"), "{message}");
     }
 
     #[test]

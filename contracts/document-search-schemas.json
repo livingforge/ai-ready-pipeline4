@@ -1,4 +1,13 @@
 {
+  "search-places": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The places member of documents search --places: the document ID, then the worksheet, page or slide, then its lines. Where several files of a folder hold every line listed, the names of the others follow the ID of the first, each after ' | '. A line is the address of the first cell shown (several joined by commas hold the same text), the text that names the row and a colon where another cell names it, and part of the text found; other cells of the row, each its address and text, follow after ' | '. In a text original the lines the cells begin at follow the addresses, as in 'A2,A4 (lines 3, 7)'. A text of no cell has (drawing) or, read in a picture, (picture) for its address, and what lies on no sheet, as a picture of a Word document, is listed under (document). A note in parentheses ends the line of a hit found by its headings or its folder's name only, or whose cell is not told.",
+    "type": "object",
+    "additionalProperties": {
+      "type": "object", "minProperties": 1,
+      "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+    }
+  },
   "search-batch": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Multiple queries in input order against one saved search index snapshot. Shared index metadata and failures occur once at the outer level. The outer revision pins the ordered query list and index snapshot. Per-query revisions support individual searches. Normal presentation may omit trailing hits while retaining every query; omitted fields are explicit.",
@@ -19,9 +28,16 @@
       },
       "tables": {
         "type": "object",
-        "description": "Tables listed once for all queries, as search-passage table with the document reference of their rows, the column letters under columns and their headers in the same order under column_headers (left out when no column has one). A row names its table by table_ref; rows of one table under other headings name other entries. A table that did not fit lists omitted_fields.",
+        "description": "Tables listed once for all queries, as search-passage table with the document reference of their rows, the column letters under columns and their headers in the same order under column_headers (left out when no column has one). A row names its table by table_ref; rows of one table under other headings, or with other cells empty, name other entries. A table that did not fit lists omitted_fields.",
         "additionalProperties": {"type": "object"}
       },
+      "version_history": {
+        "type": "object", "additionalProperties": false, "required": ["detail", "commands"],
+        "description": "Where the hits lie in several recorded versions of a document: the commands that read their history, which tells the order of the versions.",
+        "properties": {"detail": {"type": "string"}, "commands": {"type": "array", "minItems": 1, "items": {"type": "string"}}}
+      },
+      "ignored_options": {"type": "array", "items": {"type": "object"}, "description": "Options given that the command does not use, each with the reason."},
+      "skills_outdated": {"type": "string", "description": "The skills of the project are of another arp4, and what to do."},
       "queries": {
         "type": "array", "minItems": 2, "maxItems": 32,
         "items": {
@@ -38,9 +54,9 @@
     "required": ["kind", "setup_ms", "integrity_ms", "index_update_ms", "sql_ms", "embedding_ms", "response_ms", "other_ms", "total_ms"],
     "properties": {
       "kind": {"const": "document-search-profile"},
-      "setup_ms": {"type": "number", "minimum": 0, "description": "Query analysis and read-only database opening."},
-      "integrity_ms": {"type": "number", "minimum": 0, "description": "Saved index metadata reads and revision calculation; canonical files are not checked by search."},
-      "index_update_ms": {"type": "number", "minimum": 0, "description": "Read-only transaction completion; search does not update the index."},
+      "setup_ms": {"type": "number", "minimum": 0, "description": "Query analysis, telling by the names, sizes and modification times of the files whether the index is current, and opening it."},
+      "integrity_ms": {"type": "number", "minimum": 0, "description": "Saved index metadata reads and revision calculation."},
+      "index_update_ms": {"type": "number", "minimum": 0, "description": "Refreshing the index before the search, when it is missing or outdated, with the vectors of the passages; and ending the read-only transaction, which alone is left when the index is current."},
       "sql_ms": {"type": "number", "minimum": 0, "description": "Result count, SQL preparation, ranking, deduplication ordering and stepping the result cursor; for a page after the first, reading or saving its ranking and reading its passages."},
       "embedding_ms": {"type": "number", "minimum": 0, "description": "Loading the search model and giving the query its vector, for a query no passage holds; 0 where the model is not beside the executable."},
       "response_ms": {"type": "number", "minimum": 0},
@@ -126,7 +142,7 @@
         }
       },
       "row": {"type": "integer", "minimum": 1},
-      "values": {"type": "array", "items": {"type": ["string", "number", "null"]}, "description": "Every cell of the row in table.columns order, as the original shows it, an empty cell as an empty string. A cell holding a number that shows as JSON writes it is that number, which an edit gives as before; one shown otherwise (a date, a percentage, digits grouped) is the text shown. unread names why a cell is unread or uncalculated; an unread cell keeps its extracted text, and is null without one, as an uncalculated formula is. A row too long for one passage lists the pieces of this passage, without its empty cells."},
+      "values": {"type": "array", "items": {"type": ["string", "number", "null"]}, "description": "The cells of the row in table.columns order, as the original shows them. A cell the original leaves empty is in neither list, and so is one a merge covers; an empty string is what a cell holding one shows, as a formula may give. A cell holding a number that shows as JSON writes it is that number, which an edit gives as before; one shown otherwise (a date, a percentage, digits grouped) is the text shown. unread names why a cell is unread or uncalculated; an unread cell keeps its extracted text, and is null without one, as an uncalculated formula is. A row too long for one passage lists the pieces of this passage."},
       "row_context": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}, "description": "Row headers of other rows that head this row, such as a merged item name or a section row, outermost first."},
       "unread": {"type": "object", "minProperties": 1, "additionalProperties": {"enum": ["unreadable", "not_examined", "uncalculated"]}, "description": "Cells of the row by address without a known text: a reader could not read it or has not examined it, or a formula was saved without its result."},
       "formulas": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}, "description": "The formulas of the cells of the row holding one, by address, as the extraction writes them; a cell not listed holds the value it shows."},

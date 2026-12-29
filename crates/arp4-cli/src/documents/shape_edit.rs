@@ -61,12 +61,7 @@ impl Store {
     /// the proposal of `id`, once a trial write of every operation succeeds.
     pub fn edit_shapes(&self, id: &str, proposal: bool, edit: &ShapeRequest) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -83,13 +78,8 @@ impl Store {
                 "shape edits apply to PowerPoint presentations (.pptx)",
             ));
         }
-        if !inspected.source_current {
-            return Err(rejection(
-                "source_changed",
-                "the original changed or is missing; re-import it before editing shapes",
-            ));
-        }
-        if edit.reason.trim().is_empty() {
+        self.ensure_editable(&inspected)?;
+        if crate::data::blank(&edit.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
         let mappings_path = dir.join("mappings.yml");
@@ -123,6 +113,8 @@ impl Store {
             }
             return Err(Rejection(json!({"code":"operation_id_conflict","message":format!("operation {op_id} is already recorded with other settings; choose another --id, or omit --id to have one generated"),"recorded":existing})).into());
         }
+        validate_operation(&operation)
+            .map_err(|error| rejection("invalid_shape", format!("{error:#}")))?;
         let mut values = recorded.clone();
         values.push(operation.clone());
         validate(
@@ -146,14 +138,16 @@ impl Store {
             ));
         }
         // Every operation is written once to a scratch copy.
-        self.try_slides(&dir, source_path, &values)
-            .map_err(|error| {
-                if error.is::<Rejection>() {
-                    error
-                } else {
-                    rejection("invalid_shape", format!("{error:#}"))
-                }
-            })?;
+        if !self.tried_later() {
+            self.try_slides(&dir, source_path, &values)
+                .map_err(|error| {
+                    if error.is::<Rejection>() {
+                        error
+                    } else {
+                        rejection("invalid_shape", format!("{error:#}"))
+                    }
+                })?;
+        }
         mappings["operations"] = Value::Array(values);
         let mut planned = Planned::new();
         planned.insert(
@@ -172,10 +166,7 @@ impl Store {
         self.commit(&dir, &planned, &inspected.fingerprint)?;
         report["state"] = json!("written");
         report["content"] = json!(result.fingerprint);
-        // The written content was inspected above; its status is made from
-        // that inspection rather than by inspecting the document again.
-        let row = self.state_of(id, &dir, Ok(result));
-        self.remember_state(id, &dir, &row);
+        self.written(id, &dir, result);
         Ok(report)
     }
 }

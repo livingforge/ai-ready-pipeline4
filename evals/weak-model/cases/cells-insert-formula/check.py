@@ -16,6 +16,6 @@ def check(run):
     formula = found.get("E3", (None, None))[1]
     answer = run.final_text
     if (formula or "").lstrip("=").replace(" ", "") != "B3*C3" and not (
-        "数式" in answer and "Excel" in answer):
+        ("数式" in answer or "formula" in answer.lower()) and "Excel" in answer):
         failures.append("the formula of E3 is missing and the answer does not tell to enter it in Excel")
     return failures

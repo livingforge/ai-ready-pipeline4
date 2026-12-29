@@ -58,6 +58,7 @@ impl Store {
                     drawings,
                 ));
             };
+            let mut gone = BTreeSet::new();
             if let Some(source) = source {
                 let recorded = excel::parse_operations(
                     array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
@@ -71,16 +72,25 @@ impl Store {
                     array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice),
                     &inspected.extraction.sheets,
                 )?;
-                if super::visual_elements::deleted_drawings(
+                gone = super::visual_elements::deleted_drawings(
                     source,
                     &recorded,
                     &placements,
                     &pictures,
-                )?
-                .contains(edit.drawing.as_str())
-                {
+                )?;
+                if gone.contains(edit.drawing.as_str()) {
                     return Err(Rejection(json!({"code":"target_not_found","message":format!("drawing {} is deleted by a recorded operation: it goes with the rows or columns a deletion takes, as Excel deletes an object that moves and sizes with its cells, or documents drawings delete took it; take that operation back (documents operations remove) to place it",edit.drawing)})).into());
                 }
+            }
+            // Its place is kept with the control beside the drawing too.
+            if !drawing["control"].is_null() {
+                return Err(rejection(
+                    "invalid_operation",
+                    format!(
+                        "drawing {} is a form control; move or size it in Excel and re-import",
+                        edit.drawing
+                    ),
+                ));
             }
             if let Some(group) = drawing["group"].as_str() {
                 return Err(rejection(
@@ -113,6 +123,7 @@ impl Store {
                         .any(|target| moving.contains(target))
                         && let Some(connector) = connector["id"].as_str()
                         && !moving.contains(connector)
+                        && !gone.contains(connector)
                     {
                         joined.push(connector.to_owned());
                     }

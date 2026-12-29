@@ -3,6 +3,8 @@ use super::*;
 use crate::fonts::{
     Color, ColorContext, Emphasis, FontEdit, RunFont, TextRun, Theme, argb_rgb, tinted,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Excel's default colour palette (`indexed` 0–63); 64 is the automatic
 /// (system) text colour.
@@ -297,11 +299,20 @@ impl Workbook {
                 .filter_map(|p| p.as_str().map(str::to_owned))
                 .collect();
             parts.extend(added.into_keys());
+            // The results of the formulas that read a deleted sheet, or the
+            // sheets a 3-D reference spans, are those of the sheets before.
+            let deletes = sheet_changes.iter().any(|change| change.name.is_none());
+            let stale = deletes && self.has_formulas()
+                || !sheets.is_empty() && self.formula_spans_sheets()?;
             parts.extend(super::sheet_add::change_sheets(
                 destination,
                 &sheet_changes,
+                stale,
             )?);
             report["changed_parts"] = json!(parts);
+            if stale {
+                report["requires_excel_recalculation"] = json!(true);
+            }
             if !sheets.is_empty() {
                 report["added_sheets"] = json!(sheets.iter().map(|s| &s.name).collect::<Vec<_>>());
             }
@@ -344,25 +355,12 @@ impl Workbook {
             self.patch_fonts_first(destination, operations, changes, formulas, fonts, assets)?
         };
         // Formats go in last, in the cells every operation leaves.
-        let mut formats = super::parse_format_operations(operations, &self.sheets)?;
+        let formats = super::parse_format_operations(operations, &self.sheets)?;
         let structural = super::parse_operations(operations, &self.sheets)?;
-        // A table's bottom edge moves to the rows inserted below its last
-        // record, before the format operations recorded after them.
-        // A table's stripes keep alternating over the rows inserted into it
-        // and deleted from it.
-        let mut moved = super::formatting::moved_edges(self, &structural)?;
-        moved.extend(super::formatting::restriped(self, &structural)?);
-        moved.sort_by_key(|(after, _)| *after);
-        for (after, moved) in moved.into_iter().rev() {
-            let at = formats
-                .iter()
-                .position(|format| format.preceding > after)
-                .unwrap_or(formats.len());
-            formats.insert(at, moved);
-        }
         let mut formatted =
             super::formula_edit::apply_framed_formulas(destination, &structural, &framed)?;
         formatted.extend(super::formatting::apply_formats(
+            self,
             destination,
             &structural,
             &formats,
@@ -376,6 +374,7 @@ impl Workbook {
         )?);
         let objects = super::parse_cell_object_operations(operations, &self.sheets)?;
         formatted.extend(super::cell_objects::apply_cell_objects(
+            self,
             destination,
             &structural,
             &objects,
@@ -415,13 +414,7 @@ impl Workbook {
         fonts: &[Value],
         assets: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Value> {
-        ensure!(
-            !self
-                .parts
-                .keys()
-                .any(|n| n.to_lowercase().starts_with("_xmlsignatures/")),
-            "signed Excel cannot be modified"
-        );
+        crate::document_source::ensure_unsigned(self.parts.keys())?;
         let (ranged, whole): (Vec<Value>, Vec<Value>) = fonts
             .iter()
             .cloned()
@@ -677,7 +670,15 @@ pub(super) struct StyleFormats<'a> {
     number_format_count: usize,
     /// (font index, edit) to the index of the edited font.
     edited_fonts: BTreeMap<(usize, String), usize>,
+    /// What each format read shows: formats are added, never changed.
+    shown: RefCell<BTreeMap<usize, (String, Rc<Shown>)>>,
 }
+
+/// What a cell format shows but for its fill and lines (its font, number
+/// format, alignment and protection), by the name of the attribute or font
+/// element that gives it. What a format does not say and what it gives as it
+/// is without (`applyFont`, `wrapText="0"`) are the same.
+pub(super) type Shown = BTreeMap<String, String>;
 
 /// The index of the first `item` in `items`, added at the end if there is none.
 fn index_of(items: &mut Vec<String>, index: &mut BTreeMap<String, usize>, item: String) -> usize {
@@ -698,7 +699,7 @@ fn first_indices(items: &[String]) -> BTreeMap<String, usize> {
 }
 
 /// A line a cell format draws on one side: its style and the attributes of
-/// its color as written.
+/// its color as written, none for the automatic color.
 pub(super) type SideLine = Option<(String, Vec<(String, String)>)>;
 
 impl<'a> StyleFormats<'a> {
@@ -752,6 +753,7 @@ impl<'a> StyleFormats<'a> {
             borders,
             fills,
             edited_fonts: BTreeMap::new(),
+            shown: RefCell::default(),
         })
     }
 
@@ -955,39 +957,70 @@ impl<'a> StyleFormats<'a> {
     }
 
     /// The fill element of the format `format`, as the styles part writes
-    /// it, and the format with its fill and borders left out: two cells
-    /// alike but for those are cells of one table striped by fills.
-    pub(super) fn fill_and_rest(&self, format: usize) -> Result<(String, String)> {
+    /// it, and what else the format shows: two cells alike in that are cells
+    /// of one table striped by fills. Read once a format.
+    pub(super) fn fill_and_rest(&self, format: usize) -> Result<(String, Rc<Shown>)> {
+        if let Some(shown) = self.shown.borrow().get(&format) {
+            return Ok(shown.clone());
+        }
         let xf = self
             .formats
             .get(format)
             .with_context(|| format!("cell format {format} is missing"))?;
-        let (opening, rest) = xml_opening(xf)?;
-        let fill: usize = xml_attribute_value(opening, "fillId")?
+        let fill: usize = xml_attribute_value(xml_opening(xf)?.0, "fillId")?
             .unwrap_or("0")
             .parse()?;
-        // The attributes in order of name, as two writers order them alike.
         let wrapped = with_namespace(xf);
         let doc = Document::parse(&wrapped)?;
         let element = doc
             .root_element()
             .first_element_child()
             .context("cell format element")?;
-        let mut attributes: Vec<String> = element
-            .attributes()
-            .filter(|a| {
-                !matches!(
-                    a.name(),
-                    "fillId" | "applyFill" | "borderId" | "applyBorder"
-                )
-            })
-            .map(|a| format!("{}={}", a.name(), a.value()))
-            .collect();
-        attributes.sort();
-        Ok((
-            self.fills.get(fill).cloned().unwrap_or_default(),
-            format!("{} {rest}", attributes.join(" ")),
-        ))
+        let mut shown = Shown::new();
+        for part in std::iter::once(element).chain(element.children()) {
+            for attribute in part.attributes() {
+                let (name, value) = (attribute.name(), attribute.value());
+                let value = match name {
+                    "fillId" | "borderId" | "xfId" | "fontId" => continue,
+                    name if name.starts_with("apply") => continue,
+                    "numFmtId" => self.number_format(value),
+                    _ => value.replace("true", "1").replace("false", "0"),
+                };
+                // A cell is locked unless its format says otherwise.
+                let without = match name {
+                    "locked" => "1",
+                    "horizontal" => "general",
+                    "vertical" => "bottom",
+                    _ => "0",
+                };
+                if value != without {
+                    shown.insert(name.to_owned(), value);
+                }
+            }
+        }
+        let font = element.attribute("fontId").unwrap_or("0").parse().ok();
+        if let Some(font) = font.and_then(|font: usize| self.fonts.get(font)) {
+            shown.extend(shown_font(font)?);
+        }
+        let fill = self.fills.get(fill).cloned().unwrap_or_default();
+        let shown = (fill, Rc::new(shown));
+        self.shown.borrow_mut().insert(format, shown.clone());
+        Ok(shown)
+    }
+
+    /// The number format `id` by its code where the part defines it, which it
+    /// may do more than once; Excel's own, however defined, by its number.
+    fn number_format(&self, id: &str) -> String {
+        let number = id.parse::<u32>().ok();
+        let defined = self
+            .number_formats
+            .iter()
+            .find(|(own, _)| Some(*own) == number);
+        match defined {
+            Some((_, code)) => super::import::built_in_format(code)
+                .map_or_else(|| code.clone(), |own| own.to_string()),
+            None => id.to_owned(),
+        }
     }
 
     /// The line the format `format` draws on its `side` (`left`, ...); none
@@ -1015,14 +1048,7 @@ impl<'a> StyleFormats<'a> {
         let Some(style) = node.attribute("style").filter(|style| *style != "none") else {
             return Ok(None);
         };
-        let color = child(node, "color")
-            .map(|color| {
-                color
-                    .attributes()
-                    .map(|a| (a.name().to_owned(), a.value().to_owned()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let color = child(node, "color").map(line_color).unwrap_or_default();
         Ok(Some((style.to_owned(), color)))
     }
 
@@ -1294,6 +1320,56 @@ impl<'a> StyleFormats<'a> {
 /// A line of a cell border: its style (`thin`, ...) and `RRGGBB` color,
 /// none for the automatic color.
 pub(super) type Line = (String, Option<String>);
+
+/// What the `font` element `font` shows, by the names of its children, which
+/// come in any order.
+fn shown_font(font: &str) -> Result<Shown> {
+    let wrapped = with_namespace(font);
+    let doc = Document::parse(&wrapped)?;
+    let element = doc
+        .root_element()
+        .first_element_child()
+        .context("font element")?;
+    let mut shown = Shown::new();
+    for part in element.children().filter(Node::is_element) {
+        let name = part.tag_name().name();
+        let value = match (name, part.attribute("val")) {
+            ("b" | "i" | "strike" | "outline" | "shadow" | "condense" | "extend", _) => {
+                if !super::on(element, name) {
+                    continue;
+                }
+                "1".to_owned()
+            }
+            ("u", None) => "single".to_owned(),
+            ("u", Some("none")) | ("vertAlign", Some("baseline")) => continue,
+            (_, Some(value)) => value.to_owned(),
+            // A color: the automatic one is that of a font without.
+            (_, None) => {
+                let color = line_color(part);
+                if color.is_empty() {
+                    continue;
+                }
+                format!("{color:?}")
+            }
+        };
+        shown.insert(name.to_owned(), value);
+    }
+    Ok(shown)
+}
+
+/// The attributes of the `color` element `color` as written; none for the
+/// automatic color, which a line or font without one has.
+fn line_color(color: Node<'_, '_>) -> Vec<(String, String)> {
+    if matches!(color.attribute("auto"), Some("1" | "true"))
+        || color.attribute("indexed") == Some("64")
+    {
+        return vec![];
+    }
+    color
+        .attributes()
+        .map(|a| (a.name().to_owned(), a.value().to_owned()))
+        .collect()
+}
 
 /// The `font` element `font` with the emphasis `look` sets.
 fn emphasized_font(font: &str, look: &super::CellLook) -> Result<String> {
@@ -1569,11 +1645,6 @@ fn rewritten_cell(
     ))
 }
 
-/// The length of the opening tag at the start of `raw`.
-fn opening_length(raw: &str) -> Result<usize> {
-    Ok(xml_opening(raw)?.0.len())
-}
-
 /// A rich text container (`si` or `is`) with the properties of each run edited.
 fn edited_runs(source: &str, container: Node<'_, '_>, edit: &FontEdit) -> Result<String> {
     let base = container.range().start;
@@ -1593,6 +1664,23 @@ fn edited_runs(source: &str, container: Node<'_, '_>, edit: &FontEdit) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two formats that show the same are alike, whatever writes them, in the
+    /// order of a font's children, a number format defined again and what they
+    /// give as it is without.
+    #[test]
+    fn formats_that_show_the_same_are_alike() {
+        let styles = format!(
+            r##"<styleSheet xmlns="{NS}"><numFmts count="3"><numFmt numFmtId="176" formatCode="#,##0"/><numFmt numFmtId="177" formatCode="0.0&quot;h&quot;"/><numFmt numFmtId="178" formatCode="0.0&quot;h&quot;"/></numFmts><fonts count="3"><font><name val="A"/><b val="1"/><sz val="11"/><color auto="1"/><i val="0"/></font><font><b/><sz val="11"/><name val="A"/></font><font><sz val="11"/><name val="A"/></font></fonts><cellXfs count="6"><xf fontId="0" numFmtId="176" xfId="1"/><xf fontId="1" numFmtId="3" applyFont="1" borderId="2"><alignment horizontal="general" wrapText="false"/><protection locked="1"/></xf><xf fontId="1" numFmtId="177"/><xf fontId="0" numFmtId="178"/><xf fontId="2" numFmtId="3"/><xf fontId="1" numFmtId="3"><alignment wrapText="true"/></xf></cellXfs></styleSheet>"##
+        );
+        let formats = StyleFormats::new(&styles).unwrap();
+        let shown = |format: usize| formats.fill_and_rest(format).unwrap().1;
+        assert_eq!(shown(0), shown(1));
+        assert_eq!(shown(2), shown(3));
+        for other in [2, 4, 5] {
+            assert_ne!(shown(0), shown(other), "{other}");
+        }
+    }
 
     #[test]
     fn edited_formats_and_fonts_take_the_first_identical_one() {

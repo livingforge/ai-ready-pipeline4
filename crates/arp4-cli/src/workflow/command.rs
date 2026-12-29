@@ -8,7 +8,8 @@ pub(super) fn read_reply(path: &Path) -> Result<Value> {
         std::io::stdin().read_to_end(&mut bytes)?;
         interaction::parse_reply(&bytes)
     } else {
-        interaction::parse_reply(&fs::read(path)?)
+        let bytes = fs::read(path).map_err(|error| crate::data::unread(error, path))?;
+        interaction::parse_reply(&bytes).with_context(|| format!("the reply in {}", path.display()))
     }
 }
 
@@ -20,20 +21,25 @@ fn reason_input(reason: Option<String>, file: Option<PathBuf>, default: &str) ->
     } else {
         reason.unwrap_or_else(|| default.to_owned())
     };
-    ensure!(!reason.trim().is_empty(), "reason must not be blank");
+    ensure!(!crate::data::blank(&reason), "reason must not be blank");
     Ok(reason)
 }
 
 #[derive(Subcommand)]
 pub enum WorkflowCommand {
+    /// Start a run on an input bundle and prepare its first tasks; no model is called.
     Init {
         /// JSON review plan with source IDs omitted from review and explicit reasons.
         #[arg(long)]
         review_plan: Option<PathBuf>,
+        /// The captured input bundle, as spec capture writes it.
         #[arg(long)]
         input: PathBuf,
+        /// Extraction replies to start from: those submit accepted, or replies/<document>.json of another run.
         #[arg(long, num_args=1..)]
         reply: Vec<PathBuf>,
+        /// The region plan, a JSON file: the parts of the documents repaired and
+        /// reviewed apart.
         #[arg(long)]
         regions: Option<PathBuf>,
         /// Maximum repair/restructure waves for the entire run; then confirm and emit a draft if issues remain.
@@ -59,6 +65,7 @@ pub enum WorkflowCommand {
         #[arg(long, num_args=1..)]
         reference: Vec<PathBuf>,
     },
+    /// Tell where the run stands: its tasks, diagnostics and accounting.
     Status {
         /// Omit detailed diagnostics and accounting from the orchestration view.
         #[arg(long)]
@@ -68,11 +75,13 @@ pub enum WorkflowCommand {
     Next,
     /// Prepare a compact worker assignment without reading task evidence or claiming it.
     Handoff {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
     },
     /// Confirm the latest recorded submission, including tasks retired after advance.
     Receipt {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
     },
@@ -83,10 +92,14 @@ pub enum WorkflowCommand {
     /// shell, keeping the same executable and workflow root/run-id prefix
     /// until page.complete.
     Read {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
+        /// The part of the task to read, such as references; the whole task when left
+        /// out.
         #[arg(long, default_value = "")]
         pointer: String,
+        /// Fragments of the part to skip, as page.next_command gives it.
         #[arg(long, default_value_t = 0)]
         offset: usize,
         /// Optional fragment count cap.
@@ -107,8 +120,10 @@ pub enum WorkflowCommand {
     },
     /// Check a complete reply or draft correction without saving artifacts or history.
     ValidateReply {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
+        /// The reply, a JSON file, or - for stdin.
         #[arg(long, required_unless_present = "json", conflicts_with = "json")]
         reply: Option<PathBuf>,
         /// Inline JSON; use --reply - for large UTF-8 replies.
@@ -125,6 +140,7 @@ pub enum WorkflowCommand {
     /// measurements may be repeated identically, but never overwritten or
     /// added twice.
     RecordUsage {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
         /// One-based submission number within the task, as shown by history/receipt.
@@ -144,21 +160,29 @@ pub enum WorkflowCommand {
         #[arg(long, requires = "run")]
         reason: Option<String>,
     },
+    /// Do the local work up to the next task; no model is called.
     Advance,
+    /// Outline a task: its state, sizes and files.
     Inspect {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
     },
     /// Submit a complete reply or a revision-bound draft correction; validate the whole result.
     Submit {
+        /// The task ID, as next and status give it.
         #[arg(long)]
         task: String,
+        /// The reply, a JSON file, or - for stdin.
         #[arg(long, required_unless_present = "json", conflicts_with = "json")]
         reply: Option<PathBuf>,
+        /// Inline JSON; use --reply - for large UTF-8 replies.
         #[arg(long)]
         json: Option<String>,
+        /// Who made the reply.
         #[arg(long, default_value = "external")]
         actor: String,
+        /// The model that made the reply.
         #[arg(long)]
         model: Option<String>,
         /// Short inline reason; defaults to "Externally supplied reply" when omitted.
@@ -167,29 +191,40 @@ pub enum WorkflowCommand {
         /// Read the reason verbatim from a UTF-8 text file (optional BOM).
         #[arg(long)]
         reason_file: Option<PathBuf>,
+        /// Where the reply comes from: another program or person, or the agent running
+        /// this session.
         #[arg(long, default_value = "external", value_parser = ["external", "interactive-agent"])]
         origin: String,
         /// JSON with measured usage and reported_cost_usd; never estimates.
         #[arg(long)]
         usage_file: Option<PathBuf>,
     },
+    /// Take changed inputs, corrected extractions, regions or references into the run.
     Update {
+        /// The newly captured input bundle in place of the one of the run.
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Whole extractions in place of the accepted ones: corrected copies of replies/<document>.json of the run.
         #[arg(long,num_args=1..)]
         reply: Vec<PathBuf>,
+        /// The region plan, a JSON file, in place of the one of the run.
         #[arg(long)]
         regions: Option<PathBuf>,
         /// Replace the reference text files of the run.
         #[arg(long, num_args=1..)]
         reference: Vec<PathBuf>,
     },
+    /// Call a model for the pending tasks and take its replies in.
     Run(runner::RunOptions),
+    /// Take in or give up a call that was interrupted: a finished one is accepted, another recorded as failed.
     Recover {
+        /// The ID of the task a run of the provider left running.
         #[arg(long)]
         task: String,
     },
+    /// Make a failed task ready to run again; no model is called.
     Retry {
+        /// The ID of the failed task.
         #[arg(long)]
         task: String,
         /// Short inline reason; use --reason-file for quotes or multiline text.
@@ -203,7 +238,9 @@ pub enum WorkflowCommand {
         #[arg(long)]
         reason_file: Option<PathBuf>,
     },
+    /// Publish the results of the run again to its fixed output folder.
     Export,
+    /// Archive the stored files no state of the run refers to.
     Compact,
 }
 
@@ -243,19 +280,36 @@ fn keep_binary_hash(store: &Store, program: &str, digest: &str) {
     });
 }
 
+/// The hash of the running program, as a run records the one that began it.
+pub(super) fn program_hash() -> Result<String> {
+    Ok(hash(&fs::read(crate::data::canonicalize(
+        std::env::current_exe()?,
+    )?)?))
+}
+
+impl WorkflowCommand {
+    /// Whether the command only reads the run.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Status { .. }
+                | Self::History
+                | Self::Next
+                | Self::Handoff { .. }
+                | Self::Receipt { .. }
+                | Self::Inspect { .. }
+                | Self::Read { .. }
+                | Self::ValidateReply { .. }
+        )
+    }
+}
+
 pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
-    let shared = matches!(
-        &command,
-        WorkflowCommand::Status { .. }
-            | WorkflowCommand::History
-            | WorkflowCommand::Next
-            | WorkflowCommand::Handoff { .. }
-            | WorkflowCommand::Receipt { .. }
-            | WorkflowCommand::Inspect { .. }
-            | WorkflowCommand::Read { .. }
-            | WorkflowCommand::ValidateReply { .. }
-    );
-    let store = Store::open_mode(root, shared)?;
+    let store = if matches!(command, WorkflowCommand::Init { .. }) {
+        Store::planned(root)?
+    } else {
+        Store::open_run(root, command.only_reads())?
+    };
     let binary = crate::data::canonicalize(std::env::current_exe()?)?;
     if let WorkflowCommand::Init {
         review_plan,
@@ -272,9 +326,10 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
     } = command
     {
         ensure!(
-            !store.managed("state.json")?.exists() && max_rounds > 0,
-            "workflow exists or invalid round limit; keep the same root and use status, update --reply, submit, retry or recover instead of init"
+            !store.managed("state.json")?.exists(),
+            "this workflow run exists; keep the same root and use status, update --reply, submit, retry or recover instead of init, or give another --run-id to start another run"
         );
+        ensure!(max_rounds > 0, "--max-rounds must be positive");
         ensure!(
             extract_max_bytes > 0,
             "positive extraction byte limit required"
@@ -290,19 +345,8 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
                 "invalid module vocabulary"
             );
         }
-        let mut replies = Map::new();
-        for path in reply {
-            let v = read_reply(&path)?;
-            ensure!(
-                replies
-                    .insert(s(&v["document"])?.to_owned(), json!(store.put_json(&v)?))
-                    .is_none(),
-                "duplicate document reply"
-            );
-        }
-        let review_plan: Option<crate::specifications::ReviewPlan> = review_plan
-            .map(|p| Ok::<_, anyhow::Error>(serde_json::from_value(read(&p)?)?))
-            .transpose()?;
+        let review_plan: Option<crate::specifications::ReviewPlan> =
+            review_plan.map(|p| crate::data::read_as(&p)).transpose()?;
         if let Some(plan) = &review_plan {
             plan.validate(&crate::specifications::load_input(&input)?)?;
         }
@@ -322,7 +366,7 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
             extract_max_chars,
             extract_max_sources,
             extract_max_bytes,
-            replies: Value::Object(replies),
+            replies: json!({}),
             modules: vocabulary,
             runs: Vec::new(),
             submissions: Vec::new(),
@@ -355,7 +399,21 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
             validation_cache: Default::default(),
         };
         flow.state.references = flow.load_references(&reference)?;
-        flow.validate_replies(&flow.state.replies)?;
+        for reply in flow.named_modules(flow.given_replies(&reply)?)? {
+            let digest = flow.store.put_json(&Value::Object(reply.fields))?;
+            flow.state.replies[&reply.document] = json!(digest);
+        }
+        flow.validate_replies(&flow.state.replies).map_err(|error| {
+            // What a run in progress advises does not apply: there is none.
+            let Some(refused) = crate::data::rejection(&error) else {
+                return error;
+            };
+            let mut refused = refused.clone();
+            refused["next_action"] = json!(
+                "No run was started. Correct the reply file of the reported document and repeat init, or repeat it without that file to have the document extracted."
+            );
+            crate::data::Rejection(refused).into()
+        })?;
         let imported = obj(&flow.state.replies)?.clone();
         for (doc, digest) in imported {
             let reply = flow.store.json(s(&digest)?)?;
@@ -367,6 +425,7 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
                 None,
             )?;
         }
+        flow.store.begin()?;
         flow.save()?;
         if let Ok(program) = crate::data::program() {
             keep_binary_hash(&flow.store, &program, &flow.state.binary_hash);
@@ -528,7 +587,7 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
         } => {
             let reason = reason_input(reason, reason_file, "Externally supplied reply")?;
             ensure!(
-                !actor.trim().is_empty() && !reason.trim().is_empty(),
+                !crate::data::blank(&actor) && !crate::data::blank(&reason),
                 "actor and reason required"
             );
             let usage = match usage_file {
@@ -554,8 +613,12 @@ pub fn execute(root: &Path, mut command: WorkflowCommand) -> Result<Value> {
             regions,
             reference,
         } => {
-            flow.update(input, reply, regions, reference)?;
-            flow.advance()
+            let updated = flow.update(input, reply, regions, reference)?;
+            let mut result = flow.advance()?;
+            if !updated.is_empty() {
+                result["updated"] = json!(updated);
+            }
+            Ok(result)
         }
         WorkflowCommand::Retry {
             task,

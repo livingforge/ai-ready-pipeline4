@@ -32,7 +32,12 @@ fn target(page: &str, url: &str) -> Target {
         return Target::External;
     }
     let (rest, fragment) = match url.split_once('#') {
-        Some((rest, fragment)) => (rest, Some(percent_decoded(fragment))),
+        // What follows `:~:` asks the browser for a text, and is no part of
+        // the anchor's name.
+        Some((rest, fragment)) => {
+            let name = fragment.split(":~:").next().unwrap_or_default();
+            (rest, Some(percent_decoded(name)))
+        }
         None => (url, None),
     };
     let path = rest.split('?').next().unwrap_or("");
@@ -72,14 +77,27 @@ impl Store {
     /// The links of the adopted HTML documents at or below `scope`, each with
     /// the document and cell it points to and its state: `ok`, `external`,
     /// `root_relative` (not checked), `not_imported` (a file of the project
-    /// that is no adopted document), `missing_page` or `missing_anchor`. The
-    /// items are those not `ok` or `external`, or with `all` every link.
+    /// that is no adopted document; its target names the `proposal` that
+    /// awaits adopting, when there is one), `missing_page` or
+    /// `missing_anchor`. The items are those not `ok` or `external`, or with
+    /// `all` every link.
     pub fn link_check(&self, scope: Option<&str>, all: bool) -> Result<(Value, Vec<Value>)> {
         // Every adopted page, by its path in lower case, which links may
         // spell otherwise on Windows.
         let mut pages: BTreeMap<String, Page> = BTreeMap::new();
         let mut links = vec![];
-        let scoped: BTreeSet<String> = self.ids("documents", scope)?.into_iter().collect();
+        let scope = self.adopted_scope(scope)?;
+        let scoped: BTreeSet<String> = self
+            .ids("documents", scope.as_deref())?
+            .into_iter()
+            .collect();
+        // The proposals, by the path of their original as the pages are.
+        let sources = self.sources_folder().unwrap_or_default();
+        let proposals: BTreeMap<String, String> = self
+            .ids("changes", None)?
+            .into_iter()
+            .map(|id| (format!("{sources}/{id}").to_lowercase(), id))
+            .collect();
         for id in self.ids("documents", None)? {
             let dir = self.document(&id)?;
             let meta = read(&dir.join("document.yml"), Some("document"))?;
@@ -146,6 +164,9 @@ impl Store {
                     item["target"] = json!({"path":path,"document":page.map(|p| &p.id)});
                     match (page, fragment.as_deref().filter(|f| !f.is_empty())) {
                         (None, _) if under(&self.root, &path).is_ok_and(|p| p.is_file()) => {
+                            if let Some(id) = proposals.get(&path.to_lowercase()) {
+                                item["target"]["proposal"] = json!(id);
+                            }
                             "not_imported"
                         }
                         (None, _) => "missing_page",
@@ -156,8 +177,10 @@ impl Store {
                                 item["target"]["anchor"] = json!(fragment);
                                 "ok"
                             }
-                            // Other formats have no anchors to check.
-                            None if html_page(&path) => {
+                            // Other formats have no anchors to check, and
+                            // `top`, where nothing has the name, is the top
+                            // of the page.
+                            None if html_page(&path) && !fragment.eq_ignore_ascii_case("top") => {
                                 item["target"]["anchor"] = json!(fragment);
                                 "missing_anchor"
                             }
@@ -218,6 +241,9 @@ mod tests {
             (page.into(), Some("top".into()))
         );
         assert_eq!(file(target(page, "./")), ("docs/guide".into(), None));
+        for (url, name) in [("#a:~:text=x", "a"), ("#:~:text=x,y", "")] {
+            assert_eq!(file(target(page, url)), (page.into(), Some(name.into())));
+        }
         for url in [
             "https://example.com/",
             "mailto:a@b",

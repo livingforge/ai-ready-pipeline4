@@ -8,104 +8,49 @@
 //! one step, keeping each review and approval of what is still the same, and
 //! puts back what it changed when a step fails.
 use super::import::extension;
-use super::inspection::structure_format;
 use super::*;
 use crate::registry::{self, Moved};
 
-/// One step a move took, which a failed move takes back.
-enum Step {
-    /// A folder made for a path moved into it.
-    Made(PathBuf),
-    /// A file or folder moved from the first path to the second.
-    Moved(PathBuf, PathBuf),
-    /// A folder emptied by moving what it held, then removed.
-    Emptied(PathBuf),
-    /// A file written over, with the bytes it held.
-    Wrote(PathBuf, Vec<u8>),
+/// Moves the file or folder `from` to `to`, as one of the `changes`. A folder
+/// moved where one is already has what it holds moved into that one, and is
+/// removed; a path that differs from `to` only in letter case is renamed
+/// through another name, as Windows would leave it as it is.
+fn move_tree(changes: &mut Transaction, from: &Path, to: &Path) -> Result<()> {
+    match fs::symlink_metadata(to) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            changes.make_parents(to)?;
+            changes.moves(&[(from.to_owned(), to.to_owned(), "relocate")])
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) if same_path(from, to)? => {
+            let through = renamed_through(to);
+            // Noted apart: to the disk `from` and `to` are one name.
+            changes.moves(&[(from.to_owned(), through.clone(), "relocate")])?;
+            changes.moves(&[(through, to.to_owned(), "relocate")])
+        }
+        Ok(meta) if meta.is_dir() && from.is_dir() => {
+            let mut names = vec![];
+            for entry in fs::read_dir(from)? {
+                names.push(entry?.file_name());
+            }
+            names.sort();
+            for name in names {
+                move_tree(changes, &from.join(&name), &to.join(&name))?;
+            }
+            changes.remove_empty(from)
+        }
+        Ok(_) => bail!("both {} and {} exist", from.display(), to.display()),
+    }
 }
 
-/// The steps a move has taken, in order.
-#[derive(Default)]
-struct Journal(Vec<Step>);
-
-impl Journal {
-    /// Makes the folders missing above `path`, noting each.
-    fn make_parents(&mut self, path: &Path) -> Result<()> {
-        let mut missing = vec![];
-        let mut parent = path.parent();
-        while let Some(folder) = parent.filter(|folder| !folder.exists()) {
-            missing.push(folder.to_owned());
-            parent = folder.parent();
-        }
-        for folder in missing.into_iter().rev() {
-            fs::create_dir(&folder)
-                .with_context(|| format!("make the folder {}", folder.display()))?;
-            self.0.push(Step::Made(folder));
-        }
-        Ok(())
-    }
-    /// Writes `bytes` over the file at `path`, noting what it held.
-    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let before = fs::read(path)?;
-        if before != bytes {
-            self.0.push(Step::Wrote(path.to_owned(), before));
-            replace(path, bytes)?;
-        }
-        Ok(())
-    }
-    /// Moves the file or folder `from` to `to`. A folder moved where one is
-    /// already has what it holds moved into that one, and is removed; a path
-    /// that differs from `to` only in letter case is renamed through another
-    /// name, as Windows would leave it as it is.
-    fn move_tree(&mut self, from: &Path, to: &Path) -> Result<()> {
-        match fs::symlink_metadata(to) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.make_parents(to)?;
-                move_path(from, to, "move")?;
-                self.0.push(Step::Moved(from.to_owned(), to.to_owned()));
-            }
-            Err(error) => return Err(error.into()),
-            Ok(_) if same_path(from, to)? => {
-                let through = renamed_through(to);
-                move_path(from, &through, "move")?;
-                self.0.push(Step::Moved(from.to_owned(), through.clone()));
-                move_path(&through, to, "move")?;
-                self.0.push(Step::Moved(through, to.to_owned()));
-            }
-            Ok(meta) if meta.is_dir() && from.is_dir() => {
-                let mut names = vec![];
-                for entry in fs::read_dir(from)? {
-                    names.push(entry?.file_name());
-                }
-                names.sort();
-                for name in names {
-                    self.move_tree(&from.join(&name), &to.join(&name))?;
-                }
-                fs::remove_dir(from)
-                    .with_context(|| format!("remove the moved folder {}", from.display()))?;
-                self.0.push(Step::Emptied(from.to_owned()));
-            }
-            Ok(_) => bail!("both {} and {} exist", from.display(), to.display()),
-        }
-        Ok(())
-    }
-    /// Takes back every step, the last first. Returns the steps it could
-    /// not take back.
-    fn undo(self) -> Vec<String> {
-        let mut failed = vec![];
-        for step in self.0.into_iter().rev() {
-            let result = match &step {
-                Step::Made(folder) => fs::remove_dir(folder).map_err(anyhow::Error::from),
-                Step::Moved(from, to) => move_path(to, from, "move back"),
-                Step::Emptied(folder) => fs::create_dir(folder).map_err(anyhow::Error::from),
-                Step::Wrote(path, bytes) => replace(path, bytes),
-            };
-            if let Err(error) = result {
-                failed.push(format!("{error:#}"));
-            }
-        }
-        failed
-    }
+/// What a move leaves to be forgotten once it is made.
+pub(super) struct Relocated {
+    /// Each document and proposal moved, with its new ID.
+    ids: Vec<(String, String)>,
+    /// Whether what import had made of the moved original made way.
+    replaced: bool,
+    /// Whether the documents are now those of later versions.
+    version: bool,
 }
 
 /// Whether `a` and `b` are the same file or folder, as two names differing
@@ -128,7 +73,7 @@ fn renamed_through(path: &Path) -> PathBuf {
 }
 
 /// Fails when moving the file or folder `from` to `to` as
-/// [`Journal::move_tree`] does would meet a file or link already there.
+/// [`move_tree`] does would meet a file or link already there.
 fn check_tree(from: &Path, to: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(from)?;
     ensure!(!is_link(&meta), "links are not allowed: {}", from.display());
@@ -167,7 +112,9 @@ fn check_beside(new: &str, existing: &str) -> Result<()> {
                 );
                 return Ok(());
             }
-            (None, None) => bail!("a document is already at {new}"),
+            (None, None) => bail!(
+                "a document is already at {new}, and a move joins no two: documents remove drops the one not wanted, once its original is gone"
+            ),
             _ => bail!("{new} and the existing document {existing} would be a file and a folder"),
         }
     }
@@ -226,38 +173,161 @@ impl Store {
     /// already moved by hand is found at the new place. Reviews, structure
     /// reviews and approvals of what is still the same are kept.
     pub fn relocate(&self, from: &str, to: &str, actor: &str, reason: &str) -> Result<Value> {
-        nonempty(actor)?;
-        nonempty(reason)?;
-        self.relocate_records(from, to, actor, reason, false)
+        nonempty("--actor", actor, "who moves the documents")?;
+        nonempty_reason(reason, "why they move")?;
+        let (out, relocated) = Transaction::run(&self.arp, |changes| {
+            self.relocate_records(changes, from, to, actor, reason, false)
+        })?;
+        self.forget_relocated(from, to, &relocated)?;
+        Ok(out)
     }
 
-    /// [`Self::relocate`], or with `version` the records of the document
+    /// Removes what only the earlier IDs of `relocated`, moved from `from` to
+    /// `to`, named: views, confirmations and the folders the records left.
+    /// The views of the structures move along.
+    pub(super) fn forget_relocated(
+        &self,
+        from: &str,
+        to: &str,
+        relocated: &Relocated,
+    ) -> Result<()> {
+        if relocated.replaced {
+            self.forget_derived(to)?;
+        }
+        for area in ["documents", "changes"] {
+            let records = under(&self.arp, &format!("{area}/{from}"))?;
+            if let Some(parent) = records.parent() {
+                remove_empty_directories(parent, &self.arp);
+            }
+        }
+        for (id, new) in &relocated.ids {
+            self.remove_views(id, true)?;
+            self.remove_confirmation(id)?;
+            // A later version is another original: a view of the earlier
+            // one cannot be saved with it.
+            if relocated.version {
+                self.remove_structure_view(id)?;
+            } else {
+                self.move_structure_view(id, new, &self.source_path(new)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails when the one document `from` cannot be at `to` for its format,
+    /// which every command takes from the extension: `to` names a file of
+    /// another format, or none import reads, as a folder the document was
+    /// meant to go into and a name such as `Ver1.0` do.
+    fn check_target(&self, from: &str, to: &str) -> Result<()> {
+        if !self.recorded(from)? {
+            return Ok(());
+        }
+        let format = |id: &str| match extension(Path::new(id)).as_str() {
+            "htm" => "html".to_owned(),
+            other => other.to_owned(),
+        };
+        let folder = to.trim_end_matches(['/', '\\']);
+        let named = folder != to || self.sources()?.join(folder).is_dir();
+        let known = extension(Path::new(to));
+        let known = crate::document_source::input_formats().contains(&known.as_str())
+            || crate::document_source::binary_office_replacement(&known).is_some();
+        let into_folder = named || !known;
+        if !into_folder && format(from) == format(to) {
+            return Ok(());
+        }
+        let file = from.rsplit('/').next().unwrap_or(from);
+        let kept = file.rsplit_once('.').map_or("", |(_, extension)| extension);
+        let (message, better) = if into_folder {
+            let rename = match named {
+                true => String::new(),
+                false => format!(", or {folder}.{kept} to rename it"),
+            };
+            (
+                format!(
+                    "{to} names no file import reads: give the whole new document ID, {folder}/{file} to move {from} into the folder {folder}{rename}"
+                ),
+                format!("{folder}/{file}"),
+            )
+        } else {
+            let stem = Path::new(to).with_extension("");
+            let stem = stem.to_string_lossy().replace('\\', "/");
+            (
+                format!(
+                    "{from} cannot become {to}: a move keeps the file as it is, and its format is read from its extension (.{kept})"
+                ),
+                format!("{stem}.{kept}"),
+            )
+        };
+        let mut refusal = json!({"code":"format_changed","message":message});
+        if better != from {
+            refusal["next_actions"] = json!([Self::move_records(from, &better)]);
+        }
+        Err(Rejection(refusal).into())
+    }
+
+    /// Whether the document or proposal at `to` is only what import made of
+    /// the original of `from`, moved there by hand, before `from` followed
+    /// it: it holds the same original and no work, and makes way for `from`.
+    fn made_of_moved(&self, from: &str, to: &str) -> Result<bool> {
+        if !self.recorded(from)?
+            || !self.recorded(to)?
+            || self.original(&self.source_path(from)?)?.is_some()
+        {
+            return Ok(false);
+        }
+        let of = |id: &str| -> Result<BTreeSet<String>> {
+            let mut hashes = BTreeSet::new();
+            for area in ["documents", "changes"] {
+                let meta = under(&self.arp, &format!("{area}/{id}/document.yml"))?;
+                if meta.is_file() {
+                    let meta = read(&meta, Some("document"))?;
+                    hashes.insert(string(&meta["source"]["sha256"])?.to_owned());
+                }
+            }
+            Ok(hashes)
+        };
+        Ok(of(from)? == of(to)?
+            && self.work_of_adopted(to)?.is_empty()
+            && self.work_of_proposal(to)?.is_none())
+    }
+
+    /// [`Self::relocate`] as one of the `changes`, or with `version` the records of the document
     /// `from` made those of `to`, the original of a later version of it:
     /// both originals stay where they are, and the document is one whose
     /// original changed until `to` is imported. `actor` and `reason` may
-    /// then be empty where no registry cites the document.
+    /// then be empty where no registry cites the document. What it returns
+    /// beside its reply is for [`Self::forget_relocated`], once the changes
+    /// are made.
     pub(super) fn relocate_records(
         &self,
+        changes: &mut Transaction,
         from: &str,
         to: &str,
         actor: &str,
         reason: &str,
         version: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Relocated)> {
         document_id(from)?;
-        document_id(to)?;
         ensure!(from != to, "the document is already at {to}");
         ensure!(
             !to.starts_with(&format!("{from}/")) && !from.starts_with(&format!("{to}/")),
             "cannot move {from} to {to}, inside itself or into a folder holding it"
         );
+        if !version {
+            self.check_target(from, to)?;
+        }
+        document_id(to)?;
         let target = |id: &str| format!("{to}{}", &id[from.len()..]);
         let documents = self.ids("documents", Some(from))?;
         let proposals = self.ids("changes", Some(from))?;
         let moving: BTreeSet<String> = documents.iter().chain(&proposals).cloned().collect();
-        ensure!(!moving.is_empty(), "no document at or below {from}");
+        ensure!(!moving.is_empty(), "{}", self.none_below(from));
         let mut existing: BTreeSet<String> = self.ids("documents", None)?.into_iter().collect();
         existing.extend(self.ids("changes", None)?);
+        let replaced = !version && self.made_of_moved(from, to)?;
+        if replaced {
+            existing.remove(to);
+        }
         for id in &moving {
             let new = target(id);
             document_id(&new)?;
@@ -275,6 +345,11 @@ impl Store {
         if move_source {
             check_tree(&source_from, &source_to)?;
         }
+        // A folder renamed by hand in letter case may hold others renamed so:
+        // its documents follow it, and those next, by the commands `apart`
+        // holds for them.
+        let letter_case = !version && from.to_lowercase() == to.to_lowercase();
+        let mut apart = BTreeMap::new();
         let mut limits = crate::path_limits::PathLimits::new(&self.root);
         let mut originals = BTreeMap::new();
         for id in &moving {
@@ -290,6 +365,13 @@ impl Store {
                 "moved"
             } else if self.original(&self.source_path(&new)?)?.is_some() {
                 "already_moved"
+            } else if letter_case
+                && let Ok((path, actual)) = self.resolve(Path::new(&self.source_path(&new)?))
+                && path.is_file()
+                && actual.to_lowercase() == new.to_lowercase()
+            {
+                apart.insert(new.clone(), Self::move_records(&new, &actual));
+                "already_moved"
             } else {
                 bail!(
                     "the original of {id} is at neither {} nor {}",
@@ -303,7 +385,6 @@ impl Store {
 
         // The records: what each keeps of its reviews.
         let mut kept = vec![];
-        let mut adopted_fingerprints = BTreeMap::new();
         for (area, ids) in [("documents", &documents), ("changes", &proposals)] {
             for id in ids.iter() {
                 let dir = under(&self.arp, &format!("{area}/{id}"))?;
@@ -327,12 +408,7 @@ impl Store {
                     .as_str()
                     .map(str::to_owned);
                 let based = area == "changes"
-                    && read(&dir.join("proposal.json"), Some("proposal"))?["base"]
-                        .as_str()
-                        .is_some_and(|base| adopted_fingerprints.get(id) == Some(&base.to_owned()));
-                if area == "documents" {
-                    adopted_fingerprints.insert(id.clone(), fingerprint.clone());
-                }
+                    && self.is_base(id, &read(&dir.join("proposal.json"), Some("proposal"))?)?;
                 kept.push(Kept {
                     area,
                     from: id.clone(),
@@ -368,8 +444,8 @@ impl Store {
                 None
             } else {
                 ensure!(
-                    !actor.trim().is_empty() && !reason.trim().is_empty(),
-                    "the registry cites {from}: give --actor and --reason, which its revision records"
+                    !crate::data::blank(actor) && !crate::data::blank(reason),
+                    "the registry cites {from}: give --actor (the name of who runs this command, an agent its own) and --reason, which its revision records"
                 );
                 registry::relocate(registry, &moved, actor, reason)?
             }
@@ -384,66 +460,50 @@ impl Store {
             self.versions_moved(from, to)?
         };
 
-        let mut journal = Journal::default();
-        let moved = (|| -> Result<Vec<Value>> {
-            if move_source {
-                journal.move_tree(&source_from, &source_to)?;
+        for area in ["documents", "changes"] {
+            let held = under(&self.arp, &format!("{area}/{to}"))?;
+            if replaced && held.exists() {
+                changes.remove(&held, "make way for the document moved")?;
             }
-            for area in ["documents", "changes"] {
-                let records = under(&self.arp, &format!("{area}/{from}"))?;
-                if records.exists() {
-                    journal.move_tree(&records, &under(&self.arp, &format!("{area}/{to}"))?)?;
-                }
-            }
-            let mut adopted = BTreeMap::new();
-            let mut results = vec![];
-            for kept in &kept {
-                let result = self.rebind(&mut journal, kept, &adopted)?;
-                if kept.area == "documents" {
-                    adopted.insert(kept.to.clone(), string(&result["fingerprint"])?.to_owned());
-                }
-                results.push(result);
-            }
-            if let Some(registry) = &registry {
-                registry::save(registry, &registry_path)?;
-            }
-            if let Some((path, bytes)) = &versions {
-                journal.write(path, bytes)?;
-            }
-            Ok(results)
-        })();
-        let results = match moved {
-            Ok(results) => results,
-            Err(error) => {
-                let failed = journal.undo();
-                if failed.is_empty() {
-                    return Err(error);
-                }
-                bail!(
-                    "{error:#}; putting back what the move changed also failed: {}",
-                    failed.join("; ")
-                );
-            }
-        };
-
-        // What only the earlier IDs named: views, confirmations and the
-        // folders the records left.
+        }
+        if move_source {
+            move_tree(changes, &source_from, &source_to)?;
+        }
         for area in ["documents", "changes"] {
             let records = under(&self.arp, &format!("{area}/{from}"))?;
-            if let Some(parent) = records.parent() {
-                remove_empty_directories(parent, &self.arp);
+            if records.exists() {
+                move_tree(
+                    changes,
+                    &records,
+                    &under(&self.arp, &format!("{area}/{to}"))?,
+                )?;
             }
         }
-        for id in &moving {
-            self.remove_views(id, true)?;
-            self.remove_confirmation(id)?;
+        let mut results = vec![];
+        for kept in &kept {
+            ensure!(
+                apart.contains_key(&kept.to)
+                    || self.original(&self.source_path(&kept.to)?)?.is_some(),
+                "the original of {} is not at {} after the move; a folder there may differ only in letter case",
+                kept.from,
+                self.source_path(&kept.to)?
+            );
+            results.push(self.rebind(changes, kept)?);
         }
+        if let Some(registry) = &registry {
+            registry::save_with(changes, registry, &registry_path)?;
+        }
+        if let Some((path, bytes)) = &versions {
+            changes.write(path, bytes)?;
+        }
+        let relocated = Relocated {
+            ids: moving.iter().map(|id| (id.clone(), target(id))).collect(),
+            replaced,
+            version,
+        };
         let mut reimport = vec![];
         let mut items = vec![];
         for (kept, mut result) in kept.iter().zip(results) {
-            if let Some(map) = result.as_object_mut() {
-                map.remove("fingerprint");
-            }
             if kept.area == "documents" {
                 result["original"] = json!(originals[&kept.from]);
                 let dir = under(&self.arp, &format!("documents/{}", kept.to))?;
@@ -459,48 +519,51 @@ impl Store {
             items.push(result);
         }
         let mut out = json!({"state":"moved","from":from,"to":to,"moved":items});
+        let mut details = vec![];
+        if replaced {
+            details.push(format!(
+                "The document import had made of the moved original at {to} held no work and made way for that of {from}."
+            ));
+        }
+        let next: BTreeSet<String> = apart.into_values().collect();
+        if !next.is_empty() {
+            details.push(
+                "Below it more was renamed by hand in letter case only: next_actions take the documents there too."
+                    .into(),
+            );
+            out["next_actions"] = json!(next);
+        }
         if !reimport.is_empty() {
             out["reimport"] = json!(reimport);
-            out["detail"] = json!(
+            details.push(
                 "These HTML pages read pictures by paths relative to their folder, which changed: import each again with documents import <path> --force."
+                    .into(),
             );
+        }
+        if !details.is_empty() {
+            out["detail"] = json!(details.join(" "));
         }
         if let Some(registry) = &registry {
             let change = &registry.manifest.last_change;
             out["registry"] = json!({"revision":change.revision,
                 "moved_documents":change.moved_documents,"repointed":change.repointed});
         }
-        let completed: Vec<&Value> = runs
-            .iter()
-            .filter(|run| run["status"] == "complete")
-            .collect();
-        if !completed.is_empty() {
-            out["workflows"] = json!(completed);
+        if !runs.is_empty() {
+            out["workflows"] = json!(runs);
         }
-        Ok(out)
+        Ok((out, relocated))
     }
 
     /// Makes the records of `kept`, moved to their new place, those of the
     /// document at its new ID, and carries each review of what is the same
-    /// as before. `adopted` holds the new hash of each adopted document
-    /// moved before, which a proposal based on it is now based on.
-    fn rebind(
-        &self,
-        journal: &mut Journal,
-        kept: &Kept,
-        adopted: &BTreeMap<String, String>,
-    ) -> Result<Value> {
+    /// as before. A proposal made on its adopted document, which is rebound
+    /// before it, is now on that as it is rebound.
+    fn rebind(&self, changes: &mut Transaction, kept: &Kept) -> Result<Value> {
         let dir = under(&self.arp, &format!("{}/{}", kept.area, kept.to))?;
         ensure!(
             self.fingerprint(&dir)?.as_deref() == Some(kept.fingerprint.as_str()),
             "the records of {} changed while they moved",
             kept.from
-        );
-        ensure!(
-            self.original(&self.source_path(&kept.to)?)?.is_some(),
-            "the original of {} is not at {} after the move; a folder there may differ only in letter case",
-            kept.from,
-            self.source_path(&kept.to)?
         );
         // What the records say of the content as it was, read before it is
         // renamed.
@@ -526,14 +589,14 @@ impl Store {
         let mut meta = read(&path, Some("document"))?;
         meta["document_id"] = json!(kept.to);
         meta["source"]["path"] = json!(self.source_path(&kept.to)?);
-        journal.write(&path, &serialized(&path, &meta)?)?;
+        changes.write(&path, &serialized(&path, &meta)?)?;
         let mut result = json!({"from":kept.from,"to":kept.to});
         if kept.area == "changes" {
             result["proposal"] = json!(true);
         }
         let mut rebound = None;
         if let Some(earlier) = &kept.structure_review {
-            let structure = self.rebind_structure(journal, kept, &dir, earlier)?;
+            let structure = self.rebind_structure(changes, kept, &dir, earlier)?;
             rebound = (structure == "kept").then_some(earlier);
             result["structure_review"] = json!(structure);
         }
@@ -563,24 +626,20 @@ impl Store {
             proposal["document_id"] = json!(kept.to);
             rename(&mut proposal, "extracted", extracted);
             if kept.based {
-                proposal["base"] = json!(
-                    adopted
-                        .get(&kept.to)
-                        .context("adopted document not moved")?
-                );
+                proposal["base"] = json!(self.base_of(&self.document(&kept.to)?)?);
             }
-            journal.write(&path, &serialized(&path, &proposal)?)?;
+            changes.write(&path, &serialized(&path, &proposal)?)?;
         }
         if let Some((mut formation, _)) = formation {
             rename(&mut formation, "content", kept.formed);
             let path = dir.join("formation.json");
-            journal.write(&path, &serialized(&path, &formation)?)?;
+            changes.write(&path, &serialized(&path, &formation)?)?;
         }
         if let Some(mut review) = review {
             rename(&mut review, "content", kept.reviewed);
             review["formation"] = json!(self.formation(&dir)?.1);
             let path = dir.join("review.json");
-            journal.write(&path, &serialized(&path, &review)?)?;
+            changes.write(&path, &serialized(&path, &review)?)?;
         }
         ensure!(
             !kept.reviewed || self.current_review(&dir)?.is_some(),
@@ -589,34 +648,26 @@ impl Store {
             kept.to
         );
         result["reviewed"] = json!(kept.reviewed);
-        result["fingerprint"] = json!(fingerprint);
         Ok(result)
     }
 
     /// Makes the review of the structure interpretation of the moved records
     /// in `dir`, which bound the hash `earlier` of the structure at the
     /// earlier ID, bind the same structure at the new ID. Returns `kept`, or
-    /// `lapsed` when the review was not of the structure as it was, or the
-    /// original changed and the structure cannot be read until it is
-    /// imported again.
+    /// `lapsed` when the review was not of the structure as it was. The
+    /// structure is that of the original the records were made from: whether
+    /// the review holds for one changed since is for its import to tell.
     fn rebind_structure(
         &self,
-        journal: &mut Journal,
+        changes: &mut Transaction,
         kept: &Kept,
         dir: &Path,
         earlier: &str,
     ) -> Result<&'static str> {
         let inspected = self.inspect(dir, false)?;
-        if !inspected.source_current || !structure_format(&inspected.meta)? {
+        let Some((mut structure, _)) = self.recorded_interpretation(&inspected)? else {
             return Ok("lapsed");
-        }
-        let (mut structure, _) = crate::document_structure::replay_verified_corrections(
-            &self.root,
-            &inspected.mappings["interpretation"],
-            inspected.original_extraction(),
-            string(&inspected.meta["extraction"])?,
-            &inspected.axes,
-        )?;
+        };
         let was = crate::document_structure::content_hash_at(
             &mut structure,
             &kept.from,
@@ -629,7 +680,7 @@ impl Store {
         let path = dir.join("mappings.yml");
         let mut mappings = read_mappings(&path)?;
         mappings["interpretation"]["review"]["content_hash"] = json!(now);
-        journal.write(&path, &stored_mappings(&path, &mappings)?)?;
+        changes.write(&path, &stored_mappings(&path, &mappings)?)?;
         Ok("kept")
     }
 
@@ -647,25 +698,28 @@ impl Store {
         let mut ids: BTreeSet<String> = self.ids("documents", scope)?.into_iter().collect();
         ids.extend(self.ids("changes", scope)?);
         let mut missing = vec![];
+        if ids.is_empty() {
+            return Ok(missing);
+        }
+        let sources = self.source_path("")?;
         for id in ids {
-            if self.original(&self.source_path(&id)?)?.is_none() {
+            if self.original(&format!("{sources}{id}"))?.is_none() {
                 missing.push(id);
             }
         }
         Ok(missing)
     }
 
-    /// Removes the adopted documents and the proposals `ids`, with the
-    /// folders they leave empty. Their originals stay.
-    pub(super) fn drop_records(&self, ids: &BTreeSet<String>) -> Result<()> {
-        for area in ["documents", "changes"] {
-            for id in ids {
+    /// Removes what the records of the documents and proposals `ids`, removed
+    /// now, left: the folders they stood in alone, their views and export
+    /// confirmations.
+    pub(super) fn forget_removed(&self, ids: &BTreeSet<String>) -> Result<()> {
+        for id in ids {
+            for area in ["documents", "changes"] {
                 let dir = under(&self.arp, &format!("{area}/{id}"))?;
-                if dir.exists() {
-                    remove_folder(&dir, "remove the document")?;
-                    remove_empty_directories(dir.parent().unwrap(), &self.arp);
-                }
+                remove_empty_directories(dir.parent().unwrap(), &self.arp);
             }
+            self.forget_derived(id)?;
         }
         Ok(())
     }
@@ -673,6 +727,7 @@ impl Store {
     /// Removes the views and the export confirmation the records of `id` had.
     pub(super) fn forget_derived(&self, id: &str) -> Result<()> {
         self.remove_views(id, true)?;
+        self.remove_structure_view(id)?;
         self.remove_confirmation(id)
     }
 
@@ -682,10 +737,25 @@ impl Store {
     /// citing them are listed, for them to be retired or cite another
     /// document; a moved original is moved with `relocate` instead.
     pub fn remove(&self, scope: &str, delete_originals: bool) -> Result<Value> {
+        let (out, ids) = Transaction::run(&self.arp, |changes| {
+            self.remove_records(changes, scope, delete_originals)
+        })?;
+        self.forget_removed(&ids)?;
+        Ok(out)
+    }
+
+    /// [`Self::remove`] as one of the `changes`. The IDs it returns are for
+    /// [`Self::forget_removed`], once the changes are made.
+    pub(super) fn remove_records(
+        &self,
+        changes: &mut Transaction,
+        scope: &str,
+        delete_originals: bool,
+    ) -> Result<(Value, BTreeSet<String>)> {
         document_id(scope)?;
         let mut ids: BTreeSet<String> = self.ids("documents", Some(scope))?.into_iter().collect();
         ids.extend(self.ids("changes", Some(scope))?);
-        ensure!(!ids.is_empty(), "no document at or below {scope}");
+        ensure!(!ids.is_empty(), "{}", self.none_below(scope));
         let missing: BTreeSet<_> = self.missing(Some(scope))?.into_iter().collect();
         // An excluded or superseded original is not a document, so it stays
         // where it is.
@@ -695,21 +765,20 @@ impl Store {
             .iter()
             .filter(|id| !missing.contains(*id))
             .partition(|id| exclusion.pattern(id).is_some() || superseded.contains_key(*id));
-        ensure!(
-            delete_originals || present.is_empty(),
-            "originals still exist: {}; move them with documents move, or delete them too with --delete-originals",
-            present
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        if !delete_originals && !present.is_empty() {
+            let present: Vec<&str> = present.iter().map(|id| id.as_str()).collect();
+            return Err(Rejection(json!({"code":"originals_exist","message":format!(
+                "originals still exist: {}; move them with documents move, or delete them too with --delete-originals",
+                present.join(", ")
+            )}))
+            .into());
+        }
         let mut originals = vec![];
         for id in &present {
             let path = self
                 .original(&self.source_path(id)?)?
                 .context("original missing")?;
-            let held = hash(&fs::read(&path)?);
+            let held = crate::data::hash_file(&path, false)?;
             let mut imported = vec![];
             for area in ["documents", "changes"] {
                 let meta = under(&self.arp, &format!("{area}/{id}/document.yml"))?;
@@ -723,40 +792,26 @@ impl Store {
             );
             originals.push(path);
         }
-        crate::workflow::ensure_no_open_run(&self.root, &ids, "remove")?;
+        let runs = crate::workflow::ensure_no_open_run(&self.root, &ids, "remove")?;
         let registry_path = under(&self.arp, "registry")?;
         let citing = if registry_path.join("registry.json").is_file() {
             registry::citing(&registry::load(&registry_path)?, &ids)?
         } else {
             BTreeMap::new()
         };
-        // The originals go into a stage first, so they come back if the
-        // records cannot all be removed; the stage is deleted at the end.
-        let stage = Stage::new_in(&self.arp.join("work"), &self.arp)?;
-        let mut journal = Journal::default();
-        let removed = (|| -> Result<()> {
-            for (index, path) in originals.iter().enumerate() {
-                let staged = stage.path().join(index.to_string());
-                move_path(path, &staged, "delete the original")?;
-                journal.0.push(Step::Moved(path.clone(), staged));
+        let mut gone: Vec<_> = originals
+            .into_iter()
+            .map(|path| (path, changes.place(), "delete the original"))
+            .collect();
+        for area in ["documents", "changes"] {
+            for id in &ids {
+                let dir = under(&self.arp, &format!("{area}/{id}"))?;
+                if dir.exists() {
+                    gone.push((dir, changes.place(), "remove the document"));
+                }
             }
-            self.drop_records(&ids)
-        })();
-        if let Err(error) = removed {
-            let failed = journal.undo();
-            if failed.is_empty() {
-                return Err(error);
-            }
-            bail!(
-                "{error:#}; putting back the originals also failed: {}",
-                failed.join("; ")
-            );
         }
-        drop(stage);
-        for id in &ids {
-            self.remove_views(id, true)?;
-            self.remove_confirmation(id)?;
-        }
+        changes.moves(&gone)?;
         let mut out = json!({"removed":ids});
         if !present.is_empty() {
             out["deleted_originals"] = json!(present);
@@ -773,13 +828,16 @@ impl Store {
         if !earlier.is_empty() {
             out["still_superseded"] = json!(earlier);
         }
+        if !runs.is_empty() {
+            out["workflows"] = json!(runs);
+        }
         if !citing.is_empty() {
             out["registry_entries"] = json!(citing);
             out["detail"] = json!(
                 "These registry records quote the removed documents: retire them, or cite another document, with spec registry apply."
             );
         }
-        Ok(out)
+        Ok((out, ids))
     }
 }
 
@@ -848,15 +906,22 @@ mod tests {
         let before = held(root);
         let (from, to) = (root.join("from"), root.join("to"));
         check_tree(&from, &to).unwrap();
-        let mut journal = Journal::default();
-        journal.move_tree(&from, &to).unwrap();
-        journal
-            .move_tree(&root.join("to/2.txt"), &root.join("new/deep/2.txt"))
-            .unwrap();
-        journal.write(&root.join("to/x/3.txt"), b"three").unwrap();
-        assert_eq!(held(root), ["new/deep/2.txt", "to/x/1.txt", "to/x/3.txt"]);
-        assert!(!from.exists());
-        assert!(journal.undo().is_empty());
+        fs::create_dir(root.join(".arp")).unwrap();
+        let undone = Transaction::run(&root.join(".arp"), |changes| -> Result<()> {
+            move_tree(changes, &from, &to)?;
+            move_tree(
+                changes,
+                &root.join("to/2.txt"),
+                &root.join("new/deep/2.txt"),
+            )?;
+            changes.write(&root.join("to/x/3.txt"), b"three")?;
+            let mut files = held(root);
+            files.retain(|file| !file.starts_with(".arp"));
+            assert_eq!(files, ["new/deep/2.txt", "to/x/1.txt", "to/x/3.txt"]);
+            assert!(!from.exists());
+            bail!("taken back")
+        });
+        assert_eq!(error(undone), "taken back");
         assert_eq!(held(root), before);
         assert_eq!(fs::read(root.join("to/x/3.txt")).unwrap(), b"3");
         assert!(!root.join("new").exists(), "the folders made are gone");

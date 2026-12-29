@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::reason;
 use crate::document_source::encryption::{self, Protected, Protection};
 use crate::document_structure::Carrier;
 use crate::office_conversion::Converted;
@@ -9,16 +10,15 @@ use encoding_rs::Encoding;
 use foldhash::HashSet;
 use std::io::Read as _;
 
-/// The entry of `failed` for the original `id`, which `error` kept from being
-/// imported or converted.
-fn failure(id: &str, error: &anyhow::Error) -> Value {
-    let Some(payload) = crate::data::rejection(error) else {
-        return json!({"document_id":id,"reason":format!("{error:#}")});
-    };
-    let mut record = json!({"document_id":id,"reason":payload["message"]});
-    for key in ["code", "stage", "candidates", "next_actions"] {
-        if let Some(value) = payload.get(key) {
-            record[key] = value.clone();
+/// The entry of `failed` for the document `id`, which `error` kept from being
+/// imported, converted, adopted or shown.
+pub(super) fn failure(id: &str, error: &anyhow::Error) -> Value {
+    let mut record = json!({"document_id":id,"reason":reason(error)});
+    if let Some(payload) = crate::data::rejection(error) {
+        for key in ["code", "stage", "candidates", "next_actions"] {
+            if let Some(value) = payload.get(key) {
+                record[key] = value.clone();
+            }
         }
     }
     record
@@ -28,11 +28,7 @@ fn failure(id: &str, error: &anyhow::Error) -> Value {
 /// a defect one original meets does not keep the others from being imported.
 fn contained<T>(import: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(import)).unwrap_or_else(|panic| {
-        let told = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("no message");
+        let told = crate::data::panic_message(&*panic);
         Err(Rejection(json!({"code":"internal_error",
             "message":format!("ARP failed while reading the original: {told}. This is a defect of ARP, not of the file; report it with the place in ARP's source that standard error names")}))
         .into())
@@ -146,11 +142,13 @@ fn by_application<T, R>(
 fn office_protection(path: &Path) -> Result<Option<Protection>> {
     // An encrypted package is an OLE compound file; a ZIP is not read.
     let mut start = vec![];
-    fs::File::open(path)?.take(8).read_to_end(&mut start)?;
+    crate::data::open_original(path)?
+        .take(8)
+        .read_to_end(&mut start)?;
     if !encryption::compound_file(&start) {
         return Ok(None);
     }
-    Ok(encryption::protection(&fs::read(path)?))
+    Ok(encryption::protection(&crate::data::read_original(path)?))
 }
 
 /// How the protection `protected` is removed: with its `password` or by
@@ -172,41 +170,95 @@ pub(super) struct LeftOut {
 }
 
 impl LeftOut {
-    /// The folders and the files in the folder `dir` of the sources that
-    /// are not left out.
-    pub(super) fn entries(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-        let mut folders = vec![];
-        let mut files = vec![];
+    /// What the folder `dir` of the sources holds that is not left out. Its
+    /// entries are read from the listing of the folder alone, not opened: a
+    /// name Windows reserves opens a device or another file.
+    pub(super) fn entries(&self, dir: &Path) -> Result<Entries> {
+        let mut entries = Entries::default();
         for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap().to_string_lossy();
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             // Hidden files and Office lock files are not documents.
             if name.starts_with('.') || name.starts_with("~$") {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path)?;
+            let meta = entry.metadata()?;
             // Excluded and superseded originals are not documents and are
             // not listed.
-            let relative = path
-                .strip_prefix(&self.sources)?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let id = id_below(path.strip_prefix(&self.sources)?);
             let folder = meta.is_dir() || is_link(&meta);
-            if self.exclusion.pattern(&relative).is_some()
-                || folder && self.exclusion.pattern(&format!("{relative}/")).is_some()
-                || self.superseded.contains_key(&relative)
+            if self.exclusion.pattern(&id).is_some()
+                || folder && self.exclusion.pattern(&format!("{id}/")).is_some()
+                || self.superseded.contains_key(&id)
             {
                 continue;
             }
-            ensure!(!is_link(&meta), "links are not allowed: {}", path.display());
-            if meta.is_dir() {
-                folders.push(path);
+            if is_link(&meta) {
+                let error = anyhow::anyhow!("links are not allowed: {}", path.display());
+                entries.refused.push((id, error));
+            } else if let Err(error) = usable_name(&id) {
+                entries.refused.push((id, error));
+            } else if meta.is_dir() {
+                entries.folders.push(path);
             } else if meta.is_file() {
-                files.push(path);
+                entries.files.push((path, id));
             }
         }
-        Ok((folders, files))
+        Ok(entries)
     }
+}
+
+/// What a folder of the sources holds that may be documents.
+#[derive(Default)]
+pub(super) struct Entries {
+    pub(super) folders: Vec<PathBuf>,
+    /// The originals, each with its document ID.
+    pub(super) files: Vec<(PathBuf, String)>,
+    /// The links and the originals and folders whose names no document can
+    /// have, by the IDs they would have, with why. They are neither read nor
+    /// followed, and keep no other original from being read.
+    refused: Vec<(String, anyhow::Error)>,
+}
+
+/// The originals below a folder of the sources, each with its document ID,
+/// and those refused, as [`Entries`] has them, in the order of their paths.
+#[derive(Default)]
+pub(super) struct Originals {
+    pub(super) files: Vec<(PathBuf, String)>,
+    refused: Vec<(String, anyhow::Error)>,
+}
+
+/// The document ID of the original at `relative`, its path below the sources
+/// folder.
+fn id_below(relative: &Path) -> String {
+    let names = relative.components();
+    let names = names.map(|name| name.as_os_str().to_string_lossy());
+    names.collect::<Vec<_>>().join("/")
+}
+
+/// Fails when no document can have the ID `id`, for a name Windows or Git
+/// does not take.
+pub(super) fn usable_name(id: &str) -> Result<()> {
+    document_id(id).map_err(|error| {
+        anyhow::anyhow!("{error}; have the user rename the original or its folder, then import it")
+    })
+}
+
+/// How the rows and columns of an Excel original are found to be those of the
+/// document made from the version before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Matching {
+    /// Only where they are known to be the same: an original changed so that
+    /// they may have moved is refused while the document holds work on them,
+    /// and is matched by its values when it holds none.
+    Known,
+    /// By their values where they are not known to be the same, as the user
+    /// chose with --force.
+    Chosen,
+    /// By their values: a later version of the original the user named.
+    Version,
 }
 
 impl Store {
@@ -224,20 +276,49 @@ impl Store {
                 sources.join(source)
             }
         };
-        let path = crate::data::canonicalize(&path)
-            .with_context(|| format!("original not found: {}", source.display()))?;
+        let path = crate::data::canonicalize(&path).map_err(|error| {
+            // A name Windows reads otherwise is not found under it.
+            let named = source.components().filter_map(|name| match name {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+                _ => None,
+            });
+            match named.map(|name| usable_name(&name)).find(Result::is_err) {
+                Some(Err(refusal)) => refusal,
+                _ => anyhow::Error::from(error)
+                    .context(format!("original not found: {}", source.display())),
+            }
+        })?;
         let sources = crate::data::canonicalize(&sources).context("sources folder missing")?;
-        let id = path
-            .strip_prefix(&sources)
-            .with_context(|| {
-                format!(
-                    "place the original under the sources folder {}",
-                    sources.display()
-                )
-            })?
-            .to_string_lossy()
-            .replace('\\', "/");
-        Ok((path, id))
+        let below = crate::data::below(&path, &sources)?.with_context(|| {
+            format!(
+                "place the original under the sources folder {}: {} lies outside it",
+                sources.display(),
+                source.display()
+            )
+        })?;
+        Ok((path, id_below(&below)))
+    }
+    /// The document ID of the original, or of the folder of originals, that
+    /// `source` names as [`Self::resolve`] takes it, also when it is not there
+    /// any more; none for the sources folder itself and for a place outside it.
+    pub fn id_at(&self, source: &Path) -> Option<String> {
+        let id = self.resolve(source).map(|(_, id)| id).ok().or_else(|| {
+            // Where it was: below the nearest folder that is still there.
+            let folders = source.ancestors().skip(1);
+            let there = folders
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .find_map(|folder| {
+                    let (_, id) = self.resolve(folder).ok()?;
+                    Some((id, id_below(source.strip_prefix(folder).ok()?)))
+                });
+            match there {
+                Some((folder, below)) if folder.is_empty() => Some(below),
+                Some((folder, below)) => Some(format!("{folder}/{below}")),
+                None if source.is_absolute() => None,
+                None => Some(id_below(source)),
+            }
+        })?;
+        document_id(&id).is_ok().then_some(id)
     }
     /// The project-relative path of the original a document ID names.
     pub fn source_path(&self, id: &str) -> Result<String> {
@@ -252,8 +333,8 @@ impl Store {
     /// adopted document already has their hash are left alone, originals moved by hand
     /// are listed under `moved` for `documents move` (see [`Self::moved_originals`]),
     /// and documents whose original is gone are listed for `documents remove`. An
-    /// original that cannot be imported is listed under `failed` and the others are
-    /// still imported. A protected original is listed under `skipped` with its
+    /// original that cannot be imported, also for its name or as it is a link, is
+    /// listed under `failed` and the others are still imported. A protected original is listed under `skipped` with its
     /// `protection`, unless the project lets import remove it. A binary Office
     /// original is listed under `skipped` too, unless the project lets import
     /// convert it: it is then listed under `converted` and the Open XML file
@@ -267,9 +348,7 @@ impl Store {
     ) -> Result<Value> {
         let (dir, scope) = self.resolve(source)?;
         ensure!(dir.is_dir(), "import a folder or use a file: {scope}");
-        if !scope.is_empty() {
-            self.ensure_included(&format!("{scope}/"))?;
-        }
+        self.ensure_folder_included(&scope)?;
         let unprotection = self.unprotection_at_import(unprotection)?;
         let exclusion = self.exclusion()?;
         let convert = self.binary_originals()? == BinaryOriginals::Convert;
@@ -279,19 +358,20 @@ impl Store {
         let mut unchanged = vec![];
         let mut pending_proposals = vec![];
         let mut skipped = vec![];
-        let mut failed = vec![];
         let mut unprotected = vec![];
         let mut findings = vec![];
-        let originals = self.originals_below(&dir)?;
-        let moved = self.moved_originals(&originals)?;
+        let mut structure_pending = vec![];
+        let Originals {
+            files: mut remaining,
+            refused,
+        } = self.originals_below(&dir)?;
+        let mut failed: Vec<Value> = refused
+            .iter()
+            .map(|(id, error)| failure(id, error))
+            .collect();
+        let moved = self.moved_originals(&remaining)?;
         let moved_to: BTreeSet<&str> = moved.values().map(String::as_str).collect();
-        let mut remaining = vec![];
-        for path in originals {
-            let (path, id) = self.resolve(&path)?;
-            if !moved_to.contains(id.as_str()) {
-                remaining.push((path, id));
-            }
-        }
+        remaining.retain(|(_, id)| !moved_to.contains(id.as_str()));
         // All that needs Office is done first: it is not kept open while the
         // originals are read.
         let readable = self.make_readable(remaining, convert, unprotection);
@@ -331,6 +411,9 @@ impl Store {
                         let mut finding = finding.clone();
                         finding["document_id"] = json!(id);
                         findings.push(finding);
+                    }
+                    if result["structure"]["review"] == "pending" {
+                        structure_pending.push(json!(id));
                     }
                     imported.push(json!(id));
                 }
@@ -378,11 +461,8 @@ impl Store {
             result["excluded"] = json!(excluded);
         }
         // The originals as import leaves them: a converted one has another name.
-        let ids = self
-            .originals_below(&dir)?
-            .iter()
-            .map(|path| Ok(self.resolve(path)?.1))
-            .collect::<Result<Vec<_>>>()?;
+        let left = self.originals_below(&dir)?.files;
+        let ids: Vec<String> = left.into_iter().map(|(_, id)| id).collect();
         let candidates = self.version_candidates(&ids)?;
         if !candidates.is_empty() {
             result["version_candidates"] = json!(candidates);
@@ -393,6 +473,9 @@ impl Store {
         }
         if !findings.is_empty() {
             result["findings"] = json!(findings);
+        }
+        if !structure_pending.is_empty() {
+            result["structure_pending"] = json!(structure_pending);
         }
         if !moved.is_empty() {
             result["moved"] = json!(
@@ -536,7 +619,7 @@ impl Store {
                     } else if let Some(unprotection) = unprotection {
                         let (_, record) = self.remove_protection(
                             &path,
-                            &fs::read(&path)?,
+                            &crate::data::read_original(&path)?,
                             Protection::RightsManagement,
                             unprotection,
                             &mut office,
@@ -560,17 +643,19 @@ impl Store {
     }
 
     /// The files below the folder `dir` of the sources that the project does
-    /// not exclude, in the order of their paths.
-    pub(super) fn originals_below(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+    /// not exclude, and those refused, in the order of their paths.
+    pub(super) fn originals_below(&self, dir: &Path) -> Result<Originals> {
         let left_out = self.left_out()?;
         let mut pending = vec![dir.to_owned()];
-        let mut originals = vec![];
+        let mut originals = Originals::default();
         while let Some(dir) = pending.pop() {
-            let (folders, files) = left_out.entries(&dir)?;
-            pending.extend(folders);
-            originals.extend(files);
+            let entries = left_out.entries(&dir)?;
+            pending.extend(entries.folders);
+            originals.files.extend(entries.files);
+            originals.refused.extend(entries.refused);
         }
-        originals.sort();
+        originals.files.sort();
+        originals.refused.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(originals)
     }
 
@@ -636,7 +721,7 @@ impl Store {
                     .filter(|_| *protection == Protection::RightsManagement)
             },
             |(path, id, protection)| {
-                let removed = fs::read(&path).map_err(Into::into).and_then(|raw| {
+                let removed = crate::data::read_original(&path).and_then(|raw| {
                     self.remove_protection(&path, &raw, protection, unprotection, &mut office)
                 });
                 (id, removed.map(|(_, record)| record))
@@ -650,7 +735,7 @@ impl Store {
                 }
                 Err(error) if named => return Err(error),
                 Err(error) => {
-                    failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                    failed.push(failure(&id, &error));
                 }
             }
         }
@@ -749,7 +834,7 @@ impl Store {
         id: &str,
         encoding: Option<&'static Encoding>,
     ) -> Result<Option<Value>> {
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         let format = extension(path);
         let limit = self.text_original_limit()?;
         let Some(converted) = crate::text_conversion::convert(&raw, &format, encoding)? else {
@@ -758,7 +843,7 @@ impl Store {
         // UTF-8 takes three bytes for a kana or kanji the original wrote in two.
         limit.ensure_within(id, converted.bytes.len() as u64)?;
         ensure!(
-            fs::read(path)? == raw,
+            crate::data::read_original(path)? == raw,
             "source changed while it was converted"
         );
         replace(path, &converted.bytes)?;
@@ -781,7 +866,7 @@ impl Store {
         unprotection: Option<&Unprotection>,
         office: &mut Office,
     ) -> Result<(PathBuf, Value)> {
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
         let mut converted = converter(office, path, stage.path())?;
         let mut unprotected = None;
@@ -817,12 +902,12 @@ impl Store {
             "{target_id} already exists; move or remove one of the two files, then convert again"
         );
         ensure!(
-            fs::read(path)? == raw,
+            crate::data::read_original(path)? == raw,
             "source changed while it was converted"
         );
-        replace(&target, &converted.bytes)?;
-        fs::remove_file(path).with_context(|| {
-            format!("{target_id} was saved, but {id} could not be deleted; delete it")
+        Transaction::run(&self.arp, |changes| {
+            changes.write(&target, &converted.bytes)?;
+            changes.remove(path, "delete the binary file")
         })?;
         let mut record = json!({"document_id":target_id,"from":id,"format":converted.format,"macros":converted.macros});
         if let Some(unprotected) = unprotected {
@@ -839,7 +924,10 @@ impl Store {
         if !sources.is_dir()
             || !self.ids("documents", None)?.is_empty()
             || !self.ids("changes", None)?.is_empty()
-            || self.originals_below(&sources)?.is_empty()
+            || self
+                .originals_below(&crate::data::canonicalize(&sources)?)?
+                .files
+                .is_empty()
         {
             return Ok(None);
         }
@@ -847,7 +935,17 @@ impl Store {
             .strip_prefix(&self.root)
             .map(|path| path.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| sources.to_string_lossy().into_owned());
-        Ok(Some(format!("arp4 documents import {folder} --adopt")))
+        Ok(Some(suggest("documents import", &[&folder], "--adopt")))
+    }
+
+    /// Fails for the folder `scope` of the sources when no document can lie
+    /// in it, for its name or as the project excludes it.
+    fn ensure_folder_included(&self, scope: &str) -> Result<()> {
+        if scope.is_empty() {
+            return Ok(());
+        }
+        usable_name(scope)?;
+        self.ensure_included(&format!("{scope}/"))
     }
 
     /// The original `source` names, or the originals below the folder it
@@ -861,13 +959,8 @@ impl Store {
             return Ok(vec![(path, scope)]);
         }
         ensure!(path.is_dir(), "not a file or folder: {scope}");
-        if !scope.is_empty() {
-            self.ensure_included(&format!("{scope}/"))?;
-        }
-        self.originals_below(&path)?
-            .iter()
-            .map(|path| self.resolve(path))
-            .collect()
+        self.ensure_folder_included(&scope)?;
+        Ok(self.originals_below(&path)?.files)
     }
 
     /// The protection that keeps the original at `path`, of the document
@@ -881,7 +974,7 @@ impl Store {
         if ext != "pdf" {
             return Ok(None);
         }
-        let raw = fs::read(path)?;
+        let raw = crate::data::read_original(path)?;
         let sha = hash(&raw);
         for dir in [self.proposal_path(id)?, self.document(id)?] {
             let meta = dir.join("document.yml");
@@ -899,8 +992,19 @@ impl Store {
     /// the bytes that one document whose original is gone, and only that
     /// one, was imported from. Import leaves them for `documents move`,
     /// which keeps their records, reviews and the registry records citing
-    /// them; imported, they would be documents of their own.
-    fn moved_originals(&self, originals: &[PathBuf]) -> Result<BTreeMap<String, String>> {
+    /// them; imported, they would be documents of their own. An original of
+    /// which the project holds another new copy is none, wherever that lies:
+    /// which of the two was moved is not known.
+    fn moved_originals(&self, originals: &[(PathBuf, String)]) -> Result<BTreeMap<String, String>> {
+        let mut new = vec![];
+        for original in originals {
+            if !self.recorded(&original.1)? {
+                new.push(original);
+            }
+        }
+        if new.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let mut gone: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for id in self.missing(None)? {
             for area in ["documents", "changes"] {
@@ -916,36 +1020,157 @@ impl Store {
         if gone.is_empty() {
             return Ok(BTreeMap::new());
         }
-        // Each document gone with the new originals holding its bytes.
+        // Each document gone, by the hash of its original, with the new
+        // originals holding its bytes, and the sizes of those originals.
         let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in originals {
-            let (path, id) = self.resolve(path)?;
-            if self.document(&id)?.join("document.yml").is_file()
-                || self.proposal_path(&id)?.exists()
+        let mut sizes = BTreeSet::new();
+        for (path, id) in &new {
+            let sha = crate::data::hash_file(path, false)?;
+            if gone.get(&sha).is_some_and(|ids| ids.len() == 1) {
+                sizes.insert(fs::metadata(path)?.len());
+                found.entry(sha).or_default().push(id.clone());
+            }
+        }
+        if found.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let looked: HashSet<&str> = originals.iter().map(|(_, id)| id.as_str()).collect();
+        let sources = crate::data::canonicalize(self.sources()?)?;
+        for (path, id) in self.originals_below(&sources)?.files {
+            if looked.contains(id.as_str())
+                || !sizes.contains(&fs::metadata(&path)?.len())
+                || self.recorded(&id)?
             {
                 continue;
             }
-            if let Some(ids) = gone.get(&hash(&fs::read(&path)?))
-                && let [from] = ids.iter().collect::<Vec<_>>()[..]
-            {
-                found.entry(from.clone()).or_default().push(id);
+            if let Some(copies) = found.get_mut(&crate::data::hash_file(&path, false)?) {
+                copies.push(id);
             }
         }
-        Ok(found
-            .into_iter()
-            .filter_map(|(from, to)| match &to[..] {
-                [to] => Some((from, to.clone())),
-                _ => None,
-            })
-            .collect())
+        let mut moved = BTreeMap::new();
+        for (sha, to) in found {
+            if let ([to], Some(from)) = (&to[..], gone[&sha].first()) {
+                moved.insert(from.clone(), to.clone());
+            }
+        }
+        Ok(moved)
     }
 
-    /// Import an original unless its proposal or adopted document already has its hash.
-    /// Returns whether it was imported.
+    /// Whether a document or a proposal has the ID `id`, in the same letter case.
+    pub(super) fn recorded(&self, id: &str) -> Result<bool> {
+        let held = |record: String| Ok::<_, anyhow::Error>(self.original(&record)?.is_some());
+        Ok(held(format!(".arp/documents/{id}/document.yml"))?
+            || held(format!(".arp/changes/{id}/proposal.json"))?)
+    }
+
+    /// The command that makes the records of the document `from` those of the
+    /// original at `to`, where it was moved by hand. A folder renamed only in
+    /// letter case is moved whole, as its documents cannot part into both; what
+    /// is renamed so below it is moved next.
+    pub fn move_records(from: &str, to: &str) -> String {
+        let (mut old, mut new) = (from, to);
+        let folders =
+            |id: &str| -> Vec<usize> { id.match_indices('/').map(|(at, _)| at).collect() };
+        for (a, b) in folders(from).into_iter().zip(folders(to)) {
+            if from[..a] != to[..b] {
+                if from[..a].to_lowercase() == to[..b].to_lowercase()
+                    && from[a..].to_lowercase() == to[b..].to_lowercase()
+                {
+                    (old, new) = (&from[..a], &to[..b]);
+                }
+                break;
+            }
+        }
+        let options = "--actor <your-own-name> --reason <reason>";
+        suggest("documents move", &[old, new], options)
+    }
+
+    /// The document the original at `path`, of the ID `id`, is, when it was
+    /// moved by hand (see [`Self::moved_originals`]).
+    fn moved_from(&self, path: &Path, id: &str) -> Result<Option<String>> {
+        let moved = self.moved_originals(&[(path.to_owned(), id.to_owned())])?;
+        Ok(moved.into_iter().next().map(|(from, _)| from))
+    }
+
+    /// Why the original of the ID `id`, which no document has, is not
+    /// imported as it is, and the commands to run: the one that imports it
+    /// when nothing keeps import from it.
+    pub(super) fn import_step(
+        &self,
+        path: &Path,
+        id: &str,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        let shown = self.source_path(id)?;
+        let format = extension(path);
+        let refused = |reason: String, next: Vec<String>| Ok((Some(reason), next));
+        if let Err(error) = usable_name(id).and_then(|()| self.ensure_included(id)) {
+            return refused(reason(&error), vec![]);
+        }
+        if let Some(from) = self.moved_from(path, id)? {
+            return refused(
+                format!(
+                    "it is the original of the document {from}, moved by hand: documents move takes the document to it"
+                ),
+                vec![Self::move_records(&from, id)],
+            );
+        }
+        if let Some(replacement) = crate::document_source::binary_office_replacement(&format) {
+            if self.binary_originals()? == BinaryOriginals::Skip {
+                return refused(
+                    format!(
+                        "it is in a binary Office format, which import does not read: ask the user whether it may be converted to {replacement}"
+                    ),
+                    vec![suggest(
+                        "documents convert",
+                        &[&shown],
+                        "--approved-by <the-user-who-approved>",
+                    )],
+                );
+            }
+        } else if !crate::document_source::input_formats().contains(&format.as_str()) {
+            return refused("import does not read its format".into(), vec![]);
+        } else if let Some(protected) = self.protection_of(path, id)?
+            && (!protected.removable || self.protected_originals()? == ProtectedOriginals::Skip)
+        {
+            let options = match removal(&protected) {
+                "manual" => None,
+                "password" => Some("--approved-by <the-user-who-approved> --password-stdin"),
+                _ => Some("--approved-by <the-user-who-approved>"),
+            };
+            let next = options.map(|options| suggest("documents unprotect", &[&shown], options));
+            return refused(protected.to_string(), next.into_iter().collect());
+        } else if crate::text_conversion::is_text(&format) {
+            let raw = crate::data::read_original(path)?;
+            if let Err(error) = crate::document_source::text(&raw) {
+                // UTF-16 without a byte order mark is converted only when named.
+                let options = match raw.contains(&0)
+                    && !raw.starts_with(b"\xFF\xFE")
+                    && !raw.starts_with(b"\xFE\xFF")
+                {
+                    true => {
+                        "--approved-by <the-user-who-approved> --encoding <utf-16le-or-utf-16be>"
+                    }
+                    false => "--approved-by <the-user-who-approved>",
+                };
+                let next = suggest("documents convert", &[&shown], options);
+                return refused(reason(&error), vec![next]);
+            }
+        }
+        Ok((
+            None,
+            vec![suggest("documents import", &[&shown], "--adopt")],
+        ))
+    }
+
+    /// The folder of the proposal of `id`, whether or not it is there.
     fn proposal_path(&self, id: &str) -> Result<PathBuf> {
         self.entry("changes", id)
     }
 
+    /// Imports an original unless its proposal or adopted document already
+    /// has its hash. A proposal holding work is not replaced (see
+    /// [`Self::ensure_replaceable`]).
+    ///
     /// An encrypted Office original fails as [`Protected`] without
     /// `unprotection`, as a protected PDF always does. With it the original
     /// is saved over without its encryption first; the result then records
@@ -959,7 +1184,15 @@ impl Store {
         unprotection: Option<&Unprotection>,
         removed: Option<Value>,
     ) -> Result<Change> {
-        let raw = fs::read(path)?;
+        // Records an earlier version of ARP wrote are not read: with --force the
+        // document is made anew from the original, without them. Only --force
+        // reads every record to find out.
+        let earlier = if force {
+            self.unreadable_records(id)?
+        } else {
+            None
+        };
+        let raw = crate::data::read_original(path)?;
         let protection = Some(extension(path))
             .filter(|ext| crate::document_source::is_office(ext))
             .and_then(|_| encryption::protection(&raw));
@@ -968,6 +1201,10 @@ impl Store {
                 let Some(unprotection) = unprotection else {
                     return Err(Protected::office(protection).into());
                 };
+                // Refused before the original is written over.
+                if earlier.is_none() {
+                    self.ensure_replaceable(id, Some((&raw, force)))?;
+                }
                 let (plain, record) = self.remove_protection(
                     path,
                     &raw,
@@ -987,35 +1224,132 @@ impl Store {
         } else {
             adopted
         };
-        // Records an earlier version of ARP wrote are not read: with --force the
-        // document is made anew from the original, without them. Only --force
-        // reads every record to find out.
-        let earlier = if force {
-            self.unreadable_records(id)?
-        } else {
-            None
-        };
         if !force
             && unprotected.is_none()
             && recorded.is_file()
             && read(&recorded, Some("document"))?["source"]["sha256"] == sha
+            && !self.outdated_proposal(id)?
         {
+            self.restore_extraction(path, id, raw)?;
             return Ok(Change::Unchanged);
         }
+        if earlier.is_none() {
+            self.ensure_replaceable(id, Some((&raw, force)))?;
+        }
+        let matching = match force {
+            true => Matching::Chosen,
+            false => Matching::Known,
+        };
         let Some(record) = unprotected else {
-            let imported = self.import_original_with_bytes(path, id, None, Some(raw), earlier)?;
+            let imported =
+                self.import_original_with_bytes(path, id, Some(raw), earlier, matching)?;
             if imported.as_adopted {
-                remove_folder(&self.proposal_path(id)?, "discard the proposal")?;
+                self.discard_folder(&self.proposal_path(id)?, "discard the proposal")?;
                 return Ok(Change::AsAdopted);
             }
             return Ok(Change::Proposed(imported.result));
         };
         let mut result = self
-            .import_original_with_bytes(path, id, None, Some(raw), earlier)
-            .context("the encryption was removed from the original, but its import failed")?
+            .import_original_with_bytes(path, id, Some(raw), earlier, matching)
+            .map_err(|error| {
+                crate::data::told_first(
+                    error,
+                    "the encryption was removed from the original, but its import failed",
+                )
+            })?
             .result;
         result["unprotected"] = record;
         Ok(Change::Proposed(result))
+    }
+
+    /// Whether the proposal of `id` is as import made it of a document edited
+    /// since, which adopt refuses: importing the original makes it anew.
+    fn outdated_proposal(&self, id: &str) -> Result<bool> {
+        let plan = self.proposal_path(id)?.join("proposal.json");
+        Ok(plan.is_file()
+            && !self.is_base(id, &read(&plan, Some("proposal"))?)?
+            && self.work_of_proposal(id)?.is_none())
+    }
+
+    /// Puts back the stored extractions the document and the proposal of `id`
+    /// name when they are gone, extracting the original at `path` again,
+    /// whose bytes `raw` are those they were made from. Nothing is read while
+    /// they are there.
+    fn restore_extraction(&self, path: &Path, id: &str, raw: Vec<u8>) -> Result<()> {
+        let sha = json!(hash(&raw));
+        let mut gone = vec![];
+        for dir in [self.document(id)?, self.proposal_path(id)?] {
+            let record = dir.join("document.yml");
+            if record.is_file()
+                && !crate::extraction::named_by(&dir)?.0.is_file()
+                && read(&record, Some("document"))?["source"]["sha256"] == sha
+            {
+                gone.push(dir);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
+        self.extract(path, id, Some(raw), stage.path())?;
+        for dir in gone {
+            ensure!(
+                crate::extraction::named_by(&dir)?.0.is_file(),
+                "the stored extraction that {} names is gone, and this version of ARP extracts the original otherwise than the one that made it: put .arp/extractions back from Git or a copy, or import the original again with `{}`, which makes the document anew",
+                dir.display(),
+                suggest(
+                    "documents import",
+                    &[&self.source_path(id)?],
+                    "--force --adopt"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails when the proposal of `id` holds work an extraction of its
+    /// original in its place would lose: edits, a structure interpretation or
+    /// the record of who formed it. `import` gives the bytes of the original
+    /// and whether --force is given, when an import is what would replace it.
+    pub(super) fn ensure_replaceable(&self, id: &str, import: Option<(&[u8], bool)>) -> Result<()> {
+        let Some(work) = self.work_of_proposal(id)? else {
+            return Ok(());
+        };
+        let meta = read(
+            &self.proposal_path(id)?.join("document.yml"),
+            Some("document"),
+        )?;
+        let same = import.is_some_and(|(raw, _)| meta["source"]["sha256"] == hash(raw));
+        let keep = match same {
+            true => "record and adopt it",
+            false => "put back the original it was made from, then record and adopt it",
+        };
+        let discard = vec![suggest("documents discard", &[id], "")];
+        let mut next = match work {
+            versions::ASSETS => discard,
+            _ => self.shown_before(id, discard)?,
+        };
+        if let Some((_, force)) = import {
+            next.push(suggest(
+                "documents import",
+                &[&self.source_path(id)?],
+                if force { "--force --adopt" } else { "--adopt" },
+            ));
+        }
+        let message = match work {
+            versions::ASSETS => format!(
+                "the proposal of {id} has files put into .arp/changes/{id}/assets that no operation shows ({}), which extracting the original again would delete: nothing was changed. Move the files elsewhere and run the command again; to give them up, which the user is asked first, discard the proposal and run the command again",
+                self.strays_named(&self.proposal_path(id)?)?
+                    .unwrap_or_default()
+            ),
+            _ => format!(
+                "the proposal of {id} holds work not adopted ({work}), which extracting the original again would replace: nothing was changed. documents diff shows it. Ask the user whether it is still wanted: to keep it, {keep}; to give it up, discard it and run the command again{}",
+                self.strays_discarded(id)?
+            ),
+        };
+        Err(Rejection(json!({"code":"proposal_formed","message":message,
+            "work":work,"next_actions":next}))
+        .into())
     }
 
     /// Why the records of the adopted document or the proposal of `id` cannot
@@ -1038,7 +1372,7 @@ impl Store {
                 Ok(())
             };
             if let Err(error) = readable() {
-                return Ok(Some(format!("{error:#}")));
+                return Ok(Some(reason(&error)));
             }
         }
         Ok(None)
@@ -1072,7 +1406,7 @@ impl Store {
             bail!("the decrypted original is not an Open XML package: {error:#}");
         }
         ensure!(
-            fs::read(path)? == raw,
+            crate::data::read_original(path)? == raw,
             "source changed while its encryption was removed"
         );
         replace(path, &plain)?;
@@ -1082,8 +1416,9 @@ impl Store {
     /// Discard one pending proposal without changing its adopted document or original.
     pub fn discard(&self, id: &str) -> Result<Value> {
         let proposal = self.proposal_to(id, "discard")?;
-        remove_folder(&proposal, "discard the proposal")?;
+        self.discard_folder(&proposal, "discard the proposal")?;
         self.tidy_after_proposal(&proposal, id)?;
+        self.drop_outdated_structure_view(id)?;
         Ok(json!({"state":"discarded","document_id":id}))
     }
 
@@ -1108,7 +1443,8 @@ impl Store {
     /// otherwise a protected original is refused. A binary Office original
     /// is converted to Open XML first when the project lets import convert
     /// it, and the result then records the conversion under `converted`;
-    /// otherwise it is refused.
+    /// otherwise it is refused. So is the original of a document moved by
+    /// hand, which `documents move` takes the document to.
     pub fn import_with(
         &self,
         source: &Path,
@@ -1117,7 +1453,15 @@ impl Store {
     ) -> Result<Value> {
         let (source, id) = self.resolve(source)?;
         ensure!(source.is_file(), "import a file or use a folder: {id}");
+        usable_name(&id)?;
         self.ensure_included(&id)?;
+        if let Some(from) = self.moved_from(&source, &id)? {
+            return Err(Rejection(json!({"code":"original_moved","message":format!(
+                "{id} holds what the document {from} was imported from, whose original is gone: it was moved by hand. Take the document to it with documents move, which keeps its edits, its reviews and what cites it; imported, {id} would be another document without them. If the user wants that, remove {from} first (documents remove)"),
+                "moved":[{"from":from,"to":id}],
+                "next_actions":[Self::move_records(&from, &id)]}))
+            .into());
+        }
         let unprotection = self.unprotection_at_import(unprotection)?;
         let convert = self.binary_originals()? == BinaryOriginals::Convert;
         let (_, readable) = self
@@ -1133,8 +1477,17 @@ impl Store {
             contained(|| self.import_changed(&source, &id, force, unprotection, unprotected))
                 .and_then(|change| self.settled(&id, change));
         let imported = match converted {
-            Some(_) => imported.context("the original was converted, but its import failed")?,
-            None => imported?,
+            Some(_) => imported.map_err(|error| {
+                crate::data::told_first(error, "the original was converted, but its import failed")
+            })?,
+            // What refuses what the original holds does not name it.
+            None => imported.map_err(|error| {
+                let named = error.is::<Protected>() || reason(&error).contains(&id);
+                match self.source_path(&id) {
+                    Ok(path) if !named => crate::data::told_first(error, &path),
+                    _ => error,
+                }
+            })?,
         };
         let mut result = match imported {
             Some(result) => result,
@@ -1142,7 +1495,9 @@ impl Store {
                 json!({"document_id":id,"state":"unchanged","pending_proposal":self.proposal_path(&id)?.exists()})
             }
         };
-        if let Some(candidate) = self.versions_of(&id)? {
+        // The original is imported: folders that cannot be read keep the
+        // reply from naming other versions, not from telling of it.
+        if let Ok(Some(candidate)) = self.versions_of(&id) {
             result["version_candidates"] = json!([candidate]);
             result["detail"] = json!(versions::CANDIDATES_DETAIL);
         }
@@ -1155,58 +1510,84 @@ impl Store {
         Ok(result)
     }
 
-    /// Imports `source` as the proposal of `id`. `carry`, from `apply`, moves the
-    /// document's interpretation onto the original it wrote; without it, the
-    /// interpretation moves along the rows and columns aligned between the
-    /// adopted version and this one.
-    pub(super) fn import_original(
+    /// Imports `source`, which `apply` wrote, as the proposal of `id`, as one
+    /// of the `changes` of that apply. `carry` moves the document's
+    /// interpretation onto it; without it, the interpretation moves along the
+    /// rows and columns aligned between the adopted version and this one.
+    pub(super) fn import_applied(
         &self,
+        changes: &mut Transaction,
         source: &Path,
         id: &str,
         carry: Option<&Carry>,
     ) -> Result<Value> {
         Ok(self
-            .import_original_with_bytes(source, id, carry, None, None)?
+            .import_original_as(
+                changes,
+                false,
+                source,
+                id,
+                carry,
+                None,
+                None,
+                Matching::Known,
+            )?
             .result)
     }
 
-    /// [`Store::import_original`] of the original's bytes `raw`, when read
-    /// already. `earlier` says why the records of the document are not read,
-    /// when an earlier version wrote them: the document is then made anew.
+    /// Imports `source`, whose bytes are `raw` when read already, as the
+    /// proposal of `id`, its rows and columns found by `matching`. `earlier`
+    /// says why the records of the document are not read, when an earlier
+    /// version wrote them: the document is then made anew.
     fn import_original_with_bytes(
         &self,
         source: &Path,
         id: &str,
-        carry: Option<&Carry>,
         raw: Option<Vec<u8>>,
         earlier: Option<String>,
+        matching: Matching,
     ) -> Result<Imported> {
-        self.import_original_as(source, id, carry, raw, earlier, false)
+        Transaction::run(&self.arp, |changes| {
+            self.import_original_as(changes, true, source, id, None, raw, earlier, matching)
+        })
     }
 
     /// Imports the original `source`, a later version of the one the
     /// document `id` was adopted from, as its proposal: the rows and columns
     /// of an Excel original are those of the version before that aligning
     /// the values of the two finds, where an original edited outside ARP is
-    /// taken only when its grid is the same.
-    pub(super) fn import_version(&self, source: &Path, id: &str) -> Result<Value> {
+    /// taken only when its grid is the same. It is one of the `changes` that
+    /// make it so.
+    pub(super) fn import_version(
+        &self,
+        changes: &mut Transaction,
+        source: &Path,
+        id: &str,
+    ) -> Result<Value> {
         Ok(self
-            .import_original_as(source, id, None, None, None, true)?
+            .import_original_as(
+                changes,
+                false,
+                source,
+                id,
+                None,
+                None,
+                None,
+                Matching::Version,
+            )?
             .result)
     }
 
-    /// [`Self::import_original_with_bytes`], of a later `version` of the
-    /// original the user named when so.
-    fn import_original_as(
+    /// Extracts the original `source` of the document `id`, whose bytes are
+    /// `raw` when read already, and puts the extraction among those of the
+    /// project, written in the folder `stage` first.
+    fn extract(
         &self,
         source: &Path,
         id: &str,
-        carry: Option<&Carry>,
         raw: Option<Vec<u8>>,
-        earlier: Option<String>,
-        version: bool,
-    ) -> Result<Imported> {
-        document_id(id)?;
+        stage: &Path,
+    ) -> Result<Extracted> {
         let ext = extension(source);
         if let Some(replacement) = crate::document_source::binary_office_replacement(&ext) {
             bail!(
@@ -1223,8 +1604,6 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join("/")
         );
-        let current = self.document(id)?;
-        let destination = self.entry("changes", id)?;
         let source_path = self.source_path(id)?;
         ensure!(
             self.original(&source_path)?.as_deref() == Some(source),
@@ -1241,8 +1620,7 @@ impl Store {
             Some(raw) => Source::from_bytes(source, raw)?,
             None => Source::open(source)?,
         };
-        let sha = hash(book.raw());
-        let info = json!({"path":source_path,"sha256":sha});
+        let info = json!({"path":source_path,"sha256":hash(book.raw())});
         let images = book.image_assets(&self.asset_limits()?)?;
         let mut note = book.note();
         note.push_str(&images.note);
@@ -1294,7 +1672,7 @@ impl Store {
                 info
             },
         );
-        let mut extraction = json!({"schema_version":crate::extraction::SCHEMA_VERSION,"document_id":id,"source":info,"parser":format!("arp4-rust/{};{};ocr=auto-images",env!("CARGO_PKG_VERSION"),book.parser()),"findings":[{"level":"warning","code":"R001","message":&note}],"assets":asset_info});
+        let mut extraction = json!({"schema_version":crate::extraction::SCHEMA_VERSION,"document_id":id,"source":&info,"parser":format!("arp4-rust/{};{};ocr=auto-images",env!("CARGO_PKG_VERSION"),book.parser()),"findings":[{"level":"warning","code":"R001","message":&note}],"assets":asset_info});
         if matches!(&book, Source::Excel(workbook) if workbook.date1904) {
             extraction["date1904"] = json!(true);
         }
@@ -1325,9 +1703,6 @@ impl Store {
             fields: extraction,
             sheets,
         };
-        let stage = Stage::new_in(&under(&self.arp, "work")?, &self.arp)?;
-        let ready = stage.path().join("ready");
-        fs::create_dir(&ready)?;
         // Encoded once, in the stored form: the record is these bytes and its
         // key is their hash. Written as they are encoded, as they are as large
         // as the extraction, several times it for a text document, and
@@ -1336,26 +1711,63 @@ impl Store {
         // extractions of the project, where one already there is left as it
         // is. Should the import fail from here on, the file no document
         // names is removed with the others when the command ends.
-        let staged = stage.path().join("extraction.json");
+        let staged = stage.join("extraction.json");
         let extraction_hash = crate::extraction::write_stored(&extraction, &staged)?;
         crate::extraction::share(
             &staged,
             &under(&self.arp, crate::extraction::STORE)?,
             &extraction_hash,
         )?;
-        // The rows and columns of a later version the user named, found by
-        // aligning its values with those of the version before; the IDs of
-        // the operations are of this version alone.
-        let succession =
-            (version && identity::is_excel(&extraction) && carry.is_none()).then(|| {
-                let before = crate::extraction::read_record(&current)?;
-                let mut operations =
-                    crate::document_structure::align_operations(&before, &extraction)?;
-                for operation in &mut operations {
-                    operation.id = format!("v{}-{}", &sha[..8], operation.id);
-                }
-                Ok::<_, anyhow::Error>(operations)
-            });
+        Ok(Extracted {
+            extraction,
+            hash: extraction_hash,
+            info,
+            note,
+            assets,
+            raw,
+        })
+    }
+
+    /// [`Self::import_original_with_bytes`] as one of the `changes`, or the
+    /// `last` of them, or with `carry` as [`Self::import_applied`] says.
+    #[allow(clippy::too_many_arguments)]
+    fn import_original_as(
+        &self,
+        changes: &mut Transaction,
+        last: bool,
+        source: &Path,
+        id: &str,
+        carry: Option<&Carry>,
+        raw: Option<Vec<u8>>,
+        earlier: Option<String>,
+        matching: Matching,
+    ) -> Result<Imported> {
+        document_id(id)?;
+        let current = self.document(id)?;
+        let destination = self.entry("changes", id)?;
+        let Extracted {
+            extraction,
+            hash: extraction_hash,
+            info,
+            note,
+            assets,
+            raw,
+        } = self.extract(source, id, raw, &changes.folder()?)?;
+        let sha = string(&info["sha256"])?;
+        let source_path = string(&info["path"])?;
+        let ready = changes.folder()?;
+        // The rows and columns as aligning the values of the original with
+        // those of the document in `dir` finds them; the IDs of the
+        // operations are of this version alone.
+        let by_values = |dir: &Path| -> Result<Layout> {
+            let before = crate::extraction::read_record(dir)?;
+            let mut operations = crate::document_structure::align_operations(&before, &extraction)?;
+            for operation in &mut operations {
+                operation.id = format!("v{}-{}", &sha[..8], operation.id);
+            }
+            let aligned = identity::Correspondence::Aligned(&operations);
+            identity::reimport(dir, &extraction, aligned)
+        };
         let mut alignment = Value::Null;
         let mut layout = if identity::is_excel(&extraction) && earlier.is_none() {
             let identity_base = if carry.is_none()
@@ -1369,35 +1781,48 @@ impl Store {
             } else {
                 &current
             };
-            let aligned = match &succession {
-                Some(Ok(operations)) => Some(identity::reimport(
-                    identity_base,
-                    &extraction,
-                    identity::Correspondence::Aligned(operations),
-                )),
-                Some(Err(error)) => Some(Err(anyhow::anyhow!("{error:#}"))),
-                None => None,
+            let known = match (carry, matching) {
+                (Some(_), _) => Some(identity::Correspondence::Applied),
+                (None, Matching::Version) => None,
+                (None, _) => Some(identity::Correspondence::Same),
             };
-            let mut layout = match aligned {
-                Some(Ok(layout)) => {
-                    alignment = json!({"state":"aligned"});
-                    layout
+            let known = known
+                .map(|known| identity::reimport(identity_base, &extraction, known))
+                .transpose();
+            let known = match known {
+                Ok(known) => known,
+                Err(error) => {
+                    let Some(ambiguous) = error.downcast_ref::<identity::Ambiguous>() else {
+                        return Err(match self.original_is_export(id, sha)? {
+                            true => identity::exported_already(error),
+                            false => error,
+                        });
+                    };
+                    if matching == Matching::Known {
+                        let mut work = self.work_of_adopted(id)?;
+                        // Files beside its pictures are on no row or column.
+                        work.retain(|work| *work != versions::ASSETS);
+                        if !work.is_empty() {
+                            return Err(ambiguous.refusal(id, source_path, &work));
+                        }
+                    }
+                    None
                 }
-                // The rows and columns of the later version are named by
-                // where they are, as those of an original first imported.
-                Some(Err(error)) => {
-                    alignment = json!({"state":"not_aligned","reason":format!("{error:#}")});
-                    identity::initial(&extraction)?
-                }
-                None => identity::reimport(
-                    identity_base,
-                    &extraction,
-                    if carry.is_some() {
-                        identity::Correspondence::Applied
-                    } else {
-                        identity::Correspondence::Same
-                    },
-                )?,
+            };
+            let mut layout = match known {
+                Some(layout) => layout,
+                None => match by_values(identity_base) {
+                    Ok(layout) => {
+                        alignment = json!({"state":"aligned"});
+                        layout
+                    }
+                    // The rows and columns are named by where they are, as
+                    // those of an original first imported.
+                    Err(error) => {
+                        alignment = json!({"state":"not_aligned","reason":reason(&error)});
+                        identity::initial(&extraction)?
+                    }
+                },
             };
             // The element metadata of the version before is let go: classify
             // gives the groups and the pages encoded below give the metadata
@@ -1459,6 +1884,7 @@ impl Store {
         // The journal names cells by the row and column identities of this
         // version.
         let axes = identity::axes(&layout)?;
+        let of_a_reader = decided(&interpretation);
         let (interpretation, carried) = match attempt {
             Some(Ok(carry)) => match crate::document_structure::carry_corrections(
                 &self.root,
@@ -1469,7 +1895,24 @@ impl Store {
                 carry.carrier,
                 &axes,
             ) {
-                Ok((journal, record)) => (journal, record),
+                Ok((mut journal, mut record)) => {
+                    // An accepted review that was not of the interpretation as
+                    // it is read now is lost here, not one never made.
+                    if record["review"] == "not_reviewed"
+                        && interpretation["review"]["status"] == "accepted"
+                    {
+                        for carried in [&mut journal["carried"], &mut record] {
+                            carried["review"] = json!("pending");
+                            carried["reasons"].as_array_mut().context("reasons")?.push(json!(
+                                "the review recorded was not of the interpretation as it is read now; review it again"
+                            ));
+                        }
+                    }
+                    if !of_a_reader {
+                        journal["carried"]["as_inferred"] = json!(true);
+                    }
+                    (journal, record)
+                }
                 Err(error) => (interpretation, not_carried(carry.carrier, &error)),
             },
             Some(Err(error)) => (interpretation, not_carried(Carrier::Alignment, error)),
@@ -1507,7 +1950,11 @@ impl Store {
                 crate::data::hash_normalized(bytes, hashed_as_text(&path))?,
             );
         }
-        let base = self.fingerprint(&current)?;
+        // Records of an earlier version may not tell which files are strays.
+        let base = match self.base_of(&current) {
+            Err(_) if earlier.is_some() => self.fingerprint(&current)?,
+            base => base?,
+        };
         let document = ready.join("document.yml");
         let bytes = serialized(
             &document,
@@ -1589,26 +2036,29 @@ impl Store {
             .chain(LATER_RECORDS.map(String::from))
             .collect();
         self.check_record_paths(id, names.iter().map(String::as_str), Some(source))?;
-        ensure!(fs::read(source)? == raw, "source changed during import");
+        ensure!(
+            crate::data::read_original(source)? == raw,
+            "source changed during import"
+        );
         // Not inspected again here: record inspects the proposal before it can be adopted.
-        let _placing = placing();
-        fs::create_dir_all(destination.parent().unwrap())?;
-        let previous = stage.path().join("previous");
+        let mut moves = vec![];
         if destination.exists() {
-            move_path(&destination, &previous, "set the earlier proposal aside")?;
+            moves.push((
+                destination.clone(),
+                changes.place(),
+                "set the earlier proposal aside",
+            ));
         }
-        if let Err(error) = move_path(&ready, &destination, "put the new proposal in place") {
-            if previous.exists() {
-                move_path(&previous, &destination, "put the earlier proposal back")?;
-            } else {
-                remove_empty_directories(destination.parent().unwrap(), &self.arp);
-            }
-            return Err(error);
+        moves.push((ready, destination.clone(), "put the new proposal in place"));
+        if last {
+            changes.last_moves(&moves)?;
+        } else {
+            changes.moves(&moves)?;
         }
         let mut result = json!({"document_id":id,"proposal":destination});
         // What the note tells of this original: the text its format fixes
         // is the same for every original of the format.
-        let base = crate::document_source::base_note(&ext);
+        let base = crate::document_source::base_note(&extension(source));
         let findings: Vec<Value> = array(&extraction["findings"])?
             .iter()
             .filter_map(|finding| {
@@ -1635,6 +2085,20 @@ impl Store {
         }
         Ok(Imported { result, as_adopted })
     }
+}
+
+/// What import reads of an original, kept among the extractions.
+struct Extracted {
+    extraction: Extraction,
+    /// The hash its stored form is kept under.
+    hash: String,
+    /// The path and hash of the original.
+    info: Value,
+    note: String,
+    /// The pictures of the original by name.
+    assets: BTreeMap<String, Vec<u8>>,
+    /// The bytes of the original.
+    raw: Vec<u8>,
 }
 
 /// What import made of an original: the `result` telling of its proposal,
@@ -1857,18 +2321,14 @@ pub(super) fn records_nothing(journal: &Value) -> bool {
             .is_some_and(Vec::is_empty)
 }
 
-fn not_carried(carrier: Carrier, error: &anyhow::Error) -> Value {
-    json!({"by":carrier.name(),"review":"pending","reasons":[format!("not carried: {error:#}")]})
+/// Whether a journal records what a reader decided: not one that `carried`
+/// alone made, of what was inferred of the version before.
+pub(super) fn decided(journal: &Value) -> bool {
+    !journal.is_null() && !records_nothing(journal) && journal["carried"]["as_inferred"] != true
 }
 
-/// Held while the folder of a document or proposal is put in place: when that
-/// fails, the empty folders above it are removed, which another import or
-/// adoption in this process may have just made for its own.
-pub(super) fn placing() -> std::sync::MutexGuard<'static, ()> {
-    static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    PLACING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn not_carried(carrier: Carrier, error: &anyhow::Error) -> Value {
+    json!({"by":carrier.name(),"review":"pending","reasons":[format!("not carried: {}", reason(error))]})
 }
 
 /// Whether the original at `path` is imported and adopted with no other large
@@ -1887,6 +2347,21 @@ pub(super) fn extension(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_inferred_and_carried_alone_is_no_decision_of_a_reader() {
+        let journal = |elements: Value, as_inferred: bool| {
+            let mut carried = json!({"by":"apply"});
+            if as_inferred {
+                carried["as_inferred"] = json!(true);
+            }
+            json!({"elements":elements,"element_order":[],"review":{"status":"pending"},"carried":carried})
+        };
+        assert!(decided(&journal(json!([{}]), false)));
+        assert!(!decided(&journal(json!([{}]), true)));
+        assert!(!decided(&journal(json!([]), false)));
+        assert!(!decided(&Value::Null));
+    }
 
     #[test]
     fn a_panic_in_an_import_is_the_failure_of_its_original_alone() {

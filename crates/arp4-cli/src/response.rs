@@ -1,28 +1,42 @@
 //! Agent-facing presentation only. Persisted evidence never passes through here.
+use arp4_cli::suggested::{again, suggest};
 use foldhash::HashMap;
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 /// The items of a page unless --limit gives another number.
 pub const DEFAULT_ITEMS: u32 = 20;
+/// The documents and proposals a page of check and status takes unless
+/// --limit gives another number: a row is short.
+pub const STATUS_ITEMS: u32 = 100;
 /// The most items a page takes.
 pub const MOST_ITEMS: u32 = 100;
 const ITEM_BYTES: usize = 2048;
+/// The most bytes an item of a reading (a cell, an element, a record of a
+/// table) takes of a page: the value of a longer one is left out and named.
+pub const READING_ITEM_BYTES: usize = 6 * 1024;
 /// The most bytes of the message of an error that is a text alone.
 const MESSAGE_BYTES: usize = 1024;
-const PAGE_BYTES: usize = 12 * 1024;
+/// The most bytes of a text of a refusal told in members: its message, which
+/// also tells what to do, and the traceback of a script.
+const REFUSAL_TEXT_BYTES: usize = 2 * 1024;
+pub const PAGE_BYTES: usize = 12 * 1024;
 
 #[derive(clap::Args, Default)]
 pub struct Output {
     /// Return every detail, unpaged (spec workflow pages instead).
     #[arg(long, global = true, conflicts_with_all = ["limit", "offset"])]
     pub full: bool,
-    /// Items per page: 20 by default (a reading's page holds as many as
-    /// fit), at most 100.
-    #[arg(long, global = true, value_parser = page_limit)]
+    #[arg(long, global = true, value_parser = page_limit, help = format!(
+        "Items per page: {DEFAULT_ITEMS} by default ({STATUS_ITEMS} for documents status and check, {MOST_ITEMS} for documents search --places; a reading's page holds as many as fit), at most {MOST_ITEMS}"
+    ))]
     pub limit: Option<u32>,
-    /// Zero-based offset of the page: page.next_offset of the page before.
+    /// Zero-based offset of the page, in a reply that has pages:
+    /// page.next_offset of the page before.
     #[arg(long, global = true)]
     pub offset: Option<usize>,
     /// Options the command took without effect, reported with each response.
@@ -73,7 +87,7 @@ struct BatchSizes {
     by_hits: std::collections::BTreeSet<(usize, usize)>,
     /// The total length and number of the listed tables' entries.
     tables: Option<(usize, usize)>,
-    /// How many hits refer to each table.
+    /// How many passages listed refer to each table.
     refers: HashMap<String, usize>,
 }
 
@@ -120,12 +134,12 @@ impl BatchSizes {
             .iter_mut()
             .enumerate()
         {
-            let hits = query["items"].as_array().map(|items| {
-                for item in items {
-                    if let Some(table) = item["table_ref"].as_str() {
-                        *sizes.refers.entry(table.to_owned()).or_default() += 1;
-                    }
+            for item in named_items(query) {
+                if let Some(table) = item["table_ref"].as_str() {
+                    *sizes.refers.entry(table.to_owned()).or_default() += 1;
                 }
+            }
+            let hits = query["items"].as_array().map(|items| {
                 let hits: Vec<usize> = items.iter().map(bytes).collect();
                 let sum = hits.iter().sum();
                 (hits, sum)
@@ -234,11 +248,166 @@ fn bounded(mut value: Value, budget: usize) -> Value {
         value.as_object_mut().unwrap().remove(&key);
         omitted.push(json!(key));
     }
-    value["omitted_fields"] = json!(omitted);
+    if !omitted.is_empty() {
+        value["omitted_fields"] = json!(omitted);
+    }
+    // A summary too long by itself loses its longest members, and says so.
+    let size = bytes(&value);
+    if size > budget
+        && let Some(summary) = value
+            .get_mut("summary")
+            .filter(|summary| summary.is_object())
+    {
+        let rest = size - bytes(summary);
+        *summary = bounded(summary.take(), budget.saturating_sub(rest));
+    }
     if bytes(&value) > budget {
         return json!({"ok":value.get("ok"),"omitted":true,"bytes":original_bytes});
     }
     value
+}
+
+/// A reading of a document to be paged on stdout ([`Output::page_reading`]).
+pub struct Reading {
+    /// What every page tells.
+    pub told: Value,
+    /// What is of the whole document, told by the first page alone.
+    pub whole: Map<String, Value>,
+    /// The member holding the parts, and whether it holds them by ID.
+    pub parts: (&'static str, bool),
+    /// The member of a part holding what it lists.
+    pub list: &'static str,
+    /// The parts, each with its ID and without what it lists.
+    pub held: Vec<(Option<String>, Value)>,
+    /// What the parts list, each with the position of its part, in order.
+    pub members: Vec<(usize, Value)>,
+    /// Where what a page left out is read.
+    pub elsewhere: String,
+}
+
+/// The member of a table holding its records, and of a record its cells.
+const ROWS: &str = "rows";
+const CELLS: &str = "cells";
+
+/// What the pages of a reading count: a cell or an element outside a table,
+/// a record of a table, or some of the cells of a record too long for one,
+/// or a part listing nothing.
+struct ReadingItem {
+    part: usize,
+    /// The table the record is of.
+    table: Option<usize>,
+    /// None for a part listing nothing.
+    value: Option<Value>,
+    /// The cells go on the record of the item before.
+    more: bool,
+}
+
+/// The items of the `parts` parts listing `members`, and the tables among
+/// the members without their records.
+fn reading_items(parts: usize, members: Vec<(usize, Value)>) -> (Vec<ReadingItem>, Vec<Value>) {
+    let mut items = Vec::with_capacity(members.len());
+    let mut tables = vec![];
+    let mut members = members.into_iter().peekable();
+    for part in 0..parts {
+        let start = items.len();
+        while let Some((_, mut member)) = members.next_if(|(owner, _)| *owner == part) {
+            let rows = match member.get_mut(ROWS) {
+                Some(Value::Array(rows)) if !rows.is_empty() => std::mem::take(rows),
+                _ => {
+                    items.push(ReadingItem {
+                        part,
+                        table: None,
+                        value: Some(member),
+                        more: false,
+                    });
+                    continue;
+                }
+            };
+            for row in rows {
+                for (n, value) in divided(row).into_iter().enumerate() {
+                    items.push(ReadingItem {
+                        part,
+                        table: Some(tables.len()),
+                        value: Some(value),
+                        more: n > 0,
+                    });
+                }
+            }
+            if let Some(table) = member.as_object_mut() {
+                table.remove(ROWS);
+            }
+            tables.push(member);
+        }
+        if items.len() == start {
+            items.push(ReadingItem {
+                part,
+                table: None,
+                value: None,
+                more: false,
+            });
+        }
+    }
+    (items, tables)
+}
+
+/// The record `row` of a table, or, when it is longer than an item, parts of
+/// it: each names the record and holds the next of its cells.
+fn divided(mut row: Value) -> Vec<Value> {
+    if bytes(&row) <= READING_ITEM_BYTES || !row[CELLS].is_array() {
+        return vec![row];
+    }
+    let Value::Array(cells) = row[CELLS].take() else {
+        unreachable!("the cells are a list")
+    };
+    row[CELLS] = json!([]);
+    let most = READING_ITEM_BYTES.saturating_sub(bytes(&row));
+    let mut parts = vec![];
+    let mut part: Vec<Value> = vec![];
+    let mut used = 0;
+    let mut close = |part: &mut Vec<Value>| {
+        let mut row = row.clone();
+        row[CELLS] = Value::Array(std::mem::take(part));
+        parts.push(row);
+    };
+    for cell in cells {
+        let size = bytes(&cell) + 1;
+        if !part.is_empty() && used + size > most {
+            close(&mut part);
+            used = 0;
+        }
+        used += size;
+        part.push(cell);
+    }
+    close(&mut part);
+    parts
+}
+
+/// The item `item` of a reading within `budget` bytes: a cell alone in what
+/// is held of its record gives way, and not the record.
+fn fitted_item(mut item: Value, budget: usize) -> Value {
+    let size = bytes(&item);
+    if size > budget
+        && let Some([cell]) = item
+            .get_mut(CELLS)
+            .and_then(Value::as_array_mut)
+            .map(Vec::as_mut_slice)
+    {
+        let rest = size - bytes(cell);
+        *cell = bounded(cell.take(), budget.saturating_sub(rest));
+        return item;
+    }
+    bounded(item, budget)
+}
+
+/// Whether `value`, or a cell of it, leaves something out.
+fn leaves_out(value: &Value) -> bool {
+    let omits =
+        |value: &Value| value.get("omitted_fields").is_some() || value.get("omitted").is_some();
+    omits(value)
+        || value
+            .get(CELLS)
+            .and_then(Value::as_array)
+            .is_some_and(|cells| cells.iter().any(omits))
 }
 
 const TABLE_BYTES: usize = 4096;
@@ -423,14 +592,27 @@ impl SearchTables {
     }
 }
 
-/// Take the documents no kept hit names out of a fitted search batch.
+/// The passages the reply to a query lists, each naming its table or its
+/// document by reference: the hits, and for a query without any those that
+/// hold parts of it and those nearest in meaning.
+fn named_items(query: &Value) -> impl Iterator<Item = &Value> {
+    [
+        &query["items"],
+        &query["near"]["items"],
+        &query["similar"]["items"],
+    ]
+    .into_iter()
+    .flat_map(|items| items.as_array().into_iter().flatten())
+}
+
+/// Take the documents no kept passage names out of a fitted search batch.
 fn unlist_documents(value: &mut Value) {
     let mut named = foldhash::HashSet::default();
     for item in value["queries"]
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|query| query["items"].as_array().into_iter().flatten())
+        .flat_map(named_items)
     {
         let id = match item["table_ref"].as_str() {
             Some(table) => &value["tables"][table]["document"],
@@ -445,10 +627,29 @@ fn unlist_documents(value: &mut Value) {
     }
 }
 
+/// The refusal of a search whose reply does not fit with the fewest hits.
+pub fn search_too_large() -> Value {
+    json!({"error":{"code":"search_response_too_large",
+        "message":"Use fewer or shorter queries to fit the search response."}})
+}
+
 impl Output {
+    /// The bytes by which the reply `value`, as [`Output::render`] completes
+    /// it, is longer than a response.
+    pub fn over(&self, value: &Value) -> usize {
+        let mut value = value.clone();
+        value["ok"] = json!(false);
+        self.note_ignored(&mut value);
+        add_next_page(&mut value);
+        // The line's end.
+        (bytes(&value) + 1).saturating_sub(MAX_RESPONSE_BYTES)
+    }
+
     /// Keep every query visible when a search batch exceeds the response budget.
     /// Drop trailing hits from the largest pages, preserving their pagination.
     pub fn fit_search_batch(&self, mut value: Value) -> Result<Value, Value> {
+        // What each reply tells besides takes room too.
+        self.note_ignored(&mut value);
         if self.full || bytes(&value) + 16 <= MAX_RESPONSE_BYTES {
             return Ok(value);
         }
@@ -465,8 +666,7 @@ impl Output {
         let mut first = true;
         loop {
             let Some(index) = sizes.largest() else {
-                return Err(json!({"error":{"code":"search_response_too_large",
-                    "message":"Use fewer or shorter queries to fit the search response."}}));
+                return Err(search_too_large());
             };
             let query = &mut value["queries"][index];
             let dropped = query["items"].as_array_mut().unwrap().pop().unwrap();
@@ -525,30 +725,7 @@ impl Output {
 
     fn page_with(&self, items: Vec<Value>, tables: Option<&mut SearchTables>) -> Value {
         let limit = self.limit.unwrap_or(DEFAULT_ITEMS) as usize;
-        self.page_within(items, tables, (limit, PAGE_BYTES), &mut |_| 0)
-    }
-
-    /// A page of the items of a reading: without --limit as many as fit in
-    /// `budget` bytes, each counted with the bytes `extra` gives for its
-    /// index (the part of the reading it is listed in, the first time the
-    /// page lists one). A page holds at least one item.
-    pub fn page_reading(
-        &self,
-        items: Vec<Value>,
-        budget: usize,
-        extra: &mut dyn FnMut(usize) -> usize,
-    ) -> Value {
-        let limit = self.limit.map_or(usize::MAX, |limit| limit as usize);
-        self.page_within(items, None, (limit, budget), extra)
-    }
-
-    fn page_within(
-        &self,
-        items: Vec<Value>,
-        mut tables: Option<&mut SearchTables>,
-        (limit, budget): (usize, usize),
-        extra: &mut dyn FnMut(usize) -> usize,
-    ) -> Value {
+        let mut tables = tables;
         let total = items.len();
         let offset = self.offset.unwrap_or(0).min(total);
         let limit = if self.full { total } else { limit };
@@ -565,8 +742,8 @@ impl Output {
                 item["index"] = json!(index);
             }
             let listed = new.as_ref().map_or(0, NewListed::bytes);
-            let size = bytes(&item) + 1 + listed + extra(index);
-            if !self.full && !selected.is_empty() && used + size > budget {
+            let size = bytes(&item) + 1 + listed;
+            if !self.full && !selected.is_empty() && used + size > PAGE_BYTES {
                 break;
             }
             used += size;
@@ -580,6 +757,186 @@ impl Output {
             "next_offset":if end < total { Some(end) } else { None }}})
     }
 
+    /// The reply holding a page of `reading`: its items in their parts, as
+    /// many as fit without --limit. Whatever a reading holds besides its
+    /// items gives way to them, so that every item is on one page: a page
+    /// always holds one, and paging to the end reads each once. What a page
+    /// has no room for is left out whole and named in `omitted_fields`.
+    pub fn page_reading(&self, reading: Reading) -> Value {
+        let Reading {
+            mut told,
+            whole,
+            parts: (parts, by_id),
+            list,
+            held,
+            members,
+            elsewhere,
+        } = reading;
+        let (items, tables) = reading_items(held.len(), members);
+        let total = items.len();
+        let offset = if self.full {
+            0
+        } else {
+            self.offset.unwrap_or(0)
+        }
+        .min(total);
+        let limit = match self.limit {
+            Some(limit) if !self.full => limit as usize,
+            _ => usize::MAX,
+        };
+        // What the reply tells besides, with the page, the command of the
+        // next one and what a page leaving something out adds.
+        let mut noted = json!({});
+        self.note_ignored(&mut noted);
+        let next: usize = std::env::args().map(|word| word.len() + 3).sum();
+        let room = (MAX_RESPONSE_BYTES - 1).saturating_sub(
+            bytes(&told) + bytes(&noted) + parts.len() + next + elsewhere.len() + 256,
+        );
+        let fit = |value: Value, budget: usize| {
+            if self.full {
+                value
+            } else {
+                bounded(value, budget)
+            }
+        };
+        // What the document holds besides its parts is told on the first page.
+        let whole = (offset == 0).then_some(Value::Object(whole));
+        let mut whole_room = room;
+        let mut omitted = false;
+        // The part and the table the page before was in: it told what they
+        // hold besides their items.
+        let before = match offset.checked_sub(1) {
+            Some(at) if !self.full => Some((items[at].part, items[at].table)),
+            _ => None,
+        };
+        let mut left = room;
+        let mut listed: Vec<(usize, Value, Vec<Value>)> = vec![];
+        let mut open: Option<usize> = None;
+        let mut end = offset;
+        for (index, item) in items.into_iter().enumerate().skip(offset).take(limit) {
+            let first = index == offset;
+            let mut value = item.value;
+            if let Some(value) = value.as_mut().filter(|_| !self.full) {
+                *value = fitted_item(
+                    value.take(),
+                    READING_ITEM_BYTES.min(room.saturating_sub(2048)),
+                );
+                if leaves_out(value) {
+                    value["index"] = json!(index);
+                }
+            }
+            let mut size = value.as_ref().map_or(0, bytes) + 1;
+            // The first item of a page is on it, and what tells of its part
+            // takes no more than it leaves; a later one that would crowd the
+            // page begins the next.
+            if first {
+                whole_room = whole.as_ref().map_or(0, |whole| {
+                    bytes(whole)
+                        .min(room / 3)
+                        .min(room.saturating_sub(size) / 2)
+                });
+                left = left.saturating_sub(whole_room);
+            }
+            let budget = |most: usize, size: usize, shared: usize| {
+                if first {
+                    most.min(left.saturating_sub(size) / shared)
+                } else {
+                    most
+                }
+            };
+            let part = (listed.last().map(|(part, _, _)| *part) != Some(item.part)).then(|| {
+                let (id, part) = &held[item.part];
+                size += id.as_ref().map_or(0, |id| id.len() + 3) + list.len() + 7;
+                let part = if before.is_some_and(|(part, _)| part == item.part) {
+                    json!({"name":part["name"]})
+                } else if value.is_none() {
+                    // Read for what it holds besides its empty list.
+                    fit(part.clone(), budget(room, size, 1))
+                } else {
+                    let shared = 1 + usize::from(item.table.is_some());
+                    fit(part.clone(), budget(room / 2, size, shared))
+                };
+                size += bytes(&part);
+                part
+            });
+            let table = item
+                .table
+                .filter(|table| part.is_some() || open != Some(*table))
+                .map(|table| {
+                    let held = &tables[table];
+                    size += ROWS.len() + 7;
+                    let table = if before.is_some_and(|(_, before)| before == Some(table)) {
+                        json!({"id":held["id"],"type":held["type"]})
+                    } else {
+                        fit(held.clone(), budget(room / 2, size, 1))
+                    };
+                    size += bytes(&table);
+                    table
+                });
+            if !self.full && !first && size > left {
+                break;
+            }
+            left = left.saturating_sub(size);
+            omitted |= part.iter().chain(&table).chain(&value).any(leaves_out);
+            if let Some(part) = part {
+                listed.push((item.part, part, vec![]));
+            }
+            let (_, _, within) = listed.last_mut().expect("the part of the item");
+            if let Some(mut table) = table {
+                table[ROWS] = json!([]);
+                within.push(table);
+            }
+            open = item.table;
+            end = index + 1;
+            let Some(mut value) = value else { continue };
+            if item.table.is_none() {
+                within.push(value);
+                continue;
+            }
+            let rows = within
+                .last_mut()
+                .and_then(|table| table[ROWS].as_array_mut())
+                .expect("the table of the record");
+            match rows.last_mut() {
+                // The rest of a record the page holds the start of.
+                Some(row) if item.more => {
+                    if let (Some(cells), Value::Array(rest)) =
+                        (row[CELLS].as_array_mut(), value[CELLS].take())
+                    {
+                        cells.extend(rest);
+                    }
+                }
+                _ => rows.push(value),
+            }
+        }
+        let listed = listed.into_iter().map(|(part, mut reading, members)| {
+            reading[list] = Value::Array(members);
+            (held[part].0.clone().unwrap_or_default(), reading)
+        });
+        told[parts] = if by_id {
+            Value::Object(listed.collect())
+        } else {
+            Value::Array(listed.map(|(_, part)| part).collect())
+        };
+        // With what the items left of the page.
+        if let Some(whole) = whole {
+            let whole = fit(whole, whole_room + if total == 0 { 0 } else { left });
+            omitted |= leaves_out(&whole);
+            if let (Some(told), Value::Object(whole)) = (told.as_object_mut(), whole) {
+                told.extend(whole);
+            }
+        }
+        if omitted && !self.full {
+            told["detail"] = match told["detail"].as_str() {
+                Some(detail) => json!(format!("{detail} {elsewhere}")),
+                None => json!(elsewhere),
+            };
+        }
+        told["page"] = json!({"total":total,"offset":offset,"returned":end-offset,
+            "next_offset":if end < total { Some(end) } else { None }});
+        told
+    }
+
     pub fn render(&self, mut value: Value, ok: bool) -> String {
         if !value.is_object() {
             value = json!({"items":value});
@@ -589,18 +946,12 @@ impl Output {
         if !self.full {
             value = bounded(value, MAX_RESPONSE_BYTES - 1);
         }
-        // A page that is not the last tells the command reading the next:
-        // agents took the first page for all of it, or read --help to page.
-        if let Some(next) = value["page"]["next_offset"].as_u64() {
-            let arguments: Vec<String> = std::env::args().skip(1).collect();
-            let revision = value["revision"].as_str().map(str::to_owned);
-            value["page"]["next"] = json!(next_page(&arguments, next, revision.as_deref()));
-        }
+        add_next_page(&mut value);
         ordered(&value)
     }
 
     pub fn emit(&self, value: Value, ok: bool) {
-        println!("{}", self.render(value, ok));
+        print(&self.render(value, ok));
     }
 
     /// List in a response written without [`Output::emit`] the options it
@@ -611,6 +962,31 @@ impl Output {
         }
         note_outdated_skills(value);
     }
+}
+
+/// The lines answered and not yet written ([`print`]).
+static ANSWERED: Mutex<String> = Mutex::new(String::new());
+
+fn answered() -> MutexGuard<'static, String> {
+    ANSWERED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Answers the line `text`, which [`flush`] writes to standard output when
+/// the command has ended.
+pub fn print(text: &str) {
+    let mut answered = answered();
+    answered.push_str(text);
+    answered.push('\n');
+}
+
+/// Writes what was answered.
+pub fn flush() {
+    print!("{}", std::mem::take(&mut *answered()));
+}
+
+/// Drops what was answered: the command is run again.
+pub fn discard() {
+    answered().clear();
 }
 
 /// Whether the skills of the project the command runs in are not those of
@@ -627,9 +1003,21 @@ pub fn set_skills_outdated(outdated: bool) {
 
 fn note_outdated_skills(value: &mut Value) {
     if SKILLS_OUTDATED.load(Ordering::Relaxed) {
-        value["skills_outdated"] = json!(
-            "The arp4 skills and agents of this project are not this arp4's; either may be the newer. The documents are not the cause, and importing them again does not change it. Run arp4 upgrade, show the user what it would change, run arp4 upgrade --apply once they agree, and reload the skills."
-        );
+        value["skills_outdated"] = json!(format!(
+            "The arp4 skills and agents of this project are not this arp4's; either may be the newer. The documents are not the cause, and importing them again does not change it. Run {}, show the user what it would change, run {} once they agree, and reload the skills.",
+            suggest("upgrade", &[], ""),
+            suggest("upgrade", &[], "--apply")
+        ));
+    }
+}
+
+/// A page that is not the last tells the command reading the next: agents
+/// took the first page for all of it, or read --help to page.
+fn add_next_page(value: &mut Value) {
+    if let Some(next) = value["page"]["next_offset"].as_u64() {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let revision = value["revision"].as_str().map(str::to_owned);
+        value["page"]["next"] = json!(next_page(&arguments, next, revision.as_deref()));
     }
 }
 
@@ -637,10 +1025,15 @@ fn note_outdated_skills(value: &mut Value) {
 /// given (`arguments`, without the program), at the offset `next`, and at
 /// the `revision` of the index a search pages in.
 fn next_page(arguments: &[String], next: u64, revision: Option<&str>) -> String {
-    let mut words = vec!["arp4".to_owned()];
+    let mut words = vec![];
     let mut given = arguments.iter();
     let mut pinned = false;
     while let Some(argument) = given.next() {
+        if argument == "--" {
+            words.push(argument.clone());
+            words.extend(given.cloned());
+            break;
+        }
         if argument == "--offset" {
             given.next();
             continue;
@@ -649,21 +1042,13 @@ fn next_page(arguments: &[String], next: u64, revision: Option<&str>) -> String 
             continue;
         }
         pinned |= argument == "--revision" || argument.starts_with("--revision=");
-        // An argument with a space, or none of the plain characters of a
-        // word, is quoted for the shell that runs the command.
-        words.push(
-            if argument.is_empty() || argument.contains([' ', '"', '\'', '&', '|', ';']) {
-                format!("\"{}\"", argument.replace('"', "\\\""))
-            } else {
-                argument.clone()
-            },
-        );
+        words.push(argument.clone());
     }
-    words.push(format!("--offset {next}"));
+    let mut options = vec![format!("--offset {next}")];
     if let (Some(revision), false) = (revision, pinned) {
-        words.push(format!("--revision {revision}"));
+        options.push(format!("--revision {revision}"));
     }
-    words.join(" ")
+    again(&words, &options)
 }
 
 /// The members written before the others, in this order: what tells how the
@@ -671,7 +1056,7 @@ fn next_page(arguments: &[String], next: u64, revision: Option<&str>) -> String 
 const FIRST: [&str; 5] = ["page", "ok", "state", "error", "next_actions"];
 /// The members written after the others: the lists that grow with the
 /// document, which a reader that cuts a long response short loses part of.
-const LAST: [&str; 2] = ["items", "queries"];
+const LAST: [&str; 3] = ["items", "places", "queries"];
 
 /// The response as text, with the members of [`FIRST`] before the others and
 /// those of [`LAST`] after them: agents cut nearly half of the responses
@@ -711,12 +1096,98 @@ pub fn omit_hashes(value: &mut Value, keys: &[&str], include: bool) {
 /// Structured rejection: `error.code` comes from the payload and `error.diagnostics`
 /// stays a JSON array. When the diagnostics do not fit the response budget, whole
 /// entries are dropped from the end and `diagnostics_omitted` counts them; a
-/// diagnostic is never cut in the middle.
-pub fn reject(payload: &Value, ignored: &[Value]) {
-    println!("{}", ordered(&rejection(payload, ignored)));
+/// diagnostic is never cut in the middle. The other members are held to the
+/// budget by [`fit_refusal`], unless the reply is asked for `full`.
+pub fn reject(payload: &Value, ignored: &[Value], full: bool) {
+    print(&ordered(&rejection(payload, ignored, full)));
 }
 
-fn rejection(payload: &Value, ignored: &[Value]) -> Value {
+/// The members of a refusal that tell what was refused and what to do about
+/// it: left out only when the others are gone.
+const REFUSED: [&str; 5] = ["next_actions", "target", "edit", "line", "error"];
+
+/// What a refusal tells of the members it leaves out: it changed nothing, so
+/// the command is refused again.
+const READ_OMITTED: &str =
+    "omitted_fields are too long for a reply: run the same command with --full to read them.";
+
+/// Shortens the texts of the refusal `error`, and of the refusals it holds
+/// as `error`, that a cell of a document can make as long as it is, then
+/// leaves out whole members, the largest first, until it takes no more than
+/// `budget`; `omitted_fields` names them, and `detail` tells how to read them.
+fn fit_refusal(error: &mut Value, budget: usize) {
+    if let Some(members) = error.as_object_mut() {
+        let mut truncated = false;
+        for name in ["message", "traceback"] {
+            if let Some(Value::String(text)) = members.get_mut(name)
+                && text.len() > REFUSAL_TEXT_BYTES
+            {
+                *text = middle_left_out(text);
+                truncated = true;
+            }
+        }
+        if truncated {
+            members.insert("truncated".to_owned(), json!(true));
+        }
+    }
+    let nested = error.get("error").map_or(0, bytes);
+    if nested > 0 {
+        let rest = bytes(error) - nested;
+        fit_refusal(
+            &mut error["error"],
+            budget.saturating_sub(rest).max(budget / 2),
+        );
+    }
+    let mut omitted: Vec<String> = vec![];
+    // What tells of the members left out takes room too.
+    let told = |omitted: &[String]| {
+        let names: usize = omitted.iter().map(|name| name.len() + 3).sum();
+        names
+            + if omitted.is_empty() {
+                0
+            } else {
+                READ_OMITTED.len() + 40
+            }
+    };
+    while bytes(error) + told(&omitted) > budget {
+        let Some(members) = error.as_object_mut() else {
+            break;
+        };
+        let largest = members
+            .iter()
+            .filter(|(name, _)| !["code", "message", "truncated"].contains(&name.as_str()))
+            .max_by_key(|(name, value)| (!REFUSED.contains(&name.as_str()), bytes(value)))
+            .map(|(name, _)| name.clone());
+        let Some(name) = largest else { break };
+        members.remove(&name);
+        omitted.push(name);
+    }
+    if !omitted.is_empty() {
+        omitted.sort();
+        error["omitted_fields"] = json!(omitted);
+        error["detail"] = json!(READ_OMITTED);
+    }
+}
+
+/// `text` with its middle left out, [`REFUSAL_TEXT_BYTES`] of it: a message
+/// ends with what to do, a traceback with the error.
+fn middle_left_out(text: &str) -> String {
+    let (mut head, mut tail) = (REFUSAL_TEXT_BYTES / 2, text.len() - REFUSAL_TEXT_BYTES / 2);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{} … ({} bytes left out) … {}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}
+
+fn rejection(payload: &Value, ignored: &[Value], full: bool) -> Value {
     let mut error = payload.clone();
     let code = payload["code"].as_str().unwrap_or("operation_failed");
     error["code"] = json!(code);
@@ -725,7 +1196,15 @@ fn rejection(payload: &Value, ignored: &[Value]) -> Value {
         response["ignored_options"] = json!(ignored);
     }
     note_outdated_skills(&mut response);
-    if let Some(diagnostics) = payload["diagnostics"].as_array() {
+    if !full {
+        let diagnostics = error.get_mut("diagnostics").map(Value::take);
+        let room = MAX_RESPONSE_BYTES - 1 - bytes(&response) - r#","error":"#.len();
+        fit_refusal(&mut error, room);
+        if let Some(diagnostics) = diagnostics {
+            error["diagnostics"] = diagnostics;
+        }
+    }
+    if let Some(diagnostics) = payload["diagnostics"].as_array().filter(|_| !full) {
         let mut kept = Vec::new();
         let mut base = error.clone();
         base["diagnostics"] = json!([]);
@@ -870,6 +1349,22 @@ mod tests {
             ),
             "arp4 documents search \"a b\" --revision=abc --offset 40"
         );
+        // Options stand before a `--`, and a name is quoted for both shells.
+        assert_eq!(
+            next_page(
+                &given(&[
+                    "documents",
+                    "search",
+                    "--document=仕様(案).md",
+                    "--",
+                    "-a>b",
+                    "--offset=1"
+                ]),
+                20,
+                Some("abc")
+            ),
+            "arp4 documents search \"--document=仕様(案).md\" --offset 20 --revision abc -- \"-a>b\" --offset=1"
+        );
         let text = ordered(&json!({"items":[1],"ok":true,"page":{"total":3},"zeta":1,
             "next_actions":["x"],"state":"read","base":"b"}));
         assert_eq!(
@@ -928,7 +1423,7 @@ mod tests {
             .collect();
         let payload = json!({"code":"reply_validation_failed","document":"doc","diagnostics":long,
             "next_action":"Correct the reported fields."});
-        let rendered = rejection(&payload, &[]).to_string();
+        let rendered = rejection(&payload, &[], false).to_string();
         assert!(rendered.len() < MAX_RESPONSE_BYTES, "{}", rendered.len());
         let value: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(value["ok"], false);
@@ -946,12 +1441,68 @@ mod tests {
             assert_eq!(diagnostic["message"].as_str().unwrap().len(), 60);
         }
         let short = json!({"code":"reply_validation_failed","diagnostics":[{"path":"/a"}]});
-        let value: Value = serde_json::from_str(&rejection(&short, &[]).to_string()).unwrap();
+        let value: Value =
+            serde_json::from_str(&rejection(&short, &[], false).to_string()).unwrap();
         assert_eq!(value["error"]["diagnostics"], json!([{"path":"/a"}]));
         assert!(value["error"].get("diagnostics_omitted").is_none());
         let no_code = json!({"diagnostics":[]});
-        let value: Value = serde_json::from_str(&rejection(&no_code, &[]).to_string()).unwrap();
+        let value: Value =
+            serde_json::from_str(&rejection(&no_code, &[], false).to_string()).unwrap();
         assert_eq!(value["error"]["code"], "operation_failed");
+    }
+
+    /// A refusal quoting a cell of a document takes no more than any other
+    /// reply, however long the cell is.
+    #[test]
+    fn a_refusal_quoting_a_long_cell_is_held_to_the_response_limit() {
+        let cell = "長".repeat(16_000);
+        let fitted = |payload: &Value| {
+            let value = rejection(payload, &[], false);
+            assert!(bytes(&value) < MAX_RESPONSE_BYTES, "{}", bytes(&value));
+            assert_eq!(rejection(payload, &[], true)["error"], *payload);
+            value["error"].clone()
+        };
+        let short =
+            json!({"code":"before_mismatch","message":"m","edit":0,"current":"い".repeat(3000)});
+        assert_eq!(fitted(&short), short, "one that fits is told whole");
+
+        let mismatch = json!({"code":"before_mismatch","message":"read again","edit":3,
+            "target":{"cell":"A1"},"current":cell,"next_actions":["arp4 x"]});
+        let told = fitted(&mismatch);
+        assert_eq!(told["omitted_fields"], json!(["current"]));
+        assert_eq!(told["detail"], READ_OMITTED);
+        for kept in ["code", "message", "edit", "target", "next_actions"] {
+            assert_eq!(told[kept], mismatch[kept]);
+        }
+
+        let message = format!("the script failed: {cell}; fix it");
+        let script = json!({"code":"script_failed","message":message,"line":2,
+            "traceback":format!("Traceback\n{message}"),"error":mismatch});
+        let told = fitted(&script);
+        for text in ["message", "traceback"] {
+            let text = told[text].as_str().unwrap();
+            assert!(
+                text.ends_with("; fix it") && text.len() < 2200,
+                "{}",
+                text.len()
+            );
+        }
+        assert!(
+            told["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("the script failed: 長")
+        );
+        assert_eq!(told["truncated"], true);
+        assert_eq!(told["line"], 2);
+        assert_eq!(told["error"]["edit"], 3);
+        assert_eq!(told["error"]["omitted_fields"], json!(["current"]));
+
+        // What to do gives way last; the message stays.
+        let commands = json!({"code":"c","message":"m","next_actions":[cell],"target":cell});
+        let told = fitted(&commands);
+        assert_eq!(told["message"], "m");
+        assert_eq!(told["omitted_fields"], json!(["next_actions", "target"]));
     }
 
     #[test]
@@ -967,6 +1518,25 @@ mod tests {
         assert_eq!(value["state"], "recorded");
         assert_eq!(value["omitted_fields"], json!(["actor"]));
         assert_eq!(output.page(vec![])["page"]["next_offset"], Value::Null);
+    }
+
+    /// A summary too long by itself loses its longest members, and not the
+    /// response: the hash a next command needs is among the others.
+    #[test]
+    fn a_summary_longer_than_a_response_keeps_its_short_members() {
+        let summary =
+            json!({"base_hash":"a","revision":2,"open_issues":vec!["未解決".repeat(20);400]});
+        let rendered = Output::default().render(
+            json!({"state":"valid","detail":"b","summary":summary}),
+            true,
+        );
+        assert!(rendered.len() < MAX_RESPONSE_BYTES);
+        let value: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["state"], "valid", "{value}");
+        assert_eq!(
+            value["summary"],
+            json!({"base_hash":"a","revision":2,"omitted_fields":["open_issues"]})
+        );
     }
 
     #[test]
@@ -1093,6 +1663,25 @@ mod tests {
         assert!(kept.iter().all(|q| {
             q["page"]["returned"].as_u64().unwrap() == q["items"].as_array().unwrap().len() as u64
         }));
+    }
+
+    #[test]
+    fn a_fitted_batch_keeps_its_queries_beside_what_is_told_of_the_command() {
+        let output = Output {
+            ignored: vec![json!("n".repeat(600))],
+            ..Output::default()
+        };
+        let query = json!({"query":"q","ok":true,"items":vec![json!({"text":"x".repeat(700)}); 22],
+            "page":{"total":22,"offset":0,"returned":22,"next_offset":null}});
+        let batch = json!({"queries":[query],"revision":"r"});
+        assert!(bytes(&batch) + 16 <= MAX_RESPONSE_BYTES && output.over(&batch) > 0);
+        let fitted = output.fit_search_batch(batch).unwrap();
+        assert_eq!(output.over(&fitted), 0);
+        let rendered: Value = serde_json::from_str(&output.render(fitted, true)).unwrap();
+        assert!(rendered.get("omitted_fields").is_none(), "{rendered}");
+        let query = &rendered["queries"][0];
+        assert_eq!(query["page"]["returned"], 21);
+        assert_eq!(query["items"].as_array().unwrap().len(), 21);
     }
 
     #[test]

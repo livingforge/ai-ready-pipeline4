@@ -254,6 +254,9 @@ pub struct Sync {
     /// Files no longer bundled, removed. No copy of a file replaced or
     /// removed is kept: the project's Git holds what it was.
     pub removed: Vec<String>,
+    /// Whether the record of the installed build is written, or an earlier
+    /// build's removed.
+    pub record: bool,
 }
 
 impl Sync {
@@ -269,7 +272,20 @@ impl Sync {
                 report[key] = json!(list);
             }
         }
+        // Told where it is all that changes: it is written with the files.
+        if self.record && self.written.is_empty() && self.removed.is_empty() {
+            report["record"] = json!(true);
+        }
         report
+    }
+
+    /// Whether anything changes.
+    pub fn changes(&self) -> bool {
+        self.record || self.changes_files()
+    }
+
+    fn changes_files(&self) -> bool {
+        !self.written.is_empty() || !self.removed.is_empty()
     }
 }
 
@@ -415,6 +431,7 @@ fn plan(
         changes.push((checked(root, &path)?, Some(bytes), None));
         sync.removed.push(path);
     }
+    let files_changed = changes.len();
     let old = record;
     let new = (!hosts.is_empty()).then(|| {
         let mut bytes = serde_json::to_vec_pretty(&json!({
@@ -433,6 +450,7 @@ fn plan(
     if old_record.is_file() {
         changes.push((old_record.clone(), Some(fs::read(&old_record)?), None));
     }
+    sync.record = changes.len() > files_changed;
     sync.files = selected.len();
     sync.written.sort();
     sync.removed.sort();
@@ -498,7 +516,7 @@ fn run(
     shell: Option<Shell>,
     write: bool,
 ) -> Result<Sync> {
-    let root = crate::data::canonicalize(root).context("cannot resolve project root")?;
+    let root = crate::data::project_folder(root)?;
     let planned = plan(&root, assets, added, agents, shell)?;
     if !write || planned.changes.is_empty() {
         return Ok(planned.sync);
@@ -546,8 +564,9 @@ pub fn upgrade(root: &Path, write: bool) -> Result<Sync> {
 }
 
 /// Whether the skills of the project at `root` are not those of this build.
-/// A record of this build's files answers at once; without a record, the
-/// files themselves are compared.
+/// A record of this build's files answers at once. Without one the files of
+/// the hosts and sets the project has decide, one to write or remove: a
+/// record missing, or of a build whose other files differ, is not told.
 pub fn outdated(root: &Path) -> bool {
     let Ok(root) = crate::data::canonicalize(root) else {
         return false;
@@ -557,19 +576,14 @@ pub fn outdated(root: &Path) -> bool {
     };
     // Read without its contract, which every command would load: upgrade
     // checks it.
-    match fs::read(&record) {
+    let of_this_build = match fs::read(&record) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map(|record| record["bundle"] != bundle_hash())
-            .unwrap_or(true),
-        // Without a record, the files decide: one to write or remove. A
-        // record missing alone is not told.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            plan(&root, &bundled(), &[], &[], None)
-                .map(|planned| !planned.sync.written.is_empty() || !planned.sync.removed.is_empty())
-                .unwrap_or(false)
-        }
-        Err(_) => true,
-    }
+            .is_ok_and(|record| record["bundle"] == bundle_hash()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return true,
+    };
+    !of_this_build
+        && plan(&root, &bundled(), &[], &[], None).is_ok_and(|planned| planned.sync.changes_files())
 }
 
 #[cfg(test)]
@@ -644,7 +658,16 @@ mod tests {
         crate::data::validate("skills-record", &record).unwrap();
         // In step: nothing more to change, and the record is not rewritten.
         let again = run(root, &assets(), &[], &[], None, false).unwrap();
-        assert!(again.written.is_empty() && again.removed.is_empty());
+        assert!(!again.changes());
+        // A record alone behind is told as the one change.
+        put(
+            root,
+            RECORD,
+            br#"{"schema_version":"1","bundle":"0","shell":"both"}"#,
+        );
+        let behind = run(root, &assets(), &[], &[], None, true).unwrap();
+        assert!(behind.changes() && !behind.changes_files());
+        assert_eq!(behind.report()["record"], true);
         assert!(
             plan(root, &assets(), &[], &[], None)
                 .unwrap()

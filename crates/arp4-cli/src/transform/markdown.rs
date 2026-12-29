@@ -2,8 +2,7 @@
 //! order of the content, each table a GitHub Flavored Markdown table of its
 //! records. Markdown merges no cells: the value of a category is written in
 //! every row it heads, and the upper headings of a column before its own.
-use super::{Block, Diagram, Document, Line, Picture, Table, plain};
-use serde_json::Value;
+use super::{Block, Diagram, Document, Held, Line, Picture, Table, plain};
 use std::fmt::Write as _;
 
 /// A value the content changes, as the view lists it: where it is, the
@@ -75,13 +74,14 @@ pub fn markdown(document: &Document, options: Option<&Options<'_>>) -> String {
 
 fn block_markdown(block: &Block, options: &Options<'_>, out: &mut String) {
     match block {
-        Block::Text(text) => {
+        Block::Text(held) => {
+            let text = held.text();
             if !text.trim().is_empty() {
-                let _ = writeln!(out, "{}", paragraph(text));
+                let _ = writeln!(out, "{}", paragraph(&text));
             }
         }
         Block::Formula(formula) => {
-            let _ = writeln!(out, "{}", code(formula));
+            let _ = writeln!(out, "{}", code(&formula.text()));
         }
         Block::Table(table) => table_markdown(table, out),
         Block::Picture(picture) => picture_markdown(picture, options, out),
@@ -115,7 +115,13 @@ fn block_markdown(block: &Block, options: &Options<'_>, out: &mut String) {
 
 fn table_markdown(table: &Table, out: &mut String) {
     if let Some(title) = &table.title {
-        let _ = writeln!(out, "**{}**", inline(&title.replace('\n', " ")));
+        let text = title.text().replace('\n', " ");
+        let text = if title.formula {
+            code(&text)
+        } else {
+            inline(&text)
+        };
+        let _ = writeln!(out, "**{text}**");
     }
     if !table.columns.is_empty() {
         if table.title.is_some() {
@@ -123,18 +129,17 @@ fn table_markdown(table: &Table, out: &mut String) {
         }
         // Markdown has no table without a heading row: that of a table of
         // no heading record is left empty.
-        let headers = table
-            .headed()
-            .unwrap_or_else(|| vec![String::new(); table.columns.len()]);
-        let _ = writeln!(
-            out,
-            "| {} |",
-            headers
+        let headers: Vec<String> = match table.headed() {
+            Some(headers) => headers
                 .iter()
-                .map(|h| cell(h))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        );
+                .map(|header| match &header.own {
+                    Some(own) => held(own),
+                    None => cell(&header.text),
+                })
+                .collect(),
+            None => vec![String::new(); table.columns.len()],
+        };
+        let _ = writeln!(out, "| {} |", headers.join(" | "));
         let _ = writeln!(out, "|{}", "---|".repeat(headers.len()));
         for row in &table.rows {
             // A record under another is told by a mark before its first value.
@@ -143,11 +148,7 @@ fn table_markdown(table: &Table, out: &mut String) {
                 .cells
                 .iter()
                 .map(|c| {
-                    let text = match &c.value {
-                        Value::Null => String::new(),
-                        _ if c.formula() => code(&plain(&c.value)).replace('|', "\\|"),
-                        value => cell(&plain(value)),
-                    };
+                    let text = held(&c.held);
                     if under > 0 && !text.is_empty() && !c.repeated {
                         let mark = format!("{}└ ", "　".repeat(under - 1));
                         under = 0;
@@ -160,7 +161,12 @@ fn table_markdown(table: &Table, out: &mut String) {
         }
     }
     for note in &table.notes {
-        let _ = write!(out, "\n> {}\n", paragraph(note).replace('\n', "\n> "));
+        let text = if note.formula {
+            code(&note.text())
+        } else {
+            paragraph(&note.text())
+        };
+        let _ = write!(out, "\n> {}\n", text.replace('\n', "\n> "));
     }
 }
 
@@ -333,6 +339,16 @@ fn cell(text: &str) -> String {
     item(text).replace('|', "\\|")
 }
 
+/// A value as the text of a table cell: a formula as code.
+fn held(held: &Held) -> String {
+    let text = held.text();
+    if held.formula {
+        code(&text).replace('|', "\\|")
+    } else {
+        cell(&text)
+    }
+}
+
 /// `text` as a code span, fenced by more backticks than it holds in a row.
 fn code(text: &str) -> String {
     let mut longest = 0;
@@ -423,7 +439,7 @@ mod tests {
     use super::super::{Checkbox, Page, page};
     use super::*;
     use crate::document_body::Content;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn document(elements: Value) -> Document {
         let content = Content::from_value(json!({"elements":elements})).unwrap();
@@ -431,6 +447,7 @@ mod tests {
             id: "d.xlsx".into(),
             source: "docs/d.xlsx".into(),
             pages: vec![page("受注".into(), false, content).unwrap()],
+            date1904: false,
         }
     }
 
@@ -454,7 +471,7 @@ mod tests {
             &document(json!([
                 {"text":"見出し\n2行目"},
                 {"table":{"title":"明細","notes":["単位: 円"],"columns":{"A":"区分","B":"商品","C":"金額"},"rows":[
-                    {"A":"A","children":[{"B":"x|y","C":"=B2*C2"},{"B":"z","C":3}]}]}},
+                    {"A":"A","children":[{"B":"x|y","C":{"value":"=B2*C2","formula":true}},{"B":"z=","C":3},{"B":"=z","C":{"value":0.5,"format":"0%","shown":"50%"}}]}]}},
                 {"blank":null},
                 {"formula":"=SUM(A1:A2)"},
                 {"drawing":null},
@@ -466,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "# d.xlsx\n\n見出し\\\n2行目\n\n**明細**\n\n| 区分 | 商品 | 金額 |\n|---|---|---|\n| A | x\\|y | `=B2*C2` |\n| A | z | 3 |\n\n> 単位: 円\n\n`=SUM(A1:A2)`\n\n- [x] 済（リンク先 B1）\n- [ ] 未\n\n|  |  |\n|---|---|\n| 名前 | 値 |\n"
+            "# d.xlsx\n\n見出し\\\n2行目\n\n**明細**\n\n| 区分 | 商品 | 金額 |\n|---|---|---|\n| A | x\\|y | `=B2*C2` |\n| A | z= | 3 |\n| A | =z | 50% |\n\n> 単位: 円\n\n`=SUM(A1:A2)`\n\n- [x] 済（リンク先 B1）\n- [ ] 未\n\n|  |  |\n|---|---|\n| 名前 | 値 |\n"
         );
     }
 

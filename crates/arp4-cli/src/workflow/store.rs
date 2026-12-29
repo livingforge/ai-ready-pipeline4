@@ -27,7 +27,8 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct Store {
     pub root: PathBuf,
-    _lock: File,
+    /// None for a run not begun yet ([`Store::planned`]).
+    _lock: Option<File>,
     preview: Option<std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>>,
     /// Artifacts already parsed in this process with their source sizes. A digest
     /// names its content, so the value is the one a new parse would return; one
@@ -42,9 +43,85 @@ pub struct Store {
     archive: std::cell::RefCell<Option<zip::ZipArchive<File>>>,
 }
 
+/// Fails unless there is a run at `root`. Agents left out --run-id, which
+/// then names the run `current`: the runs there are are told.
+fn ensure_run(root: &Path) -> Result<()> {
+    if root.join("state.json").is_file() {
+        return Ok(());
+    }
+    let runs: Vec<String> = root
+        .parent()
+        .and_then(|base| fs::read_dir(base).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("state.json").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let run = root.file_name().unwrap_or_default().to_string_lossy();
+    anyhow::bail!(
+        "no workflow run {run} in .arp/work/workflow/: {}",
+        match runs.as_slice() {
+            [] => "init starts one".to_owned(),
+            runs => format!(
+                "give --run-id with one of {} (every command takes the --root and --run-id it was given)",
+                runs.join(", ")
+            ),
+        }
+    )
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_mode(root, false)
+    }
+    /// The run at `root`, which must exist: a command given a run ID there is
+    /// no run of leaves no folder of that name.
+    pub fn open_run(root: &Path, shared: bool) -> Result<Self> {
+        ensure_run(root)?;
+        Self::open_mode(root, shared)
+    }
+    /// The store of a run not begun yet: what is put is kept in memory until
+    /// [`Self::begin`], so that a run refused leaves no folder.
+    pub fn planned(root: &Path) -> Result<Self> {
+        // The root is resolved as [`Self::open`] resolves an existing folder.
+        let root = std::path::absolute(root)?;
+        let mut missing = Vec::new();
+        let mut at = root.as_path();
+        let mut resolved = loop {
+            match crate::data::canonicalize(at) {
+                Ok(path) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(at.file_name().context("no such folder")?);
+                    at = at.parent().context("no such folder")?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        resolved.extend(missing.iter().rev());
+        Ok(Self {
+            root: resolved,
+            _lock: None,
+            preview: Some(Default::default()),
+            parsed: Default::default(),
+            archived: Default::default(),
+            archive: Default::default(),
+        })
+    }
+    /// Begins a [`Self::planned`] run: creates its folder, locks it, and
+    /// writes what was kept in memory.
+    pub fn begin(&mut self) -> Result<()> {
+        let begun = Self::open(&self.root)?;
+        ensure!(
+            !begun.managed("state.json")?.exists(),
+            "another process began this workflow run meanwhile; read its status"
+        );
+        for bytes in self.preview.take().unwrap_or_default().take().into_values() {
+            begun.put(&bytes)?;
+        }
+        self.root = begun.root;
+        self._lock = begun._lock;
+        Ok(())
     }
     pub fn open_mode(root: &Path, shared: bool) -> Result<Self> {
         Self::open_waiting(root, shared, LOCK_WAIT)
@@ -83,7 +160,7 @@ impl Store {
         }
         Ok(Self {
             root,
-            _lock: lock,
+            _lock: Some(lock),
             preview: None,
             parsed: Default::default(),
             archived: Default::default(),
@@ -179,33 +256,8 @@ impl Store {
         atomic(path, &self.get(digest)?)
     }
     pub fn load(&self) -> Result<Value> {
-        let path = self.managed("state.json")?;
-        if !path.is_file() {
-            // Agents left out --run-id, which then names the run `current`:
-            // tell the runs there are instead of a missing file.
-            let runs: Vec<String> = self
-                .root
-                .parent()
-                .and_then(|base| fs::read_dir(base).ok())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| entry.path().join("state.json").is_file())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            let run = self.root.file_name().unwrap_or_default().to_string_lossy();
-            anyhow::bail!(
-                "no workflow run {run} in .arp/work/workflow/: {}",
-                match runs.as_slice() {
-                    [] => "init starts one".to_owned(),
-                    runs => format!(
-                        "give --run-id with one of {} (every command takes the --root and --run-id it was given)",
-                        runs.join(", ")
-                    ),
-                }
-            );
-        }
-        super::read(&path)
+        ensure_run(&self.root)?;
+        super::read(&self.managed("state.json")?)
     }
     /// Writes `state` over the current state. Only the current state is kept:
     /// a copy of each earlier one grew with the state times its saves.

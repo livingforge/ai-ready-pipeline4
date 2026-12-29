@@ -2,10 +2,7 @@
 //! accepted, and reported in the response, only where leaving it out cannot
 //! change the result; any other mistake is rejected with what the command
 //! does take, so that one more attempt is enough.
-use crate::cli::{
-    Cli, Command, DocumentCommand, ExportRequest, OperationCommand, SpecCommand, command,
-};
-use arp4_cli::workflow::WorkflowCommand;
+use crate::cli::{Cli, ExportRequest, Named, command};
 use clap::{
     FromArgMatches,
     error::{ContextKind, ContextValue, ErrorKind},
@@ -33,10 +30,30 @@ fn ignorable(option: &str, path: &str) -> Option<&'static str> {
     }
 }
 
+/// Refuses a control character in the words of a command line, naming the
+/// option it was given to: no document holds one.
+pub fn ensure_no_control(args: &[OsString]) -> Result<(), String> {
+    for (at, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else { continue };
+        let (name, text) = match text.split_once('=') {
+            Some((name, text)) if name.starts_with("--") => (Some(name), text),
+            _ => {
+                let before = at.checked_sub(1).and_then(|before| args[before].to_str());
+                (before.filter(|before| before.starts_with("--")), text)
+            }
+        };
+        arp4_cli::data::ensure_no_control(text).map_err(|error| match name {
+            Some(name) => format!("{name}: {error:#}"),
+            None => format!("{error:#}"),
+        })?;
+    }
+    Ok(())
+}
+
 /// The command line, with the export an editing command is to make after
-/// its edit and the notes on the options it ignored, or the first error the
-/// line has.
-pub fn parse(args: &[OsString]) -> Result<(Cli, ExportRequest, Vec<Value>), clap::Error> {
+/// its edit, the command and document it names and the notes on the options
+/// it ignored, or the first error the line has.
+pub fn parse(args: &[OsString]) -> Result<(Cli, ExportRequest, Named, Vec<Value>), clap::Error> {
     let mut remaining = args.to_vec();
     let mut notes = Vec::new();
     let error = loop {
@@ -44,7 +61,7 @@ pub fn parse(args: &[OsString]) -> Result<(Cli, ExportRequest, Vec<Value>), clap
             .try_get_matches_from(&remaining)
             .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
         let error = match parsed {
-            Ok((mut cli, matches)) => match paging(&mut cli) {
+            Ok((mut cli, matches)) => match paging(&mut cli, &matches) {
                 Ok(note) => {
                     notes.extend(note);
                     let path = Chain::of(&remaining).path();
@@ -56,7 +73,7 @@ pub fn parse(args: &[OsString]) -> Result<(Cli, ExportRequest, Vec<Value>), clap
                             .map(|note| format!("{path} {}", note["option"].as_str().unwrap())),
                     );
                     let export = ExportRequest::of(&matches).unwrap_or_default();
-                    return Ok((cli, export, notes));
+                    return Ok((cli, export, Named::of(&matches), notes));
                 }
                 Err(error) => break error,
             },
@@ -103,13 +120,40 @@ pub fn document_argument(args: &[OsString]) -> Option<(usize, String, Option<Pat
         matches = deeper;
     }
     let id = matches.try_get_one::<String>("document").ok()??.clone();
-    let index = at + matches.index_of("document")?;
-    (args.get(index)? == id.as_str()).then_some((index, id, root))
+    let (index, _) = id_place(args, at, matches.index_of("document")?, &id)?;
+    Some((index, id, root))
+}
+
+/// The place in `args` of the document `id`, which clap counts at `index`
+/// from the subcommand's name at `from`, and the place of a `--` before it.
+/// clap counts an option written with its value (`--sheet=S`) as two, and a
+/// `--` as none.
+fn id_place(
+    args: &[OsString],
+    from: usize,
+    index: usize,
+    id: &str,
+) -> Option<(usize, Option<usize>)> {
+    let (mut end, mut counted) = (None, 0);
+    for (at, arg) in args.iter().enumerate().skip(from + 1) {
+        if end.is_none() && arg == "--" {
+            end = Some(at);
+            continue;
+        }
+        counted += 1;
+        if counted == index {
+            return (arg == id).then_some((at, end));
+        }
+        let text = arg.to_string_lossy();
+        counted += usize::from(end.is_none() && text.starts_with("--") && text.contains('='));
+    }
+    None
 }
 
 /// Where `args` name the document of a `spec structure` command by its ID:
-/// the places of the ID and of --proposal or --adopted on the line, the ID,
-/// which of the two it names, and the root given by --root.
+/// the places of the ID, of a `--` before it and of --proposal or --adopted
+/// on the line, the ID, which of the two it names, and the root given by
+/// --root.
 pub struct StructureDocument {
     pub places: Vec<usize>,
     pub id: String,
@@ -132,8 +176,9 @@ pub fn structure_document(args: &[OsString]) -> Option<StructureDocument> {
     let flag = |id: &str| command.try_get_one::<bool>(id).ok().flatten() == Some(&true);
     // The ID is the only argument without a flag these commands take.
     let from = args.iter().position(|arg| arg == name)?;
-    let mut places = vec![from + command.index_of("document")?];
-    (args.get(places[0])? == id.as_str()).then_some(())?;
+    let (index, end) = id_place(args, from, command.index_of("document")?, &id)?;
+    let mut places = vec![index];
+    places.extend(end);
     places.extend(
         (from..args.len()).filter(|&at| args[at] == "--proposal" || args[at] == "--adopted"),
     );
@@ -144,6 +189,86 @@ pub fn structure_document(args: &[OsString]) -> Option<StructureDocument> {
         adopted: flag("adopted"),
         root,
     })
+}
+
+/// Whether `argument` is given with `--<long>`, its own name or another it
+/// shows.
+pub fn named(argument: &clap::Arg, long: &str) -> bool {
+    argument.get_long() == Some(long)
+        || argument
+            .get_visible_aliases()
+            .is_some_and(|aliases| aliases.contains(&long))
+}
+
+/// Whether `command` takes a value with `--<long>`.
+fn takes_value(command: &clap::Command, long: &str) -> bool {
+    command
+        .get_arguments()
+        .any(|argument| named(argument, long) && argument.get_action().takes_values())
+}
+
+/// Whether `text` starts with a hyphen and is written as no option is, as
+/// `-5`, `- 箇条` and `-A1>0` are.
+fn hyphenated(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('-') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    let option = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (name.len() == 1
+            || name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    !matches!(text, "-" | "--") && !option
+}
+
+/// `args` with each value starting with a hyphen written with the option it
+/// is given to (`--text=- 箇条`): alone clap reads it as an option. One written
+/// as options are is left, as the value before it may have been left out, and
+/// so is one after an option that needs no value.
+pub fn with_hyphenated_values(args: Vec<OsString>) -> Vec<OsString> {
+    let value = |arg: &OsString| arg.to_str().is_some_and(hyphenated);
+    if !args.iter().skip(1).any(value) {
+        return args;
+    }
+    let mut root = command();
+    root.build();
+    let mut names = Vec::new();
+    let mut args = args.into_iter().peekable();
+    let mut joined: Vec<OsString> = args.next().into_iter().collect();
+    while let Some(mut arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        if text == "--" {
+            joined.push(arg);
+            joined.extend(args);
+            break;
+        }
+        let current = Chain::find(&root, &names);
+        let mut after = None;
+        if let Some(long) = text.strip_prefix("--") {
+            let option = current
+                .get_arguments()
+                .find(|own| named(own, long) && own.get_action().takes_values());
+            if let Some(option) = option {
+                let needed = option.get_num_args().is_none_or(|n| n.min_values() > 0);
+                // Not the option after one without its value, which may have
+                // such a value itself.
+                after = args.next_if(|next| {
+                    (needed && value(next)) || !next.to_string_lossy().starts_with('-')
+                });
+                if let Some(given) = after.take_if(|given| value(given)) {
+                    arg.push("=");
+                    arg.push(given);
+                }
+            }
+        } else if let Some(sub) = current.find_subcommand(&text) {
+            names.push(sub.get_name().to_owned());
+        }
+        joined.push(arg);
+        joined.extend(after);
+    }
+    joined
 }
 
 /// Take out of `args` the unknown option of `error`, with its value, when it
@@ -188,6 +313,13 @@ fn unexpected(error: &clap::Error) -> Option<String> {
     }
 }
 
+/// Whether `error` is the refusal of --offset by [`paging`].
+fn offset_refused(error: &clap::Error) -> bool {
+    error.kind() == ErrorKind::ArgumentConflict
+        && matches!(error.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(argument)) if argument == OFFSET)
+}
+
 fn invalid_subcommand(error: &clap::Error) -> Option<String> {
     if error.kind() != ErrorKind::InvalidSubcommand {
         return None;
@@ -198,17 +330,70 @@ fn invalid_subcommand(error: &clap::Error) -> Option<String> {
     }
 }
 
+/// The commands whose replies come in pages, with the option that takes the
+/// pages away: what is written to a file, or read at a pointer, is whole.
+const PAGED: &[(&str, Option<&str>)] = &[
+    ("spec check", Some("out")),
+    ("spec workflow read", None),
+    ("spec workflow status", None),
+    ("spec workflow history", None),
+    ("documents schema", Some("pointer")),
+    ("documents status", None),
+    ("documents check", None),
+    ("documents search", None),
+    ("documents search-formats", None),
+    ("documents link-check", None),
+    ("documents protected", None),
+    ("documents versions", None),
+    ("documents ocr-words", None),
+    ("documents operations list", None),
+    ("documents log", None),
+    ("documents diff", Some("out")),
+    ("documents compare", Some("out")),
+    ("documents history", Some("out")),
+    ("documents export", Some("out")),
+    ("documents extraction-read", Some("out")),
+    ("documents elements-read", Some("out")),
+];
+
+/// The entry of [`PAGED`] of the command at `path`.
+fn paged(path: &str) -> Option<&'static (&'static str, Option<&'static str>)> {
+    PAGED.iter().find(|(paged, _)| *paged == path)
+}
+
 /// The note on a page size given to a response that has no pages.
-fn paging(cli: &mut Cli) -> Result<Option<Value>, clap::Error> {
-    if (cli.output.limit.is_none() && cli.output.offset.is_none()) || paged(&cli.command) {
+fn paging(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<Option<Value>, clap::Error> {
+    if cli.output.limit.is_none() && cli.output.offset.is_none() {
         return Ok(None);
     }
+    let path = Named::of(matches).command;
+    let whole = match paged(&path) {
+        None => String::new(),
+        Some((_, None)) => return Ok(None),
+        Some((_, Some(option))) => {
+            let mut own = matches;
+            while let Some((_, below)) = own.subcommand() {
+                own = below;
+            }
+            if !own.contains_id(option) {
+                return Ok(None);
+            }
+            format!(" with --{option}")
+        }
+    };
     // A later page of a response that has none would be its first again.
     if cli.output.offset.is_some() {
-        return Err(clap::Error::raw(
+        let mut error = clap::Error::raw(
             ErrorKind::ArgumentConflict,
-            "--offset requires workflow read/status/history, spec check, schema without --pointer, check, status, search, search-formats, link-check, protected, versions, ocr-words, operations list, log, diff, compare, history, export, extraction-read or elements-read without --out",
-        ));
+            format!(
+                "the reply of `{path}`{whole} has no pages, and --offset asks for a later one: leave out --offset"
+            ),
+        );
+        error.insert(
+            ContextKind::InvalidArg,
+            ContextValue::String(OFFSET.to_owned()),
+        );
+        return Err(error);
     }
     cli.output.limit = None;
     Ok(Some(
@@ -216,47 +401,7 @@ fn paging(cli: &mut Cli) -> Result<Option<Value>, clap::Error> {
     ))
 }
 
-fn paged(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Spec {
-            command: SpecCommand::Check { out: None, .. }
-        } | Command::Spec {
-            command: SpecCommand::Workflow {
-                command: WorkflowCommand::Read { .. }
-                    | WorkflowCommand::Status { .. }
-                    | WorkflowCommand::History,
-                ..
-            }
-        } | Command::Documents {
-            command: DocumentCommand::Schema { pointer: None, .. }
-                | DocumentCommand::Status { .. }
-                | DocumentCommand::Check { .. }
-                | DocumentCommand::Search { .. }
-                | DocumentCommand::SearchFormats { .. }
-                | DocumentCommand::LinkCheck { .. }
-                | DocumentCommand::Protected { .. }
-                | DocumentCommand::Versions { .. }
-                | DocumentCommand::OcrWords { .. }
-                | DocumentCommand::Operations {
-                    command: OperationCommand::List { .. }
-                }
-                | DocumentCommand::Log { .. }
-                | DocumentCommand::Diff { out: None, .. }
-                | DocumentCommand::Compare { out: None, .. }
-                | DocumentCommand::History { out: None, .. }
-                | DocumentCommand::Export { out: None, .. }
-                | DocumentCommand::ExtractionRead { out: None, .. }
-                | DocumentCommand::ElementsRead { out: None, .. },
-            ..
-        }
-    )
-}
-
-/// The command `args` names, as its subcommands in order: `documents rows insert`.
-pub fn command_path(args: &[OsString]) -> String {
-    Chain::of(args).path()
-}
+const OFFSET: &str = "--offset";
 
 /// The subcommands an argument list names, from the program itself down.
 struct Chain {
@@ -276,11 +421,7 @@ impl Chain {
                 break;
             }
             if let Some(long) = token.strip_prefix("--") {
-                if !long.contains('=')
-                    && current
-                        .get_arguments()
-                        .any(|arg| arg.get_long() == Some(long) && arg.get_action().takes_values())
-                {
+                if takes_value(current, long) {
                     tokens.next();
                 }
             } else if let Some(sub) = current.find_subcommand(token.as_ref()) {
@@ -300,17 +441,39 @@ impl Chain {
         self.names.join(" ")
     }
 
+    /// The option of `args` the unknown argument of `error`, one starting with
+    /// a hyphen, may have been given to as its value: the one before it.
+    fn value_of<'a>(&self, error: &clap::Error, args: &'a [OsString]) -> Option<&'a str> {
+        let unknown = unexpected(error).filter(|argument| argument.starts_with('-'))?;
+        let at = args
+            .iter()
+            .position(|arg| arg.to_string_lossy().starts_with(&unknown))?;
+        let option = args.get(at.checked_sub(1)?)?.to_str()?;
+        takes_value(
+            Self::find(&self.root, &self.names),
+            option.strip_prefix("--")?,
+        )
+        .then_some(option)
+    }
+
     /// What `error` needs beside its message for a corrected command line:
     /// the command it reached, the options and subcommands that command
-    /// takes, and where a misplaced option belongs.
+    /// takes, and the option at fault.
     fn details(&self, error: &clap::Error) -> Value {
         let command = Self::find(&self.root, &self.names);
         let mut details = Map::new();
         details.insert("command".into(), json!(self.path()));
+        // One refused for the option that makes the reply whole is not
+        // offered again beside it.
+        let pages = paged(&self.path()).is_some() && !offset_refused(error);
         let accepted: Vec<String> = command
             .get_arguments()
             .filter(|arg| {
-                !arg.is_hide_set() && !matches!(arg.get_id().as_str(), "help" | "version")
+                let id = arg.get_id().as_str();
+                !arg.is_hide_set()
+                    && !matches!(id, "help" | "version")
+                    // Global, and of no use to a reply without pages.
+                    && (pages || !matches!(id, "limit" | "offset"))
             })
             .filter_map(|arg| {
                 let long = arg.get_long()?;
@@ -344,10 +507,13 @@ impl Chain {
             let name = argument
                 .split_once('=')
                 .map_or(argument.as_str(), |(name, _)| name);
-            if let Some(hint) = self.misplaced(name).or_else(|| self.output_hint(name)) {
+            if let Some(hint) = self.output_hint(name) {
                 details.insert("hint".into(), json!(hint));
             }
             details.insert("argument".into(), json!(argument));
+        }
+        if offset_refused(error) {
+            details.insert("argument".into(), json!(OFFSET));
         }
         Value::Object(details)
     }
@@ -390,12 +556,19 @@ impl Chain {
             .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
             .map(clap::Command::get_name)
             .collect();
-        (!path.is_empty() && (name.contains('.') || name.contains('/'))).then(|| {
-            format!(
-                "`{path}` takes one of its subcommands ({}) first; {name} goes after the subcommand",
-                subcommands.join(", ")
-            )
-        })
+        if path.is_empty() || !(name.contains('.') || name.contains('/')) {
+            return None;
+        }
+        // The subcommand came after the document.
+        if subcommands.is_empty() {
+            return Some(format!(
+                "the document goes after the whole command: `{path} {name}`, then the options"
+            ));
+        }
+        Some(format!(
+            "`{path}` takes one of its subcommands ({}) first; {name} goes after the subcommand",
+            subcommands.join(", ")
+        ))
     }
 
     /// Where `documents view` writes, for an output option it does not take:
@@ -405,26 +578,6 @@ impl Chain {
             format!(
                 "documents view takes no {name}: it writes .arp/view/<document>.html (.md with --format md) and replies the file's path under views; read that file"
             )
-        })
-    }
-
-    /// Where an option of an enclosing command goes, when it was typed after
-    /// a subcommand that does not take it.
-    fn misplaced(&self, name: &str) -> Option<String> {
-        let long = name.strip_prefix("--")?;
-        (1..self.names.len()).rev().find_map(|depth| {
-            let owner = Self::find(&self.root, &self.names[..depth]);
-            owner
-                .get_arguments()
-                .any(|arg| arg.get_long() == Some(long) && !arg.is_global_set())
-                .then(|| {
-                    format!(
-                        "{name} is an option of `{}`: put it right after `{}`, before `{}`",
-                        self.names[..depth].join(" "),
-                        self.names[depth - 1],
-                        self.names[depth],
-                    )
-                })
         })
     }
 }
@@ -437,7 +590,19 @@ pub fn invalid(error: &clap::Error, args: &[OsString]) -> (String, Value) {
         .split_once("\n\nFor more information, try")
         .map_or(message.as_str(), |(head, _)| head)
         .to_owned();
-    let mut details = Chain::of(args).details(error);
+    let chain = Chain::of(args);
+    let message = match chain.value_of(error, args) {
+        Some(option) => {
+            let usage = message.find("\n\nUsage:").unwrap_or(message.len());
+            let first = message.lines().next().unwrap_or_default();
+            format!(
+                "{first}\n\n  tip: when it is the value of {option}, write {option}=<value>{}",
+                &message[usage..]
+            )
+        }
+        None => message,
+    };
+    let mut details = chain.details(error);
     // Agents named the adopted document with --adopted, or the proposal with
     // --proposal, to a command that takes the document by its ID alone, as
     // export, apply, review, adopt and record do.
@@ -549,7 +714,7 @@ pub fn invalid(error: &clap::Error, args: &[OsString]) -> (String, Value) {
         && error.kind() == ErrorKind::UnknownArgument
         && unknown
             .as_deref()
-            .is_some_and(|word| !word.starts_with('-'))
+            .is_some_and(|argument| !argument.starts_with('-'))
     {
         details["hint"] = json!(
             "--proposal takes no value: give the document ID once, as the positional argument, and --proposal beside it to name its proposal"
@@ -591,7 +756,7 @@ fn record(args: &[OsString], outcome: &str, keys: impl IntoIterator<Item = Strin
     }
     let _ = (|| -> anyhow::Result<()> {
         let start = match root_argument(args) {
-            Some(root) => root,
+            Some(root) => PathBuf::from(root),
             None => std::env::current_dir()?,
         };
         let root = arp4_cli::project::discover(&start)?;
@@ -612,19 +777,23 @@ fn record(args: &[OsString], outcome: &str, keys: impl IntoIterator<Item = Strin
     })();
 }
 
-fn root_argument(args: &[OsString]) -> Option<std::path::PathBuf> {
-    let at = args.iter().position(|arg| arg == "--root");
-    match at {
-        Some(at) => args.get(at + 1).map(Into::into),
-        None => args
-            .iter()
-            .find_map(|arg| arg.to_str()?.strip_prefix("--root=").map(Into::into)),
-    }
+/// The project root the command line gives with --root, wherever it stands.
+pub fn root_argument(args: &[OsString]) -> Option<OsString> {
+    let end = args.iter().position(|arg| arg == "--");
+    let args = &args[..end.unwrap_or(args.len())];
+    args.iter().enumerate().find_map(|(at, arg)| {
+        if arg == "--root" {
+            args.get(at + 1).cloned()
+        } else {
+            arg.to_str()?.strip_prefix("--root=").map(Into::into)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Command;
     use std::path::Path;
 
     fn line(words: &[&str]) -> Vec<OsString> {
@@ -686,7 +855,7 @@ mod tests {
     fn an_option_without_effect_is_dropped_and_reported_with_its_reason() {
         let temp = outside();
         let args = rooted(&["doctor", "--format", "json"], temp.path());
-        let (_, _, notes) = parse(&args).unwrap();
+        let (_, _, _, notes) = parse(&args).unwrap();
         assert_eq!(
             notes,
             [
@@ -696,12 +865,167 @@ mod tests {
         );
         // Given with `=`, the value goes with the option.
         let args = rooted(&["doctor", "--format=json", "html"], temp.path());
-        let (cli, _, notes) = parse(&args).unwrap();
+        let (cli, _, _, notes) = parse(&args).unwrap();
         assert_eq!(notes.len(), 2);
         let Command::Doctor { names } = cli.command else {
             panic!("not doctor");
         };
         assert_eq!(names, ["html"]);
+    }
+
+    /// The help of an option with a limit names the one of the contract,
+    /// which its values are held to.
+    #[test]
+    fn the_help_names_the_limits_of_the_contract() {
+        use arp4_cli::data::validate_member;
+        let mut root = command();
+        root.build();
+        for (path, option, kind, member, limit) in [
+            ("format", "row-height", "format_cells", "row_height", 409),
+            (
+                "format",
+                "column-width",
+                "format_cells",
+                "column_width",
+                255,
+            ),
+            ("drawings add", "font-size", "add_drawing", "font/size", 409),
+            (
+                "drawings place",
+                "width",
+                "place_drawing",
+                "size/width",
+                20_000,
+            ),
+            (
+                "drawings place",
+                "height",
+                "place_drawing",
+                "size/height",
+                20_000,
+            ),
+            ("links set", "tooltip", "set_link", "tooltip", 255),
+            (
+                "validations set",
+                "prompt-title",
+                "set_validation",
+                "rule/prompt_title",
+                32,
+            ),
+            (
+                "validations set",
+                "prompt",
+                "set_validation",
+                "rule/prompt",
+                255,
+            ),
+            (
+                "validations set",
+                "error-title",
+                "set_validation",
+                "rule/error_title",
+                32,
+            ),
+            (
+                "validations set",
+                "error",
+                "set_validation",
+                "rule/error",
+                255,
+            ),
+        ] {
+            let command = path.split(' ').fold(
+                root.find_subcommand("documents").unwrap(),
+                |command, name| command.find_subcommand(name).unwrap(),
+            );
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some(option))
+                .unwrap();
+            let help = argument.get_help().unwrap().to_string();
+            assert!(
+                help.contains(&limit.to_string()),
+                "{path} --{option}: {help}"
+            );
+            let of = |size: usize| -> Value {
+                if validate_member(kind, member, &json!(1)).is_ok() {
+                    json!(size)
+                } else {
+                    json!("x".repeat(size))
+                }
+            };
+            assert!(
+                validate_member(kind, member, &of(limit)).is_ok(),
+                "{member}"
+            );
+            assert!(
+                validate_member(kind, member, &of(limit + 1)).is_err(),
+                "{member}"
+            );
+        }
+    }
+
+    /// A value starting with a hyphen is its option's, as clap reads it with
+    /// `=`; one written as an option is may be one, and is told how to be
+    /// given.
+    #[test]
+    fn a_value_starting_with_a_hyphen_is_read_as_the_value_of_its_option() {
+        let set = ["documents", "notes", "set", "a.xlsx", "--sheet", "S"];
+        let joined = |more: &[&str]| -> Vec<OsString> {
+            let words: Vec<&str> = set.iter().chain(more).copied().collect();
+            with_hyphenated_values(line(&words))[7..].to_vec()
+        };
+        for value in [
+            "- 箇条", "-5", "-A1>0", "-", "-- 注", "-,○", "---", "--手順",
+        ] {
+            for option in ["--text", "--reason"] {
+                let together = format!("{option}={value}");
+                // clap takes a hyphen alone as a value.
+                let expected = match value {
+                    "-" => vec![option, value],
+                    _ => vec![together.as_str()],
+                };
+                assert_eq!(joined(&[option, value]), expected, "{value}");
+            }
+            let mut words = set.to_vec();
+            words.extend(["--cell", "B2", "--text", value, "--reason", value]);
+            command()
+                .try_get_matches_from(with_hyphenated_values(line(&words)))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        for kept in [
+            &["--text", "--dry-run"][..],
+            &["--text", "-h"],
+            &["--text", "--dyr-run"],
+            &["--text=a", "-5"],
+            &["--dry-run", "-5"],
+            &["--", "--text", "-5"],
+            &["--text", "--", "--reason", "-5"],
+            // The value of --export may be left out.
+            &["--export", "-5"],
+        ] {
+            assert_eq!(joined(kept), kept, "{kept:?}");
+        }
+        // An option without its value leaves the one after it its own.
+        assert_eq!(
+            joined(&["--text", "--reason", "-5"]),
+            ["--text", "--reason=-5"]
+        );
+        assert_eq!(
+            joined(&["--export", "--reason", "- 箇条"]),
+            ["--export", "--reason=- 箇条"]
+        );
+        // One below what an option takes is told by its value.
+        let count = line(&["documents", "rows", "insert", "a.xlsx", "--count", "-1"]);
+        let error = command()
+            .try_get_matches_from(with_hyphenated_values(count))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        let mut words = set.to_vec();
+        words.extend(["--cell", "B2", "--reason", "r", "--text", "-abc"]);
+        let (message, _) = details(&words);
+        assert!(message.contains("write --text=<value>"), "{message}");
+        assert!(!message.contains("-- -"), "{message}");
     }
 
     /// --format is ignored only as json: another format would be asked for
@@ -738,7 +1062,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert_eq!(unexpected(&error).as_deref(), Some("--root"));
         let args = rooted(&["doctor", "--include-hashes"], temp.path());
-        let (_, _, notes) = parse(&args).unwrap();
+        let (_, _, _, notes) = parse(&args).unwrap();
         assert_eq!(notes[0]["option"], "--include-hashes");
         // A flag given a value is not the flag ignored.
         let args = rooted(&["doctor", "--include-hashes=yes"], temp.path());
@@ -748,15 +1072,25 @@ mod tests {
     #[test]
     fn a_page_size_on_a_command_without_pages_is_dropped_and_an_offset_rejected() {
         let temp = outside();
-        let (cli, _, notes) = parse(&rooted(&["doctor", "--limit", "5"], temp.path())).unwrap();
+        let (cli, _, _, notes) = parse(&rooted(&["doctor", "--limit", "5"], temp.path())).unwrap();
         assert_eq!(cli.output.limit, None);
         assert_eq!(notes.last().unwrap()["option"], "--limit");
         let error = parse(&rooted(&["doctor", "--offset", "5"], temp.path()))
             .err()
             .unwrap();
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        // The option refused is named, and is none the command takes.
+        let details = invalid(&error, &rooted(&["doctor", "--offset", "5"], temp.path())).1;
+        assert_eq!(details["argument"], "--offset");
+        assert!(!details["accepted"].to_string().contains("--offset"));
+        let whole = rooted(
+            &["documents", "export", "b.xlsx", "--out", "--offset", "1"],
+            temp.path(),
+        );
+        let details = invalid(&parse(&whole).err().unwrap(), &whole).1;
+        assert!(!details["accepted"].to_string().contains("--offset"));
         // A paged response keeps its page.
-        let (cli, _, notes) = parse(&rooted(
+        let (cli, _, _, notes) = parse(&rooted(
             &["documents", "status", "--limit", "5", "--offset", "10"],
             temp.path(),
         ))
@@ -765,18 +1099,40 @@ mod tests {
         assert_eq!((cli.output.limit, cli.output.offset), (Some(5), Some(10)));
     }
 
+    /// The commands paged are commands, and the option that makes a reply
+    /// whole is one each takes.
+    #[test]
+    fn every_command_listed_as_paged_is_one() {
+        let root = command();
+        for (path, whole) in PAGED {
+            let found = path
+                .split(' ')
+                .try_fold(&root, |command, name| command.find_subcommand(name));
+            let found = found.unwrap_or_else(|| panic!("{path}"));
+            assert!(!found.has_subcommands(), "{path}");
+            if let Some(option) = whole {
+                assert!(
+                    found
+                        .get_arguments()
+                        .any(|arg| arg.get_long() == Some(option)),
+                    "{path} --{option}"
+                );
+            }
+        }
+    }
+
     /// The paged form of a command is the one without --out: written to a
     /// file, the response has no pages.
     #[test]
     fn a_reading_written_to_a_file_is_not_paged() {
         let temp = outside();
-        let (_, _, notes) = parse(&rooted(
+        let (_, _, _, notes) = parse(&rooted(
             &["documents", "extraction-read", "a.xlsx", "--limit", "5"],
             temp.path(),
         ))
         .unwrap();
         assert!(notes.is_empty(), "{notes:?}");
-        let (_, _, notes) = parse(&rooted(
+        let (_, _, _, notes) = parse(&rooted(
             &[
                 "documents",
                 "extraction-read",
@@ -821,7 +1177,7 @@ mod tests {
 
     #[test]
     fn the_command_path_follows_subcommands_and_skips_the_values_of_options() {
-        let path = |words: &[&str]| command_path(&line(words));
+        let path = |words: &[&str]| Chain::of(&line(words)).path();
         assert_eq!(
             path(&["documents", "rows", "insert", "a.xlsx", "--sheet", "S"]),
             "documents rows insert"
@@ -864,6 +1220,15 @@ mod tests {
             document_argument(&args),
             Some((6, "b.xlsx".into(), Some(PathBuf::from("proj"))))
         );
+        // An option with its value in one argument counts as one.
+        for words in [
+            &["documents", "status", "--root=proj", "a.xlsx"][..],
+            &["documents", "status", "--root=proj", "--", "a.xlsx"],
+        ] {
+            let args = line(words);
+            let (at, id, _) = document_argument(&args).unwrap();
+            assert_eq!((at, id.as_str()), (args.len() - 1, "a.xlsx"));
+        }
         // Options before the document do not move its place.
         let args = line(&[
             "documents",
@@ -878,6 +1243,9 @@ mod tests {
             "c.xlsx",
         ]);
         assert_eq!(document_argument(&args).map(|found| found.0), Some(10));
+        // Nor does the `--` before a name that begins as an option does.
+        let args = line(&["documents", "status", "--limit", "3", "--", "-a.xlsx"]);
+        assert_eq!(document_argument(&args), Some((6, "-a.xlsx".into(), None)));
         // No documents command, no document, or no line clap reads.
         for words in [
             &["doctor"][..],
@@ -949,6 +1317,11 @@ mod tests {
         let long = format!("{}.xlsx", "x".repeat(300));
         let (_, long) = details(&["documents", "sheets", &long]);
         assert!(long.get("hint").is_none(), "{long}");
+        // The command is whole after it.
+        assert_eq!(
+            hint(&["documents", "validations", "a.xlsx", "set", "--sheet", "S"]),
+            "the document goes after the whole command: `documents validations set a.xlsx`, then the options"
+        );
     }
 
     #[test]
@@ -1060,6 +1433,60 @@ mod tests {
                 None => assert!(found.get("hint").is_none(), "{found}"),
             }
         }
+        // Another mistake beside it is not of its value.
+        for words in [
+            &["documents", "check", "a.xlsx", "--proposal", "--bogus"][..],
+            &["documents", "check", "a.xlsx", "--proposal", "--limit", "x"],
+            &[
+                "documents",
+                "rows",
+                "insert",
+                "a",
+                "--proposal",
+                "--adopted",
+            ],
+        ] {
+            let (_, found) = details(words);
+            assert!(found.get("hint").is_none(), "{words:?}: {found}");
+        }
+    }
+
+    /// A negative number is the value of an option of numbers, refused with
+    /// what the option takes.
+    #[test]
+    fn a_negative_number_is_told_with_its_option() {
+        for (words, option, limit) in [
+            (
+                "format a --sheet s --range A1 --reason r",
+                "--column-width",
+                "0",
+            ),
+            (
+                "format a --sheet s --range A1 --reason r",
+                "--row-height",
+                "0",
+            ),
+            (
+                "shapes update a --slide s --shape x --reason r",
+                "--line-weight",
+                "0",
+            ),
+            (
+                "drawings add a --sheet s --from A1 --to B2 --reason r",
+                "--font-size",
+                "1",
+            ),
+        ] {
+            let mut line = vec!["documents"];
+            line.extend(words.split(' '));
+            line.extend([option, "-5"]);
+            let (message, _) = details(&line);
+            assert!(
+                message.contains(&format!("'-5' for '{option} "))
+                    && message.contains(&format!("minimum of {limit}")),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -1081,6 +1508,10 @@ mod tests {
         // Without --root the project is the current folder.
         let found = structure_document(&line(&["spec", "structure", "check", "a.xlsx"])).unwrap();
         assert_eq!((found.places, found.root), (vec![4], PathBuf::from(".")));
+        // The `--` before an ID gives way to the files with it.
+        let args = line(&["spec", "structure", "check", "--adopted", "--", "-a.xlsx"]);
+        let found = structure_document(&args).unwrap();
+        assert_eq!((found.places, found.id), (vec![6, 5, 4], "-a.xlsx".into()));
         // Named by its files, the document has no ID.
         let args = line(&[
             "spec",

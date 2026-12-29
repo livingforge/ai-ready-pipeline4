@@ -7,7 +7,7 @@
 //! range in the cells the operations recorded before it leave and is written
 //! last, after the row and column operations, into the cells they leave; the
 //! operations recorded after it move its range as they move the cells.
-use super::carried::{Carried, Placed};
+use super::carried::{Carried, LinkText, Moment, Placed};
 use super::*;
 use foldhash::{HashMap, HashSet};
 
@@ -63,6 +63,8 @@ pub enum CellObjectKind {
         location: Option<String>,
         url: Option<String>,
         tooltip: Option<String>,
+        /// The text Excel keeps with the link, of one moved with its cells.
+        display: Option<String>,
         /// Leave the cells' format as it is, without the look of a link.
         keep_format: bool,
     },
@@ -81,9 +83,10 @@ pub enum CellObjectKind {
     ClearConditionalFormats,
     /// The links, notes, validations and conditional formats of the range
     /// copied to the place of its size at `to` (`copy_cells`), as Excel
-    /// pastes them.
+    /// pastes them: of formats alone, the conditional formats.
     Copy {
         to: String,
+        formats_only: bool,
     },
     /// The range made an Excel table: its first row the headings, with a
     /// filter and the table style named, none for no style.
@@ -279,6 +282,7 @@ pub fn parse_cell_object_operations(
                     location,
                     url,
                     tooltip: text("tooltip"),
+                    display: text("display"),
                     keep_format: value["keep_format"] == true,
                 }
             }
@@ -295,20 +299,16 @@ pub fn parse_cell_object_operations(
             }
             "copy_cells" => CellObjectKind::Copy {
                 to: string(&value["to"])?.to_owned(),
+                formats_only: value["formats_only"] == true,
             },
             "make_table" => {
                 let (name, style) = (text("name"), text("style"));
                 if let Some(name) = &name {
                     ensure!(table_name(name), "{}", TABLE_NAME);
                 }
-                if let Some(style) = style.as_deref().filter(|style| *style != "none") {
-                    let number = ["TableStyleLight", "TableStyleMedium", "TableStyleDark"]
-                        .iter()
-                        .find_map(|family| style.strip_prefix(family));
-                    ensure!(
-                        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
-                        "a table style is one of Excel's, such as TableStyleMedium2, or none"
-                    );
+                if style.is_some() {
+                    crate::data::validate_member("make_table", "style", &value["style"])
+                        .map_err(|rule| anyhow::anyhow!("the table style: {rule}"))?;
                 }
                 CellObjectKind::Table { name, style }
             }
@@ -711,9 +711,10 @@ impl Writing<'_> {
 }
 
 /// Writes `operations` into the workbook at `path`, which the other edits
-/// and the row and column operations `structural` wrote, and returns the
-/// parts they change.
+/// and the row and column operations `structural` wrote from `original`, and
+/// returns the parts they change.
 pub(super) fn apply_cell_objects(
+    original: &Workbook,
     path: &Path,
     structural: &[StructuralOperation],
     operations: &[CellObjectOperation],
@@ -734,21 +735,36 @@ pub(super) fn apply_cell_objects(
             .entry(string(&sheet["name"])?)
             .or_insert(string(&sheet["part"])?);
     }
-    let mut carried = Carried::new(&mut writing);
+    let mut carried = Carried::new(&mut writing, original);
     let mut written = vec![];
-    for operation in operations {
-        let part = *parts
+    let part_of = |operation: &CellObjectOperation| -> Result<&str> {
+        parts
             .get(operation.sheet.as_str())
-            .with_context(|| format!("sheet {} is missing", operation.sheet))?;
-        let later: Vec<&StructuralOperation> = structural[operation.preceding..]
+            .copied()
+            .with_context(|| format!("sheet {} is missing", operation.sheet))
+    };
+    let later_of = |operation: &CellObjectOperation| -> Vec<&StructuralOperation> {
+        structural[operation.preceding..]
             .iter()
             .filter(|later| later.sheet == operation.sheet)
-            .collect();
-        if let CellObjectKind::Copy { to } = &operation.kind {
-            let copied = copy_objects(&mut carried, part, operation, to, &later)?;
+            .collect()
+    };
+    for operation in operations {
+        if matches!(operation.kind, CellObjectKind::Note { .. })
+            && map_sqref(&operation.range, &later_of(operation), false)?.is_some()
+        {
+            carried.make_notes(part_of(operation)?)?;
+        }
+    }
+    for operation in operations {
+        let part = part_of(operation)?;
+        let later = later_of(operation);
+        if let CellObjectKind::Copy { to, formats_only } = &operation.kind {
+            let copied =
+                copy_objects(&mut carried, part, operation, to, *formats_only, structural)?;
             let range: Vec<String> = copied
                 .iter()
-                .map(|(_, pasted)| pasted.render())
+                .map(|pasted| pasted.to.render())
                 .collect::<Result<_>>()?;
             written.push(Written {
                 operation,
@@ -760,8 +776,7 @@ pub(super) fn apply_cell_objects(
         if let CellObjectKind::Validation(rule) | CellObjectKind::ConditionalFormat(rule) =
             &operation.kind
         {
-            let later = &structural[operation.preceding..];
-            if let Some(range) = write_rule(&mut carried, part, operation, rule, later)? {
+            if let Some(range) = write_rule(&mut carried, part, operation, rule, structural)? {
                 written.push(Written {
                     operation,
                     range,
@@ -776,6 +791,7 @@ pub(super) fn apply_cell_objects(
             operation.kind,
             CellObjectKind::ClearValidations | CellObjectKind::ClearConditionalFormats
         );
+        let linked = write_links(&mut carried, part, operation, structural)?;
         let range = if let CellObjectKind::Table { .. } = &operation.kind {
             carried
                 .table_cells(part, &operation.range, &later)
@@ -786,8 +802,10 @@ pub(super) fn apply_cell_objects(
                 None => continue,
             }
         };
-        for part_range in range.split_whitespace() {
-            write_one(&mut carried, part, operation, part_range)?;
+        if !linked {
+            for part_range in range.split_whitespace() {
+                write_one(&mut carried, part, operation, part_range)?;
+            }
         }
         written.push(Written {
             operation,
@@ -796,13 +814,14 @@ pub(super) fn apply_cell_objects(
         });
     }
     carried.finish()?;
-    link_looks(&mut writing, &parts, &written)?;
+    link_looks(&mut writing, &parts, &written, structural)?;
     let Writing {
         patched, removed, ..
     } = writing;
     let mut patched = patched;
     patched.retain(|part, bytes| book.parts.get(part) != Some(bytes) || removed.contains(part));
     if patched.is_empty() && removed.is_empty() {
+        ensure_written(&book, &written)?;
         return Ok(vec![]);
     }
     let staged = path.with_extension(format!(
@@ -845,7 +864,15 @@ pub(super) fn apply_cell_objects(
 struct Written<'a> {
     operation: &'a CellObjectOperation,
     range: String,
-    copied: Vec<(Area, Area)>,
+    copied: Vec<Pasted>,
+}
+
+/// Cells pasted, or inserted since like cells pasted: those they were copied
+/// from, or are made like, and where they are.
+struct Pasted {
+    from: Area,
+    to: Area,
+    inserted: bool,
 }
 
 /// The looks of links given to a sheet and taken off it, as the copies
@@ -883,14 +910,19 @@ impl Looks {
         self.give(link, area);
     }
 
-    /// The looks of the cells `source` replace those of the cells `target`.
-    fn copy(&mut self, source: Area, target: Area) -> Result<()> {
+    /// The looks of the cells copied replace those of the cells pasted to.
+    fn copy(&mut self, copies: &[Pasted]) -> Result<()> {
+        let pasted: Vec<&Pasted> = copies.iter().filter(|copy| !copy.inserted).collect();
         let mut copied = vec![];
-        for id in self.placed.meeting(source) {
-            let (link, area, _) = self.given[id];
-            copied.push((link, super::carried::pasted(area, source, target)?));
+        for copy in &pasted {
+            for id in self.placed.meeting(copy.from) {
+                let (link, area, _) = self.given[id];
+                copied.push((link, super::carried::pasted(area, copy.from, copy.to)?));
+            }
         }
-        self.take(target);
+        for copy in &pasted {
+            self.take(copy.to);
+        }
         for (link, area) in copied {
             self.give(link, area);
         }
@@ -906,6 +938,48 @@ impl Looks {
     }
 }
 
+/// The row and column operations of a sheet, each with its place among those
+/// of the workbook and the lines those it inserts take their format from in
+/// turn: found once for all the ranges moved through them.
+struct Lines<'a> {
+    places: Vec<usize>,
+    operations: Vec<&'a StructuralOperation>,
+    like: Vec<Vec<Option<u32>>>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(sheet: &str, structural: &'a [StructuralOperation]) -> Self {
+        let (places, operations): (Vec<usize>, Vec<_>) = structural
+            .iter()
+            .enumerate()
+            .filter(|(_, operation)| operation.sheet == sheet)
+            .unzip();
+        let like = (places.iter().zip(&operations))
+            .map(|(&place, operation)| {
+                super::formatting::style_lines(operation, &structural[..place])
+            })
+            .collect();
+        Self {
+            places,
+            operations,
+            like,
+        }
+    }
+
+    /// The cells of `area`, given a format after `preceding` operations of
+    /// the workbook, and those inserted since that take it from them.
+    fn formatted_like(
+        &self,
+        area: Area,
+        preceding: usize,
+    ) -> Result<Vec<super::references::Piece>> {
+        let from = self.places.partition_point(|place| *place < preceding);
+        pasted_and_like(area, area, &self.operations[from..], |index| {
+            self.like[from + index].clone()
+        })
+    }
+}
+
 /// Gives the cells the links of `written` link the look Excel gives them,
 /// underlined in the theme's link color, and takes it off the cells whose
 /// links are cleared, leaving the rest of their format.
@@ -913,8 +987,10 @@ fn link_looks(
     writing: &mut Writing<'_>,
     parts: &HashMap<&str, &str>,
     written: &[Written<'_>],
+    structural: &[StructuralOperation],
 ) -> Result<()> {
     let mut by_part: BTreeMap<&str, Looks> = BTreeMap::new();
+    let mut inserted: BTreeMap<&str, Lines<'_>> = BTreeMap::new();
     for one in written {
         let part = *parts
             .get(one.operation.sheet.as_str())
@@ -924,17 +1000,26 @@ fn link_looks(
             CellObjectKind::ClearLinks => false,
             CellObjectKind::Copy { .. } => {
                 if let Some(looks) = by_part.get_mut(part) {
-                    for (source, pasted) in &one.copied {
-                        looks.copy(*source, *pasted)?;
-                    }
+                    looks.copy(&one.copied)?;
                 }
                 continue;
             }
             _ => continue,
         };
         let looks = by_part.entry(part).or_default();
-        for area in one.range.split_whitespace() {
-            looks.add(link, Area::parse(area)?);
+        // With the rows inserted since that are formatted like them.
+        let CellObjectOperation {
+            range,
+            preceding,
+            sheet,
+            ..
+        } = one.operation;
+        let area = Area::parse(range)?;
+        let lines = inserted
+            .entry(sheet)
+            .or_insert_with(|| Lines::new(sheet, structural));
+        for piece in lines.formatted_like(area, *preceding)? {
+            looks.add(link, piece.area());
         }
     }
     if by_part.is_empty() {
@@ -967,15 +1052,15 @@ fn link_looks(
 }
 
 /// Writes the validation or conditional format `rule` of `operation` as the
-/// operations recorded after it on any sheet (`later`) leave its cells and
-/// the cells its formulas name, returning its ranges; none when its cells
+/// operations recorded after it, those of any sheet in `structural`, leave
+/// its cells and the cells its formulas name, returning its ranges; none when its cells
 /// are deleted.
 fn write_rule(
     carried: &mut Carried<'_, '_>,
     part: &str,
     operation: &CellObjectOperation,
     rule: &Value,
-    later: &[StructuralOperation],
+    structural: &[StructuralOperation],
 ) -> Result<Option<String>> {
     let validation = matches!(operation.kind, CellObjectKind::Validation(_));
     let formulas: Vec<String> = if validation {
@@ -993,7 +1078,15 @@ fn write_rule(
             .map(str::to_owned)
             .collect()
     };
-    let rules = super::rules::recorded_rule(&operation.range, formulas, &operation.sheet, later)
+    let areas = operation
+        .range
+        .split_whitespace()
+        .map(Area::parse)
+        .collect::<Result<_>>()?;
+    let course = super::rules::Course::new(areas, formulas, operation.preceding);
+    let rules = course
+        .clone()
+        .written(&operation.sheet, structural)
         .with_context(|| format!("the rule of {}", operation.id))?;
     let mut ranges = vec![];
     for (areas, _) in &rules {
@@ -1006,12 +1099,52 @@ fn write_rule(
     }
     for (areas, formulas) in rules {
         if validation {
-            carried.add_validation(part, areas, rule, &formulas)?;
+            carried.add_validation(part, areas, rule, &formulas, course.clone())?;
         } else {
-            carried.add_conditional_format(part, areas, rule, &formulas)?;
+            carried.add_conditional_format(part, areas, rule, &formulas, course.clone())?;
         }
     }
     Ok((!ranges.is_empty()).then(|| ranges.join(" ")))
+}
+
+/// Writes `operation` when it sets or clears links, telling whether it does:
+/// over the cells of its range as it was recorded, also those deleted since,
+/// as that leaves a link in two parts.
+fn write_links(
+    carried: &mut Carried<'_, '_>,
+    part: &str,
+    operation: &CellObjectOperation,
+    structural: &[StructuralOperation],
+) -> Result<bool> {
+    let link = match &operation.kind {
+        CellObjectKind::Link {
+            location,
+            url,
+            tooltip,
+            display,
+            ..
+        } => Some((
+            url,
+            LinkText {
+                location: location.clone(),
+                tooltip: tooltip.clone(),
+                display: display.clone(),
+            },
+        )),
+        CellObjectKind::ClearLinks => None,
+        _ => return Ok(false),
+    };
+    let at = Moment {
+        sheet: &operation.sheet,
+        structural,
+        preceding: operation.preceding,
+    };
+    let area = Area::parse(&operation.range)?;
+    carried.clear_links(part, at, area)?;
+    if let Some((url, text)) = link {
+        carried.add_link(part, at, area, url.as_deref(), &text)?;
+    }
+    Ok(true)
 }
 
 /// Writes one operation over one range of the sheet `part`.
@@ -1023,29 +1156,15 @@ fn write_one(
 ) -> Result<()> {
     let area = Area::parse(range)?;
     match &operation.kind {
-        CellObjectKind::Link {
-            location,
-            url,
-            tooltip,
-            ..
-        } => {
-            carried.clear_links(part, area)?;
-            carried.add_link(
-                part,
-                range,
-                location.as_deref(),
-                url.as_deref(),
-                tooltip.as_deref(),
-            )
-        }
-        CellObjectKind::ClearLinks => carried.clear_links(part, area),
         CellObjectKind::Note { text, author } => {
             carried.set_note(part, &first_cell(area)?, text, author)
         }
         CellObjectKind::ClearNotes => carried.clear_notes(part, area),
         CellObjectKind::ClearValidations => carried.clear_validations(part, area),
         CellObjectKind::ClearConditionalFormats => carried.clear_conditional_formats(part, area),
-        CellObjectKind::Copy { .. }
+        CellObjectKind::Link { .. }
+        | CellObjectKind::ClearLinks
+        | CellObjectKind::Copy { .. }
         | CellObjectKind::Validation(_)
         | CellObjectKind::ConditionalFormat(_) => bail!("written by its own function"),
         CellObjectKind::Table { name, style } => {
@@ -1064,33 +1183,47 @@ fn first_cell(area: Area) -> Result<String> {
 }
 
 /// Copies the links, notes, validations and conditional formats of the
-/// cells of `operation` (a `copy_cells`) to the place at `to`, both moved by
-/// the operations recorded after it, returning where the two are, part by
-/// part.
+/// cells of `operation` (a `copy_cells`), or of them the conditional formats
+/// where it copies `formats_only`, to the place at `to`, both moved by
+/// the operations of `structural` recorded after it, returning where
+/// the two are, part by part. Cells those operations insert after a cell
+/// pasted take its rules, as Excel extends them.
 fn copy_objects(
     carried: &mut Carried<'_, '_>,
     part: &str,
     operation: &CellObjectOperation,
     to: &str,
-    later: &[&StructuralOperation],
-) -> Result<Vec<(Area, Area)>> {
-    let recorded = Area::parse(&operation.range)?;
-    let source = copied_cells(&operation.id, recorded, later)?;
-    let pieces = pasted_pieces(recorded, Area::parse(to)?, later)?;
-    // A piece is read when those before it are pasted.
-    ensure!(
-        pieces.len() < 2 || !pieces.iter().any(|piece| meets(piece.area(), source)),
-        "a later operation inserts, deletes or moves rows, columns or cells among those {} copies to, some of which it copies from ({}); record the copy after it",
-        operation.id,
-        operation.range
-    );
-    pieces
+    formats_only: bool,
+    structural: &[StructuralOperation],
+) -> Result<Vec<Pasted>> {
+    let (recorded, to) = (Area::parse(&operation.range)?, Area::parse(to)?);
+    let own =
+        super::references::sheet_operations(&operation.sheet, &structural[operation.preceding..]);
+    let source = copied_cells(&operation.id, recorded, &own)?;
+    let pieces = pasted_and_like(recorded, to, &own, |index| {
+        vec![own[index].at.checked_sub(1).filter(|&line| line > 0)]
+    })?;
+    carried.copy(
+        part,
+        &super::carried::Copying {
+            sheet: &operation.sheet,
+            recorded,
+            to,
+            source,
+            pieces: &pieces,
+            formats_only,
+            structural,
+            preceding: operation.preceding,
+        },
+    )?;
+    Ok(pieces
         .into_iter()
-        .map(|piece| {
-            let copied = piece.copied_from(source);
-            Ok((copied, carried.copy(part, copied, piece.area())?))
+        .map(|piece| Pasted {
+            from: piece.copied_from(source),
+            to: piece.area(),
+            inserted: piece.inserted(),
         })
-        .collect()
+        .collect())
 }
 
 /// Text written as the content of an element.
@@ -1226,7 +1359,8 @@ fn table_ranges(read: &Workbook) -> HashSet<String> {
 }
 
 /// What a kind sets or clears: those of one number replace each other. A copy
-/// replaces the links, notes and rules of the place it is pasted to.
+/// replaces the links, notes and rules of the place it is pasted to, one of
+/// formats alone its conditional formats.
 fn families(kind: &CellObjectKind) -> &'static [u8] {
     use CellObjectKind::*;
     match kind {
@@ -1234,6 +1368,9 @@ fn families(kind: &CellObjectKind) -> &'static [u8] {
         Note { .. } | ClearNotes => &[1],
         Validation(_) | ClearValidations => &[2],
         ConditionalFormat(_) | ClearConditionalFormats => &[3],
+        Copy {
+            formats_only: true, ..
+        } => &[3],
         Copy { .. } => &[0, 1, 2, 3],
         Table { .. } => &[4],
     }
@@ -1249,6 +1386,13 @@ mod tests {
     const SHEET: &str = "xl/worksheets/sheet1.xml";
     const SHEET_RELS: &str = "xl/worksheets/_rels/sheet1.xml.rels";
     const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><cellXfs count="1"><xf numFmtId="0" fontId="0"/></cellXfs></styleSheet>"#;
+
+    fn pasted_at(to: &str) -> CellObjectKind {
+        CellObjectKind::Copy {
+            to: to.into(),
+            formats_only: false,
+        }
+    }
 
     fn area(text: &str) -> Area {
         Area::parse(text).unwrap()
@@ -1297,9 +1441,40 @@ mod tests {
 
     /// What `change` does to what the sheets of `writing` carry, written once.
     fn carry(writing: &mut Writing<'_>, change: impl FnOnce(&mut Carried<'_, '_>) -> Result<()>) {
-        let mut carried = Carried::new(writing);
+        let book = writing.book;
+        let mut carried = Carried::new(writing, book);
         change(&mut carried).unwrap();
         carried.finish().unwrap();
+    }
+
+    /// The rule over `range` given with no operation recorded.
+    fn given(range: &str, formulas: &[String]) -> super::super::rules::Course {
+        super::super::rules::Course::new(vec![area(range)], formulas.to_vec(), 0)
+    }
+
+    /// With no operation recorded.
+    const START: Moment<'static> = Moment {
+        sheet: "S",
+        structural: &[],
+        preceding: 0,
+    };
+
+    /// Copies the cells `source` to the place of their size at the top left
+    /// of `to`, no operation recorded since.
+    fn paste(carried: &mut Carried<'_, '_>, source: Area, to: Area) -> Result<()> {
+        carried.copy(
+            SHEET,
+            &super::super::carried::Copying {
+                sheet: "S",
+                recorded: source,
+                to,
+                source,
+                pieces: &super::super::references::pasted_pieces(source, to, &[])?,
+                formats_only: false,
+                structural: &[],
+                preceding: 0,
+            },
+        )
     }
 
     fn read(writing: &Writing<'_>, part: &str) -> String {
@@ -1405,7 +1580,7 @@ mod tests {
                 author: String::new()
             }
         );
-        assert_eq!(operations[2].kind, CellObjectKind::Copy { to: "D4".into() });
+        assert_eq!(operations[2].kind, pasted_at("D4"));
     }
 
     #[test]
@@ -1447,13 +1622,17 @@ mod tests {
         }
         for style in [
             "TableStyleMedium",
+            "TableStyleMedium0",
+            "TableStyleMedium29",
+            "TableStyleLight22",
+            "TableStyleDark12",
             "TableStyleMediumX",
             "TableStyleMedium2 ",
             "PivotStyleLight1",
             "Fancy2",
         ] {
             assert!(
-                refusal(table(json!({"style":style}))).contains("a table style"),
+                refusal(table(json!({"style":style}))).contains("Excel's table styles"),
                 "{style}"
             );
         }
@@ -1644,21 +1823,21 @@ mod tests {
         );
     }
 
-    /// Links read back as written; clearing some cells takes away the links
-    /// meeting them with their relationships, and the list with its last.
+    /// Links read back as written; clearing some cells takes the links off
+    /// them with their relationships, and the list with its last.
     #[test]
     fn links_read_back_and_go_with_their_relationships() {
         let book = Package::content("<sheetData/><pageMargins/>").workbook();
         let mut writing = writing(&book);
         carry(&mut writing, |carried| {
-            carried.add_link(
-                SHEET,
-                "A1",
-                None,
-                Some("https://example.com"),
-                Some("Go & see"),
-            )?;
-            carried.add_link(SHEET, "B2:B3", Some("S!D1"), None, None)
+            let text = |location: Option<&str>, tooltip: Option<&str>| LinkText {
+                location: location.map(str::to_owned),
+                tooltip: tooltip.map(str::to_owned),
+                display: None,
+            };
+            let url = Some("https://example.com");
+            carried.add_link(SHEET, START, area("A1"), url, &text(None, Some("Go & see")))?;
+            carried.add_link(SHEET, START, area("B2:B3"), None, &text(Some("S!D1"), None))
         });
         let text = read(&writing, SHEET);
         assert_eq!(members(&text), ["sheetData", "hyperlinks", "pageMargins"]);
@@ -1672,18 +1851,82 @@ mod tests {
             ]
         );
 
-        carry(&mut writing, |c| c.clear_links(SHEET, area("A1:A5")));
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("A1:A5")));
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
         let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
         assert_eq!(links, [json!({"range":"B2:B3","location":"S!D1"})]);
         assert_eq!(writing.related(SHEET, HYPERLINK).unwrap(), None);
 
-        carry(&mut writing, |c| c.clear_links(SHEET, area("3:3")));
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("2:3")));
         assert_eq!(
             members(&read(&writing, SHEET)),
             ["sheetData", "pageMargins"]
         );
+    }
+
+    /// The other cells of a link keep it where some are cleared or linked
+    /// elsewhere, and a relationship stays while a link is of it.
+    #[test]
+    fn a_link_cleared_off_some_cells_stays_on_the_others() {
+        let book = Package::content(
+            r#"<sheetData/><hyperlinks><hyperlink ref="B2:C4" r:id="rId1" tooltip="t" display="窓口"/><hyperlink ref="E1" r:id="rId1"/></hyperlinks>"#,
+        )
+        .part(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId1" Type="{HYPERLINK}" Target="https://example.com" TargetMode="External"/></Relationships>"#),
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        let links = |writing: &Writing<'_>| -> Vec<Value> {
+            let text = read(writing, SHEET);
+            let doc = xml(text.as_bytes()).unwrap();
+            extract_links(&parts(writing), SHEET, doc.root_element()).unwrap()
+        };
+        let url = |range: &str| json!({"range":range,"url":"https://example.com","tooltip":"t"});
+        let single = json!({"range":"E1","url":"https://example.com"});
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("B3")));
+        assert_eq!(
+            links(&writing),
+            [single.clone(), url("B2:C2"), url("B4:C4"), url("C3")]
+        );
+        // Each keeps the text Excel wrote for the link.
+        assert_eq!(
+            read(&writing, SHEET).matches(r#"display="窓口""#).count(),
+            3
+        );
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("A2:C4")));
+        assert_eq!(links(&writing), [single]);
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("E1")));
+        assert_eq!(writing.related(SHEET, HYPERLINK).unwrap(), None);
+    }
+
+    /// A merged cell is cleared whole by its top left cell, as its link is
+    /// written over all the cells of the merge.
+    #[test]
+    fn a_link_cleared_off_a_merged_cell_stays_on_none_it_hides() {
+        let book = Package::content(
+            r#"<sheetData/><mergeCells count="3"><mergeCell ref="A1:C2"/><mergeCell ref="A3:C3"/><mergeCell ref="E1:E2"/></mergeCells><hyperlinks><hyperlink ref="A1:E3" location="S!B9"/></hyperlinks>"#,
+        )
+        .workbook();
+        let mut writing = writing(&book);
+        carry(&mut writing, |c| c.clear_links(SHEET, START, area("A1:A3")));
+        let text = read(&writing, SHEET);
+        let doc = xml(text.as_bytes()).unwrap();
+        let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
+        let cleared: Vec<&str> = links.iter().filter_map(|l| l["range"].as_str()).collect();
+        let left = |cell: &str| {
+            cleared.iter().any(|range| {
+                let held = Area::parse(range).unwrap();
+                meets(held, area(cell))
+            })
+        };
+        for hidden in ["A1", "B1", "C2", "A3", "C3"] {
+            assert!(!left(hidden), "{hidden} in {cleared:?}");
+        }
+        for other in ["D1", "D3", "E1", "E3"] {
+            assert!(left(other), "{other} not in {cleared:?}");
+        }
     }
 
     /// Clearing cells from validations keeps each rule's other cells, drops a
@@ -1751,7 +1994,9 @@ mod tests {
             let book = Package::content(content).workbook();
             let mut writing = writing(&book);
             carry(&mut writing, |c| {
-                c.add_validation(SHEET, vec![area("C1:C3")], &rule, &["\"a,<b>\"".to_owned()])
+                let formulas = vec!["\"a,<b>\"".to_owned()];
+                let course = given("C1:C3", &formulas);
+                c.add_validation(SHEET, vec![area("C1:C3")], &rule, &formulas, course)
             });
             let text = read(&writing, SHEET);
             assert_eq!(
@@ -1786,7 +2031,9 @@ mod tests {
         let mut writing = writing(&book);
         let rule = json!({"type":"expression","stop":true,"formulas":["B1<0"],"format":{"bold":true,"font_color":"FF0000","fill":"FFFF00","number_format":"0.0%"}});
         carry(&mut writing, |c| {
-            c.add_conditional_format(SHEET, vec![area("B1:B5")], &rule, &["B1<0".to_owned()])
+            let formulas = vec!["B1<0".to_owned()];
+            let course = given("B1:B5", &formulas);
+            c.add_conditional_format(SHEET, vec![area("B1:B5")], &rule, &formulas, course)
         });
         let formats =
             differential_formats(Some(read(&writing, "xl/styles.xml").as_bytes())).unwrap();
@@ -1986,7 +2233,7 @@ mod tests {
             ("A1:A3", Some("SALES"), "a table or a defined name SALES"),
         ] {
             let mut writing = writing(&book);
-            let error = Carried::new(&mut writing)
+            let error = Carried::new(&mut writing, &book)
                 .make_table(SHEET, range, name, None)
                 .unwrap_err()
                 .to_string();
@@ -2006,9 +2253,9 @@ mod tests {
         )
         .workbook();
         let mut writing = writing(&book);
-        let copy = operation("c", "A1:A2", CellObjectKind::Copy { to: "C1".into() });
+        let copy = operation("c", "A1:A2", pasted_at("C1"));
         carry(&mut writing, |c| {
-            copy_objects(c, SHEET, &copy, "C1", &[]).map(drop)
+            copy_objects(c, SHEET, &copy, "C1", false, &[]).map(drop)
         });
         let text = read(&writing, SHEET);
         let doc = xml(text.as_bytes()).unwrap();
@@ -2124,7 +2371,7 @@ mod tests {
             carry(&mut writing, |carried| {
                 carried.set_note(SHEET, "B2", "first", "")?;
                 carried.set_note(SHEET, "B3", "second", "")?;
-                carried.copy(SHEET, copied, area(to)).map(drop)
+                paste(carried, copied, area(to))
             });
             let text = read(&writing, SHEET);
             let doc = xml(text.as_bytes()).unwrap();
@@ -2142,6 +2389,65 @@ mod tests {
                 assert!(comments.contains(&format!(r#"ref="{cell}""#)), "{comments}");
             }
             assert_eq!(rules_of(&text), seen(&rules), "{to}: {text}");
+        }
+    }
+
+    /// Rows inserted among cells pasted, or after them, take the rules pasted
+    /// on the row before them and no links, also where the cells copied are
+    /// among those pasted to.
+    #[test]
+    fn rows_inserted_among_pasted_cells_take_the_rules_pasted() {
+        let book = Package::content(
+            r#"<sheetData/><conditionalFormatting sqref="B2:B3"><cfRule type="expression" priority="1"><formula>B2&gt;0</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="B2:B3"><formula1>$D$1:$D$3</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="B3" location="S!D1"/></hyperlinks>"#,
+        )
+        .workbook();
+        let insert = |at| StructuralOperation {
+            id: "in".into(),
+            sheet: "S".into(),
+            kind: OperationKind::InsertRows,
+            at,
+            count: 1,
+            style_from: Some(at - 1),
+            style_rows: 1,
+            style_above: false,
+            merges: false,
+            vba_unchanged: false,
+            band: None,
+            unmerged: vec![],
+        };
+        for (to, at, covered, link) in [
+            ("E2", 4, vec!["E2", "E3", "E4"], "E3"),
+            // B4 is pasted from B3, and the row after it is like it.
+            ("B3", 5, vec!["B2", "B3", "B4", "B5"], "B4"),
+        ] {
+            let mut writing = writing(&book);
+            let copy = operation("c", "B2:B3", pasted_at(to));
+            let later = insert(at);
+            carry(&mut writing, |carried| {
+                copy_objects(carried, SHEET, &copy, to, false, &[later]).map(drop)
+            });
+            let text = read(&writing, SHEET);
+            let doc = xml(text.as_bytes()).unwrap();
+            let ranges = |list: Vec<Value>| -> Vec<Area> {
+                list.iter()
+                    .flat_map(|rule| rule["range"].as_str().unwrap().split(' '))
+                    .map(area)
+                    .collect()
+            };
+            for rules in [
+                ranges(extract_conditional_formats(doc.root_element(), &[])),
+                ranges(extract_validations(doc.root_element())),
+            ] {
+                for cell in &covered {
+                    let cell = area(cell);
+                    let over = rules.iter().filter(|rule| meets(**rule, cell)).count();
+                    assert_eq!(over, 1, "{to}: {text}");
+                }
+            }
+            let links = extract_links(&parts(&writing), SHEET, doc.root_element()).unwrap();
+            let on = |cell: &str| links.iter().filter(|link| link["range"] == cell).count();
+            assert_eq!(on(link), 1, "{links:?}");
+            assert_eq!(on(covered[covered.len() - 1]), 0, "{links:?}");
         }
     }
 
@@ -2199,7 +2505,9 @@ mod tests {
         let rule = json!({"type":"expression","format":{"bold":true}});
         carry(&mut writing, |carried| {
             carried.clear_conditional_formats(SHEET, area("B4"))?;
-            carried.add_conditional_format(SHEET, vec![area("E1")], &rule, &["E1>0".to_owned()])
+            let formulas = vec!["E1>0".to_owned()];
+            let course = given("E1", &formulas);
+            carried.add_conditional_format(SHEET, vec![area("E1")], &rule, &formulas, course)
         });
         assert_eq!(read(&writing, SHEET).matches(r#"priority="4""#).count(), 2);
 
@@ -2209,7 +2517,7 @@ mod tests {
         )
         .workbook();
         let mut writing = self::writing(&book);
-        let mut carried = Carried::new(&mut writing);
+        let mut carried = Carried::new(&mut writing, &book);
         carried
             .clear_conditional_formats(SHEET, area("B4"))
             .unwrap();
@@ -2232,7 +2540,7 @@ mod tests {
         .workbook();
         let mut writing = writing(&book);
         carry(&mut writing, |carried| {
-            carried.copy(SHEET, area("B2:C2"), area("B6")).map(drop)
+            paste(carried, area("B2:C2"), area("B6"))
         });
         let text = read(&writing, SHEET);
         assert_eq!(
@@ -2262,9 +2570,9 @@ mod tests {
         .workbook();
         let mut writing = writing(&book);
         carry(&mut writing, |carried| {
-            carried.copy(SHEET, area("A2:B3"), area("D5"))?;
+            paste(carried, area("A2:B3"), area("D5"))?;
             // Over part of the copy itself, and part of it cleared.
-            carried.copy(SHEET, area("D5:E5"), area("D6"))?;
+            paste(carried, area("D5:E5"), area("D6"))?;
             carried.clear_conditional_formats(SHEET, area("E5"))
         });
         let text = read(&writing, SHEET);
@@ -2448,6 +2756,7 @@ mod tests {
                             location: None,
                             url: Some(format!("https://example.com/{index}")),
                             tooltip: None,
+                            display: None,
                             keep_format: true,
                         },
                         2 => CellObjectKind::ClearLinks,
@@ -2476,16 +2785,25 @@ mod tests {
                     CellObjectKind::Validation(rule) | CellObjectKind::ConditionalFormat(rule) => {
                         write_rule(carried, SHEET, operation, rule, &[]).map(drop)
                     }
+                    _ if write_links(carried, SHEET, operation, &[])? => Ok(()),
                     _ => write_one(carried, SHEET, operation, &operation.range),
                 },
-                Step::Copy(source, to) => carried.copy(SHEET, *source, *to).map(drop),
+                Step::Copy(source, to) => paste(carried, *source, *to),
                 Step::Table(range) => carried.make_table(SHEET, range, None, None),
             };
             let mut together = writing(book);
+            // The parts of notes are made first, whichever step writes one.
+            let note = |step: &Step| matches!(step, Step::Write(one) if matches!(one.kind, CellObjectKind::Note { .. }));
+            let noted = |carried: &mut Carried<'_, '_>| match steps.iter().any(note) {
+                true => carried.make_notes(SHEET),
+                false => Ok(()),
+            };
             carry(&mut together, |carried| {
+                noted(carried)?;
                 steps.iter().try_for_each(|one| apply(carried, one))
             });
             let mut apart = writing(book);
+            carry(&mut apart, noted);
             for one in &steps {
                 carry(&mut apart, |carried| apply(carried, one));
             }
@@ -2546,9 +2864,11 @@ mod tests {
             count: 1,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let operations = [
             operation(
@@ -2558,6 +2878,7 @@ mod tests {
                     location: None,
                     url: Some("https://example.com".into()),
                     tooltip: None,
+                    display: None,
                     keep_format: false,
                 },
             ),
@@ -2577,7 +2898,13 @@ mod tests {
                 ),
             ),
         ];
-        let changed = apply_cell_objects(&path, &[inserted], &operations).unwrap();
+        let changed = apply_cell_objects(
+            &Workbook::open(&path).unwrap(),
+            &path,
+            &[inserted],
+            &operations,
+        )
+        .unwrap();
         for part in [SHEET, SHEET_RELS, "xl/styles.xml", "[Content_Types].xml"] {
             assert!(
                 changed.iter().any(|name| name == part),
@@ -2616,6 +2943,7 @@ mod tests {
             location: None,
             url: Some(url.into()),
             tooltip: None,
+            display: None,
             keep_format: false,
         };
         let note = |text: &str| CellObjectKind::Note {
@@ -2635,8 +2963,8 @@ mod tests {
             ),
             // Nothing is on A2, so C2 is left with nothing, and C1 with the
             // link of A1.
-            operation("f", "A1:A2", CellObjectKind::Copy { to: "C1".into() }),
-            operation("g", "B2", CellObjectKind::Copy { to: "B1".into() }),
+            operation("f", "A1:A2", pasted_at("C1")),
+            operation("g", "B2", pasted_at("B1")),
             operation(
                 "h",
                 "A1:A2",
@@ -2651,11 +2979,19 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
-        apply_cell_objects(&path, &[above("S", 1), above("T", 4)], &operations).unwrap();
+        apply_cell_objects(
+            &Workbook::open(&path).unwrap(),
+            &path,
+            &[above("S", 1), above("T", 4)],
+            &operations,
+        )
+        .unwrap();
         let book = Workbook::open(&path).unwrap();
         let sheet = &book.sheets[0];
         let links: Vec<(&str, &str)> = sheet["links"]
@@ -2696,6 +3032,127 @@ mod tests {
         assert_eq!(style("B2"), "0");
     }
 
+    /// Operations on links written together leave the links that writing one
+    /// after another does: a cell inserted beside one a link was taken off, or
+    /// given another, is of neither part of the link, also once that cell is
+    /// deleted; the cells shifted under a link of several columns keep it.
+    #[test]
+    fn a_link_is_cut_where_its_cells_were_when_it_was_recorded() {
+        type Linked = BTreeMap<(u32, u32), (Value, String)>;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let book = Package::content(
+            r#"<sheetData/><mergeCells count="1"><mergeCell ref="F2:F3"/></mergeCells><hyperlinks><hyperlink ref="B2:C6" r:id="rId1" tooltip="t" display="窓口"/><hyperlink ref="E1" r:id="rId1"/><hyperlink ref="F1:F6" location="T!A1"/></hyperlinks>"#,
+        )
+        .part(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            format!(r#"<Relationships xmlns="{PKG_REL}"><Relationship Id="rId1" Type="{HYPERLINK}" Target="https://example.com" TargetMode="External"/></Relationships>"#),
+        )
+        .styles(STYLES)
+        .bytes();
+        let write = |book: &[u8], operations: &[Value]| -> Vec<u8> {
+            Workbook::from_bytes(book.to_vec())
+                .unwrap()
+                .patch_with_fonts(&path, operations, &[], &[], &[], &BTreeMap::new())
+                .unwrap();
+            let written = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            written
+        };
+        let linked = |book: &[u8]| -> Linked {
+            let book = Workbook::from_bytes(book.to_vec()).unwrap();
+            let texts = book.link_texts("S").unwrap();
+            let mut linked = Linked::new();
+            for link in book.sheets[0]["links"].as_array().unwrap() {
+                let range = link["range"].as_str().unwrap();
+                let to = json!([link["url"], link["location"], link["tooltip"]]);
+                let (c0, c1, r0, r1) = bounds(area(range));
+                for cell in (r0..=r1).flat_map(|row| (c0..=c1).map(move |column| (column, row))) {
+                    let text = texts.get(range).cloned().unwrap_or_default();
+                    let double = linked.insert(cell, (to.clone(), text));
+                    assert!(double.is_none(), "{range} is linked twice");
+                }
+            }
+            linked
+        };
+        let clear = |range: &str| json!({"kind":"clear_links","range":range});
+        let set =
+            |range: &str| json!({"kind":"set_link","range":range,"location":"T!A9","tooltip":"別"});
+        let insert = |at: u32| json!({"kind":"insert_rows","at":at,"count":1});
+        let delete = |at: u32| json!({"kind":"delete_rows","at":at,"count":1});
+        let cells =
+            |kind: &str, range: &str, shift: &str| json!({"kind":kind,"range":range,"shift":shift});
+        for (steps, held, left) in [
+            (vec![clear("B4:C4"), insert(5)], "B6 C7 B3", "B4 B5 C5"),
+            (vec![clear("B4:C4"), insert(4)], "B6 C7 B3", "B4 B5 C4"),
+            (vec![clear("B4"), insert(5)], "C4 B6 C7", "B4 B5 C5"),
+            (vec![clear("B4:C4"), delete(4), insert(4)], "B3 B5", "B4 C4"),
+            (vec![set("B4"), insert(5)], "B4 B6", "B5"),
+            (
+                vec![insert(4), clear("B4:C5"), insert(5)],
+                "B3 B7 C8",
+                "B4 B5 B6",
+            ),
+            (
+                vec![clear("B4"), cells("insert_cells", "B5", "down")],
+                "B3 B6 B7 C5",
+                "B4 B5",
+            ),
+            (
+                vec![cells("insert_cells", "B4", "down"), clear("C4")],
+                "B4 B7 C5 C6",
+                "C4 C7",
+            ),
+            (
+                vec![cells("delete_cells", "B4", "up"), set("C6")],
+                "B5 C5 C6",
+                "B6",
+            ),
+            (
+                vec![
+                    json!({"kind":"copy_cells","range":"B3:B4","to":"C4"}),
+                    insert(5),
+                ],
+                "C4 C5 C6",
+                "",
+            ),
+            (
+                vec![insert(1), clear("F3"), insert(5)],
+                "F2 F6 F8",
+                "F3 F4 F5",
+            ),
+            // The merge F2:F3 is cleared whole, whichever of its rows goes.
+            (vec![clear("F2"), delete(2)], "F1 F3 F5", "F2"),
+            (vec![clear("F2"), delete(3)], "F1 F3 F5", "F2"),
+            (vec![insert(3), clear("F2"), delete(2)], "F1 F4 F6", "F2 F3"),
+        ] {
+            let steps: Vec<Value> = (steps.iter().enumerate())
+                .map(|(index, step)| {
+                    let mut step = step.clone();
+                    step["id"] = json!(format!("o{index}"));
+                    step["sheet"] = json!("S");
+                    step["reason"] = json!("r");
+                    step
+                })
+                .collect();
+            let together = linked(&write(&book, &steps));
+            let apart = steps.iter().fold(book.clone(), |book, step| {
+                write(&book, std::slice::from_ref(step))
+            });
+            assert_eq!(together, linked(&apart), "{steps:?}");
+            for (cells, expected) in [(held, true), (left, false)] {
+                for cell in cells.split_whitespace() {
+                    let place = coordinate(cell).unwrap();
+                    assert_eq!(together.contains_key(&place), expected, "{cell}: {steps:?}");
+                }
+            }
+            // Each part keeps the text Excel wrote for the link.
+            for (to, text) in together.values().filter(|(to, _)| to[2] == "t") {
+                assert_eq!(text, "窓口", "{to}: {steps:?}");
+            }
+        }
+    }
+
     /// Clearing what no cell carries changes no part, and the file is left
     /// as it was.
     #[test]
@@ -2710,7 +3167,7 @@ mod tests {
             operation("c", "1:1", CellObjectKind::ClearNotes),
         ];
         assert_eq!(
-            apply_cell_objects(&path, &[], &operations).unwrap(),
+            apply_cell_objects(&Workbook::open(&path).unwrap(), &path, &[], &operations).unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);

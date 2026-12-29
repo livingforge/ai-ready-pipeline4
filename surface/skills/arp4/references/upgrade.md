@@ -12,7 +12,7 @@
 1. 新しい版の変更履歴（配布元のソースの `CHANGELOG.md`）を読み、使っているコマンドの変更と、取り込み直し（`documents import <原本> --force`）の要否を利用者に伝える。変更履歴が手元になければ利用者に求める。得られなければ、取り込み直しが要るものとして次へ進む。
 2. {{run: arp4 documents status}} で、候補（`proposals` と、`items` の `proposal: true`）と、`needs_review`・`reviewed` の文書を調べる。
    - 候補: 採用するか捨てるか（`documents discard <文書ID>`）を利用者に尋ねる。
-   - `needs_review`・`reviewed` の文書: `documents export <文書ID>`（`--out` なしの計画）の `summary` に `excluded` 以外の件数があれば、未反映の編集がある。原本へ反映するか（[原本への反映](writeback.md)）、捨てるかを利用者に尋ねる。
+   - `needs_review`・`reviewed` の文書: `documents export <文書ID>`（`--out` なしの計画）の `summary` に `excluded` 以外の件数があれば、未反映の編集がある。原本へ反映するか（[原本への反映](../../arp4-edit/references/writeback.md)）、捨てるかを利用者に尋ねる。
    - 構造解釈の補正は原本へ反映できない。補正した文書があり、取り込み直しが要る版なら、更新後にやり直しになることを伝え、更新するかを確かめる。
 3. 進行中のworkflow（`.arp/work/workflow/` の各run。`spec workflow --run-id <run-id> status --summary`）は、開始時と同じ実行ファイルでしか続けられない。完了させるか、更新後に新しいrun-idで始めるかを利用者に尋ねる。
 4. 原本・`.arp/`・スキルのフォルダに未コミットの変更があれば、利用者の了承を得てコミットする。以後の手順は前の状態の写しを残さないので、戻すにはGitを使う。
@@ -27,7 +27,7 @@
 ## 3. スキルと記録の置き場所をそろえる
 
 1. {{run: arp4 upgrade}} は変わる内容を返すだけで、何も書き換えない。`state: current` なら変更はないので4へ進む。
-2. `planned` なら、`skills` の `written`（書き換えるファイル）・`removed`（削除するファイル）と、あれば `documents`（置き場所を移す抽出結果 `extractions_shared` と、削除する画像の写し `pictures_removed` の件数）を利用者に示す。プロジェクトで編集したスキルも区別なく置き換わることを伝え、了承を得る。
+2. `planned` なら、`skills` の `written`（書き換えるファイル）・`removed`（削除するファイル）と、あれば `documents`（置き場所を移す抽出結果 `extractions_shared` と、削除する画像の写し `pictures_removed` の件数）を利用者に示す（`record: true` だけなら導入記録の書き直しで、スキルは変わらない）。プロジェクトで編集したスキルも区別なく置き換わることを伝え、了承を得る。
 3. {{run: arp4 upgrade --apply}} で反映する。
 4. スキルを読み込み直し、新しい版のこの資料を4から読む。ホストが読み込み直せなければ、利用者に新しいセッションを始めてもらう。
 

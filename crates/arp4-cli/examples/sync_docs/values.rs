@@ -30,20 +30,22 @@ const SECURITY: &str = "SECURITY.md";
 const ROLES: &str = "docs/design/agent-roles.md";
 const REQUIREMENTS: &str = "docs/development/requirements-and-design.md";
 const TESTS: &str = "docs/development/test-strategy.md";
-const SKILL: &str = "surface/skills/arp4/body.md";
-const S_EXCEL: &str = "surface/skills/arp4/references/excel-edits.md";
+const SHARED_READING: &str = "surface/shared/reading.md";
+const SHARED_DATA: &str = "surface/shared/data.md";
+const S_EXCEL: &str = "surface/skills/arp4-edit/references/excel-edits.md";
 const S_FORMATS: &str = "surface/skills/arp4/references/formats.md";
 const S_IMPORT: &str = "surface/skills/arp4/references/import.md";
-const S_LAYOUT: &str = "surface/skills/arp4/references/layout-edits.md";
+const S_REGISTRY: &str = "surface/skills/arp4-spec/references/registry.md";
+const S_LAYOUT: &str = "surface/skills/arp4-edit/references/layout-edits.md";
 const S_READING: &str = "surface/skills/arp4/references/reading.md";
 const S_RESPONSES: &str = "surface/skills/arp4/references/responses.md";
-const S_SCRIPT: &str = "surface/skills/arp4/references/script-edits.md";
-const S_SLIDES: &str = "surface/skills/arp4/references/slide-edits.md";
+const S_SCRIPT: &str = "surface/skills/arp4-edit/references/script-edits.md";
+const S_SLIDES: &str = "surface/skills/arp4-edit/references/slide-edits.md";
 const S_STRUCTURE: &str = "surface/skills/arp4/references/structure.md";
-const S_TASKS: &str = "surface/skills/arp4/references/task-replies.md";
-const S_VALUES: &str = "surface/skills/arp4/references/value-edits.md";
-const S_WORKFLOW: &str = "surface/skills/arp4/references/workflow-cli.md";
-const S_WRITEBACK: &str = "surface/skills/arp4/references/writeback.md";
+const S_TASKS: &str = "surface/skills/arp4-spec/references/task-replies.md";
+const S_VALUES: &str = "surface/skills/arp4-edit/references/value-edits.md";
+const S_WORKFLOW: &str = "surface/skills/arp4-spec/references/workflow-cli.md";
+const S_WRITEBACK: &str = "surface/skills/arp4-edit/references/writeback.md";
 const P_SPECIFICATIONS: &str = "surface/prompts/specifications.md";
 
 /// Where the values come from.
@@ -239,7 +241,7 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
         &program.kib(response, "MAX_RESPONSE_BYTES")?,
         &[
             (CLI, "通常の応答は改行を含め最大", " KiB"),
-            (SKILL, "は1行JSON（最大", " KiB"),
+            (SHARED_READING, "は1行JSON（最大", " KiB"),
             (S_RESPONSES, "- 通常応答は最大", " KiB"),
             (S_RESPONSES, "CLIの応答は最大", " KiB"),
             (SEARCH, "1回だけ返します。通常表示の", " KiB上限"),
@@ -258,10 +260,18 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
         ],
     )?;
     documents.put(
+        &program.kib(response, "READING_ITEM_BYTES")?,
+        &[
+            (CLI, "のセル・要素・表の記録は約", " KiB"),
+            (SECURITY, "`elements-read` は1項目 ", " KiB"),
+            (REQUIREMENTS, "KiB（セル・要素の読み取りは ", "KiB"),
+        ],
+    )?;
+    documents.put(
         &program.kib(response, "PAGE_BYTES")?,
         &[
             (SECURITY, " KiB、1ページ ", " KiB"),
-            (REQUIREMENTS, "KiB、1ページは ", "KiB"),
+            (REQUIREMENTS, "KiB）、1ページは ", "KiB"),
         ],
     )?;
     documents.put(
@@ -275,8 +285,16 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
     documents.put(
         &program.grouped(response, "MESSAGE_BYTES")?,
         &[
-            (SECURITY, "エラーの文だけは ", " バイトで切り"),
-            (REQUIREMENTS, "エラーの文だけは ", " バイトで切る"),
+            (SECURITY, "文だけのエラーは ", " バイトまでで切り"),
+            (REQUIREMENTS, "エラーの文だけは ", " バイトで切るか"),
+        ],
+    )?;
+    documents.put(
+        &program.kib(response, "REFUSAL_TEXT_BYTES")?,
+        &[
+            (SECURITY, "`error.traceback` は ", " KiB を超えると"),
+            (REQUIREMENTS, "拒否では ", " KiB を超える中ほど"),
+            (CLI, "`error.traceback` は約", " KiBを超えると"),
         ],
     )?;
     documents.put(
@@ -284,7 +302,21 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
         &[
             (CLI, "既定は最大", "件（"),
             (S_RESPONSES, "`summary` が全体、`items` が最大", "件。"),
-            (SEARCH_MANUAL, "既定では1回に", "件を返します"),
+            (SEARCH_MANUAL, "既定では1回に", "件（`--places`"),
+        ],
+    )?;
+    let places = "documents/search/places.rs";
+    let excerpt = program.plain(places, "EXCERPT_CHARS")?;
+    documents.put(
+        &excerpt,
+        &[(SEARCH, "その前後の文字（", "字まで。切ったところは")],
+    )?;
+    let name = program.plain(places, "ROW_NAME_CHARS")?;
+    documents.put(
+        &name,
+        &[
+            (SEARCH, "項目名のような短い文字（", "字まで）だけ"),
+            (SEARCH, "最も長い文（", "字を超えるもの）"),
         ],
     )?;
     let most = program.plain(response, "MOST_ITEMS")?;
@@ -292,9 +324,12 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
         &most,
         &[
             (CLI, "`--limit` で1〜", "件に"),
+            (CLI, "`documents search --places` は", "件、"),
+            (SEARCH_MANUAL, "（`--places` では", "件）を返します"),
             (CLI, "調整できる（", "を超える値は"),
             (CLI, "を超える値は", "とみなす"),
             (S_READING, "`--limit` で件数を絞れる。", "を超える指定は"),
+            (SEARCH, "1ページは最大", "件です（`--limit` で減らせます）"),
             (S_READING, "を超える指定は", "として読む"),
         ],
     )?;
@@ -303,7 +338,7 @@ fn responses(documents: &mut Documents, program: &Program) -> Result<()> {
         &[(S_RESPONSES, "。`--limit ", "` で件数を指定できる")],
     )?;
     documents.put(
-        &program.plain(main, "STATUS_ITEMS")?,
+        &program.plain(response, "STATUS_ITEMS")?,
         &[
             (CLI, "（check/statusは", "件、"),
             (CLI, "対象のページ（既定で最大", "行）"),
@@ -436,7 +471,7 @@ fn originals(documents: &mut Documents, program: &Program) -> Result<()> {
             (DOCUMENTS, "取り込めるのは既定で", " MiBまで"),
             (DOCUMENTS, "HTMLと同じく既定で", " MiBまで"),
             (LAYOUT, "`.htm`）は、既定で", " MiBまで"),
-            (LAYOUT, "max_text_original_mib: 256   # 既定は ", "。最大"),
+            (LAYOUT, "# 原本1件のMiB。既定は ", "。最大"),
             (SECURITY, "テキストと HTML は既定で ", " MiB まで"),
         ],
     )?;
@@ -444,7 +479,7 @@ fn originals(documents: &mut Documents, program: &Program) -> Result<()> {
         &most,
         &[
             (LAYOUT, "`max_text_original_mib`（MiB単位の整数、1〜", "）"),
-            (LAYOUT, "# 既定は 128。最大 ", "\n"),
+            (LAYOUT, "# 原本1件のMiB。既定は 128。最大 ", "\n"),
         ],
     )?;
     let slender = default("/properties/assets/properties/max_aspect_ratio/default")?;
@@ -453,7 +488,7 @@ fn originals(documents: &mut Documents, program: &Program) -> Result<()> {
         &[
             (DOCUMENTS, "長辺が短辺の", "倍を超える"),
             (LAYOUT, "長辺が短辺の", "倍を超える"),
-            (LAYOUT, "max_aspect_ratio: 40   # 既定は ", "。null"),
+            (LAYOUT, "# 長辺と短辺の比。既定は ", "。null"),
             (S_FORMATS, "長辺が短辺の", "倍を超える"),
         ],
     )?;
@@ -636,7 +671,7 @@ fn originals(documents: &mut Documents, program: &Program) -> Result<()> {
         &[
             (LAYOUT, "DDEのリンク、関数 ", "、セルからURL"),
             (SECURITY, "DDE のリンク、関数 ", "、セルから URL"),
-            (SKILL, "共有フォルダ、DDE、関数 ", "）はCLIが拒否する"),
+            (SHARED_DATA, "共有フォルダ、DDE、関数 ", "）はCLIが拒否する"),
         ],
     )
 }
@@ -649,11 +684,18 @@ fn edits(documents: &mut Documents, program: &Program) -> Result<()> {
     )?;
     documents.put(
         &codes(program.texts("edit_steps.rs", "OF_THE_PLAN")?, "・"),
-        &[(
-            S_LAYOUT,
-            "繰り返すオプションはリスト）。",
-            " は手順には書かない",
-        )],
+        &[
+            (
+                S_LAYOUT,
+                "繰り返すオプションはリスト）。",
+                " は手順には書かない",
+            ),
+            (
+                CLI,
+                "文書と書き込みの有無は手順書全体で決めるため、",
+                " は手順に書けません",
+            ),
+        ],
     )?;
     documents.put(
         &program.plain("documents/sheet_edit.rs", "ROW_VALUES")?,
@@ -716,7 +758,7 @@ fn edits(documents: &mut Documents, program: &Program) -> Result<()> {
         &[(CLI, "全角1文字を1em、その他を", "em")],
     )?;
     documents.put(
-        &codes(program.texts("documents/format_edit.rs", "STYLES")?, "・"),
+        &codes(program.texts("documents/option_values.rs", "STYLES")?, "・"),
         &[(CLI, "線は ", "（`none` は線を消す）")],
     )?;
     documents.put(
@@ -1336,7 +1378,11 @@ fn workflow(documents: &mut Documents, program: &Program) -> Result<()> {
         &program.grouped(paging, "READ_PAGE_BYTES")?,
         &[
             (REQUIREMENTS, "workflow の read は1ページ ", " バイト"),
-            (SECURITY, "この上限の対象外で、既定で ", " バイト"),
+            (
+                SECURITY,
+                "`spec workflow read` の1ページは既定で ",
+                " バイト",
+            ),
         ],
     )?;
     documents.put(
@@ -1578,6 +1624,18 @@ fn specifications(documents: &mut Documents, program: &Program) -> Result<()> {
     documents.put(
         &of_records.join(" / "),
         &[("docs/guides/registry.md", "新規は ", " の系列")],
+    )?;
+    documents.put(
+        arp4_cli::registry::CHANGE_FORM,
+        &[(S_REGISTRY, "を指定できる。形は `", "`（")],
+    )?;
+    documents.put(
+        &arp4_cli::registry::TOLD_KEYS.to_string(),
+        &[(
+            "docs/guides/registry.md",
+            "分類キーの過不足は先頭の",
+            "件と総数",
+        )],
     )?;
     let model = arp4_cli::specifications::schema();
     let value = "/$defs/value/oneOf/0/properties";

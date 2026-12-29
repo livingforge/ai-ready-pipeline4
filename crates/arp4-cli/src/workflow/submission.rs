@@ -1,5 +1,16 @@
 use super::*;
 
+/// The names of `expected` missing in `given`, the first of many.
+pub(super) fn left_out(expected: &BTreeSet<String>, given: &BTreeSet<String>) -> String {
+    const NAMED: usize = 50;
+    let missing: Vec<&str> = expected.difference(given).map(String::as_str).collect();
+    let named = missing[..missing.len().min(NAMED)].join(", ");
+    match missing.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
 impl Workflow {
     pub(super) fn validate(&self, task: &Task, value: &Value) -> Result<()> {
         obj(value)?;
@@ -109,21 +120,26 @@ impl Workflow {
             for group in arr(&value["audits"])? {
                 ensure!(
                     obj(group)?.len() == 2
-                        && !s(&group["rationale"])?.trim().is_empty()
+                        && !crate::data::blank(s(&group["rationale"])?)
                         && !arr(&group["sources"])?.is_empty(),
                     "invalid source audit"
                 );
                 for source in arr(&group["sources"])? {
                     let source = s(source)?.to_owned();
                     ensure!(
-                        expected.contains(&source) && seen.insert(source),
-                        "duplicate or out-of-scope audit"
+                        expected.contains(&source),
+                        "duplicate or out-of-scope audit: {source} is not among the sources to audit"
+                    );
+                    ensure!(
+                        seen.insert(source.clone()),
+                        "duplicate or out-of-scope audit: {source} is audited twice"
                     );
                 }
             }
             ensure!(
                 findings.iter().any(|f| f["action"] != "improvement") || seen == expected,
-                "successful review must audit every source"
+                "successful review must audit every source: audits leave out {}",
+                left_out(&expected, &seen)
             );
         }
         Ok(())
@@ -171,6 +187,7 @@ impl Workflow {
         self.state.tasks[i].reply = Some(self.store.put_json(value)?);
         self.state.tasks[i].state = TaskState::Complete;
         self.clear_task_failure(i);
+        self.unblock();
         if task.stage == Stage::Extract && value.get("request_tables").is_none() {
             self.state.extraction_cache[id] = json!(self.state.tasks[i].reply);
         }
@@ -328,19 +345,19 @@ mod tests {
                 run.flow
                     .validate(&task, &complete(audit(&["s1", "s2", "s9"]), json!([])))
             ),
-            "duplicate or out-of-scope audit"
+            "duplicate or out-of-scope audit: s9 is not among the sources to audit"
         );
         let twice = json!([{"sources":["s1"],"rationale":"Checked"},{"sources":["s1","s2"],"rationale":"Again"}]);
         assert_eq!(
             message(run.flow.validate(&task, &complete(twice, json!([])))),
-            "duplicate or out-of-scope audit"
+            "duplicate or out-of-scope audit: s1 is audited twice"
         );
         assert_eq!(
             message(
                 run.flow
                     .validate(&task, &complete(audit(&["s1"]), json!([])))
             ),
-            "successful review must audit every source"
+            "successful review must audit every source: audits leave out s2"
         );
         let improvement =
             json!([{"message":"shorter name","items":["doc/a"],"action":"improvement"}]);
@@ -349,7 +366,7 @@ mod tests {
                 run.flow
                     .validate(&task, &complete(audit(&["s1"]), improvement))
             ),
-            "successful review must audit every source"
+            "successful review must audit every source: audits leave out s2"
         );
         // A review that reports a defect need not have audited every source.
         let defect = json!([{"message":"wrong state","items":["doc/a"],"action":"field_repair"}]);

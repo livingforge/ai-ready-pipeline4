@@ -52,7 +52,7 @@ pub fn cell_coordinate(address: &str) -> Result<(u32, u32)> {
 /// Ranges indexed for per-cell lookups: sorted by first row, with the furthest
 /// last row reached up to each one, so a lookup stops once every earlier range
 /// ends above the cell instead of scanning all ranges for every cell.
-struct AreaIndex<T> {
+pub(super) struct AreaIndex<T> {
     areas: Vec<IndexedArea<T>>,
     reach: Vec<u32>,
 }
@@ -60,17 +60,17 @@ struct AreaIndex<T> {
 /// First and last row or column, inclusive.
 type Span = (u32, u32);
 
-struct IndexedArea<T> {
-    rows: Span,
-    columns: Span,
+pub(super) struct IndexedArea<T> {
+    pub(super) rows: Span,
+    pub(super) columns: Span,
     /// Position in the sheet's list, so the first listed range wins.
-    order: usize,
-    value: T,
+    pub(super) order: usize,
+    pub(super) value: T,
 }
 
 impl<T: Copy> AreaIndex<T> {
     /// Indexes `(rows, columns, value)` in the order the sheet lists them.
-    fn new(areas: Vec<(Span, Span, T)>) -> Self {
+    pub(super) fn new(areas: Vec<(Span, Span, T)>) -> Self {
         let mut areas: Vec<_> = areas
             .into_iter()
             .enumerate()
@@ -92,7 +92,11 @@ impl<T: Copy> AreaIndex<T> {
         Self { areas, reach }
     }
 
-    fn containing(&self, column: u32, row: u32) -> impl Iterator<Item = &IndexedArea<T>> {
+    pub(super) fn containing(
+        &self,
+        column: u32,
+        row: u32,
+    ) -> impl Iterator<Item = &IndexedArea<T>> {
         let end = self.areas.partition_point(|area| area.rows.0 <= row);
         (0..end)
             .rev()
@@ -243,6 +247,11 @@ impl FilledRanges {
         })
     }
 
+    /// Whether the sheet has none.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
     /// What fills the cell at (`column`, `row`), and the range it fills.
     pub fn at(&self, (column, row): (u32, u32)) -> Option<(&'static str, &str)> {
         let found = self.index.containing(column, row).next()?;
@@ -283,60 +292,139 @@ pub fn range_after(range: &str, operations: &[&StructuralOperation]) -> Result<V
         .collect()
 }
 
-/// The insertions that take the format of original rows and columns, by the
-/// row or column, made once for the cells looked up.
-pub struct FormatSources<'a> {
+/// The recorded operations that read or replace the format of cells as they
+/// are written, by the cells: a row or column inserted takes the format of the
+/// one it is like, a copy that of its source, and a copy replaces the format
+/// of its destination. Fonts are written before all of them, whatever order
+/// they were recorded in, so one given now would reach the copies too, or be
+/// replaced. Made once for the cells looked up.
+pub struct FormatUses<'a> {
+    map: CoordinateMap<'a>,
+    /// By sheet, with whether the operation is an insertion.
+    sheets: foldhash::HashMap<&'a str, AreaIndex<(&'a str, bool)>>,
+    /// The first insertion like each original row, on the sheets where cells
+    /// stay on their rows: many rows are inserted one after another.
     rows: foldhash::HashMap<(&'a str, u32), &'a str>,
-    columns: foldhash::HashMap<(&'a str, u32), &'a str>,
 }
 
-impl<'a> FormatSources<'a> {
-    /// Of `operations`, the insertions of whole rows and columns.
-    pub fn new(operations: &'a [StructuralOperation]) -> Self {
-        let mut sources = Self {
-            rows: Default::default(),
-            columns: Default::default(),
-        };
-        // The column operations before each, by sheet.
-        let mut before: foldhash::HashMap<&str, Vec<&StructuralOperation>> = Default::default();
-        for operation in operations.iter().filter(|operation| operation.whole()) {
-            let sheet = operation.sheet.as_str();
-            if operation.row_operation() {
-                if let (true, Some(from)) = (operation.insertion(), operation.style_from) {
-                    for row in from..from + operation.style_rows.max(1).min(operation.count) {
-                        sources
-                            .rows
-                            .entry((sheet, row))
-                            .or_insert(operation.id.as_str());
-                    }
-                }
-                continue;
-            }
-            let before = before.entry(sheet).or_default();
-            // New columns take the format of the column to their left.
-            if operation.insertion()
-                && operation.at > 1
-                && let Some(column) = super::original_position(operation.at - 1, before, false)
-            {
-                sources
-                    .columns
-                    .entry((sheet, column))
-                    .or_insert(operation.id.as_str());
-            }
-            before.push(operation);
+impl<'a> FormatUses<'a> {
+    pub fn new(
+        structural: &'a [StructuralOperation],
+        formats: &'a [FormatOperation],
+    ) -> Result<Self> {
+        let mut by_sheet: foldhash::HashMap<&str, Vec<(usize, &StructuralOperation)>> =
+            Default::default();
+        for (index, operation) in structural.iter().enumerate() {
+            by_sheet
+                .entry(&operation.sheet)
+                .or_default()
+                .push((index, operation));
         }
-        sources
+        let mut like_rows: foldhash::HashMap<(&str, u32), &str> = Default::default();
+        // Each range with the operations of its sheet before it applied.
+        let mut used: Vec<(&str, usize, Area, (&str, bool))> = vec![];
+        for (sheet, own) in &by_sheet {
+            let shifted = own.iter().any(|(_, operation)| !operation.whole());
+            for (index, operation) in own.iter().filter(|(_, operation)| operation.insertion()) {
+                let by = (operation.id.as_str(), true);
+                let rows = operation.row_operation();
+                if rows && operation.whole() {
+                    if let Some(from) = operation.style_from {
+                        let taken = operation.style_rows.max(1).min(operation.count);
+                        for row in from..from + taken {
+                            if !shifted {
+                                like_rows.entry((*sheet, row)).or_insert(by.0);
+                                continue;
+                            }
+                            // The cells on the row then, from whatever row.
+                            let before = &structural[..*index];
+                            if let Some(row) = line_position(sheet, row, before, true) {
+                                let area = Area {
+                                    columns: None,
+                                    rows: Some((row, row)),
+                                };
+                                used.push((sheet, *index, area, by));
+                            }
+                        }
+                    }
+                } else if operation.at > 1 {
+                    let line = Some((operation.at - 1, operation.at - 1));
+                    let area = if rows {
+                        Area {
+                            columns: operation.band,
+                            rows: line,
+                        }
+                    } else {
+                        Area {
+                            columns: line,
+                            rows: operation.band,
+                        }
+                    };
+                    used.push((sheet, *index, area, by));
+                }
+            }
+        }
+        for format in formats {
+            let by = (format.id.as_str(), false);
+            let range = Area::parse(&format.range)?;
+            let mut push = |area| used.push((&format.sheet, format.preceding, area, by));
+            if let Some(to) = &format.copy_to {
+                push(range);
+                for piece in pasted_pieces(range, Area::parse(to)?, &[])? {
+                    push(Area {
+                        columns: Some(piece.columns),
+                        rows: Some(piece.rows),
+                    });
+                }
+            } else if let Some(from) = &format.from {
+                push(range);
+                push(Area::parse(from)?);
+            }
+        }
+        let mut areas: foldhash::HashMap<&str, Vec<_>> = Default::default();
+        for (sheet, preceding, area, by) in used {
+            let own = by_sheet.get(sheet).map_or(&[][..], Vec::as_slice);
+            let later: Vec<&StructuralOperation> = own
+                [own.partition_point(|(index, _)| *index < preceding)..]
+                .iter()
+                .map(|(_, operation)| *operation)
+                .collect();
+            for area in map_format_area(area, &later, false)? {
+                areas.entry(sheet).or_default().push((
+                    area.rows.unwrap_or((1, u32::MAX)),
+                    area.columns.unwrap_or((1, u32::MAX)),
+                    by,
+                ));
+            }
+        }
+        Ok(Self {
+            map: CoordinateMap::new(structural),
+            sheets: areas
+                .into_iter()
+                .map(|(sheet, areas)| (sheet, AreaIndex::new(areas)))
+                .collect(),
+            rows: like_rows,
+        })
     }
 
-    /// The first insertion whose rows or columns take the format of the
-    /// original cell `address` of `sheet`.
-    pub fn insertion_like(&self, sheet: &str, address: &str) -> Result<Option<&'a str>> {
-        let (column, row) = coordinate(address)?;
-        Ok(self
-            .rows
-            .get(&(sheet, row))
-            .or_else(|| self.columns.get(&(sheet, column)))
-            .copied())
+    /// The first operation using the format of the original cell `address` of
+    /// `sheet`: any for a font of the whole cell, and a copy for one of a
+    /// range of its text, which inserted lines do not take.
+    pub fn first(&self, sheet: &str, address: &str, whole: bool) -> Result<Option<&'a str>> {
+        if whole && let Some(&operation) = self.rows.get(&(sheet, coordinate(address)?.1)) {
+            return Ok(Some(operation));
+        }
+        let Some(areas) = self.sheets.get(sheet) else {
+            return Ok(None);
+        };
+        let Some((column, row)) = self.map.map_point(sheet, address)? else {
+            return Ok(None);
+        };
+        Ok(areas
+            .containing(column, row)
+            .filter(|area| whole || !area.value.1)
+            .min_by_key(|area| area.order)
+            .map(|area| area.value.0))
     }
 }
 
@@ -351,7 +439,7 @@ pub fn copied_merges(sheet: &Value, operations: &[StructuralOperation]) -> Resul
 }
 
 /// Whether two areas share a cell; a missing span is the whole sheet.
-fn overlap(a: Area, b: Area) -> bool {
+pub(super) fn overlap(a: Area, b: Area) -> bool {
     let meet = |x: Option<(u32, u32)>, y: Option<(u32, u32)>| match (x, y) {
         (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
         _ => true,
@@ -362,6 +450,38 @@ fn overlap(a: Area, b: Area) -> bool {
 /// Whether an area is one cell, which Excel keeps as no merge.
 fn single(area: Area) -> bool {
     area.columns.is_some_and(|(a, b)| a == b) && area.rows.is_some_and(|(a, b)| a == b)
+}
+
+/// Whether `operation` shifts cells up or down within a band of columns, so
+/// that a row holds cells of other rows of the original.
+fn shifts_rows(operation: &StructuralOperation) -> bool {
+    operation.row_operation() && !operation.whole()
+}
+
+/// The columns of a merge, all for None, and the rows of the original it is on.
+type OnRows = (Option<(u32, u32)>, (u32, u32));
+
+/// The merges of the extraction `sheet` by the rows of the original they are
+/// on after `operations`, as rows inserted like these take them. None where
+/// no cells are shifted up or down within a band: each is on its own rows.
+pub(crate) fn merges_on_rows(
+    sheet: &Value,
+    operations: &[StructuralOperation],
+) -> Result<Option<Vec<String>>> {
+    let own = sheet_operations(string(&sheet["name"])?, operations);
+    if !own.iter().any(|operation| shifts_rows(operation)) {
+        return Ok(None);
+    }
+    let mut state = MergeState::new(sheet)?;
+    for operation in own {
+        state.apply(operation)?;
+    }
+    let merges = state.on_rows((1, MAX_ROW))?;
+    let ranges = merges.into_iter().flatten().map(|(columns, rows)| {
+        let rows = Some(rows);
+        Area { columns, rows }.render()
+    });
+    ranges.collect::<Result<_>>().map(Some)
 }
 
 /// Keeps merge coordinates current as structural operations are applied in
@@ -396,7 +516,7 @@ impl MergeState {
         let mut areas = Vec::with_capacity(self.areas.len());
         let mut copied = Vec::with_capacity(self.areas.len());
         for (&area, &copy) in self.areas.iter().zip(&self.copied) {
-            if let Some(mapped) = map_area(area, &[operation])? {
+            if let Some(mapped) = merge_through(area, &[operation])? {
                 areas.push(mapped);
                 copied.push(copy);
             }
@@ -406,25 +526,12 @@ impl MergeState {
                 .style_from
                 .context("merges are copied from style rows")?;
             let height = operation.style_rows.max(1);
-            let done: Vec<&StructuralOperation> = self.done.iter().collect();
-            // The merges within the style rows, where the operations before
-            // place their columns, with their first and last style row.
-            let mut template = vec![];
-            for &original in &self.originals {
-                let Some((top, bottom)) = original.rows else {
-                    continue;
-                };
-                if single(original) || top < from || bottom > from + height - 1 {
-                    continue;
-                }
-                let current = map_area(original, &done)?.with_context(|| {
-                    format!(
-                        "operation {} copies the merges of rows an earlier operation deletes",
-                        operation.id
-                    )
-                })?;
-                template.push((current.columns, top, bottom));
-            }
+            let template = self.on_rows((from, from + height - 1))?.with_context(|| {
+                format!(
+                    "operation {} copies the merges of rows an earlier operation deletes",
+                    operation.id
+                )
+            })?;
             // The copies lie in the inserted rows, so only a merge reaching
             // them, or a copy made before, can be under one: they are checked
             // against those, in the order of the areas, rather than all. Each
@@ -447,7 +554,7 @@ impl MergeState {
             let mut group_copies = vec![];
             for group in 0..operation.count / height {
                 group_copies.clear();
-                for &(columns, top, bottom) in &template {
+                for &(columns, (top, bottom)) in &template {
                     let first = operation.at + group * height + (top - from);
                     let area = Area {
                         columns,
@@ -473,10 +580,62 @@ impl MergeState {
                 }
             }
         }
+        if !operation.unmerged.is_empty() {
+            // Rows inserted later take no merge taken apart before.
+            let done: Vec<&StructuralOperation> = self.done.iter().collect();
+            let mut held = Vec::with_capacity(self.originals.len());
+            for &original in &self.originals {
+                let gone = match map_area(original, &done)? {
+                    Some(area) => {
+                        merge_through(area, &[operation])?.is_none()
+                            && map_area(area, &[operation])?.is_some()
+                    }
+                    None => false,
+                };
+                if !gone {
+                    held.push(original);
+                }
+            }
+            self.originals = held;
+        }
         self.areas = areas;
         self.copied = copied;
         self.done.push(operation.clone());
         Ok(())
+    }
+
+    /// The merges within the `rows` of the original, which rows inserted now
+    /// take of them: the columns each is over now, and its rows of the
+    /// original. None where an operation before deleted one.
+    fn on_rows(&self, rows: (u32, u32)) -> Result<Option<Vec<OnRows>>> {
+        let done: Vec<&StructuralOperation> = self.done.iter().collect();
+        let within = |(top, bottom): (u32, u32)| rows.0 <= top && bottom <= rows.1;
+        let mut merges = vec![];
+        if done.iter().any(|operation| shifts_rows(operation)) {
+            // A row holds the merges shifted onto it, not all its own.
+            for area in self.areas.iter().filter(|area| !single(**area)) {
+                let Some((top, bottom)) = area.rows else {
+                    continue;
+                };
+                let of_original = |row| super::original_position(row, &done, true);
+                if let (Some(top), Some(bottom)) = (of_original(top), of_original(bottom))
+                    && within((top, bottom))
+                {
+                    merges.push((area.columns, (top, bottom)));
+                }
+            }
+            return Ok(Some(merges));
+        }
+        for &original in self.originals.iter().filter(|area| !single(**area)) {
+            let Some(held) = original.rows.filter(|&held| within(held)) else {
+                continue;
+            };
+            let Some(current) = map_area(original, &done)? else {
+                return Ok(None);
+            };
+            merges.push((current.columns, held));
+        }
+        Ok(Some(merges))
     }
 
     pub(crate) fn visible(&self) -> Result<Value> {
@@ -527,6 +686,85 @@ pub(super) fn transform_index(
         position = shift_index(position, operation)?;
     }
     Some(position)
+}
+
+/// The place that gives a cell its format, followed back over the operations
+/// of its sheet as writing them gives formats: a cell that moves keeps the
+/// one it has, the row's or column's of a cell left out among them, a row
+/// inserted has that of its style row, and a column or cell inserted that of
+/// the one before it. A row or column of 0 is none, as for a row inserted
+/// like no other: the format of the other line is left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FormatPlace {
+    pub(super) column: u32,
+    pub(super) row: u32,
+    /// The original style row that was deleted before the row like it was
+    /// inserted: no operation before that reaches it any more.
+    deleted: Option<u32>,
+}
+
+impl FormatPlace {
+    pub(super) fn new((column, row): (u32, u32)) -> Self {
+        Self {
+            column,
+            row,
+            deleted: None,
+        }
+    }
+
+    /// Goes back over the operation `operations[index]` of the sheet.
+    pub(super) fn before(&mut self, operations: &[StructuralOperation], index: usize) {
+        let operation = &operations[index];
+        if !operation.moves_cell(self.column, self.row) {
+            return;
+        }
+        let rows = operation.row_operation();
+        let position = if rows {
+            &mut self.row
+        } else {
+            &mut self.column
+        };
+        let end = operation.at + operation.count;
+        *position = match operation.kind {
+            // The block moved back to where it was.
+            OperationKind::MoveColumns { to } => {
+                moved_column(*position, to, operation.count, operation.at)
+            }
+            _ if *position < operation.at => *position,
+            OperationKind::DeleteRows | OperationKind::DeleteColumns => *position + operation.count,
+            _ if *position >= end => *position - operation.count,
+            _ if rows && operation.whole() => match operation.row_above(&operations[..index]) {
+                Some(above) => above,
+                None => {
+                    let offset = (*position - operation.at) % operation.style_rows.max(1);
+                    let like = operation.style_from.map(|from| from + offset);
+                    match like.and_then(|row| transform_index(row, &operations[..index], true)) {
+                        Some(row) => row,
+                        None => {
+                            self.deleted = like;
+                            0
+                        }
+                    }
+                }
+            },
+            _ => operation.at - 1,
+        };
+    }
+
+    /// The place `at` leads to before all of `operations`.
+    pub(super) fn of(at: (u32, u32), operations: &[StructuralOperation]) -> (u32, u32) {
+        let mut place = Self::new(at);
+        for index in (0..operations.len()).rev() {
+            place.before(operations, index);
+        }
+        place.original()
+    }
+
+    /// The column and row of the original, once every operation is gone back
+    /// over.
+    pub(super) fn original(self) -> (u32, u32) {
+        (self.column, self.deleted.unwrap_or(self.row))
+    }
 }
 
 /// Where the row (`rows`) or column `position` of the original of `sheet` is
@@ -736,7 +974,16 @@ impl<'a> CoordinateMap<'a> {
                 .map(|mapped| coordinate(&mapped))
                 .transpose();
         }
-        let (column, row) = coordinate(address)?;
+        self.lines_at(sheet, coordinate(address)?)
+    }
+
+    /// Where the `column` and the `row` of `sheet` are after the operations,
+    /// whichever cells shifted in a band stand there.
+    pub(super) fn lines_at(
+        &self,
+        sheet: &str,
+        (column, row): (u32, u32),
+    ) -> Result<Option<(u32, u32)>> {
         let Some(row) = self.axis(sheet, row, true)? else {
             return Ok(None);
         };
@@ -756,11 +1003,9 @@ impl<'a> CoordinateMap<'a> {
             return Ok(mapped);
         }
         let mut mapped = Some(position);
-        for operation in self
-            .operations
-            .iter()
-            .filter(|operation| operation.sheet == sheet && operation.row_operation() == rows)
-        {
+        for operation in self.operations.iter().filter(|operation| {
+            operation.sheet == sheet && operation.whole() && operation.row_operation() == rows
+        }) {
             let Some(current) = mapped else { break };
             let next = shift_index(current, operation);
             mapped = if matches!(
@@ -936,7 +1181,8 @@ pub fn origin_of(
         .iter()
         .filter(|operation| operation.sheet == sheet)
         .collect();
-    let (mut column, mut row) = (column, row);
+    let shown = (column, row);
+    let (mut column, mut row) = shown;
     for (index, operation) in own.iter().enumerate().rev() {
         if !operation.moves_cell(column, row) {
             continue;
@@ -966,6 +1212,15 @@ pub fn origin_of(
         } else if *position >= operation.at {
             *position += operation.count;
         }
+    }
+    // A deletion brings empty rows or columns in at the end of the sheet,
+    // which the original has no place for.
+    if row > MAX_ROW || column > MAX_COLUMN {
+        return Err(Rejection(json!({"code":"target_not_found","message":format!(
+            "{sheet}!{}{} came in at the end of the sheet when a recorded operation deleted cells, and the original has no cell for it yet: write the deletion to the original first (documents export, then documents apply), then use the cell",
+            column_name(shown.0)?, shown.1
+        )}))
+        .into());
     }
     Ok(Origin::Original(format!("{}{row}", column_name(column)?)))
 }
@@ -1106,9 +1361,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         })
         .collect();
         let mut state = MergeState::new(&sheet).unwrap();
@@ -1134,9 +1391,11 @@ mod tests {
             count,
             style_from,
             style_rows,
+            style_above: false,
             merges,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         };
         let copy = operation("copy", 5, 4, Some(3), 2, true);
         // A later insertion above moves the copies with the originals.
@@ -1190,9 +1449,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         })
         .collect::<Vec<_>>();
         for row in 1..20 {
@@ -1227,9 +1488,11 @@ mod tests {
             count,
             style_from: None,
             style_rows: 1,
+            style_above: false,
             merges: false,
             vba_unchanged: false,
             band: None,
+            unmerged: vec![],
         })
         .collect::<Vec<_>>();
         let map = CoordinateMap::new(&operations);

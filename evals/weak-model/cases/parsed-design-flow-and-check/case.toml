@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise the shape-heavy function design in one go: rename a flowchart step and reword the callout beside it, add a check to the check table and its message to the message list, record a version in the revision history and update the date, and write it back. The new rows look like their neighbours, the tables' thick bottom edges move to the new last rows, the shapes keep their places (the picture and callout below the inserted rows move down with them), and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
 prompt = """docs/機能設計書_受注登録.xlsx を版 1.3 に改訂します。

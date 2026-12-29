@@ -7,7 +7,7 @@ ARP では、AI エージェントが文書を読み、編集し、原本へ書�
 | もの | 実体 | 担当 |
 |---|---|---|
 | CLI（`arp4`） | Rust の実行ファイル | 管理データと原本の読み書き、契約の検証、版の照合、記録。モデルは呼ばない（workflow の自動実行を除く） |
-| 親のエージェント | 利用者と会話しているエージェント。`arp4` スキルを読む | 利用者の依頼を CLI の操作に置き換える。workflow では担当への割当と完了の確認 |
+| 親のエージェント | 利用者と会話しているエージェント。依頼に合うスキル（`arp4`・`arp4-edit`・`arp4-spec`）を読む | 利用者の依頼を CLI の操作に置き換える。workflow では担当への割当と完了の確認 |
 | 作成・修正担当（`arp4-worker`、`arp4-structure-worker`） | カスタム Agent。`skills install --custom-agents` で加えたプロジェクトだけにある | 抽出・関連付け・修正、構造解釈の整理 |
 | 独立レビュー担当（`arp4-reviewer`、`arp4-structure-reviewer`） | カスタム Agent。同上 | 原文との照合と指摘。修正はしない |
 | 利用者 | 人 | 依頼、レビュー、書き戻しの確認、保護解除の承認、判断待ち事項の決定 |
@@ -29,15 +29,15 @@ ARP では、AI エージェントが文書を読み、編集し、原本へ書�
 | 保存する内容が契約に合っている | `contracts/` の JSON Schema で保存前に検証する |
 | 古い内容を基に上書きしない | 更新系のコマンドは読み取った版（`--base`）と現在の版を照合する。原本の SHA-256 が変わっていれば拒否する |
 | 同時に2つの更新が走らない | プロジェクトのロック（`.arp/rust-documents.lock` の OS のファイルロック。プロセスが終われば OS が解く。テスト: `a_lock_file_left_behind_stops_no_update_and_git_ignores_lock_files`） |
-| 途中で止まっても壊れない | 一時ファイルへ書いてから rename で置き換える |
-| プロジェクトの外を読み書きしない | パスの `..`、リンク、ジャンクションを拒否する |
+| 途中で止まっても壊れない | ファイルは一時ファイルへ書いてから rename で置き換える。複数のファイル・フォルダを変える操作は手順を先に記録し、途中で強制終了したら次のコマンドが元に戻す（テスト: `commands_ended_at_any_step_leave_the_documents_as_they_were`、`edits_made_of_several_ended_at_any_step_leave_the_document_as_it_was`） |
+| 原本と管理データをプロジェクトの外に置かない | 文書 ID・原本・管理データのパスと `export --out` の `..`、絶対パス、リンク、ジャンクションを拒否する。ほかの `--out` と入力のファイルは対象外で、指定した場所を使う（既存のファイルは上書きしない） |
 | レビューと表示確認なしに原本へ書き戻さない | `documents apply` は、レビューの記録と、理由・レイアウト確認済みの申告を必須にする（確認者を省くと `export` が記録した確認者とみなす） |
 | 文書の外へ届く数式やリンクを書かない | 別のブックを読む数式、DDE、通信する関数、URL へのリンクを書く編集を、保存前に拒否する。設定で `external_references: allow` を選んだプロジェクトでは書ける |
 | 人の承認なしに原本へ書き戻さない（設定したプロジェクト） | 設定で `apply_approval: person` を選ぶと、`documents apply` は人の承認の記録を必須にする。承認（`documents approve`）は端末で文書 ID の入力を求め、端末のないプロセスからは拒否する。承認後に編集すると無効になる |
 | 承認者の名前なしに原本の保護を外さない | `documents unprotect` は `--approved-by` を必須にする。設定で `protected_originals: unprotect` を選んだプロジェクトでは、取り込み時に指定なしで外す。旧形式の Office 文書の変換（`documents convert`）で保存されたファイルの保護は、`--unprotect` かこの設定があるときだけ外す（テスト: `a_converted_file_stays_refused_until_removing_its_protection_is_approved`） |
 | 範囲外の返信を受け付けない | workflow の返信は段階ごとの契約で検証し、根拠は割り当てた出典、修正は許可した項目に限る |
 | 内容が変わったらレビューを引き継がない | レビューは内容のハッシュに結び付く。内容が変われば失効する |
-| 誰が何を変えたかが残る | 文書・構造解釈・台帳を変えるコマンドと、workflow の実行を進めるコマンド（init・advance・submit・update・run・recover・retry・record-usage・compact・export）を操作ログに記録する。すべての記録にセッションの ID を付け、workflow のコマンドには実行の番号も付ける。記録を書けなかったコマンドは終了コード 3 で知らせる |
+| 誰が何を変えたかが残る | 文書・構造解釈・台帳を変えるコマンドと、workflow の実行を進めるコマンド（init・advance・submit・update・run・recover・retry・record-usage・compact・export）を操作ログに記録する。すべての記録にセッションの ID を付け、workflow のコマンドには実行の番号も付ける。記録を書けなかったコマンドは終了コード 3 で知らせる。結果を記録する前に強制終了したコマンドは、次のコマンドが `interrupted` として記録する（テスト: `a_killed_command_is_recorded_as_interrupted`） |
 | ログに文書の内容を残さない | 本文・数式・返信を運ぶオプションの値は、文字数と SHA-256 の先頭に置き換えて記録する |
 | モデル実行プログラムに秘密の値を渡さない | 外部プログラム（`--provider command`）には、起動に必要な環境変数、操作ログの実行者とセッション（`ARP4_ACTOR`・`ARP4_SESSION`）、`--pass-env` で名指ししたものだけを渡す。Claude Code（`--provider claude-code`）には、それに加えて Claude Code 自身の設定と、プロキシ・証明書の設定だけを渡す |
 

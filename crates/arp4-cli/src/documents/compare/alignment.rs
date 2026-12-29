@@ -38,6 +38,28 @@ pub(super) struct Alignment {
     pub numbered: Vec<u32>,
 }
 
+impl Alignment {
+    /// Where the column `was` of the earlier version is in the later one: one
+    /// neither kept nor removed, as of a single value, is as far from the last
+    /// kept before it as it was, less those removed between them, or from the
+    /// first kept when it was before all. None where the columns do not run
+    /// through the rows.
+    pub fn later_column(&self, was: u32) -> Option<u32> {
+        let columns = self.columns.as_ref()?;
+        // The columns removed are in their order.
+        let removed = |before: u32| self.removed.partition_point(|at| *at < before) as u32;
+        if let Some((&from, &to)) = columns.range(..=was).next_back() {
+            return Some(to + (was - from) - (removed(was) - removed(from)));
+        }
+        let (from, to) = columns.first_key_value().map_or((0, 0), |(a, b)| (*a, *b));
+        if from == 0 {
+            return Some(was - removed(was));
+        }
+        to.checked_sub((from - was) - (removed(from) - removed(was)))
+            .filter(|column| *column > 0)
+    }
+}
+
 /// The least likeness of two rows, of 0 to 1, for them to be one.
 const ALIKE: f32 = 0.35;
 /// The likeness a pair of rows must exceed to be worth its place.

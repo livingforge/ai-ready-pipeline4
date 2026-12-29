@@ -1,112 +1,205 @@
 //! The commands to run after a refusal, written out with the arguments of
 //! the command refused: an agent takes the first that fits rather than
 //! working the arguments out of the message.
+use crate::cli::Named;
+use arp4_cli::suggested::{again, option, suggest, word};
 use serde_json::{Value, json};
 
-/// A command line as an agent types it: an argument with a space or a
-/// quote in double quotes.
-fn written(arguments: &[String]) -> String {
-    let mut parts = vec!["arp4".to_owned()];
-    for argument in arguments {
-        if argument.is_empty() || argument.contains([' ', '\t', '"', '\'']) {
-            parts.push(format!("\"{}\"", argument.replace('"', "\\\"")));
-        } else {
-            parts.push(argument.clone());
-        }
-    }
-    parts.join(" ")
-}
-
-/// `arguments` with the option `name` given `value`, in place of the value
-/// it has or at the end.
-fn with_option(arguments: &[String], name: &str, value: &str) -> Vec<String> {
-    let mut out = arguments.to_vec();
-    match out.iter().position(|argument| argument == name) {
-        Some(at) if at + 1 < out.len() => out[at + 1] = value.to_owned(),
-        _ => out.extend([name.to_owned(), value.to_owned()]),
-    }
-    out
+/// Where `arguments` give the option `name`, before the `--` after which
+/// none stands, and whether its value is part of the argument (`--name=…`).
+fn place(arguments: &[String], name: &str) -> Option<(usize, bool)> {
+    arguments
+        .iter()
+        .take_while(|argument| *argument != "--")
+        .position(|argument| {
+            argument
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+        .map(|at| (at, arguments[at] != name))
 }
 
 /// `arguments` without the option `name` and its value.
 fn without_option(arguments: &[String], name: &str) -> Vec<String> {
     let mut out = arguments.to_vec();
-    if let Some(at) = out.iter().position(|argument| argument == name) {
-        out.drain(at..(at + 2).min(out.len()));
+    if let Some((at, whole)) = place(arguments, name) {
+        out.drain(at..(at + if whole { 1 } else { 2 }).min(out.len()));
     }
     out
 }
 
-/// The document the command names, as the arguments another documents
-/// command names it by: its ID, and `--proposal` or `--adopted` when it
-/// says which of the two it names.
-fn document(arguments: &[String]) -> Option<Vec<String>> {
-    let which = arguments
-        .iter()
-        .find(|argument| *argument == "--proposal" || *argument == "--adopted");
-    // The ID stands before the options, after the words of the command,
-    // which hold no period; --proposal, which takes no value, may stand
-    // before it.
-    let mut named: Vec<String> = arguments
-        .iter()
-        .skip(1)
-        .filter(|argument| *argument != "--proposal" && *argument != "--adopted")
-        .take_while(|argument| !argument.starts_with('-'))
-        .find(|argument| argument.contains('.') || argument.contains('/'))
-        .map(|id| vec![id.clone()])?;
-    named.extend(which.cloned());
-    Some(named)
+/// The command `arguments` again, with the option `name` given `value`, in
+/// place of the value it has or added.
+fn with_option(arguments: &[String], name: &str, value: &str) -> String {
+    let mut out = arguments.to_vec();
+    match place(arguments, name) {
+        Some((at, true)) => out[at] = format!("{name}={value}"),
+        Some((at, false)) if at + 1 < out.len() => out[at + 1] = value.to_owned(),
+        _ => return again(arguments, &[option(name, value)]),
+    }
+    again(&out, &[])
 }
 
-/// The refusal `payload` of the command `arguments` (without the program)
-/// with the commands to run next in `next_actions`, where the refusal
-/// tells them.
-pub fn after_refusal(mut payload: Value, arguments: &[String]) -> Value {
-    if arguments.first().map(String::as_str) != Some("documents")
-        || payload.get("next_actions").is_some()
-    {
+/// The capture `arguments` again with the structures of `documents`, which
+/// are those of adopted documents: of a proposal given, it is adopted first.
+fn with_structures(documents: &Value, arguments: &[String]) -> Vec<String> {
+    let documents: Vec<&str> = documents
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut out = arguments.to_vec();
+    let mut proposals = vec![];
+    // The project the folders given are of, unless the command names one.
+    let mut root = None;
+    for argument in &mut out {
+        let folder = argument.replace('\\', "/");
+        // The option may be of the same argument.
+        let (given, folder) = match folder.strip_prefix("--extraction=") {
+            Some(folder) => ("--extraction=", folder),
+            None => ("", folder.as_str()),
+        };
+        let Some((project, held)) = folder.rsplit_once(".arp/") else {
+            continue;
+        };
+        let Some((area, id)) = held.trim_end_matches('/').split_once('/') else {
+            continue;
+        };
+        if documents.contains(&id) && ["changes", "documents"].contains(&area) {
+            root.get_or_insert(match project.trim_end_matches('/') {
+                "" => ".".to_owned(),
+                project => project.to_owned(),
+            });
+            if area == "changes" {
+                *argument = format!("{given}{project}.arp/documents/{id}");
+                proposals.push(id.to_owned());
+            }
+        }
+    }
+    let mut options = vec![];
+    let mut elsewhere = String::new();
+    if place(arguments, "--root").is_none() {
+        let named = root.map(|root| (root != ".", option("--root", &root)));
+        if let Some((true, named)) = &named {
+            elsewhere = named.clone();
+        }
+        options.push(named.map_or("--root <project>".to_owned(), |(_, named)| named));
+    }
+    options.push(format!(
+        "--document {}",
+        documents
+            .iter()
+            .map(|id| word(id))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    let mut next: Vec<String> = proposals
+        .iter()
+        .map(|id| suggest("documents adopt", &[id], &elsewhere))
+        .collect();
+    next.push(again(&out, &options));
+    next
+}
+
+/// The refusal `payload` of the command `arguments` (without the program),
+/// which name `named`, with the commands to run next in `next_actions`,
+/// where the refusal tells them.
+pub fn after_refusal(mut payload: Value, arguments: &[String], named: &Named) -> Value {
+    if payload.get("next_actions").is_some() {
         return payload;
     }
-    let named = document(arguments);
-    let other = |words: &[&str], more: &[&str]| -> Option<String> {
-        let mut command: Vec<String> = std::iter::once("documents")
-            .chain(words.iter().copied())
-            .map(str::to_owned)
-            .collect();
-        command.extend(named.clone()?);
-        command.extend(more.iter().map(|word| (*word).to_owned()));
-        Some(written(&command))
+    // Another command of the document, the one of the two the refused names.
+    // where the command takes one.
+    let other = |words: &str, options: &str| -> Option<String> {
+        let which = match (named.proposal, named.adopted) {
+            (true, _) => "--proposal",
+            (_, true) => "--adopted",
+            _ => "",
+        };
+        let taken = !which.is_empty() && crate::cli::takers().contains(&format!("{words} {which}"));
+        let options = match taken {
+            true => format!("{which} {options}"),
+            false => options.to_owned(),
+        };
+        Some(suggest(
+            words,
+            &[named.document.as_deref()?],
+            options.trim_end(),
+        ))
     };
     let mut next: Vec<String> = vec![];
     match payload["code"].as_str().unwrap_or_default() {
         // The command again, naming the proposal, then the adopted document.
         "ambiguous_document" => {
             for which in ["--proposal", "--adopted"] {
-                let mut named = arguments.to_vec();
-                named.push(which.into());
-                next.push(written(&named));
+                next.push(again(arguments, &[which.into()]));
             }
         }
         "no_git_baseline" => {
-            next.extend(other(&["operations", "list"], &[]));
-            next.extend(other(&["review"], &["--reviewer", "<reviewer>"]));
+            next.extend(other("documents operations list", ""));
+            next.extend(other("documents review", "--reviewer <reviewer>"));
         }
         // An export records the review itself when given a reviewer.
-        "not_reviewed" if arguments.get(1).map(String::as_str) == Some("export") => {
-            next.push(written(&with_option(
-                arguments,
-                "--reviewer",
-                "<your-own-name>",
-            )));
-        }
-        // Apply writes what an export wrote, and the export records the review.
-        "not_reviewed" if arguments.get(1).map(String::as_str) == Some("apply") => {
-            next.extend(other(
-                &["export"],
-                &["--reviewer", "<your-own-name>", "--out"],
+        "not_reviewed" if named.command == "documents export" => {
+            next.push(again(
+                &without_option(arguments, "--reviewer"),
+                &["--reviewer <your-own-name>".into()],
             ));
         }
-        "not_reviewed" => next.extend(other(&["review"], &["--reviewer", "<reviewer>"])),
+        // Apply writes what an export wrote, and the export records the review.
+        "not_reviewed" if named.command == "documents apply" => {
+            next.extend(other(
+                "documents export",
+                "--reviewer <your-own-name> --out",
+            ));
+        }
+        // Of the documents a capture names, the one refused.
+        "not_reviewed" if named.command == "spec capture" => {
+            if let Some(id) = payload["document_id"].as_str() {
+                next = vec![
+                    suggest("documents review", &[id], "--reviewer <reviewer>"),
+                    again(arguments, &[]),
+                ];
+            }
+        }
+        "not_reviewed" => next.extend(other("documents review", "--reviewer <reviewer>")),
+        // A capture takes the structures of adopted documents.
+        "structure_required" => {
+            if named.command == "spec capture" {
+                next = with_structures(&payload["documents"], arguments);
+            }
+            // All of them were for the command; a project may have hundreds.
+            const LISTED: usize = 20;
+            if let Some(documents) = payload["documents"].as_array_mut()
+                && documents.len() > LISTED
+            {
+                let total = documents.len();
+                documents.truncate(LISTED);
+                payload["documents_total"] = json!(total);
+            }
+        }
+        "structure_not_ready" if named.command == "spec capture" => {
+            if let Some(id) = payload["document_id"].as_str() {
+                next = vec![
+                    suggest("documents structure-read", &[id], ""),
+                    suggest("spec structure check", &[id], ""),
+                    suggest(
+                        "spec structure review",
+                        &[id],
+                        "--decision accepted --actor <reviewer> --reason <what-was-compared>",
+                    ),
+                    suggest("documents structure-save", &[id], ""),
+                    suggest("documents review", &[id], "--reviewer <reviewer>"),
+                    again(arguments, &[]),
+                ];
+                // What the check lists is resolved before a review accepts it.
+                if payload["unresolved_total"].as_u64() > Some(0) {
+                    let edit = suggest("spec structure edit", &[id], "--input <corrections.json>");
+                    next.insert(2, edit);
+                }
+            }
+        }
         "operation_has_dependents" => {
             // The last recorded goes first.
             if let Some(last) = payload["dependents"]
@@ -114,19 +207,20 @@ pub fn after_refusal(mut payload: Value, arguments: &[String]) -> Value {
                 .and_then(|dependents| dependents.last())
                 .and_then(Value::as_str)
             {
-                next.extend(other(&["operations", "remove"], &["--id", last]));
+                next.extend(other(
+                    "documents operations remove",
+                    &format!("--id {}", word(last)),
+                ));
             }
         }
         "range_occupied" => {
             if let Some(free) = payload["free_at"].as_str() {
-                next.push(written(&with_option(arguments, "--at", free)));
+                next.push(with_option(arguments, "--at", free));
             }
             // Rows inserted would leave what begins above them in the way.
             let clears = payload["not_moved"].is_null();
-            if clears && !arguments.iter().any(|argument| argument == "--make-room") {
-                let mut room = arguments.to_vec();
-                room.push("--make-room".into());
-                next.push(written(&room));
+            if clears && place(arguments, "--make-room").is_none() {
+                next.push(again(arguments, &["--make-room".into()]));
             }
         }
         "invalid_operation" => {
@@ -137,18 +231,18 @@ pub fn after_refusal(mut payload: Value, arguments: &[String]) -> Value {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                next.push(written(&with_option(
+                next.push(with_option(
                     &without_option(arguments, "--id"),
                     "--drawing",
                     connector,
-                )));
+                ));
             }
             if !next.is_empty() {
-                next.push(written(arguments));
+                next.push(again(arguments, &[]));
             }
         }
-        "target_not_found" if arguments.iter().any(|argument| argument == "--drawing") => {
-            next.extend(other(&["operations", "list"], &[]));
+        "target_not_found" if place(arguments, "--drawing").is_some() => {
+            next.extend(other("documents operations list", ""));
         }
         _ => {}
     }
@@ -164,6 +258,50 @@ mod tests {
 
     fn arguments(text: &str) -> Vec<String> {
         text.split(' ').map(str::to_owned).collect()
+    }
+
+    /// [`super::after_refusal`] of the command `given`, read as it is run.
+    fn after_refusal(payload: Value, given: &[String]) -> Value {
+        let line: Vec<std::ffi::OsString> = std::iter::once("arp4".into())
+            .chain(given.iter().map(Into::into))
+            .collect();
+        let (_, _, named, _) = crate::arguments::parse(&line).unwrap();
+        super::after_refusal(payload, given, &named)
+    }
+
+    /// Options may stand before the words of the command, be joined to their
+    /// values, or end at a `--`: the commands suggested stay ones that run.
+    #[test]
+    fn a_refused_command_is_told_again_however_its_options_were_given() {
+        let next = |code: Value, given: &str| {
+            after_refusal(code, &arguments(given))["next_actions"].clone()
+        };
+        assert_eq!(
+            next(
+                json!({"code":"range_occupied","free_at":"A7"}),
+                "documents tables add r.xlsx --sheet=概要 --at=A3 --values=t.yml --reason=(仮)",
+            ),
+            json!([
+                "arp4 documents tables add r.xlsx --sheet=概要 --at=A7 --values=t.yml \"--reason=(仮)\"",
+                "arp4 documents tables add r.xlsx --sheet=概要 --at=A3 --values=t.yml \"--reason=(仮)\" --make-room"
+            ])
+        );
+        assert_eq!(
+            next(
+                json!({"code":"not_reviewed"}),
+                "documents --root ../p apply 見積(案).xlsx --reason r --layout-reviewed",
+            ),
+            json!(["arp4 documents export \"見積(案).xlsx\" --reviewer <your-own-name> --out"])
+        );
+        assert_eq!(
+            next(
+                json!({"code":"not_reviewed"}),
+                "documents --root ../p export --reviewer=me --out -- -a.xlsx",
+            ),
+            json!([
+                "arp4 documents --root ../p export --out --reviewer <your-own-name> -- \"-a.xlsx\""
+            ])
+        );
     }
 
     #[test]
@@ -184,12 +322,109 @@ mod tests {
         // What would stay in the way of the rows inserted.
         let refused = after_refusal(
             json!({"code":"range_occupied","free_at":"A7","not_moved":["A2:B4"]}),
-            &arguments("documents tables add report.xlsx --at A3 --reason 表"),
+            &arguments(
+                "documents tables add report.xlsx --sheet 概要 --at A3 --values t.yml --reason 表",
+            ),
         );
         assert_eq!(
             refused["next_actions"],
-            json!(["arp4 documents tables add report.xlsx --at A7 --reason 表"])
+            json!([
+                "arp4 documents tables add report.xlsx --sheet 概要 --at A7 --values t.yml --reason 表"
+            ])
         );
+    }
+
+    /// Structures are taken of adopted documents alone, and with --root.
+    #[test]
+    fn a_capture_lacking_structures_is_told_again_with_the_documents_needing_them() {
+        let next = |given: &str| {
+            after_refusal(
+                json!({"code":"structure_required","documents":["a b.xlsx","c/d.docx"]}),
+                &[arguments(given), vec![".arp/documents/a b.xlsx".into()]].concat(),
+            )["next_actions"]
+                .clone()
+        };
+        assert_eq!(
+            next(
+                "spec capture --out i.json --extraction .arp/documents/e.txt .arp/changes/c/d.docx"
+            ),
+            json!([
+                "arp4 documents adopt c/d.docx",
+                "arp4 spec capture --out i.json --extraction .arp/documents/e.txt .arp/documents/c/d.docx \".arp/documents/a b.xlsx\" --root . --document \"a b.xlsx\" c/d.docx"
+            ])
+        );
+        assert_eq!(
+            next("spec capture --root p --out i.json --extraction p/.arp/documents/c/d.docx"),
+            json!([
+                "arp4 spec capture --root p --out i.json --extraction p/.arp/documents/c/d.docx \".arp/documents/a b.xlsx\" --document \"a b.xlsx\" c/d.docx"
+            ])
+        );
+        assert_eq!(
+            next("spec capture --out i.json --extraction C:/p/.arp/changes/c/d.docx")[0],
+            "arp4 documents adopt c/d.docx --root C:/p"
+        );
+        assert_eq!(
+            next("spec capture --out i.json --extraction=p/.arp/changes/c/d.docx --extraction"),
+            json!([
+                "arp4 documents adopt c/d.docx --root p",
+                "arp4 spec capture --out i.json --extraction=p/.arp/documents/c/d.docx --extraction \".arp/documents/a b.xlsx\" --root p --document \"a b.xlsx\" c/d.docx"
+            ])
+        );
+    }
+
+    /// A capture names several documents, and the review is of the one refused.
+    #[test]
+    fn a_capture_refused_for_one_of_its_documents_names_that_one() {
+        let capture =
+            "spec capture --root p --out i.json --extraction e f --document a.xlsx b.xlsx";
+        let refused = after_refusal(
+            json!({"code":"not_reviewed","document_id":"b.xlsx"}),
+            &arguments(capture),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!([
+                "arp4 documents review b.xlsx --reviewer <reviewer>",
+                format!("arp4 {capture}")
+            ])
+        );
+    }
+
+    /// The correction is among the steps where places are left unresolved.
+    #[test]
+    fn a_structure_with_places_unresolved_is_told_to_be_corrected() {
+        let steps = |unresolved: usize| {
+            let refused = after_refusal(
+                json!({"code":"structure_not_ready","document_id":"a.xlsx","unresolved_total":unresolved}),
+                &arguments("spec capture --root . --out i.json --extraction e --document a.xlsx"),
+            );
+            let steps: Vec<String> =
+                serde_json::from_value(refused["next_actions"].clone()).unwrap();
+            steps
+        };
+        assert_eq!(steps(0).len(), 6);
+        let steps = steps(2);
+        assert_eq!(steps.len(), 7);
+        assert!(steps[1].starts_with("arp4 spec structure check "));
+        assert_eq!(
+            steps[2],
+            "arp4 spec structure edit a.xlsx --input <corrections.json>"
+        );
+        assert!(steps[3].starts_with("arp4 spec structure review "));
+    }
+
+    /// The commands name every document; the refusal beside them some.
+    #[test]
+    fn a_capture_of_many_documents_names_them_all_in_the_command_alone() {
+        let documents: Vec<String> = (0..300).map(|n| format!("d{n}.xlsx")).collect();
+        let refused = after_refusal(
+            json!({"code":"structure_required","documents":documents}),
+            &arguments("spec capture --root . --out i.json --extraction e"),
+        );
+        assert_eq!(refused["documents"].as_array().unwrap().len(), 20);
+        assert_eq!(refused["documents_total"], 300);
+        let command = refused["next_actions"][0].as_str().unwrap();
+        assert!(command.ends_with(" d299.xlsx"), "{command}");
     }
 
     #[test]
@@ -203,6 +438,20 @@ mod tests {
             json!([
                 "arp4 documents extraction-read a.xlsx --out r.json --proposal",
                 "arp4 documents extraction-read a.xlsx --out r.json --adopted"
+            ])
+        );
+        // The commands of spec structure take the ID too, and are refused
+        // before the command is run.
+        let refused = super::after_refusal(
+            json!({"code":"ambiguous_document"}),
+            &arguments("spec structure read a.xlsx --sheet A&B"),
+            &Named::default(),
+        );
+        assert_eq!(
+            refused["next_actions"],
+            json!([
+                "arp4 spec structure read a.xlsx --sheet \"A&B\" --proposal",
+                "arp4 spec structure read a.xlsx --sheet \"A&B\" --adopted"
             ])
         );
         // A refusal of a command naming the adopted document keeps naming it.
@@ -244,9 +493,13 @@ mod tests {
             json!({"code":"no_git_baseline"}),
             &arguments("documents diff --proposal a/b.xlsx"),
         );
+        // A review takes no such option.
         assert_eq!(
-            stale["next_actions"][0],
-            json!("arp4 documents operations list a/b.xlsx --proposal")
+            stale["next_actions"],
+            json!([
+                "arp4 documents operations list a/b.xlsx --proposal",
+                "arp4 documents review a/b.xlsx --reviewer <reviewer>"
+            ])
         );
         let depended = after_refusal(
             json!({"code":"operation_has_dependents","dependents":["x","y"]}),
@@ -263,6 +516,7 @@ mod tests {
                 "drawings",
                 "delete",
                 "book.xlsx",
+                "--sheet=S",
                 "--drawing",
                 "d.xml#6",
                 "--id",
@@ -275,14 +529,14 @@ mod tests {
         assert_eq!(
             joined["next_actions"],
             json!([
-                "arp4 documents drawings delete book.xlsx --drawing d.xml#7 --reason \"不要 な図形\"",
-                "arp4 documents drawings delete book.xlsx --drawing d.xml#6 --id s --reason \"不要 な図形\""
+                "arp4 documents drawings delete book.xlsx --sheet=S --drawing d.xml#7 --reason \"不要 な図形\"",
+                "arp4 documents drawings delete book.xlsx --sheet=S --drawing d.xml#6 --id s --reason \"不要 な図形\""
             ])
         );
         // A refusal that tells no command is left as it is.
         let plain = after_refusal(
             json!({"code":"invalid_values"}),
-            &arguments("documents values b.xlsx"),
+            &arguments("documents values b.xlsx --input v.json"),
         );
         assert!(plain.get("next_actions").is_none());
     }

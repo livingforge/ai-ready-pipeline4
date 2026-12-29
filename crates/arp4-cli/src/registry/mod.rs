@@ -4,10 +4,10 @@ use validation::{Snapshots, cited, conflicts, validate_with};
 pub use validation::{fingerprint, validate};
 mod persistence;
 use persistence::refresh;
-pub use persistence::{load, save, update};
+pub use persistence::{absent, load, save, save_with, update};
 mod mutation;
 use mutation::apply_with;
-pub use mutation::{apply, import, preflight};
+pub use mutation::{TOLD_KEYS, apply, import, preflight, told_preflight};
 mod render;
 pub use render::{render, summary};
 mod relocation;
@@ -107,18 +107,23 @@ impl Catalog {
     pub fn validate_issue_documents(&self, input: &spec::Input) -> Result<()> {
         let issues: BTreeSet<_> = self.open_issues.iter().collect();
         ensure!(
-            issues.len() == self.open_issues.len()
-                && issues == self.open_issue_documents.keys().collect(),
-            "each open issue requires an explicit document scope"
+            issues.len() == self.open_issues.len(),
+            "open_issues names an issue twice"
         );
+        let scoped: BTreeSet<_> = self.open_issue_documents.keys().collect();
+        if let Some(issue) = issues.symmetric_difference(&scoped).next() {
+            anyhow::bail!(
+                "each open issue requires an explicit document scope, and each scope its issue: open_issues and the names of open_issue_documents differ in {issue:?} (its documents as a list, empty for an issue of the whole project)"
+            );
+        }
         for (issue, documents) in &self.open_issue_documents {
             nonempty(issue)?;
-            ensure!(
-                documents
-                    .iter()
-                    .all(|doc| input.revisions.contains_key(doc)),
-                "unknown open issue document"
-            );
+            for document in documents {
+                ensure!(
+                    input.revisions.contains_key(document),
+                    "unknown open issue document {document:?} of {issue:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -192,8 +197,69 @@ pub struct Change {
     #[serde(default)]
     pub add_issues: Vec<String>,
 }
+/// The form of a [`Change`], one of each member that may be given.
+pub const CHANGE_FORM: &str = r#"{"base_hash":"...","actor":"...","reason":"...","entries":[],"retire":["REQ-000001"],"approve":[{"id":"SPEC-000001","reason":"..."}],"modules":{"backup":"..."},"resolve_issues":{"<open issue>":"<resolution>"},"add_issues":["..."]}"#;
+impl Change {
+    /// The change a file gives, refused with the place of each member that
+    /// does not have its form.
+    pub fn read(value: Value) -> Result<Self> {
+        let error = match Self::deserialize(&value) {
+            Ok(change) => return Ok(change),
+            Err(error) => error,
+        };
+        fn check<'v, T: Deserialize<'v>>(path: String, value: &'v Value, faults: &mut Vec<Value>) {
+            if let Some((within, message)) = crate::data::fault::<T>(value) {
+                faults.push(json!({"path":path + &within,"message":message}));
+            }
+        }
+        fn each<'v, T: Deserialize<'v>>(path: String, value: &'v Value, faults: &mut Vec<Value>) {
+            match value.as_array() {
+                Some(items) => {
+                    for (n, item) in items.iter().enumerate() {
+                        check::<T>(format!("{path}/{n}"), item, faults);
+                    }
+                }
+                None => faults.push(json!({"path":path,"message":"a list is expected"})),
+            }
+        }
+        let mut faults = vec![];
+        let Some(members) = value.as_object() else {
+            return Err(Self::misformed(vec![
+                json!({"path":"","message":"an object is expected"}),
+            ]));
+        };
+        for name in ["base_hash", "actor", "reason"] {
+            if !members.contains_key(name) {
+                faults.push(json!({"path":"","message":format!("missing field `{name}`")}));
+            }
+        }
+        for (name, member) in members {
+            let path = format!("/{name}");
+            match name.as_str() {
+                "base_hash" | "actor" | "reason" => check::<String>(path, member, &mut faults),
+                "entries" => each::<Entry>(path, member, &mut faults),
+                "approve" => each::<Approve>(path, member, &mut faults),
+                "retire" | "add_issues" => each::<String>(path, member, &mut faults),
+                "modules" | "resolve_issues" => {
+                    check::<BTreeMap<String, String>>(path, member, &mut faults)
+                }
+                _ => faults.push(json!({"path":path,"message":"no member of a change"})),
+            }
+        }
+        if faults.is_empty() {
+            faults.push(json!({"path":"","message":error.to_string()}));
+        }
+        Err(Self::misformed(faults))
+    }
+    fn misformed(faults: Vec<Value>) -> anyhow::Error {
+        crate::data::Rejection(json!({"code":"invalid_change",
+            "message":format!("the change file does not have the form of a change, {CHANGE_FORM}: base_hash is summary.base_hash of spec registry check, a member that is not used is left out, and each of entries has all members of a record, as .arp/registry/records/<ID>.json"),
+            "diagnostics":faults}))
+        .into()
+    }
+}
 fn nonempty(s: &str) -> Result<()> {
-    ensure!(!s.trim().is_empty(), "empty required text");
+    ensure!(!crate::data::blank(s), "empty required text");
     Ok(())
 }
 fn slug(s: &str) -> bool {
@@ -417,7 +483,7 @@ mod tests {
                 .contains("explicit document scope")
         );
         assert!(
-            message(scoped(json!(["a", "a"]), json!({"a":[]}))).contains("explicit document scope"),
+            message(scoped(json!(["a", "a"]), json!({"a":[]}))).contains("names an issue twice"),
             "a repeated issue"
         );
         assert!(
@@ -452,6 +518,63 @@ mod tests {
         let mut c = serde_json::to_value(change(&r, json!({}))).unwrap();
         c["approvals"] = json!([]);
         assert!(serde_json::from_value::<Change>(c).is_err());
+    }
+
+    #[test]
+    fn a_change_of_another_form_is_refused_with_the_place_of_each_fault() {
+        let form = Change::read(serde_json::from_str(CHANGE_FORM).unwrap()).unwrap();
+        assert_eq!(form.approve[0].id, "SPEC-000001");
+        let faults = |mut members: Value| {
+            let mut value = json!({"base_hash":"a".repeat(64),"actor":"a","reason":"r"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .append(members.as_object_mut().unwrap());
+            let error = Change::read(value).err().unwrap();
+            let refusal = crate::data::rejection(&error).unwrap().clone();
+            assert_eq!(refusal["code"], "invalid_change");
+            assert!(refusal["message"].as_str().unwrap().contains(CHANGE_FORM));
+            refusal["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|fault| fault["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut incomplete = authored("new:req", "requirement");
+        incomplete.as_object_mut().unwrap().remove("condition");
+        let mut misplaced = authored("new:other", "requirement");
+        misplaced["acceptance"] = json!([1]);
+        assert_eq!(
+            faults(
+                json!({"approve":["REQ-000001"],"resolve_issues":["x"],"add_issues":{"x":"y"},
+                "entries":[authored("new:ok", "requirement"), incomplete, misplaced],"approvals":[]})
+            ),
+            [
+                "/add_issues",
+                "/approvals",
+                "/approve/0",
+                "/entries/1",
+                "/entries/2/acceptance/0",
+                "/resolve_issues"
+            ]
+        );
+        // What is missing is told beside what is wrong, and a file that is no
+        // object as that.
+        let refusal = |value: Value| {
+            let error = Change::read(value).err().unwrap();
+            crate::data::rejection(&error).unwrap()["diagnostics"].clone()
+        };
+        let missing = refusal(json!({"actor":"a","retire":"x"}));
+        assert_eq!(missing.as_array().unwrap().len(), 3, "{missing}");
+        assert!(
+            missing[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("base_hash")
+        );
+        assert_eq!(missing[2]["path"], "/retire");
+        assert_eq!(refusal(json!([1]))[0]["message"], "an object is expected");
     }
 
     #[test]

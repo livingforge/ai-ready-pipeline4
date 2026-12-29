@@ -1,7 +1,7 @@
 //! Read-only native text extraction with original byte and line locations.
 use crate::extraction::{CellKind, NewCell, Sheet, SheetBuilder};
 use anyhow::{Result, ensure};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::BTreeMap, ops::Range};
@@ -184,6 +184,14 @@ pub fn markdown(raw: &str) -> Result<Sheet> {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
+                    // The parser leaves out the indentation that makes the
+                    // first line code; the lines after it keep theirs.
+                    let range = match tag {
+                        Tag::CodeBlock(CodeBlockKind::Indented) => {
+                            text.starts[text.line(range.start) as usize - 1]..range.end
+                        }
+                        _ => range,
+                    };
                     let (kind, level) = match &tag {
                         Tag::Heading { level, .. } => ("heading", Some(*level as usize)),
                         Tag::Paragraph => ("paragraph", None),
@@ -536,6 +544,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 1), (3, 5), (6, 7), (8, 8), (9, 10)]
         );
+    }
+
+    #[test]
+    fn an_indented_code_block_keeps_the_indentation_of_its_first_line() {
+        let raw = "\u{feff}    aa\n      bb\n\n# h\n\n\t\tcc\n\tdd\n\n1. a\n\n       b\n";
+        let cells = read(&markdown(raw).unwrap());
+        let values: Vec<_> = cells.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "    aa\n      bb",
+                "# h",
+                "\t\tcc\n\tdd",
+                "1. a\n\n       b"
+            ]
+        );
+        assert_eq!(originals(raw, &cells), values);
+        assert_eq!(cells[0].position.byte_start, 3);
     }
 
     #[test]

@@ -166,7 +166,8 @@ impl<'a> Indexed<'a> {
             });
         let validator = &*VALIDATOR;
         if let Err(error) = validator.validate(&value) {
-            anyhow::bail!("model {}: {}", error.instance_path(), error);
+            let told = crate::data::Violation::of(&error, true, &|_| String::new());
+            anyhow::bail!("model {}: {}", told.path, told.message);
         }
         ensure!(
             model.schema_version == 1,
@@ -188,11 +189,15 @@ impl<'a> Indexed<'a> {
                 .or_insert_with(|| source.text.chars().collect());
             ensure!(
                 s.start < s.end && s.end <= chars.len(),
-                "invalid Unicode character span"
+                "invalid Unicode character span {}: the source holds {} characters",
+                quotation(s, source),
+                chars.len()
             );
             ensure!(
                 chars[s.start..s.end].iter().copied().eq(s.quote.chars()),
-                "evidence quote mismatch"
+                "evidence quote mismatch {}: the source reads {:?} there",
+                quotation(s, source),
+                chars[s.start..s.end].iter().take(80).collect::<String>()
             );
             let marks = coverage
                 .entry(source.id.as_str())
@@ -680,6 +685,25 @@ impl<'a> Indexed<'a> {
     }
 }
 
+/// Which quotation a refusal is of: its offsets, text and source.
+fn quotation(span: &Span, source: &Source) -> String {
+    format!(
+        "{}..{} quoting {:?} of source {} ({} {})",
+        span.start,
+        span.end,
+        span.quote.chars().take(80).collect::<String>(),
+        source.id,
+        source.document,
+        source
+            .context
+            .as_ref()
+            .map_or(source.location.clone(), |c| format!(
+                "{}!{}",
+                c.sheet, c.cell
+            ))
+    )
+}
+
 /// The document a warning names: the shortest `<document>: ` it starts with,
 /// which is the first such document in the order of the input's revisions.
 pub(crate) fn warning_document<'a>(input: &'a Input, warning: &str) -> Option<&'a String> {
@@ -782,11 +806,13 @@ mod tests {
             at(&source, 1, 1, "限"),
             at(&source, 2, 1, "限"),
         ] {
-            assert_eq!(
-                refusal(&input, &with(evidence.clone())),
-                "invalid Unicode character span",
-                "{evidence}"
+            let error = refusal(&input, &with(evidence.clone()));
+            let told = format!(
+                "invalid Unicode character span {}..{} quoting ",
+                evidence["start"], evidence["end"]
             );
+            assert!(error.starts_with(&told), "{error}");
+            assert!(error.ends_with("the source holds 3 characters"), "{error}");
         }
     }
 
@@ -811,11 +837,9 @@ mod tests {
         // Off by one character, and the UTF-8 byte offset of the quote: the
         // emoji takes four bytes, so it would start at 4.
         for evidence in [at(&source, 0, 2, "確認"), at(&source, 4, 6, "確認")] {
-            assert_eq!(
-                refusal(&input, &with(evidence.clone())),
-                "evidence quote mismatch",
-                "{evidence}"
-            );
+            let error = refusal(&input, &with(evidence.clone()));
+            assert!(error.starts_with("evidence quote mismatch "), "{error}");
+            assert!(error.contains("(doc /text): the source reads "), "{error}");
         }
         let unknown = json!({"source":id("doc", "/other"),"start":0,"end":1,"quote":"😀"});
         assert_eq!(refusal(&input, &with(unknown)), "unknown evidence source");

@@ -195,7 +195,10 @@ def analyze(rows, expect_skill=None):
             command = str(args.get("command") or "")
             if SHELL_WRITE.search(command):
                 shell_writes.append(command)
-            references.extend(_path(read) for read in SHELL_READ.findall(command))
+            for read in map(_path, SHELL_READ.findall(command)):
+                references.append(read)
+                if read.endswith("/SKILL.md"):
+                    skills.append(read.split("/", 1)[0])
             if ARP4.search(LOOKUP.sub("", command)):
                 text = output["text"]
                 failed = output["is_error"] or '"ok":false' in text.replace(" ", "")

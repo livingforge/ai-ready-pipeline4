@@ -1,5 +1,5 @@
 description = "In a clean folder holding only the skills, arp4 and three design documents already imported and adopted as extracted (parsed beforehand; no Git), revise a grid-paper table definition in four places: add a table to the table list inside a subsystem whose name is merged down its rows and renumber the tables after it across a section row, add a two-row index to the index definitions like the other two-row index, record a two-change version in the revision history like the other versions, and raise the cover's version; then write it back. The new rows have the merges and rules of their neighbours, and nothing else of the three documents changes."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 git = false
 setup = [["documents", "init"], ["documents", "import", "docs", "--adopt"]]
 check_case = "design-index-and-list-writeback"

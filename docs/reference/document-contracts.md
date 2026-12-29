@@ -418,12 +418,14 @@
 | <code>/properties/history/items</code> | <code>{}</code> |
 | <code>/properties/history/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/history/items/oneOf/0/properties/character_fonts</code> | <code>{"const":true,"description":"書式元の行の一部の文字に、先に documents values で付けたフォントも写す（Word・PowerPointのinsert_rowsのみ）。ない操作は、行を追加した後に文字に付けたフォントを写さない"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
 | <code>/properties/history/items/oneOf/0/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/history/items/oneOf/0/properties/style_above</code> | <code>{"const":true,"description":"書式元が挿入位置の上の行で、先の操作で追加した行である（insert_rowsのみ、style_rowsとは併用しない）。その行に後から付けた書式も写す"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/style_from</code> | <code>{"description":"書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる","maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/history/items/oneOf/0/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
 | <code>/properties/history/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
@@ -537,891 +539,16 @@
 | <code>/properties/sheets/additionalProperties/properties/visuals/additionalProperties/properties/text_key</code> | <code>{"type":"string"}</code> |
 | <code>/properties/structure_sha256</code> | <code>{"description":"要素メタデータの表の区分（どのセルがどの表に入るか）を決めた構造解釈の要約。documents status は現在のARPで再生した構造解釈と比べ、異なれば structure_outdated を返す","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 
-## edit-decisions
-
-| JSON Pointer | 制約 |
-| --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":[],"type":"object"}</code> |
-| <code>/properties/add</code> | <code>{"type":"object"}</code> |
-| <code>/properties/add/additionalProperties</code> | <code>{"additionalProperties":false,"required":["writeback","target","reason"],"type":"object"}</code> |
-| <code>/properties/add/additionalProperties/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target</code> | <code>{}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/0</code> | <code>{"additionalProperties":false,"required":["sheet","shape"],"type":"object"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/0/properties/shape</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/1</code> | <code>{"additionalProperties":false,"required":["sheet","cell"],"type":"object"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/1/properties/cell</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/2</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","column"],"type":"object"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/2/properties/column</code> | <code>{"description":"列。原本の列は列名、挿入した列は &lt;操作ID&gt;-&lt;番号&gt;","pattern":"^([A-Z]+&#124;[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$","type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/2/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/2/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","row"],"type":"object"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/row</code> | <code>{"description":"行。原本の行は行番号、挿入した行は &lt;操作ID&gt;-&lt;番号&gt;"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/row/anyOf/0</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/row/anyOf/1</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/add/additionalProperties/properties/target/anyOf/4</code> | <code>{"type":"null"}</code> |
-| <code>/properties/add/additionalProperties/properties/writeback</code> | <code>{"enum":["cell","formula","new_formula","operation","excluded","pending","shape"]}</code> |
-| <code>/properties/add/additionalProperties/properties/written_after</code> | <code>{"description":"new_formulaの数式が、この行・列・セルの操作の後のセルの位置で書かれていること。exportではこれより後の操作だけが参照を動かす","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations</code> | <code>{"type":"array"}</code> |
-| <code>/properties/excel_operations/items</code> | <code>{}</code> |
-| <code>/properties/excel_operations/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/style_from</code> | <code>{"description":"書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる","maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/0/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","asset","anchor"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor</code> | <code>{"additionalProperties":false,"required":["from","to"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/from</code> | <code>{"additionalProperties":false,"required":["cell"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/from/properties/cell</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/from/properties/col_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/from/properties/row_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/to</code> | <code>{"additionalProperties":false,"required":["cell"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/to/properties/cell</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/to/properties/col_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/anchor/properties/to/properties/row_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/kind</code> | <code>{"const":"add_image"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","properties"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/kind</code> | <code>{"const":"update_shape"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3/properties/kind</code> | <code>{"const":"delete_shape"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","shape_type","properties"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/kind</code> | <code>{"const":"add_shape"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/shape_type</code> | <code>{"enum":["rectangle","rounded_rectangle","ellipse","textbox","line"]}</code> |
-| <code>/properties/excel_operations/items/oneOf/4/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","asset","properties"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/asset</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/asset/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/asset/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/asset/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/kind</code> | <code>{"enum":["add_picture","replace_picture"]}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":0,"required":[],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/5/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","begin","end","connector_type"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/begin</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/begin/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/begin/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/connector_type</code> | <code>{"enum":["straight","elbow","curve"]}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/end</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/end/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/end/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/kind</code> | <code>{"const":"add_connector"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/6/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/kind</code> | <code>{"const":"move_columns"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/to</code> | <code>{"maximum":16384,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/excel_operations/items/oneOf/7/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/move</code> | <code>{"type":"object"}</code> |
-| <code>/properties/move/additionalProperties</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/remove</code> | <code>{"type":"object"}</code> |
-| <code>/properties/remove/additionalProperties</code> | <code>{"minLength":1,"type":"string"}</code> |
-
-## edit-plan
-
-| JSON Pointer | 制約 |
-| --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","base","content","decisions","changes","unresolved","mappings"],"type":"object"}</code> |
-| <code>/properties/base</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
-| <code>/properties/changes</code> | <code>{"type":"array"}</code> |
-| <code>/properties/changes/items</code> | <code>{"type":"object"}</code> |
-| <code>/properties/content</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
-| <code>/properties/decisions</code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":[],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add</code> | <code>{"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties</code> | <code>{"additionalProperties":false,"required":["writeback","target","reason"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target</code> | <code>{}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/0</code> | <code>{"additionalProperties":false,"required":["sheet","shape"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/0/properties/shape</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/1</code> | <code>{"additionalProperties":false,"required":["sheet","cell"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/1/properties/cell</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/2</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","column"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/2/properties/column</code> | <code>{"description":"列。原本の列は列名、挿入した列は &lt;操作ID&gt;-&lt;番号&gt;","pattern":"^([A-Z]+&#124;[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$","type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/2/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/2/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","row"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/row</code> | <code>{"description":"行。原本の行は行番号、挿入した行は &lt;操作ID&gt;-&lt;番号&gt;"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/row/anyOf/0</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/row/anyOf/1</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/target/anyOf/4</code> | <code>{"type":"null"}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/writeback</code> | <code>{"enum":["cell","formula","new_formula","operation","excluded","pending","shape"]}</code> |
-| <code>/properties/decisions/properties/add/additionalProperties/properties/written_after</code> | <code>{"description":"new_formulaの数式が、この行・列・セルの操作の後のセルの位置で書かれていること。exportではこれより後の操作だけが参照を動かす","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations</code> | <code>{"type":"array"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items</code> | <code>{}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/style_from</code> | <code>{"description":"書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる","maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/0/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","asset","anchor"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/anchor</code> | <code>{"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/asset</code> | <code>{"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/kind</code> | <code>{"const":"add_image"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","properties"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/kind</code> | <code>{"const":"update_shape"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3/properties/kind</code> | <code>{"const":"delete_shape"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","shape_type","properties"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/kind</code> | <code>{"const":"add_shape"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/shape_type</code> | <code>{"enum":["rectangle","rounded_rectangle","ellipse","textbox","line"]}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/4/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","asset","properties"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/asset</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/asset/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/asset/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/asset/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/kind</code> | <code>{"enum":["add_picture","replace_picture"]}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":0,"required":[],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/5/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","begin","end","connector_type"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/begin</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/begin/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/begin/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/connector_type</code> | <code>{"enum":["straight","elbow","curve"]}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/end</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/end/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/end/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/kind</code> | <code>{"const":"add_connector"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/6/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/kind</code> | <code>{"const":"move_columns"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/excel_operations/items/oneOf/7/properties/to</code> | <code>{"maximum":16384,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/decisions/properties/move</code> | <code>{"type":"object"}</code> |
-| <code>/properties/decisions/properties/move/additionalProperties</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/decisions/properties/remove</code> | <code>{"type":"object"}</code> |
-| <code>/properties/decisions/properties/remove/additionalProperties</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings</code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version","entries","omissions","operations"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries</code> | <code>{"type":"array"}</code> |
-| <code>/properties/mappings/properties/entries/items</code> | <code>{"additionalProperties":false,"required":["page","block","field","reason","writeback","target"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/field</code> | <code>{"type":["string","null"]}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/position</code> | <code>{"additionalProperties":false,"required":["row","column","type"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/position/properties/column</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/position/properties/row</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/position/properties/type</code> | <code>{"enum":["string","number","boolean","null"]}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/reason</code> | <code>{"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target</code> | <code>{}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/0</code> | <code>{"additionalProperties":false,"required":["sheet","shape"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/0/properties/shape</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/1</code> | <code>{"additionalProperties":false,"required":["sheet","cell"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/1/properties/cell</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/2</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","column"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/2/properties/column</code> | <code>{"description":"列。原本の列は列名、挿入した列は &lt;操作ID&gt;-&lt;番号&gt;","pattern":"^([A-Z]+&#124;[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*)$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/2/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/2/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3</code> | <code>{"additionalProperties":false,"required":["sheet","insertion","offset","row"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/insertion</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/row</code> | <code>{"description":"行。原本の行は行番号、挿入した行は &lt;操作ID&gt;-&lt;番号&gt;"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/row/anyOf/0</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/row/anyOf/1</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[1-9][0-9]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/target/anyOf/4</code> | <code>{"type":"null"}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/writeback</code> | <code>{"enum":["cell","formula","new_formula","operation","excluded","pending","shape"]}</code> |
-| <code>/properties/mappings/properties/entries/items/properties/written_after</code> | <code>{"description":"new_formulaの数式が、この行・列・セルの操作の後のセルの位置で書かれていること。exportではこれより後の操作だけが参照を動かす","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/omissions</code> | <code>{"type":"array"}</code> |
-| <code>/properties/mappings/properties/omissions/items</code> | <code>{"additionalProperties":false,"required":["target","reason"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/omissions/items/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/omissions/items/properties/target</code> | <code>{"additionalProperties":false,"required":["sheet","cell"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/omissions/items/properties/target/properties/cell</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/omissions/items/properties/target/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations</code> | <code>{"type":"array"}</code> |
-| <code>/properties/mappings/properties/operations/items</code> | <code>{}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/style_from</code> | <code>{"description":"書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる","maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/0/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","properties"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/kind</code> | <code>{"const":"update_shape"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/1/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2/properties/kind</code> | <code>{"const":"delete_shape"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/2/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","shape_type","properties"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/kind</code> | <code>{"const":"add_shape"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/shape_type</code> | <code>{"enum":["rectangle","rounded_rectangle","ellipse","textbox","line"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/3/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","asset","properties"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/asset</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/asset/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/asset/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/asset/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/kind</code> | <code>{"enum":["add_picture","replace_picture"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":0,"required":[],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/4/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","name","begin","end","connector_type"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/begin</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/begin/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/begin/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/connector_type</code> | <code>{"enum":["straight","elbow","curve"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/end</code> | <code>{"additionalProperties":false,"required":["name","site"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/end/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/end/properties/site</code> | <code>{"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/kind</code> | <code>{"const":"add_connector"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties</code> | <code>{"additionalProperties":false,"minProperties":1,"required":[],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/fill</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/fill/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/fill/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/fill/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/font_size</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/font_size/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/font_size/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/font_size/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/height</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/height/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/height/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/height/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/left</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/left/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/left/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/left/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line_weight</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line_weight/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line_weight/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/line_weight/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/rotation</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/rotation/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/rotation/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/rotation/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/text</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/text/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/text/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/text/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/top</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/top/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/top/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/top/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/width</code> | <code>{"additionalProperties":false,"required":["page","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/width/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/width/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/properties/properties/width/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/5/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","from"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/after</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/before</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/from</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/kind</code> | <code>{"const":"insert_slide"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/oneOf/0</code> | <code>{"required":["after"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/6/oneOf/1</code> | <code>{"required":["before"]}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/7</code> | <code>{"additionalProperties":false,"required":["id","reason","kind","slide"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/7/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/7/properties/kind</code> | <code>{"const":"delete_slide"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/7/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/7/properties/slide</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8</code> | <code>{"additionalProperties":false,"required":["id","sheet","reason","kind","at","count","to"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/kind</code> | <code>{"const":"move_columns"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/to</code> | <code>{"maximum":16384,"minimum":1,"type":"integer"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/8/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9</code> | <code>{"additionalProperties":false,"description":"Excelの空のワークシートを追加する（documents sheets add）。after・beforeがなければ最後に置く","not":{"required":["after","before"]},"required":["id","reason","kind","name"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/kind</code> | <code>{"const":"add_sheet"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/9/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10</code> | <code>{"additionalProperties":false,"description":"Excelのワークシートを複製する（documents sheets copy）。コピー元を指す数式・入力規則・条件付き書式・名前はコピーを指す","not":{"required":["after","before"]},"required":["id","reason","kind","name","from"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/after</code> | <code>{"description":"このシートの後に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/before</code> | <code>{"description":"このシートの前に置く","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/from</code> | <code>{"description":"コピー元の原本のワークシート","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/kind</code> | <code>{"const":"copy_sheet"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/name</code> | <code>{"description":"新しいシートの名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートと重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/10/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/11</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートを削除する（documents sheets delete）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は #REF! になる","required":["id","reason","kind","sheet"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/11/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/11/properties/kind</code> | <code>{"const":"delete_sheet"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/11/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/11/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12</code> | <code>{"additionalProperties":false,"description":"Excelの原本のワークシートの名前を変える（documents sheets rename）。exportではほかの編集の後に行い、そのシートを指す数式・入力規則・条件付き書式・グラフの系列・名前は新しい名前を指す。ほかの操作は原本の名前でシートを指す","required":["id","reason","kind","sheet","name"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12/properties/kind</code> | <code>{"const":"rename_sheet"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12/properties/name</code> | <code>{"description":"新しい名前（31文字まで、: \\ / ? * [ ] を含まず、ほかのシートや操作が付ける名前と重ならない）","maxLength":31,"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/operations/items/oneOf/12/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
-| <code>/properties/mappings/properties/schema_version</code> | <code>{"const":"1"}</code> |
-| <code>/properties/mappings/properties/tables</code> | <code>{"type":"array"}</code> |
-| <code>/properties/mappings/properties/tables/items</code> | <code>{"additionalProperties":false,"required":["page","block","columns","references"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/columns</code> | <code>{"minItems":1,"type":"array","uniqueItems":true}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/columns/items</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/page</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references</code> | <code>{"type":"array"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references/items</code> | <code>{"additionalProperties":false,"required":["row","column","block","field"],"type":"object"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references/items/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references/items/properties/column</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references/items/properties/field</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/mappings/properties/tables/items/properties/references/items/properties/row</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
-| <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
-| <code>/properties/unresolved</code> | <code>{"type":"array"}</code> |
-| <code>/properties/unresolved/items</code> | <code>{"type":"object"}</code> |
-
 ## edit-steps
 
 | JSON Pointer | 制約 |
 | --- | --- |
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"1つの文書への編集コマンドを順に実行する手順。すべての手順が通ったときだけ記録し、途中で拒否されたら何も残さない","required":["steps"],"title":"documents edit --steps の手順書","type":"object"}</code> |
 | <code>/properties/steps</code> | <code>{"description":"上から順に実行する手順","maxItems":100,"minItems":1,"type":"array"}</code> |
-| <code>/properties/steps/items</code> | <code>{"description":"1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・dry_run・base は手順に書かない。値に $&lt;手順の番号&gt;.&lt;応答のメンバー&gt;（$1.table.range など。メンバー名は英字で始まる）と書くと、前の手順の応答の値に置き換わる。$100 や $1.50 はそのままの文字になる","if":{"properties":{"command":{"pattern":"(^&#124;\\s)values\\s*$"}},"required":["command"]},"required":["command","reason"],"then":{"required":["edits"]},"type":"object"}</code> |
+| <code>/properties/steps/items</code> | <code>{"description":"1つの編集コマンド。command 以外のメンバーはそのコマンドのオプション（--style-from は style_from、フラグは true、繰り返すオプションはリスト）。document・proposal・adopted・dry_run・base は手順に書かない。数値は書いたとおりの文字でオプションに渡る。値に $&lt;手順の番号&gt;.&lt;応答のメンバー&gt;（$1.table.range など。メンバー名は英字で始まる）と書くと、前の手順の応答の値に置き換わる。$100 や $1.50 はそのままの文字になる","if":{"properties":{"command":{"pattern":"(^&#124;\\s)values\\s*$"}},"required":["command"]},"required":["command","reason"],"then":{"required":["edits"]},"type":"object"}</code> |
 | <code>/properties/steps/items/properties/actor</code> | <code>{"description":"command が values のときの編集者名。省略時は documents edit","minLength":1,"type":"string"}</code> |
 | <code>/properties/steps/items/properties/command</code> | <code>{"description":"documents の後に続くコマンド名。rows insert、format、drawings add、tables add、values など","minLength":1,"type":"string"}</code> |
-| <code>/properties/steps/items/properties/edits</code> | <code>{"description":"command が values のときの編集（必須）。documents values の要求の edits と同じ形。base と source_sha256 は、前の手順までを反映した文書から自動で入る","minItems":1,"type":"array"}</code> |
+| <code>/properties/steps/items/properties/edits</code> | <code>{"description":"command が values のときの編集（必須）。documents values の要求の edits と同じ形で、シートは各editに書く。前の手順の応答を参照できるのは sheet・cell・shape・element だけで、before・after は書いたとおりの値になる。base と source_sha256 は、前の手順までを反映した文書から自動で入る","minItems":1,"type":"array"}</code> |
 | <code>/properties/steps/items/properties/reason</code> | <code>{"description":"この手順の理由","minLength":1,"type":"string"}</code> |
 
 ## export-confirmation
@@ -1818,7 +945,7 @@
 | <code>/properties/sheets/items/properties/state</code> | <code>{"type":"string"}</code> |
 | <code>/properties/sheets/items/properties/styles</code> | <code>{"description":"セルが番号で参照する書式。同じ書式は1つにまとめる","type":"array"}</code> |
 | <code>/properties/sheets/items/properties/styles/items</code> | <code>{"additionalProperties":false,"required":["bold","fill","border"],"type":"object"}</code> |
-| <code>/properties/sheets/items/properties/styles/items/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/items/properties/styles/items/properties/bold</code> | <code>{"description":"The text is bold: the format of its cell is, or every run of the text. With partial.bold, only the characters that names are.","type":"boolean"}</code> |
 | <code>/properties/sheets/items/properties/styles/items/properties/border</code> | <code>{"description":"Excel border number; 0 when the border draws no side. Equal numbers are the same border.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/styles/items/properties/fill</code> | <code>{"description":"Fill behind the text: an Excel fill number, 0 when the fill paints nothing (equal numbers are the same fill); for a Word table cell 1 when shaded, otherwise 0.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/styles/items/properties/highlight</code> | <code>{"description":"Every run of the text is highlighted (Word and PowerPoint). Absent when not.","type":"boolean"}</code> |
@@ -1906,7 +1033,7 @@
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/line_start</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style</code> | <code>{"additionalProperties":false,"required":["bold","fill","border"],"type":"object"}</code> |
-| <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/bold</code> | <code>{"description":"The text is bold: the format of its cell is, or every run of the text. With partial.bold, only the characters that names are.","type":"boolean"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/border</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/fill</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/highlight</code> | <code>{"description":"Every run of the text is highlighted (Word and PowerPoint). Absent when not.","type":"boolean"}</code> |
@@ -2112,7 +1239,7 @@
 | <code>/properties/sheets/items/properties/cell_font/properties/size/anyOf/1</code> | <code>{"const":"mixed"}</code> |
 | <code>/properties/sheets/items/properties/cell_font/properties/size/anyOf/2</code> | <code>{"type":"null"}</code> |
 | <code>/properties/sheets/items/properties/cell_style</code> | <code>{"additionalProperties":false,"description":"style を持たないセルの書式（最も多くのセルが持つもの）。多くのセルが書式を持たないシートでは持たない","required":["bold","fill","border"],"type":"object"}</code> |
-| <code>/properties/sheets/items/properties/cell_style/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/items/properties/cell_style/properties/bold</code> | <code>{"description":"The text is bold: the format of its cell is, or every run of the text. With partial.bold, only the characters that names are.","type":"boolean"}</code> |
 | <code>/properties/sheets/items/properties/cell_style/properties/border</code> | <code>{"description":"Excel border number; 0 when the border draws no side. Equal numbers are the same border.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cell_style/properties/fill</code> | <code>{"description":"Fill behind the text: an Excel fill number, 0 when the fill paints nothing (equal numbers are the same fill); for a Word table cell 1 when shaded, otherwise 0.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cell_style/properties/highlight</code> | <code>{"description":"Every run of the text is highlighted (Word and PowerPoint). Absent when not.","type":"boolean"}</code> |
@@ -2178,7 +1305,7 @@
 | <code>/properties/sheets/items/properties/cells/items/properties/position/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style</code> | <code>{"description":"シートの cell_style と異なるときだけ持つ。cell_style のあるシートで書式を持たないセルは null"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0</code> | <code>{"additionalProperties":false,"required":["bold","fill","border"],"type":"object"}</code> |
-| <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0/properties/bold</code> | <code>{"description":"The text is bold: the format of its cell is, or every run of the text. With partial.bold, only the characters that names are.","type":"boolean"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0/properties/border</code> | <code>{"description":"Excel border number; 0 when the border draws no side. Equal numbers are the same border.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0/properties/fill</code> | <code>{"description":"Fill behind the text: an Excel fill number, 0 when the fill paints nothing (equal numbers are the same fill); for a Word table cell 1 when shaded, otherwise 0.","minimum":0,"type":"integer"}</code> |
 | <code>/properties/sheets/items/properties/cells/items/properties/style/anyOf/0/properties/highlight</code> | <code>{"description":"Every run of the text is highlighted (Word and PowerPoint). Absent when not.","type":"boolean"}</code> |
@@ -2449,7 +1576,7 @@
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/line_start</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/position/properties/record</code> | <code>{"minimum":1,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style</code> | <code>{"additionalProperties":false,"required":["bold","fill","border"],"type":"object"}</code> |
-| <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/bold</code> | <code>{"type":"boolean"}</code> |
+| <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/bold</code> | <code>{"description":"The text is bold: the format of its cell is, or every run of the text. With partial.bold, only the characters that names are.","type":"boolean"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/border</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/fill</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/slide_layouts/items/properties/cells/items/properties/style/properties/highlight</code> | <code>{"description":"Every run of the text is highlighted (Word and PowerPoint). Absent when not.","type":"boolean"}</code> |
@@ -2517,6 +1644,27 @@
 | JSON Pointer | 制約 |
 | --- | --- |
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"required":["schema_version"],"type":"object"}</code> |
+| <code>/properties/deleted_values</code> | <code>{"description":"行・列・セル・Excelのシートの未適用の削除で本文から除いた値のうち、原本の値・数式・フォントと違うもの（documents valuesの編集、挿入した行・列の値など。シートの削除では原本のセルのものだけ）。documents operations removeで削除を取り消すと、原本の値で戻したセルにこれを入れ直す。操作の取り消しか原本への反映（apply）でなくなる。Left out when empty.","type":"array"}</code> |
+| <code>/properties/deleted_values/items</code> | <code>{"additionalProperties":false,"required":["operation","sheet","values"],"type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/operation</code> | <code>{"description":"削除の操作のID","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/sheet</code> | <code>{"description":"削除したセルのシート名、Word・PowerPointのページ名","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items</code> | <code>{}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/0</code> | <code>{"additionalProperties":false,"description":"セルの値","required":["row","column","value"],"type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/0/properties/column</code> | <code>{"description":"列のキー（B、&lt;操作ID&gt;-1）","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/0/properties/font</code> | <code>{"description":"原本と違うときのフォント（layoutのfontsと同じ表記）","type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/0/properties/row</code> | <code>{"description":"行のキー（r4、&lt;操作ID&gt;-1）","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/0/properties/value</code> | <code>{"type":["string","number","boolean","null"]}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1</code> | <code>{"additionalProperties":false,"description":"セルの数式","required":["row","column","formula"],"type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1/properties/column</code> | <code>{"description":"列のキー（B、&lt;操作ID&gt;-1）","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1/properties/font</code> | <code>{"description":"原本と違うときのフォント（layoutのfontsと同じ表記）","type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1/properties/formula</code> | <code>{"pattern":"^=","type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1/properties/row</code> | <code>{"description":"行のキー（r4、&lt;操作ID&gt;-1）","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/1/properties/written_after</code> | <code>{"description":"数式の番地をどの操作の後の位置で書いたか。ない数式は原本の位置で書いたもの","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/2</code> | <code>{"additionalProperties":false,"description":"Excel図形の文字","required":["shape","text"],"type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/2/properties/font</code> | <code>{"description":"原本と違うときのフォント（layoutのfontsと同じ表記）","type":"object"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/2/properties/shape</code> | <code>{"description":"本文での図形のキー（shape-&lt;番号&gt;）","minLength":1,"type":"string"}</code> |
+| <code>/properties/deleted_values/items/properties/values/items/oneOf/2/properties/text</code> | <code>{"type":"string"}</code> |
 | <code>/properties/entries</code> | <code>{"description":"Only entries that differ from those derived from the extraction. Document management derives one entry per cell, formula and page block, and an entry here with the same page, block and field replaces it. Left out when empty.","type":"array"}</code> |
 | <code>/properties/entries/items</code> | <code>{"additionalProperties":false,"required":["page","block","field","reason","writeback","target"],"type":"object"}</code> |
 | <code>/properties/entries/items/properties/block</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
@@ -2568,7 +1716,7 @@
 | <code>/properties/operations/items/oneOf/0/properties/anchor/properties/to/properties/cell</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/anchor/properties/to/properties/col_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/anchor/properties/to/properties/row_offset</code> | <code>{"minimum":0,"type":"integer"}</code> |
-| <code>/properties/operations/items/oneOf/0/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/0/properties/asset</code> | <code>{"pattern":"^assets/[^\\\\]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/kind</code> | <code>{"const":"add_image"}</code> |
 | <code>/properties/operations/items/oneOf/0/properties/name</code> | <code>{"minLength":1,"type":"string"}</code> |
@@ -2656,6 +1804,7 @@
 | <code>/properties/operations/items/oneOf/3/anyOf/13</code> | <code>{"required":["number_format"]}</code> |
 | <code>/properties/operations/items/oneOf/3/anyOf/14</code> | <code>{"required":["borders"]}</code> |
 | <code>/properties/operations/items/oneOf/4</code> | <code>{"additionalProperties":false,"description":"Excelのセル範囲の書式と結合を、同じシートの別の場所へ写す（documents cells copy。値と数式は同時に記録するvalue_editsが写す）。範囲と写し先の左上のセルは、それより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","to"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/4/properties/formats_only</code> | <code>{"const":true,"description":"書式・結合・条件付き書式だけを写し、写し先のリンク・メモ・入力規則を残す（documents cells copy --formats-only）。省略時はリンク・メモ・入力規則も写し、写し先のものを置き換える"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/kind</code> | <code>{"const":"copy_cells"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
@@ -2663,6 +1812,7 @@
 | <code>/properties/operations/items/oneOf/4/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/4/properties/to</code> | <code>{"description":"写し先の左上のセル","pattern":"^[A-Z]{1,3}[1-9][0-9]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5</code> | <code>{"additionalProperties":false,"description":"セル範囲にリンクを付ける（documents links set）。範囲のリンクは置き換える。locationはブック内の場所（シート!セルまたは名前）、urlは外部のURL。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range"],"type":"object"}</code> |
+| <code>/properties/operations/items/oneOf/5/properties/display</code> | <code>{"description":"リンクと一緒にブックが持つ文字（セルには表示されない。documents rows move が元のリンクの文字を記録する）","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/keep_format</code> | <code>{"description":"trueはセルの書式を変えない（リンクの青い下線を付けない。documents rows move が記録する）","type":"boolean"}</code> |
 | <code>/properties/operations/items/oneOf/5/properties/kind</code> | <code>{"const":"set_link"}</code> |
@@ -2701,7 +1851,7 @@
 | <code>/properties/operations/items/oneOf/9/properties/range</code> | <code>{"pattern":"^[A-Z]{1,3}[1-9][0-9]*(:[A-Z]{1,3}[1-9][0-9]*)?$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/9/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
-| <code>/properties/operations/items/oneOf/9/properties/style</code> | <code>{"description":"Excelのテーブルスタイル名（TableStyleMedium2 など）、または none。省略時は TableStyleMedium2","pattern":"^(none&#124;TableStyle(Light&#124;Medium&#124;Dark)[0-9]+)$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/9/properties/style</code> | <code>{"description":"Excelのテーブルスタイル名（TableStyleMedium2 など）、または none。省略時は TableStyleMedium2","pattern":"^(none&#124;TableStyle(Light([1-9]&#124;1[0-9]&#124;2[01])&#124;Medium([1-9]&#124;1[0-9]&#124;2[0-8])&#124;Dark([1-9]&#124;1[01])))$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/10</code> | <code>{"additionalProperties":false,"description":"セル範囲に入力規則を付ける（documents validations set）。範囲の既存の入力規則は範囲から外す。範囲はそれより前に記録した行・列の操作の後の番地で、後に記録した行・列の操作ではセルと一緒に移動する。exportの最後に出力へ当てる","required":["id","sheet","reason","kind","range","rule"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/10/properties/kind</code> | <code>{"const":"set_validation"}</code> |
@@ -2772,7 +1922,7 @@
 | <code>/properties/operations/items/oneOf/14/anyOf/1</code> | <code>{"required":["placement"]}</code> |
 | <code>/properties/operations/items/oneOf/14/anyOf/2</code> | <code>{"required":["size"]}</code> |
 | <code>/properties/operations/items/oneOf/15</code> | <code>{"additionalProperties":false,"description":"Excelの原本の画像が表示する画像を差し替える（documents images replace）。位置・大きさ・トリミング・回転は保ち、差し替え前の画像の読み取りは本文から除く。画像はIDで指すので、前後に記録した行・列の操作で変わらない。行・列の削除と一緒に削除された画像には書き込まない","required":["id","sheet","reason","kind","drawing","asset"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/15/properties/asset</code> | <code>{"description":"画像が新しく表示するPNG（文書フォルダのassets/）","pattern":"^assets/[A-Za-z0-9._/-]+$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/15/properties/asset</code> | <code>{"description":"画像が新しく表示するPNG（文書フォルダのassets/）","pattern":"^assets/[^\\\\]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/15/properties/drawing</code> | <code>{"description":"抽出のdrawingsにある図形・画像のID（&lt;drawing part&gt;#&lt;cNvPr id&gt;）","pattern":"^xl/drawings/[^#]+#[0-9]+$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/15/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/15/properties/kind</code> | <code>{"const":"replace_image"}</code> |
@@ -2786,12 +1936,14 @@
 | <code>/properties/operations/items/oneOf/16/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/17</code> | <code>{"additionalProperties":false,"description":"Excelの行・列、またはWord・PowerPoint・HTMLの段落と表の行を挿入・削除する（documents rows insert&#124;delete、documents columns insert&#124;delete）","required":["id","sheet","reason","kind","at","count"],"type":"object"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/at</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/character_fonts</code> | <code>{"const":true,"description":"書式元の行の一部の文字に、先に documents values で付けたフォントも写す（Word・PowerPointのinsert_rowsのみ）。ない操作は、行を追加した後に文字に付けたフォントを写さない"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/count</code> | <code>{"maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/kind</code> | <code>{"enum":["insert_rows","delete_rows","insert_columns","delete_columns"]}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/merges</code> | <code>{"const":true,"description":"書式元の行の内側にある結合を、追加した行の各組にも作る（insert_rowsのみ、style_fromが必要）。Excelの「コピーしたセルの挿入」と同じ"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/sheet</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/17/properties/style_above</code> | <code>{"const":true,"description":"書式元が挿入位置の上の行で、先の操作で追加した行である（insert_rowsのみ、style_rowsとは併用しない）。その行に後から付けた書式も写す"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/style_from</code> | <code>{"description":"書式元にする原本の行（insert_rowsのみ）。Excelで省略した行は書式を写さず、空の行と同じになる","maximum":1048576,"minimum":1,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/style_rows</code> | <code>{"description":"style_fromから続けて書式元にする行数（insert_rowsのみ、省略時1）。追加するn番目の行は(n mod style_rows)番目の書式元の行の書式を写す。countはstyle_rowsの倍数","maximum":1048576,"minimum":2,"type":"integer"}</code> |
 | <code>/properties/operations/items/oneOf/17/properties/vba_unchanged</code> | <code>{"const":true,"description":"VBAプロジェクトを持つブックで、VBAコード内のセル番地を書き換えない（Excelも書き換えない）ことを、マクロを確認した人が了承した（documents rows&#124;columns の --vba-unchanged）。VBAプロジェクトを持つブックの行・列操作に必要"}</code> |
@@ -2874,7 +2026,7 @@
 | <code>/properties/operations/items/oneOf/25/properties/shape</code> | <code>{"description":"図形の抽出ID（&lt;スライド部品&gt;#&lt;cNvPr id&gt;）、または図形を追加した操作のID","minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/25/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26</code> | <code>{"additionalProperties":false,"description":"文書フォルダのassetsのPNG画像を追加する","required":["id","kind","slide","reason","name","asset","properties"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/26/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/26/properties/asset</code> | <code>{"pattern":"^assets/[^\\\\]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/description</code> | <code>{"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/kind</code> | <code>{"const":"add_picture"}</code> |
@@ -2892,7 +2044,7 @@
 | <code>/properties/operations/items/oneOf/26/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/26/properties/slide</code> | <code>{"description":"slide-N、またはスライド操作が追加したスライドの操作ID","minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/27</code> | <code>{"additionalProperties":false,"description":"画像の位置・大きさを保ったまま別のPNG画像にする","required":["id","kind","slide","reason","shape","asset"],"type":"object"}</code> |
-| <code>/properties/operations/items/oneOf/27/properties/asset</code> | <code>{"pattern":"^assets/[A-Za-z0-9._/-]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
+| <code>/properties/operations/items/oneOf/27/properties/asset</code> | <code>{"pattern":"^assets/[^\\\\]+\\.[Pp][Nn][Gg]$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/27/properties/id</code> | <code>{"pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/27/properties/kind</code> | <code>{"const":"replace_picture"}</code> |
 | <code>/properties/operations/items/oneOf/27/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
@@ -2950,7 +2102,7 @@
 | <code>/properties/operations/items/oneOf/33/properties/reason</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/operations/items/oneOf/33/properties/sheet</code> | <code>{"description":"原本のワークシートの名前","minLength":1,"type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
-| <code>/properties/value_edits</code> | <code>{"description":"documents valuesで保存した値・フォントの編集要求の記録。保存順に、要求のactor・reasonと、値かフォントを変えたeditを持つ。現在と同じ値・フォントを与えるeditは記録しない。原本へ反映（apply）すると新しい版には引き継がない。Left out when empty.","type":"array"}</code> |
+| <code>/properties/value_edits</code> | <code>{"description":"documents valuesで保存した値・フォントの編集要求の記録。保存順に、要求のactor・reasonと、値かフォントを変えたeditを持つ。現在と同じ値・フォントを与えるeditは記録しない（同じ文字列でも、written_afterが変わって別のセルを読む数式は記録する）。原本へ反映（apply）すると新しい版には引き継がない。Left out when empty.","type":"array"}</code> |
 | <code>/properties/value_edits/items</code> | <code>{"additionalProperties":false,"required":["actor","reason","edits"],"type":"object"}</code> |
 | <code>/properties/value_edits/items/properties/actor</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/edits</code> | <code>{"minItems":1,"type":"array"}</code> |
@@ -2995,7 +2147,7 @@
 | <code>/properties/value_edits/items/properties/edits/items/allOf/1</code> | <code>{}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/allOf/1/anyOf/0</code> | <code>{"required":["before","after"]}</code> |
 | <code>/properties/value_edits/items/properties/edits/items/allOf/1/anyOf/1</code> | <code>{"required":["font"]}</code> |
-| <code>/properties/value_edits/items/properties/operation</code> | <code>{"description":"この編集を自分の一部として記録した行の挿入のID（rows insert --renumber）。documents operations removeでその挿入を取り消すと、編集も元の値に戻る","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
+| <code>/properties/value_edits/items/properties/operation</code> | <code>{"description":"この編集を自分の一部として記録した操作のID（行の挿入のrows insert --renumberと、cells copy）。documents operations removeでその操作を取り消すと、編集も元の値に戻る","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_-]*$","type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/reason</code> | <code>{"pattern":"\\S","type":"string"}</code> |
 | <code>/properties/value_edits/items/properties/request</code> | <code>{"description":"受け取った要求全体のハッシュ。応答が届かずに同じ要求が送り直されたことの判定に使う（記録するeditは、読み替えたシート・番地を持ち、変更のないeditを省くため）。ほかのコマンドが記録した編集と、操作の取り消しでeditを除いた記録にはない","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 
@@ -3012,18 +2164,20 @@
 
 | JSON Pointer | 制約 |
 | --- | --- |
-| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"One line of the operation log, .arp/log/operations-&lt;year&gt;-&lt;month&gt;.jsonl: a command that changed the project's documents, a structure interpretation, a workflow run, the registry or the skills installed in it, written when the command ended. Reading commands and --dry-run are not recorded. documents log lists the records.","required":["schema_version","id","at","version","command","arguments","session","session_source","outcome","milliseconds"],"type":"object"}</code> |
-| <code>/properties/actor</code> | <code>{"description":"Who the command was run for: the value of --reviewer, --actor or --approved-by, or else of the ARP4_ACTOR environment variable.","minLength":1,"type":"string"}</code> |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"One line of the operation log, .arp/log/operations-&lt;year&gt;-&lt;month&gt;.jsonl: a command that changed the project's documents, a structure interpretation, a workflow run, the registry or the skills installed in it, written when the command ended, or once it is found to have been killed. Reading commands and --dry-run are not recorded. documents log lists the records.","required":["schema_version","id","at","version","command","arguments","session","session_source","outcome"],"type":"object"}</code> |
+| <code>/properties/actor</code> | <code>{"description":"Who the command was run for: the value of --reviewer, --actor or --approved-by, or else the actor of the file the command was given (the request of documents values, the first step of documents edit that names one, the change of spec registry apply, the catalog of spec registry init and spec semantic finalize --registry) or the reviewer the export recorded for documents apply, or else the value of the ARP4_ACTOR environment variable.","minLength":1,"type":"string"}</code> |
 | <code>/properties/arguments</code> | <code>{"description":"The command line after the program's name; an argument over 500 characters is cut there and ends with an ellipsis. The value of an option that carries text (--text, --formula, --value1, --value2, --tooltip, --description, --list, --prompt, --prompt-title, --error, --error-title, --json, --arg) is replaced by its length and the start of its SHA-256, and the value of --url by its scheme and host. Passwords are read from standard input and are never here.","type":"array"}</code> |
 | <code>/properties/arguments/items</code> | <code>{"type":"string"}</code> |
-| <code>/properties/at</code> | <code>{"description":"When the command ended, in UTC to the second.","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$","type":"string"}</code> |
+| <code>/properties/at</code> | <code>{"description":"When the command ended, in UTC to the second; when it began, where the outcome is interrupted, as its end is not known.","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$","type":"string"}</code> |
 | <code>/properties/code</code> | <code>{"description":"The code of the refusal.","minLength":1,"type":"string"}</code> |
 | <code>/properties/command</code> | <code>{"description":"The command as its subcommands in order, such as documents rows insert.","minLength":1,"type":"string"}</code> |
-| <code>/properties/detail</code> | <code>{"description":"The error a failed command ended with, cut like an argument.","type":"string"}</code> |
-| <code>/properties/document</code> | <code>{"description":"The ID of the document the command named, when it named one.","minLength":1,"type":"string"}</code> |
+| <code>/properties/detail</code> | <code>{"description":"The error a failed command ended with, cut like an argument, or what is known of an interrupted one.","type":"string"}</code> |
+| <code>/properties/document</code> | <code>{"description":"The ID of the document, or of the folder of documents, the command named, when it named one: by its ID, by the path of its original, or by the folder a spec structure command was given. A command on every document names none.","minLength":1,"type":"string"}</code> |
 | <code>/properties/id</code> | <code>{"description":"The record's own ID, a random UUID.","pattern":"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$","type":"string"}</code> |
-| <code>/properties/milliseconds</code> | <code>{"description":"How long the command ran.","minimum":0,"type":"integer"}</code> |
-| <code>/properties/outcome</code> | <code>{"description":"done: the command succeeded. refused: it was refused with a reason the caller can act on, and wrote nothing. failed: it ended with an error or answered that it did not succeed.","enum":["done","refused","failed"]}</code> |
+| <code>/properties/milliseconds</code> | <code>{"description":"How long the command ran; left out where the outcome is interrupted.","minimum":0,"type":"integer"}</code> |
+| <code>/properties/other_documents</code> | <code>{"description":"The IDs of the other documents the command named: the new ID of a document moved, the version that supersedes another, the other versions versions was given, and the ID an original has once converted to another format.","minItems":1,"type":"array","uniqueItems":true}</code> |
+| <code>/properties/other_documents/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/outcome</code> | <code>{"description":"done: the command succeeded. refused: it was refused with a code (code), and wrote nothing. failed: it ended with any other error (detail), also one found before anything was written, or answered that it did not succeed. interrupted: its process ended before it could tell, killed or with the session it ran in; what it was to change may be changed or not. The next command recorded, or documents log, writes that record from a note kept while the command ran. A command line that cannot be read (invalid_arguments) is not recorded.","enum":["done","refused","failed","interrupted"]}</code> |
 | <code>/properties/run</code> | <code>{"description":"For a spec workflow command, the run it resumed (--run-id, current when left out): the run whose tasks and history (spec workflow history) the command changed.","minLength":1,"type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
 | <code>/properties/session</code> | <code>{"description":"What ties the commands of one piece of work together: the value of the ARP4_SESSION environment variable when the caller set it, or else an ID the CLI issued. An issued one is continued by the next command given no session that ends within 30 minutes of the record before it.","minLength":1,"type":"string"}</code> |
@@ -3050,7 +2204,7 @@
 | <code>/properties/picture_folders/items</code> | <code>{"minLength":1,"type":"string"}</code> |
 | <code>/properties/protected_originals</code> | <code>{"default":"skip","description":"What import does with an original that opens only with its protection removed: an Office file encrypted with a password, by IRM or by a sensitivity label, and a PDF that needs a password or wraps an encrypted document. skip leaves it as it is and lists it under skipped; documents protected lists such originals and documents unprotect removes the protection of an Office original once the user approves. unprotect lets import remove the protection of an Office original, save it over unprotected and import it, and lets the conversion of a binary Office original remove the IRM or sensitivity label protection of the Open XML file Office saves. A protected PDF is skipped under both.","enum":["skip","unprotect"],"type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
-| <code>/properties/sources</code> | <code>{"minLength":1,"type":"string"}</code> |
+| <code>/properties/sources</code> | <code>{"description":"The folder of the originals, relative to the project root and below it, without a slash at its end.","pattern":"^[^/]+(/[^/]+)*$","type":"string"}</code> |
 
 ## project-local-config
 
@@ -3114,6 +2268,8 @@
 | <code>/properties/documents/additionalProperties</code> | <code>{"type":"object"}</code> |
 | <code>/properties/error</code> | <code>{"type":"object"}</code> |
 | <code>/properties/failed</code> | <code>{"type":"array"}</code> |
+| <code>/properties/ignored_options</code> | <code>{"description":"Options given that the command does not use, each with the reason.","type":"array"}</code> |
+| <code>/properties/ignored_options/items</code> | <code>{"type":"object"}</code> |
 | <code>/properties/ok</code> | <code>{"type":"boolean"}</code> |
 | <code>/properties/queries</code> | <code>{"maxItems":32,"minItems":2,"type":"array"}</code> |
 | <code>/properties/queries/items</code> | <code>{"required":["query","ok"],"type":"object"}</code> |
@@ -3121,9 +2277,14 @@
 | <code>/properties/queries/items/properties/query</code> | <code>{"type":"string"}</code> |
 | <code>/properties/revision</code> | <code>{"pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/scope</code> | <code>{"const":"adopted_extraction"}</code> |
+| <code>/properties/skills_outdated</code> | <code>{"description":"The skills of the project are of another arp4, and what to do.","type":"string"}</code> |
 | <code>/properties/summary</code> | <code>{"type":"object"}</code> |
-| <code>/properties/tables</code> | <code>{"description":"Tables listed once for all queries, as search-passage table with the document reference of their rows, the column letters under columns and their headers in the same order under column_headers (left out when no column has one). A row names its table by table_ref; rows of one table under other headings name other entries. A table that did not fit lists omitted_fields.","type":"object"}</code> |
+| <code>/properties/tables</code> | <code>{"description":"Tables listed once for all queries, as search-passage table with the document reference of their rows, the column letters under columns and their headers in the same order under column_headers (left out when no column has one). A row names its table by table_ref; rows of one table under other headings, or with other cells empty, name other entries. A table that did not fit lists omitted_fields.","type":"object"}</code> |
 | <code>/properties/tables/additionalProperties</code> | <code>{"type":"object"}</code> |
+| <code>/properties/version_history</code> | <code>{"additionalProperties":false,"description":"Where the hits lie in several recorded versions of a document: the commands that read their history, which tells the order of the versions.","required":["detail","commands"],"type":"object"}</code> |
+| <code>/properties/version_history/properties/commands</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/properties/version_history/properties/commands/items</code> | <code>{"type":"string"}</code> |
+| <code>/properties/version_history/properties/detail</code> | <code>{"type":"string"}</code> |
 
 ## search-format
 
@@ -3179,7 +2340,7 @@
 | <code>/properties/title</code> | <code>{"type":"string"}</code> |
 | <code>/properties/unread</code> | <code>{"description":"Cells of the row by address without a known text: a reader could not read it or has not examined it, or a formula was saved without its result.","minProperties":1,"type":"object"}</code> |
 | <code>/properties/unread/additionalProperties</code> | <code>{"enum":["unreadable","not_examined","uncalculated"]}</code> |
-| <code>/properties/values</code> | <code>{"description":"Every cell of the row in table.columns order, as the original shows it, an empty cell as an empty string. A cell holding a number that shows as JSON writes it is that number, which an edit gives as before; one shown otherwise (a date, a percentage, digits grouped) is the text shown. unread names why a cell is unread or uncalculated; an unread cell keeps its extracted text, and is null without one, as an uncalculated formula is. A row too long for one passage lists the pieces of this passage, without its empty cells.","type":"array"}</code> |
+| <code>/properties/values</code> | <code>{"description":"The cells of the row in table.columns order, as the original shows them. A cell the original leaves empty is in neither list, and so is one a merge covers; an empty string is what a cell holding one shows, as a formula may give. A cell holding a number that shows as JSON writes it is that number, which an edit gives as before; one shown otherwise (a date, a percentage, digits grouped) is the text shown. unread names why a cell is unread or uncalculated; an unread cell keeps its extracted text, and is null without one, as an uncalculated formula is. A row too long for one passage lists the pieces of this passage.","type":"array"}</code> |
 | <code>/properties/values/items</code> | <code>{"type":["string","number","null"]}</code> |
 | <code>/$defs/field</code> | <code>{"additionalProperties":false,"required":["headers","text"],"type":"object"}</code> |
 | <code>/$defs/field/properties/headers</code> | <code>{"$ref":"#/$defs/headers"}</code> |
@@ -3213,18 +2374,27 @@
 | <code>/$defs/source/properties/text</code> | <code>{"description":"The text the original shows. A workbook cell shows its value, for a formula its result, under its number format.","type":"string"}</code> |
 | <code>/$defs/source/properties/value</code> | <code>{"description":"The stored value of a workbook cell, when it reads otherwise than text.","type":["string","number","boolean"]}</code> |
 
+## search-places
+
+| JSON Pointer | 制約 |
+| --- | --- |
+| <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","description":"The places member of documents search --places: the document ID, then the worksheet, page or slide, then its lines. Where several files of a folder hold every line listed, the names of the others follow the ID of the first, each after ' &#124; '. A line is the address of the first cell shown (several joined by commas hold the same text), the text that names the row and a colon where another cell names it, and part of the text found; other cells of the row, each its address and text, follow after ' &#124; '. In a text original the lines the cells begin at follow the addresses, as in 'A2,A4 (lines 3, 7)'. A text of no cell has (drawing) or, read in a picture, (picture) for its address, and what lies on no sheet, as a picture of a Word document, is listed under (document). A note in parentheses ends the line of a hit found by its headings or its folder's name only, or whose cell is not told.","type":"object"}</code> |
+| <code>/additionalProperties</code> | <code>{"minProperties":1,"type":"object"}</code> |
+| <code>/additionalProperties/additionalProperties</code> | <code>{"minItems":1,"type":"array"}</code> |
+| <code>/additionalProperties/additionalProperties/items</code> | <code>{"minLength":1,"type":"string"}</code> |
+
 ## search-profile
 
 | JSON Pointer | 制約 |
 | --- | --- |
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Disjoint wall-clock milliseconds emitted to stderr by documents search --profile after stdout. Batch timings cover all queries against one saved index snapshot. total_ms starts immediately before Store::search_many, excluding CLI startup, argument parsing and project opening; response_ms includes payload decoding, CLI formatting and stdout emission. other_ms covers unassigned internal overhead. Timings exclude emitting this diagnostic record.","required":["kind","setup_ms","integrity_ms","index_update_ms","sql_ms","embedding_ms","response_ms","other_ms","total_ms"],"type":"object"}</code> |
 | <code>/properties/embedding_ms</code> | <code>{"description":"Loading the search model and giving the query its vector, for a query no passage holds; 0 where the model is not beside the executable.","minimum":0,"type":"number"}</code> |
-| <code>/properties/index_update_ms</code> | <code>{"description":"Read-only transaction completion; search does not update the index.","minimum":0,"type":"number"}</code> |
-| <code>/properties/integrity_ms</code> | <code>{"description":"Saved index metadata reads and revision calculation; canonical files are not checked by search.","minimum":0,"type":"number"}</code> |
+| <code>/properties/index_update_ms</code> | <code>{"description":"Refreshing the index before the search, when it is missing or outdated, with the vectors of the passages; and ending the read-only transaction, which alone is left when the index is current.","minimum":0,"type":"number"}</code> |
+| <code>/properties/integrity_ms</code> | <code>{"description":"Saved index metadata reads and revision calculation.","minimum":0,"type":"number"}</code> |
 | <code>/properties/kind</code> | <code>{"const":"document-search-profile"}</code> |
 | <code>/properties/other_ms</code> | <code>{"minimum":0,"type":"number"}</code> |
 | <code>/properties/response_ms</code> | <code>{"minimum":0,"type":"number"}</code> |
-| <code>/properties/setup_ms</code> | <code>{"description":"Query analysis and read-only database opening.","minimum":0,"type":"number"}</code> |
+| <code>/properties/setup_ms</code> | <code>{"description":"Query analysis, telling by the names, sizes and modification times of the files whether the index is current, and opening it.","minimum":0,"type":"number"}</code> |
 | <code>/properties/sql_ms</code> | <code>{"description":"Result count, SQL preparation, ranking, deduplication ordering and stepping the result cursor; for a page after the first, reading or saving its ranking and reading its passages.","minimum":0,"type":"number"}</code> |
 | <code>/properties/total_ms</code> | <code>{"minimum":0,"type":"number"}</code> |
 
@@ -3257,7 +2427,7 @@
 | <code></code> | <code>{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"The build whose skills and custom agents are installed in the project, in .arp/skills.json, written by skills install and upgrade.","required":["schema_version","bundle","shell"],"type":"object"}</code> |
 | <code>/properties/bundle</code> | <code>{"description":"One hash for all the files the installing build bundled: a build that bundles others tells that the skills are not its own.","pattern":"^[a-f0-9]{64}$","type":"string"}</code> |
 | <code>/properties/schema_version</code> | <code>{"const":"1"}</code> |
-| <code>/properties/shell</code> | <code>{"description":"The shell the skill and custom agents give their commands for, chosen with skills install --shell: powershell or bash alone, or both. skills install without --shell and upgrade keep it.","enum":["powershell","bash","both"]}</code> |
+| <code>/properties/shell</code> | <code>{"description":"The shell the skills and custom agents give their commands for, chosen with skills install --shell: powershell or bash alone, or both. skills install without --shell and upgrade keep it.","enum":["powershell","bash","both"]}</code> |
 
 ## value-edits
 

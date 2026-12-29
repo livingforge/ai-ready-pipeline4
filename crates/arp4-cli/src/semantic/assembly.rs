@@ -112,7 +112,7 @@ pub fn assemble(
     replies: Vec<Reply>,
     actor: &str,
 ) -> Result<(Model, Catalog, Value)> {
-    ensure!(!actor.trim().is_empty(), "actor required");
+    ensure!(!crate::data::blank(actor), "actor required");
     assemble_in(spec::InputIndex::new(input)?.of(input), replies, actor)
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn assemble_in(
     replies: Vec<Reply>,
     actor: &str,
 ) -> Result<(Model, Catalog, Value)> {
-    ensure!(!actor.trim().is_empty(), "actor required");
+    ensure!(!crate::data::blank(actor), "actor required");
     let mut documents = BTreeSet::new();
     let mut model = json!({"schema_version":1,"input_hash":input.hash(),"items":[],"exclusions":[],"audits":[],"decisions":[]});
     let mut catalog = Catalog {
@@ -194,7 +194,7 @@ pub(crate) fn assemble_in(
                     && classification
                         .reason
                         .as_ref()
-                        .is_none_or(|r| !r.trim().is_empty()),
+                        .is_none_or(|r| !crate::data::blank(r)),
                 "known classification module and nonempty reason (when supplied) required"
             );
             // Cross-document relationships are deferred to the global semantic review.

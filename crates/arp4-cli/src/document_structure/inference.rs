@@ -21,8 +21,15 @@ struct Cell<'a> {
     bottom: u32,
 }
 impl Cell<'_> {
+    /// Whether the cell holds something: a value, or a formula whose result
+    /// the file does not hold, as programs other than Excel write it.
     fn nonempty(&self) -> bool {
-        !self.source.value().is_null() && self.source.value() != ""
+        let value = self.source.value();
+        if value.is_null() {
+            self.formula()
+        } else {
+            value != ""
+        }
     }
     /// The text_state the parser gives the cell: read when it holds text or
     /// a formula.
@@ -1480,7 +1487,7 @@ fn steady_header(cells: &[Cell<'_>], indices: &[usize]) -> bool {
 
 /// Removes unformatted rows from the top and the bottom of a bordered table:
 /// a title, a unit note or a footnote written against the table.
-fn strip(cells: &[Cell<'_>], group: &mut Group, leftovers: &mut Vec<usize>) {
+fn strip(cells: &[Cell<'_>], boxes: &Boxes, group: &mut Group, leftovers: &mut Vec<usize>) {
     let valued: Vec<_> = group.iter().filter(|i| cells[**i].nonempty()).collect();
     if valued.iter().filter(|i| cells[***i].bordered()).count() * 2 < valued.len().max(1) {
         return;
@@ -1503,20 +1510,43 @@ fn strip(cells: &[Cell<'_>], group: &mut Group, leftovers: &mut Vec<usize>) {
             right.max(row.iter().map(|i| cells[*i].right).max().unwrap()),
         );
     }
-    let mut start = 0;
-    while start < rows.len() {
-        let first = rows[start];
-        let (left, right) = sides[start];
-        let next = first.iter().map(|i| cells[*i].bottom).max().unwrap() + 1;
-        let under = rows[start + 1..]
-            .binary_search_by_key(&next, |row| cells[row[0]].top)
-            .map_or(0, |at| rows[start + 1 + at].len());
-        let title = first.len() == 1 && cells[first[0]].span() == (left, right) && right > left;
-        if title || !first.iter().all(plain) || first.len() == under {
-            break;
+    // Of the plain rows on top, those directly over the first formatted row
+    // with as many cells as it has are the headings of its columns; a field
+    // that row leaves empty counts where a heading stands over it. The rows
+    // over them are titles and notes, however many cells each of them has.
+    // One cell heads the columns of no table of several: over a formatted
+    // title of one cell it is a note as well.
+    let formatted = rows
+        .iter()
+        .position(|row| !row.iter().all(plain))
+        .unwrap_or(rows.len());
+    let columns = |i: &usize| (cells[*i].left, cells[*i].right);
+    let over_all = |heads: &[usize], under: &[usize]| {
+        heads.len() == under.len() || {
+            let mut fields: HashSet<(u32, u32)> = under.iter().map(columns).collect();
+            let held = fields.len();
+            let row = cells[under[0]].top;
+            fields.extend(boxes.on(row).map(|(left, _, right, _)| (left, right)));
+            let over: HashSet<(u32, u32)> = heads.iter().map(columns).collect();
+            let covered = under.iter().filter(|i| over.contains(&columns(i))).count();
+            covered == held && over.iter().all(|columns| fields.contains(columns))
         }
-        start += 1;
+    };
+    let mut headings = formatted;
+    while headings > 0
+        && let Some(under) = rows.get(headings)
+        && over_all(rows[headings - 1], under)
+        && (under.len() > 1 || sides[headings].0 == sides[headings].1)
+        && rows[headings - 1].iter().map(|i| cells[*i].bottom).max()
+            == Some(cells[under[0]].top - 1)
+    {
+        headings -= 1;
     }
+    let title = |at: &usize| {
+        let (left, right) = sides[*at];
+        matches!(rows[*at], [only] if cells[*only].span() == (left, right) && right > left)
+    };
+    let start = (0..headings).find(title).unwrap_or(headings);
     let mut end = rows.len();
     while end > start && rows[end - 1].iter().all(plain) {
         end -= 1;
@@ -1541,7 +1571,7 @@ fn refine(
     // The tables split off on the right, the rightmost first.
     let mut rights: Vec<Group> = vec![];
     let mut tables = loop {
-        strip(cells, &mut group, leftovers);
+        strip(cells, boxes, &mut group, leftovers);
         if group.is_empty() {
             break vec![];
         }
@@ -4260,6 +4290,86 @@ pub(super) fn headings(sheet: &crate::extraction::Sheet) -> Result<BTreeMap<Stri
     Ok(headings)
 }
 
+/// The rows of the column headings over the rows of a sheet.
+pub(crate) struct HeadingRows {
+    /// The first rows of the headings over each row, by the tables inferred
+    /// from the sheet: those of the headings of its cells. A row no table
+    /// gives a heading is not there.
+    read: BTreeMap<u32, BTreeSet<u32>>,
+    /// The last row of the headings that start on a row, where a merge takes
+    /// one of them further down.
+    ends: BTreeMap<u32, u32>,
+    /// The row of the headings and the last row of each table of Excel and of
+    /// the filter, which go on past a row without a value.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl HeadingRows {
+    /// The rows of the headings over `row`; none where the sheet gives none.
+    /// Looks through the tables of the sheet: it is asked for the rows drawn,
+    /// a few hundred at most.
+    pub(crate) fn over(&self, row: u32) -> BTreeSet<u32> {
+        let ranged = || {
+            let (heading, _) = *(self.ranges.iter())
+                .find(|(heading, last)| (heading + 1..=*last).contains(&row))?;
+            // The rows of the range above it may have headings of more levels.
+            let above = self.read.range(heading + 1..row).next_back();
+            Some(above.map_or_else(|| BTreeSet::from([heading]), |(_, over)| over.clone()))
+        };
+        let starts = self.read.get(&row).cloned().or_else(ranged);
+        (starts.into_iter().flatten())
+            .flat_map(|start| start..=self.ends.get(&start).copied().unwrap_or(start))
+            .filter(|heading| *heading < row)
+            .collect()
+    }
+}
+
+/// The rows of the column headings over the rows of `sheet`.
+pub(super) fn heading_rows(sheet: &crate::extraction::Sheet) -> Result<HeadingRows> {
+    let row =
+        |cell: &ElementCell| -> Result<u32> { Ok(crate::excel::coordinate(cell.address())?.1) };
+    let mut merged: HashMap<(u32, u32), u32> = HashMap::default();
+    for merge in array(&sheet["merges"])? {
+        let ((left, top), (_, bottom)) = range(string(merge)?)?;
+        merged.insert((left, top), bottom);
+    }
+    let mut read: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
+    for element in &sheet_elements(0, sheet)?.elements {
+        let mut headings: HashMap<&str, u32> = HashMap::default();
+        for cell in &element.cells {
+            if cell.role == Role::ColumnHeader {
+                let place = crate::excel::coordinate(cell.address())?;
+                headings.insert(cell.id(), place.1);
+                if let Some(bottom) = merged.get(&place) {
+                    let end = ends.entry(place.1).or_insert(*bottom);
+                    *end = (*end).max(*bottom);
+                }
+            }
+        }
+        for cell in &element.cells {
+            let own = row(cell)?;
+            let over = cell.headers.iter().filter_map(|id| headings.get(&**id));
+            for heading in over.filter(|heading| **heading < own) {
+                read.entry(own).or_default().insert(*heading);
+            }
+        }
+    }
+    let mut ranges = vec![];
+    for table in crate::extraction::Fields::tables(sheet) {
+        let ((_, top), (_, bottom)) = range(string(&table["range"])?)?;
+        let headings = table["header_rows"].as_u64().unwrap_or(0) as u32;
+        if headings > 0 {
+            ranges.push((top + headings - 1, bottom));
+        }
+    }
+    if let Some(filter) = sheet.fields.get("auto_filter") {
+        let ((_, top), (_, bottom)) = range(string(filter)?)?;
+        ranges.push((top, bottom));
+    }
+    Ok(HeadingRows { read, ends, ranges })
+}
+
 /// The elements of a sheet, read beside the other sheets. The ID of a table
 /// numbers it among the elements of the whole document, so it is given last
 /// ([`Self::numbered`]); until then its table is known by its place here.
@@ -5814,7 +5924,7 @@ mod tests {
                 // Where they stand, reading the left side alone tells the same.
                 if outlines.stand(seam) {
                     let (mut alone, mut off) = (a.clone(), vec![]);
-                    strip(&cells, &mut alone, &mut off);
+                    strip(&cells, &boxes, &mut alone, &mut off);
                     assert_eq!((&alone, off.len()), (&a, 0), "seam {seam} of {drawn:?}");
                     let again = Leading::of(&cells, &a, bounds(&cells, &a).1);
                     assert_eq!(
@@ -6207,6 +6317,167 @@ mod tests {
         assert_eq!(headers("C4"), json!(["s1-C1", "s1-A4", "s1-B4"]));
         assert_eq!(headers("A4"), json!(["s1-A1"]));
         assert_eq!(headers("B1"), json!([]));
+    }
+    /// The cells of a sheet of an order list: `above`, then from row `top` a
+    /// heading row, bold unless `plain_headings`, and two ruled records of
+    /// three columns.
+    fn order_list(above: &[(&str, &str)], top: u32, plain_headings: bool) -> Vec<Value> {
+        let mut cells: Vec<_> = above.iter().map(|(a, v)| cell(a, v)).collect();
+        for (n, record) in [
+            ["品番", "品名", "数量"],
+            ["P-1", "ねじ", "3"],
+            ["P-2", "釘", "4"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (column, value) in ["A", "B", "C"].into_iter().zip(record) {
+                let mut c = cell(&format!("{column}{}", top + n as u32), value);
+                c["style"]["border"] = json!(u32::from(n > 0 || !plain_headings));
+                c["style"]["bold"] = json!(n == 0 && !plain_headings);
+                cells.push(c);
+            }
+        }
+        cells
+    }
+    #[test]
+    fn plain_lines_over_a_ruled_table_are_no_rows_of_it() {
+        // One title line or several, of one cell or two, stay out of the
+        // table: its headings are its first formatted row.
+        for above in [
+            &[("A1", "商品一覧")][..],
+            &[("A1", "商品一覧"), ("A2", "2026年度版")],
+            &[("A1", "商品一覧"), ("A2", "2026年度版"), ("A3", "社外秘")],
+            &[
+                ("A1", "商品一覧"),
+                ("C1", "作成 山田"),
+                ("A2", "2026年度版"),
+            ],
+        ] {
+            let top = above.last().unwrap().0[1..].parse::<u32>().unwrap() + 1;
+            let found = roles(order_list(above, top, false));
+            for (address, _) in above {
+                assert!(
+                    !["column_header", "row_header", "data"].contains(&&*found[*address]),
+                    "{found:?}"
+                );
+            }
+            for column in ["A", "B", "C"] {
+                assert_eq!(
+                    found[&format!("{column}{top}")],
+                    "column_header",
+                    "{found:?}"
+                );
+            }
+            assert_eq!(found[&format!("C{}", top + 1)], "data", "{found:?}");
+        }
+        // So do those over a title of one cell that is formatted, though it
+        // has as many cells as they have.
+        for style in ["border", "fill", "bold"] {
+            let mut cells = order_list(&[("A1", "文書番号 1"), ("A2", "社外秘")], 4, false);
+            let mut banner = cell("A3", "商品一覧");
+            banner["style"][style] = if style == "bold" {
+                json!(true)
+            } else {
+                json!(1)
+            };
+            cells.push(banner);
+            let sheet = json!({"sheets":[{"name":"S","cells":cells,"merges":["A3:C3"]}]});
+            let elements = element_values(&crate::extraction::sample(sheet)).unwrap();
+            let table = elements.iter().find(|e| e["kind"] == "table").unwrap();
+            for cell in table["cells"].as_array().unwrap() {
+                assert!(
+                    !["A1", "A2"].contains(&cell["address"].as_str().unwrap()),
+                    "{elements:?}"
+                );
+            }
+        }
+        // A plain row directly over ruled records, one cell to a column,
+        // belongs to them, under title lines as well.
+        for above in [&[][..], &[("A1", "商品一覧"), ("A2", "2026年度版")]] {
+            let top = above.len() as u32 + 1;
+            let found = roles(order_list(above, top, true));
+            for (address, _) in above {
+                assert_eq!(
+                    found[*address],
+                    if *address == "A1" && above.len() > 1 {
+                        "unassigned"
+                    } else {
+                        "text"
+                    },
+                    "{found:?}"
+                );
+            }
+            assert_ne!(found[&format!("C{top}")], "text", "{found:?}");
+            assert_ne!(found[&format!("C{top}")], "unassigned", "{found:?}");
+            // So it does where the first record leaves a ruled field empty.
+            let mut cells = order_list(above, top, true);
+            for c in cells.iter_mut().filter(|c| c["value"] != "") {
+                if c["address"] == format!("B{}", top + 1) {
+                    c["value"] = json!("");
+                } else if c["address"] == format!("C{}", top + 1) {
+                    *c = number(&format!("C{}", top + 1), 3);
+                    c["style"]["border"] = json!(1);
+                } else if c["address"] == format!("C{}", top + 2) {
+                    *c = number(&format!("C{}", top + 2), 4);
+                    c["style"]["border"] = json!(1);
+                }
+            }
+            let found = roles(cells);
+            for column in ["A", "B", "C"] {
+                assert_eq!(
+                    found[&format!("{column}{top}")],
+                    "column_header",
+                    "{found:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn a_formula_without_its_result_is_a_value_of_its_table() {
+        // A department merged down over its lines, and a total row, as written
+        // by a program that does not calculate.
+        let ruled = |mut c: Value| {
+            c["style"]["border"] = json!(1);
+            c
+        };
+        let sheet = |result: Value| {
+            let mut cells = vec![];
+            for (row, record) in [
+                (1, ["部署", "品名", "金額"]),
+                (2, ["営業", "ねじ", ""]),
+                (3, ["", "釘", ""]),
+                (4, ["開発", "板", ""]),
+                (5, ["", "棒", ""]),
+                (6, ["合計", "", ""]),
+            ] {
+                for (column, value) in ["A", "B", "C"].into_iter().zip(record) {
+                    let mut c = cell(&format!("{column}{row}"), value);
+                    if row == 1 {
+                        c["style"]["fill"] = json!(2);
+                    } else if column == "C" {
+                        c = number(&format!("C{row}"), row * 10);
+                    }
+                    cells.push(ruled(c));
+                }
+            }
+            let total = cells.last_mut().unwrap();
+            total["formula"] = json!("SUM(C2:C5)");
+            total["value"] = result;
+            let extraction =
+                json!({"sheets":[{"name":"S","cells":cells,"merges":["A2:A3","A4:A5","A6:B6"]}]});
+            element_values(&crate::extraction::sample(extraction)).unwrap()
+        };
+        let uncalculated = sheet(Value::Null);
+        assert_eq!(uncalculated, sheet(json!(140)));
+        let total = uncalculated[0]["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["address"] == "C6")
+            .unwrap();
+        assert_eq!(total["role"], "data");
+        assert_eq!(total["headers"], json!(["s1-C1", "s1-A6"]));
     }
     #[test]
     fn diagonal_tables_stay_separate_and_notes_remain_unassigned() {

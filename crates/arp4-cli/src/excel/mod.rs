@@ -1,31 +1,35 @@
 pub use coordinates::{
-    ComputedRanges, CoordinateMap, FilledRanges, FormatSources, Merges, Origin, axis_key,
+    ComputedRanges, CoordinateMap, FilledRanges, FormatUses, Merges, Origin, axis_key,
     cell_coordinate, cell_position, column_name, column_number, coordinate, inserted_line,
     key_position, line_key, line_position, map_coordinate, merges_after, origin_of, original_line,
     range_after, resolve_insertion,
 };
 mod coordinates;
+pub(crate) use column_move::ensure_pending_ranges_kept;
 pub(crate) use coordinates::MergeState;
 pub(crate) use coordinates::axis_deleted;
 pub(crate) use coordinates::copied_merges;
+pub(crate) use coordinates::merges_on_rows;
 use coordinates::*;
 pub use operations::{
     parse_format_operations, parse_image_operations, parse_operations, parse_picture_operations,
     parse_place_operations, parse_shape_additions, recorded_on_rows,
 };
 pub(crate) use references::{
-    moved_row, moved_rows_formula, referenced, rename_sheet, rename_tables, rewrite_formula,
-    shift_relative,
+    SheetsFollowed, moved_row, moved_rows_formula, names_sheet, referenced, rename_tables,
+    rewrite_formula, shift_relative,
 };
 mod operations;
 pub use cell_objects::{CellObjectKind, CellObjectOperation, parse_cell_object_operations};
 mod sheet_add;
 pub use drawings::validate_image_asset;
 pub(crate) use drawings::{drawing_anchor, drawing_deleted, project_anchor};
+pub(crate) use sheet_add::same_name;
 pub use sheet_add::{
-    SheetChange, SheetOperation, copied_charts, copied_drawing_part, copied_formula, copied_tables,
-    is_sheet_operation, parse_sheet_changes, parse_sheet_operations, sheet_name_problem,
-    sheet_order, sheet_page, sheet_view,
+    SheetChange, SheetOperation, WrittenSheet, copied_charts, copied_drawing_part, copied_formula,
+    copied_tables, ensure_sheets_copied, is_sheet_operation, parse_sheet_changes,
+    parse_sheet_operations, sheet_id_free, sheet_name_problem, sheet_page, sheet_view,
+    sheets_as_written, written_sheets,
 };
 mod drawings;
 use drawings::*;
@@ -52,6 +56,7 @@ mod references;
 use references::*;
 pub(crate) use references::{Followed, Shift, Shifts};
 mod relocation;
+mod results;
 mod sheet_objects;
 use package::*;
 pub(crate) use package::{
@@ -78,7 +83,8 @@ mod carried;
 mod cell_objects;
 mod column_move;
 mod formatting;
-pub use formatting::{WrittenMerges, number_formats_at, parse_merge_operations};
+pub(crate) use formatting::{FormatSource, NumberFormats, ShownFormats};
+pub use formatting::{WrittenMerges, formatted_extent, number_formats_at, parse_merge_operations};
 pub(crate) use operations::structural as is_structural;
 mod painting;
 mod pictures;
@@ -139,6 +145,12 @@ pub struct Workbook {
     pub sheets: Vec<Value>,
     /// The cells of each worksheet, in the order of `sheets`.
     pub cells: Vec<Vec<Cell>>,
+    /// The cells of each worksheet an array formula or data table fills that
+    /// show nothing: their result is the empty string, or none is saved
+    /// (null), as in a workbook written with edits. Each is of the kind of a
+    /// formula, without one. They are none of `cells`, as cells holding
+    /// nothing are not, until [`Workbook::hold_unfilled`] is asked.
+    unfilled: Vec<Vec<Cell>>,
     /// Number format and appearance of each cell format (`cellXfs`).
     formats: Vec<CellFormat>,
     /// Chart, dialog and macro sheets listed in the workbook but not extracted.
@@ -182,16 +194,30 @@ struct CellFormat {
 /// the cell looks as one given no format does.
 pub type ValueFont<'a> = (&'a str, Value, bool);
 
+/// The value of its column each text written into an empty cell is to look
+/// like, by sheet and the cell of the text. Cells are columns and rows.
+pub type ColumnModels<'a> = BTreeMap<&'a str, BTreeMap<(u32, u32), (u32, u32)>>;
+
 impl Workbook {
-    /// Where the rows the `operations` inserted no longer look like the
-    /// rows they took their formats from, in this workbook written with the
-    /// operations applied; `sheets` are those of the original they name.
+    /// Where the `operations` laid another format over the rows they
+    /// inserted than the rows these took theirs from have, in this workbook
+    /// written with the operations applied to `original`; `sheets` are those
+    /// of the original they name. A cell of `column_models` may look like the
+    /// value of its column instead.
     pub fn inserted_row_differences(
         &self,
+        original: &Workbook,
         operations: &[Value],
         sheets: &[impl crate::extraction::Fields],
+        column_models: &ColumnModels<'_>,
     ) -> Result<Vec<Value>> {
-        formatting::inserted_row_differences(self, &parse_operations(operations, sheets)?)
+        formatting::inserted_row_differences(
+            self,
+            original,
+            &parse_operations(operations, sheets)?,
+            &parse_format_operations(operations, sheets)?,
+            column_models,
+        )
     }
 
     /// The cells of each worksheet holding a value, by sheet name: each
@@ -227,6 +253,20 @@ impl Workbook {
             })
             .collect()
     }
+
+    /// Tells whether a cell (its column and row) of the sheet `name` is a
+    /// link. Indexes the links of the sheet: made once for all its cells.
+    pub fn links_on(&self, name: &str) -> impl Fn((u32, u32)) -> bool + use<> {
+        let sheet = self.sheets.iter().find(|sheet| sheet["name"] == name);
+        let links = sheet.and_then(|sheet| sheet["links"].as_array());
+        let areas: Vec<_> = (links.into_iter().flatten())
+            .filter_map(|link| Area::parse(link["range"].as_str()?).ok())
+            .filter_map(|area| Some((area.rows?, area.columns?, ())))
+            .collect();
+        let areas = AreaIndex::new(areas);
+        move |(column, row)| areas.containing(column, row).next().is_some()
+    }
+
     /// How the texts in the rows `rows` of the sheet `name` look, by column
     /// and row. Results of formulas are left out.
     pub fn text_looks(
@@ -250,16 +290,6 @@ impl Workbook {
             }
         }
         Ok(looks)
-    }
-    /// The cells of the worksheet `sheet` holding a value or a formula, by
-    /// address, with their number formats.
-    pub fn number_formats(&self, sheet: &str) -> impl Iterator<Item = (&str, &str)> {
-        let index = self.sheets.iter().position(|s| s["name"] == sheet);
-        let cells = index.and_then(|index| self.cells.get(index));
-        cells.into_iter().flatten().map(|cell| {
-            let format = &self.formats[cell.format as usize];
-            (&*cell.address, format.number_format.as_str())
-        })
     }
     /// The worksheets as the extraction records them, each with its cells.
     pub fn sheet_values(&self) -> Vec<Value> {
@@ -309,17 +339,27 @@ impl Workbook {
     fn appearance(&self, cell: &Cell) -> (Value, Value) {
         let format = &self.formats[cell.format as usize];
         let mut style = format.appearance.clone();
+        let own_bold = style["bold"] == true;
         let runs: Vec<_> = cell
             .runs
             .iter()
             .map(|run| crate::fonts::TextRun {
+                // A run without properties shows the font of the cell.
+                bold: match run.font.emphasis.italic {
+                    Some(_) => run.bold,
+                    None => own_bold,
+                },
                 font: run.font.clone().or(&format.font),
                 ..run.clone()
             })
             .collect();
         // Runs all written bold make the cell bold, as authors set a header
-        // apart without changing the cell format; bold only some runs show
-        // is partial when the cell is not bold.
+        // apart without changing the cell format, and runs none of which is
+        // take the bold of its format away; where only some are, the cell
+        // keeps what its format says and the characters are partial.
+        if !runs.is_empty() && runs.iter().all(|run| !run.bold) {
+            style["bold"] = json!(false);
+        }
         crate::fonts::element_emphasis(&runs, &format.font).mark(&mut style);
         (style, crate::fonts::element_font(&runs, &format.font))
     }
@@ -446,6 +486,10 @@ pub struct StructuralOperation {
     /// The number of rows from `style_from` an insert_rows takes its formats
     /// from in turn: the n-th inserted row the (n mod `style_rows`)-th of them.
     pub style_rows: u32,
+    /// Whether the rows inserted are formatted like the row above them, one an
+    /// earlier operation inserted: `style_from` is the original row that one
+    /// took its format from, before what was given to it since.
+    pub style_above: bool,
     /// Whether the merges within the style rows are made again over each
     /// group of inserted rows, as Excel's Insert Copied Cells does.
     pub merges: bool,
@@ -457,6 +501,10 @@ pub struct StructuralOperation {
     /// last row of columns shifted right or left, as the operations before
     /// leave them.
     pub band: Option<(u32, u32)>,
+    /// For cells shifted within a band: the ranges `documents format
+    /// --unmerge` took apart before, as the operations before leave them. The
+    /// shift may reach only part of a merge that was in them.
+    pub unmerged: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -660,6 +708,30 @@ impl StructuralOperation {
         self.band.is_none()
     }
 
+    /// The row above the ones inserted, whose format they take as it is then
+    /// (`style_above`), where one of the operations `before` this one inserts
+    /// it; none once that one is taken back.
+    pub(crate) fn row_above(&self, before: &[Self]) -> Option<u32> {
+        let above = self.at.checked_sub(1).filter(|_| self.style_above)?;
+        let own = before
+            .iter()
+            .rev()
+            .filter(|earlier| earlier.sheet == self.sheet && earlier.row_operation());
+        let mut row = above;
+        for earlier in own.filter(|earlier| earlier.whole()) {
+            let end = earlier.at + earlier.count;
+            row = match earlier.kind {
+                OperationKind::InsertRows if (earlier.at..end).contains(&row) => {
+                    return Some(above);
+                }
+                OperationKind::InsertRows if row >= end => row - earlier.count,
+                OperationKind::DeleteRows if row >= earlier.at => row + earlier.count,
+                _ => row,
+            };
+        }
+        None
+    }
+
     /// Whether the operation moves the cell at (`column`, `row`) along its
     /// axis: every cell for whole rows or columns, the cells whose other
     /// coordinate lies in the band for shifted cells.
@@ -703,20 +775,19 @@ pub(crate) fn formula_reference_equivalent(
 
 /// Whether the formula `after` is what Excel makes of `before`, on the sheet
 /// `sheet`, when the rows and columns went as `sheets` tells and the sheets
-/// `renamed` (from, to) were then renamed: a range a row is inserted in grows.
+/// `renamed` were then renamed: a range a row is inserted in grows.
 /// None when the formula cannot be read.
 pub(crate) fn formula_followed(
     before: &str,
     after: &str,
     sheet: &str,
     sheets: &foldhash::HashMap<String, Followed>,
-    renamed: &[(String, String)],
+    renamed: &SheetsFollowed,
 ) -> Option<bool> {
     let mut followed = follow_formula(before, sheet, sheets).ok()?;
     // Only another sheet is named.
-    let named = followed.contains('!');
-    for (from, to) in renamed.iter().filter(|_| named) {
-        followed = references::rename_sheet(&followed, from, to).ok()?;
+    if followed.contains('!') {
+        followed = renamed.formula(&followed).ok()?;
     }
     // Which names are quoted is the writer's choice.
     Some(followed == after || followed.replace('\'', "") == after.replace('\'', ""))

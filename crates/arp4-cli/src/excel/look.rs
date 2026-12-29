@@ -1024,6 +1024,7 @@ mod tests {
             )]),
             sheets: vec![],
             cells: vec![],
+            unfilled: vec![],
             formats: vec![],
             skipped_sheets: vec![],
             date1904: false,

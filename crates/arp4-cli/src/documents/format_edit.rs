@@ -25,10 +25,11 @@ pub struct FormatRequest {
     /// `RRGGBB`, or `none` for no fill.
     pub fill: Option<String>,
     pub number_format: Option<String>,
-    /// Lines as `edges:style[:RRGGBB]`, in the order they are drawn.
-    pub borders: Vec<String>,
+    /// Lines as [`option_values::border`] reads them, in the order they are
+    /// drawn.
+    pub borders: Vec<Value>,
     /// Points, or `auto` for the height Excel fits to the text.
-    pub row_height: Option<String>,
+    pub row_height: Option<Value>,
     pub column_width: Option<f64>,
     /// Merge the range, or take apart the merges inside it.
     pub merge: Option<bool>,
@@ -53,18 +54,16 @@ impl FormatRequest {
     }
 
     /// Writes what the request sets into its operation.
-    pub(super) fn settings(&self, operation: &mut Value) -> Result<()> {
+    pub(super) fn settings(&self, operation: &mut Value) {
         operation["range"] = json!(self.range);
-        if let Some(code) = &self.number_format {
-            excel::number_format::check(code)
-                .map_err(|error| rejection("invalid_format", format!("{error:#}")))?;
-        }
         for (key, value) in [
             ("from", self.from.as_ref().map(|v| json!(v))),
             ("wrap", self.wrap.map(|v| json!(v))),
             ("shrink", self.shrink.map(|v| json!(v))),
             ("horizontal", self.horizontal.as_ref().map(|v| json!(v))),
             ("vertical", self.vertical.as_ref().map(|v| json!(v))),
+            ("fill", self.fill.as_ref().map(|v| json!(v))),
+            ("row_height", self.row_height.clone()),
             ("column_width", self.column_width.map(|v| json!(v))),
             ("merge", self.merge.map(|v| json!(v))),
             ("bold", self.bold.map(|v| json!(v))),
@@ -80,109 +79,10 @@ impl FormatRequest {
                 operation[key] = value;
             }
         }
-        if let Some(fill) = &self.fill {
-            operation["fill"] = json!(if fill == "none" {
-                fill.clone()
-            } else {
-                color(fill, "--fill")?
-            });
-        }
         if !self.borders.is_empty() {
-            let lines = self
-                .borders
-                .iter()
-                .map(|line| border_line(line))
-                .collect::<Result<Vec<_>>>()?;
-            operation["borders"] = json!(lines);
+            operation["borders"] = json!(self.borders);
         }
-        if let Some(height) = &self.row_height {
-            operation["row_height"] = if height == "auto" {
-                json!("auto")
-            } else {
-                json!(height.parse::<f64>().map_err(|_| {
-                    rejection("invalid_format", "--row-height must be points or auto")
-                })?)
-            };
-        }
-        Ok(())
     }
-}
-
-/// A color given as `RRGGBB`, in capitals as Excel writes it.
-fn color(text: &str, option: &str) -> Result<String> {
-    let upper = text.trim_start_matches('#').to_ascii_uppercase();
-    if upper.len() == 6 && upper.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(upper)
-    } else {
-        Err(rejection(
-            "invalid_format",
-            format!("{option} takes a color as RRGGBB, such as D9D9D9; {text} is none"),
-        ))
-    }
-}
-
-/// A line of `--border` (`edges:style[:RRGGBB]`) as format_cells records it.
-fn border_line(text: &str) -> Result<Value> {
-    const EDGES: [&str; 9] = [
-        "all",
-        "outline",
-        "inside",
-        "horizontal",
-        "vertical",
-        "top",
-        "bottom",
-        "left",
-        "right",
-    ];
-    const STYLES: [&str; 14] = [
-        "none",
-        "thin",
-        "medium",
-        "thick",
-        "dashed",
-        "dotted",
-        "double",
-        "hair",
-        "mediumDashed",
-        "dashDot",
-        "mediumDashDot",
-        "dashDotDot",
-        "mediumDashDotDot",
-        "slantDashDot",
-    ];
-    let mut parts = text.split(':');
-    let (Some(edges), Some(style)) = (parts.next(), parts.next()) else {
-        return Err(rejection(
-            "invalid_format",
-            format!("--border {text} must be edges:style[:RRGGBB], such as outline:thin"),
-        ));
-    };
-    if !EDGES.contains(&edges) {
-        return Err(rejection(
-            "invalid_format",
-            format!("--border edges {edges} must be one of {}", EDGES.join(", ")),
-        ));
-    }
-    if !STYLES.contains(&style) {
-        return Err(rejection(
-            "invalid_format",
-            format!(
-                "--border style {style} must be one of {}",
-                STYLES.join(", ")
-            ),
-        ));
-    }
-    let mut line = json!({"edges":edges,"style":style});
-    if let Some(color_text) = parts.next() {
-        line["color"] = json!(color(color_text, "--border")?);
-    }
-    if parts.next().is_some() {
-        return Err(rejection(
-            "invalid_format",
-            format!("--border {text} must be edges:style[:RRGGBB]"),
-        ));
-    }
-    Ok(line)
 }
 
 /// The columns each merge of the original's worksheets spans, by sheet and
@@ -284,11 +184,6 @@ impl SheetOperation<'_> {
     }
 }
 
-/// The refusal of a worksheet that is none of `names`.
-pub(super) fn sheet_not_found(sheet: &str, names: &[Value]) -> anyhow::Error {
-    Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {sheet} in this workbook"),"sheets":names})).into()
-}
-
 /// The operation ID given with --id, when it is one.
 pub(super) fn given_id(id: &str) -> Result<String> {
     identifier(id).map_err(|_| {
@@ -316,6 +211,7 @@ pub(super) fn unchanged_content(
     _: &Path,
     _: &Inspection,
     _: &[Value],
+    _: &mut Value,
     _: &mut Planned,
 ) -> Result<Value> {
     Ok(json!({}))
@@ -336,7 +232,7 @@ impl Store {
                 if edit.from.is_some() {
                     wide = wider_than(&merge_widths(inspected)?, edit)?;
                 }
-                edit.settings(operation)?;
+                edit.settings(operation);
                 if edit.takes_whole_merges() {
                     let places = CopyPlaces::new(inspected, &edit.sheet)?;
                     let recorded = array(&inspected.mappings["operations"])?;
@@ -368,12 +264,7 @@ impl Store {
         kind: &str,
         base: Option<&str>,
     ) -> Result<Inspection> {
-        let inspected = self.inspect(dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(dir, false).map_err(fails_check)?;
         if let Some(base) = base
             && base != inspected.fingerprint
         {
@@ -390,33 +281,23 @@ impl Store {
                 format!("{kind} operations apply to Excel workbooks only"),
             ));
         }
-        if !inspected.source_current {
-            return Err(rejection(
-                "source_changed",
-                "the original changed or is missing; re-import it before editing",
-            ));
-        }
+        self.ensure_editable(&inspected)?;
         Ok(inspected)
     }
 
     /// The inspection of the document in `dir` with the files `planned`,
     /// once every pending change is written to a scratch copy of its
-    /// original, as export will write them.
+    /// original, as export will write them, or left to be so with the edits
+    /// made as one with this one.
     pub(super) fn try_operations(&self, dir: &Path, planned: &Planned) -> Result<Inspection> {
         let checked = self
             .inspect_with(dir, false, planned)
             .map_err(|error| rejection("validation_failed", format!("{error:#}")))?;
-        let source = under(&self.root, string(&checked.meta["source"]["path"])?)?;
-        let book = Source::open(&source)?;
-        let writeback = self
-            .writeback(dir, &checked, &book)
-            .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
-        let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
-        let preview = stage
-            .path()
-            .join(source.file_name().context("missing filename")?);
-        book.patch(&preview, &writeback.edits(&checked)?)
-            .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
+        if !self.tried_later() {
+            let source = under(&self.root, string(&checked.meta["source"]["path"])?)?;
+            let book = Source::open(&source)?;
+            self.try_writing(dir, &checked, planned, &book, false)?;
+        }
         Ok(checked)
     }
 
@@ -433,18 +314,14 @@ impl Store {
         header: &SheetOperation<'_>,
         settings: impl FnOnce(&Inspection, &mut Value) -> Result<()>,
         parse: impl FnOnce(&[Value], &Inspection) -> Result<()>,
-        content: impl FnOnce(&Path, &Inspection, &[Value], &mut Planned) -> Result<Value>,
+        content: impl FnOnce(&Path, &Inspection, &[Value], &mut Value, &mut Planned) -> Result<Value>,
     ) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
         let inspected = self.open_for_operations(&dir, header.kind, header.base)?;
-        if header.reason.trim().is_empty() {
+        if crate::data::blank(header.reason) {
             return Err(rejection("invalid_reason", "--reason must not be empty"));
         }
-        let sheets = &inspected.extraction.sheets;
-        if !sheets.iter().any(|sheet| sheet["name"] == header.sheet) {
-            let names: Vec<_> = sheets.iter().map(|sheet| sheet["name"].clone()).collect();
-            return Err(sheet_not_found(header.sheet, &names));
-        }
+        ensure_sheet(&inspected, header.sheet)?;
         let mappings_path = dir.join("mappings.yml");
         let mut mappings = read_mappings(&mappings_path)?;
         let recorded = array(&mappings["operations"])?.clone();
@@ -469,6 +346,8 @@ impl Store {
             report["content"] = json!(inspected.fingerprint);
             return Ok(report);
         }
+        validate_operation(&operation)
+            .map_err(|error| rejection("invalid_operation", format!("{error:#}")))?;
         let mut values = recorded;
         values.push(operation.clone());
         validate(
@@ -479,7 +358,7 @@ impl Store {
         parse(&values, &inspected)
             .map_err(|error| rejection("invalid_operation", format!("{error:#}")))?;
         let mut planned = Planned::new();
-        let changes = content(&dir, &inspected, &values, &mut planned)?;
+        let changes = content(&dir, &inspected, &values, &mut mappings, &mut planned)?;
         mappings["operations"] = Value::Array(values);
         planned.insert(
             "mappings.yml".to_owned(),
@@ -501,8 +380,7 @@ impl Store {
         self.commit(&dir, &planned, &inspected.fingerprint)?;
         report["state"] = json!("written");
         report["content"] = json!(checked.fingerprint);
-        let row = self.state_of(id, &dir, Ok(checked));
-        self.remember_state(id, &dir, &row);
+        self.written(id, &dir, checked);
         Ok(report)
     }
 }
@@ -538,51 +416,17 @@ mod tests {
         }
     }
 
-    fn message(result: Result<Value>) -> String {
-        let refusal = refused(result);
-        assert_eq!(refusal["code"], "invalid_format");
-        refusal["message"].as_str().unwrap().to_owned()
-    }
-
-    #[test]
-    fn colors_are_six_hex_digits_in_capitals() {
-        assert_eq!(color("d9d9d9", "--fill").unwrap(), "D9D9D9");
-        assert_eq!(color("#00ffAA", "--fill").unwrap(), "00FFAA");
-        for wrong in ["", "FFF", "FF00FF00", "GGGGGG", "赤"] {
-            let error = color(wrong, "--fill").unwrap_err().to_string();
-            assert!(error.contains("--fill takes a color as RRGGBB"), "{wrong}");
-        }
-    }
-
-    #[test]
-    fn a_border_gives_edges_a_style_and_maybe_a_color() {
-        assert_eq!(
-            border_line("outline:thin").unwrap(),
-            json!({"edges":"outline","style":"thin"})
-        );
-        assert_eq!(
-            border_line("top:mediumDashed:ff0000").unwrap(),
-            json!({"edges":"top","style":"mediumDashed","color":"FF0000"})
-        );
-        for (wrong, says) in [
-            ("thin", "must be edges:style[:RRGGBB], such as"),
-            ("around:thin", "edges around must be one of"),
-            ("all:wavy", "style wavy must be one of"),
-            ("all:thin:red", "takes a color as RRGGBB"),
-            ("all:thin:FF0000:x", "must be edges:style[:RRGGBB]"),
-        ] {
-            assert!(message(border_line(wrong)).contains(says), "{wrong}");
-        }
-    }
-
     #[test]
     fn only_the_settings_given_are_recorded() {
         let project = Project::orders();
         let mut edit = format("A1:C1");
         edit.bold = Some(true);
-        edit.fill = Some("#d9d9d9".into());
-        edit.borders = vec!["all:thin".into(), "bottom:double:ff0000".into()];
-        edit.row_height = Some("24.5".into());
+        edit.fill = Some("D9D9D9".into());
+        edit.borders = vec![
+            option_values::border("all:thin").unwrap(),
+            option_values::border("bottom:double:ff0000").unwrap(),
+        ];
+        edit.row_height = Some(json!(24.5));
         let shown = project.shown("S");
         let report = project.store.format_cells(BOOK, false, &edit).unwrap();
         assert_eq!(report["state"], "written");
@@ -605,16 +449,10 @@ mod tests {
         let project = Project::orders();
         let mut edit = format("A1");
         edit.fill = Some("none".into());
-        edit.row_height = Some("auto".into());
+        edit.row_height = Some(json!("auto"));
         let report = project.store.format_cells(BOOK, false, &edit).unwrap();
         assert_eq!(report["operation"]["fill"], "none");
         assert_eq!(report["operation"]["row_height"], "auto");
-        edit.id = None;
-        edit.row_height = Some("高い".into());
-        assert!(
-            message(project.store.format_cells(BOOK, false, &edit))
-                .contains("--row-height must be points or auto")
-        );
     }
 
     /// One cell's format given to a wider row is warned of; a merge the cell
@@ -718,7 +556,7 @@ mod tests {
         );
         let project = Project::workbook(&book(&content));
         let mut edit = format("A2");
-        edit.borders = vec!["outline:thin".into()];
+        edit.borders = vec![option_values::border("outline:thin").unwrap()];
         let report = project.store.format_cells(BOOK, false, &edit).unwrap();
         assert_eq!(report["operation"]["range"], "A2:C2");
         assert_eq!(report["range_widened"]["given"], "A2");
@@ -736,7 +574,7 @@ mod tests {
         (apart.id, apart.merge) = (Some("apart".into()), Some(false));
         project.store.format_cells(BOOK, false, &apart).unwrap();
         (edit.id, edit.fill) = (Some("after".into()), None);
-        edit.borders = vec!["outline:thin".into()];
+        edit.borders = vec![option_values::border("outline:thin").unwrap()];
         let report = project.store.format_cells(BOOK, false, &edit).unwrap();
         assert_eq!(report["operation"]["range"], "A2");
         assert!(report.get("range_widened").is_none(), "{report}");
@@ -748,7 +586,9 @@ mod tests {
         let before = project.files();
         let mut edit = format("B2");
         edit.number_format = Some("yyyy\"年".into());
-        let told = message(project.store.format_cells(BOOK, false, &edit));
+        let refusal = refused(project.store.format_cells(BOOK, false, &edit));
+        assert_eq!(refusal["code"], "invalid_operation");
+        let told = refusal["message"].as_str().unwrap();
         assert!(told.contains("does not close"), "{told}");
         assert!(project.files() == before);
     }

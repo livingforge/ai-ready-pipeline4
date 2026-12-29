@@ -186,6 +186,59 @@ pub(super) fn holds_part(text: &str, part: &str) -> bool {
     holds(&normalize(text), &term_key(part))
 }
 
+/// A text, to be asked for many terms.
+pub(super) struct Asked {
+    normalized: String,
+    key: String,
+}
+
+impl Asked {
+    pub fn new(text: &str) -> Self {
+        let normalized = normalize(text);
+        let key = key(&normalized);
+        Self { normalized, key }
+    }
+
+    pub fn holds(&self, word: &Spelled) -> bool {
+        self.normalized.contains(&word.normalized)
+            || (!word.key.is_empty() && self.key.contains(&word.key))
+    }
+}
+
+/// A word of a query, to be found in texts in any spelling of it.
+pub(super) struct Spelled {
+    normalized: String,
+    key: String,
+}
+
+impl Spelled {
+    /// `word`, normalized.
+    pub fn new(word: &str) -> Self {
+        Self {
+            normalized: word.to_owned(),
+            key: term_key(word),
+        }
+    }
+
+    pub fn chars(&self) -> usize {
+        self.normalized.chars().count()
+    }
+}
+
+/// The words of a normalized term, the parts of an identifier as one. Words
+/// of one character or of hiragana alone tell nothing and are left out.
+pub(super) fn telling_words(term: &str) -> Vec<String> {
+    let mut words: Vec<String> = vec![];
+    for (word, joined) in split_words(term) {
+        match words.last_mut().filter(|_| joined) {
+            Some(last) => last.push_str(&word),
+            None => words.push(word),
+        }
+    }
+    words.retain(|word| word.chars().count() > 1 && !word.chars().all(hiragana));
+    words
+}
+
 fn encoded(prefix: char, text: &str) -> String {
     let mut out = String::with_capacity(1 + 4 * text.len());
     push_encoded(&mut out, prefix, text.chars());
@@ -508,10 +561,8 @@ pub(super) fn dictionary(path: Option<&Path>) -> Result<Vec<Vec<String>>> {
 
 impl Query {
     /// What the query is made of, to look for apart when nothing holds all
-    /// of it: its terms, or the words of its one term. Words of one
-    /// character or of hiragana alone tell nothing and are left out, and the
-    /// parts of an identifier stay one. Fewer than two parts are none: there
-    /// is nothing to look for apart.
+    /// of it: its terms, or the words of its one term ([`telling_words`]).
+    /// Fewer than two parts are none: there is nothing to look for apart.
     pub fn parts(&self) -> Vec<String> {
         let mut parts: Vec<String> = if self.groups.len() > 1 {
             self.normalized
@@ -519,15 +570,7 @@ impl Query {
                 .map(str::to_owned)
                 .collect()
         } else {
-            let mut words: Vec<String> = vec![];
-            for (word, joined) in split_words(&self.normalized) {
-                match words.last_mut().filter(|_| joined) {
-                    Some(last) => last.push_str(&word),
-                    None => words.push(word),
-                }
-            }
-            words.retain(|word| word.chars().count() > 1 && !word.chars().all(hiragana));
-            words
+            telling_words(&self.normalized)
         };
         // A term of signs alone is no query.
         let mut seen = BTreeSet::new();

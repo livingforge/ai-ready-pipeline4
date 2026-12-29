@@ -12,22 +12,25 @@ arp4 documents init --root <project>
 
 `<project>` を対象プロジェクトのパスに置き換えます。通常操作のために Python や PowerShell 7 は不要です。履歴管理と `documents diff <文書ID>` には Git を使います。Excel の画面描画は Windows とデスクトップ Excel が必要です。
 
-カスタム Agent はソース内の `surface/skills/arp4/body.md` を直接読み込めます。モデルの自動実行には [AI実行先との接続](semantic-runners.md) を別途設定します。
+カスタム Agent はソース内の `surface/skills/` の各スキルの `body.md` を直接読み込めます。モデルの自動実行には [AI実行先との接続](semantic-runners.md) を別途設定します。
 
 `skills install` は対象フォルダーがなければ親フォルダーも含めて作成します。対象パスがファイルの場合や、必要な書き込み権限がない場合はエラーになります。
 `--agent` は `all`（既定）、`claude`、`github`、`codex`、`none` を選べます。
-`none` はフォルダーも作成せず、何も書き込みません。
+`none` はホストを加えません。スキルのないプロジェクトには何も書き込みません。導入済みのホストがあれば、ほかの指定と同じくそのファイルを実行ファイルの版（と `--shell` の形）にそろえます。
 スキル導入は文書管理を初期化しないため、Excelの取り込み前に `documents init` も実行してください。
 
 ## Excelの取り込みから書き戻し
 
 取り込みをAIに委任する場合、利用者は原本またはフォルダと作業範囲を伝えます。AIはimport、候補の成形と検査、record、adoptを進め、実際に内容を確認した文書だけreviewを記録します。結果は取り込み件数、採用件数、未レビュー件数、確認が必要な文書の箇所と理由をまとめて報告します。原本でしか確認できない情報、曖昧な対応、失敗やblockersがあれば、該当文書について利用者の判断を求めます。採用はレビュー完了を意味しません。
 
-成形もレビューも行わず、原本を取り込んで採用データ（`.arp/documents/<文書ID>/`）を作るだけなら、`arp4 documents import docs --adopt --root C:/my-project` で取り込みと採用を1回で行えます。record・adoptは不要で、文書は `adopted_as_extracted` 状態（抽出したまま採用済み、レビュー対象外）になります。採用済み文書に編集やレビュー記録がある場合は置き換えず、候補を残して `not_adopted` に理由を返すので、通常の手順で確認・record・adoptします。ただし、レビューした内容と読み取りが同じ候補（版の違う ARP で取り込み直しただけのものなど）は採用し、レビューを引き継いで `reviewed` のままにします。
+成形もレビューも行わず、原本を取り込んで採用データ（`.arp/documents/<文書ID>/`）を作るだけなら、`arp4 documents import docs --adopt --root C:/my-project` で取り込みと採用を1回で行えます。record・adoptは不要で、文書は `adopted_as_extracted` 状態（抽出したまま採用済み、レビュー対象外）になります。採用済み文書に編集やレビュー記録がある場合は置き換えず、候補を残して `not_adopted` に理由を返すので、通常の手順で確認・record・adoptします。ただし、原本のバイト列も読み取りもレビューした内容と同じ候補（版の違う ARP で取り込み直しただけのものなど）は採用し、レビューを引き継いで `reviewed` のままにします。
 
 以下では、原本を `C:/my-project/docs/基本設計.xlsx` に置き、任意の作業フォルダーで実行します。この節の JSON 取り出し例は PowerShell 用です。文書IDは `docs/` からの相対パス `基本設計.xlsx` です。Linux の Agent は JSON 応答の document_id を読み、同じ CLI 引数で操作します。
 
+PowerShellは、CLIが返すUTF-8のJSONを既定ではシステムの文字コードで読み、日本語の文書IDが文字化けします。最初の行でUTF-8として読ませます。
+
 ```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 arp4 documents init --root C:/my-project
 arp4 skills install --root C:/my-project --agent github
 $candidate = arp4 documents import docs/基本設計.xlsx --root C:/my-project | ConvertFrom-Json
@@ -56,7 +59,7 @@ arp4 documents adopt $candidate.document_id --root C:/my-project
 arp4 documents review $candidate.document_id --reviewer <確認担当> --root C:/my-project
 ```
 
-`adopt` は候補を現在版へ移しますが、レビュー記録は作りません。候補がレビュー済みの内容と同じ読み取りなら、レビューを引き継ぎます（応答の `review: kept`、状態は `reviewed`）。それ以外は採用直後は `needs_review` で、内容を確認した担当者が `review` すると `reviewed` になります。`record`・`adopt`・`review` は文書IDの代わりにフォルダIDを渡すと配下の文書を、`--all` を付けると全文書をまとめて処理します。対象はその操作を待っている状態（recordは `needs_record`、adoptは `ready_to_adopt`、reviewは `needs_review`）の文書だけで、他の状態の文書は `skipped` に状態・blockersを付けて返します。1件が失敗しても他の文書は処理し、`failed` があれば終了コード2です。処理済みの文書は対象の状態から外れるので、同じコマンドの再実行で残りだけを処理します。
+`adopt` は候補を現在版へ移しますが、レビュー記録は作りません。原本のバイト列も読み取りもレビュー済みの内容と同じ候補（`import --force` で抽出し直したものなど）なら、レビューを引き継ぎます（応答の `review: kept`、状態は `reviewed`）。保存し直しただけの原本もバイト列が変わるので、差分を確認して記録・採用し、レビューし直します。変更していない候補をそのまま採用すると `adopted_as_extracted` です。編集して記録した候補は採用直後は `needs_review` で、内容を確認した担当者が `review` すると `reviewed` になります。`record`・`adopt`・`review` は文書IDの代わりにフォルダIDを渡すと配下の文書を、`--all` を付けると全文書をまとめて処理します。対象はその操作を待っている状態（recordは `needs_record`、adoptは `ready_to_adopt`、reviewは `needs_review`）の文書だけで、他の状態の文書は `skipped` に状態・blockersを付けて返します。1件が失敗しても他の文書は処理し、`failed` があれば終了コード2です。処理済みの文書は対象の状態から外れるので、同じコマンドの再実行で残りだけを処理します。
 
 確認した内容だけを処理するには、先に `--dry-run --out <計画.json>` で対象と各文書のcontentハッシュを保存し、確認後に `--expect <計画.json>` を付けて実行します。計画にない文書は `not_planned`、計画後に内容が変わった文書は `changed_since_plan` として処理せず `skipped` に返します。
 
@@ -105,6 +108,7 @@ CLIは既定でAgent向けJSONを返します。成否・ページ送り・詳�
 - 新しい版にないファイルは削除し（空になったフォルダも削除）、応答の `removed` に示します。
 - プロジェクトで編集されたファイルも、ほかのファイルと同じく置き換えるか削除します。編集されていたかどうかは調べず、退避もしません。プロジェクトをGitで管理している前提で、残したい編集は実行の前にコミットし、元の内容はGitから戻します。CRLFとLFの差だけのファイルは書き換えません。
 - 以前の導入記録 `.arp/installed-skills.json` は削除します。
+- スキルのファイルは実行ファイルの版と同じで、記録だけが違うとき（記録がない、以前の導入記録が残っているなど）は、記録だけを書き直し、応答に `record: true` を示します。このときは `skills_outdated` を付けません。
 
 文書プロジェクトでの各コマンドは、プロジェクトのスキルが実行ファイルの版と違えば応答に `skills_outdated` を付けます。プロジェクトを作る `documents init` と最初の `documents import` も同じです。文書の問題ではなく、取り込み直してもスキルは変わりません。`arp4 upgrade` は実行ファイルの版にそろえるので、実行ファイルのほうが古ければスキルも古い版に戻ります。
 

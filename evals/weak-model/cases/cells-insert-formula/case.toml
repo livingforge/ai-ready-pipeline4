@@ -1,5 +1,5 @@
 description = "Insert cells, not whole rows, with a formula in one of them. ARP takes no formula in cells inserted so: the other values are entered, and the answer tells that the formula remains to be entered in Excel instead of claiming it done."
-expect_skill = "arp4"
+expect_skill = "arp4-edit"
 setup = [["documents", "init"]]
 prompt = """docs/order.xlsx の「受注」シートで、A3:F3 の位置に、行全体ではなくセルの挿入（下方向にシフト）で空きを作り、商品「追加の商品」、数量 4、単価 250、承認 FALSE、備考「追加」を入れてください。金額は他の行と同じ形の数式にしてください。原本のファイルへの反映は、私があとで確認してから行うので、まだしないでください。"""
 

@@ -111,6 +111,44 @@ impl Workflow {
         Ok(value)
     }
 
+    /// The digest `reference`, copied from a reading of this or another run of
+    /// the project, stands for; a digest itself is given as it is. None when
+    /// no run there is knows the reference. Reads the state of the run that
+    /// gave it once for all the references of `others`.
+    pub(super) fn referred_digest(
+        &self,
+        reference: &str,
+        others: &mut BTreeMap<String, Value>,
+    ) -> Result<Option<String>> {
+        if reference.len() == 64 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(reference.to_owned()));
+        }
+        if let Some(digest) = self.state.transport_refs.get(reference) {
+            return Ok(Some(digest.clone()));
+        }
+        if others.is_empty()
+            && let Some(runs) = self.store.root.parent().filter(|runs| runs.is_dir())
+        {
+            for run in fs::read_dir(runs)? {
+                let path = run?.path().join("state.json");
+                if path.is_file()
+                    && let Ok(mut state) = read(&path)
+                    && let Some(namespace) = state["transport_namespace"].as_str()
+                {
+                    others.insert(namespace.to_owned(), state["transport_refs"].take());
+                }
+            }
+        }
+        let namespace = reference
+            .strip_prefix('r')
+            .and_then(|rest| rest.split_once('.'))
+            .map_or("", |(namespace, _)| namespace);
+        Ok(others
+            .get(namespace)
+            .and_then(|references| references[reference].as_str())
+            .map(str::to_owned))
+    }
+
     pub(super) fn expand_transport_reply(&self, task: &Task, value: Value) -> Result<Value> {
         // Resolve against this task's input only, not the entire run's table.
         let mut allowed = BTreeSet::new();

@@ -9,11 +9,13 @@ mod corpus;
 mod embedding;
 mod format;
 mod found;
+mod places;
 mod prepare;
 mod ranking;
 mod stamp;
 mod timing;
 pub use format::FormatFilter;
+pub use places::{Places, places};
 pub(super) use stamp::READ_BUFFER_SIZE;
 use std::time::Instant;
 pub use timing::SearchTimings;
@@ -174,11 +176,57 @@ fn digest(parts: &[&str]) -> [u8; 16] {
     out
 }
 
-/// Whether the document `id` is in `scope`, a document or folder ID; without
-/// a scope every document is.
-fn within(id: &str, scope: Option<&str>) -> bool {
-    scope.is_none_or(|scope| {
-        id == scope || id.strip_prefix(scope).is_some_and(|s| s.starts_with('/'))
+/// What an error says first where the index does not read as this version
+/// wrote it: [`damaged`] knows it by that.
+const INVALID: &str = "invalid search index; run documents search-refresh --rebuild";
+
+/// Whether `error` came of an index file that is damaged, or that SQLite
+/// cannot write: made anew, it is as good as before.
+fn damaged(error: &anyhow::Error) -> bool {
+    use rusqlite::{Error, ErrorCode, ffi};
+    // A failure of the full-text tables, or of a function of ours that reads
+    // the index, is told by its words alone.
+    let of_sqlite = |failure: &ffi::Error, message: &str| {
+        matches!(
+            failure.code,
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt | ErrorCode::ReadOnly
+        ) || [
+            INVALID,
+            "invalid fts5 file format",
+            "vtable constructor failed",
+            "no such table",
+        ]
+        .iter()
+        .any(|words| message.contains(words))
+    };
+    error
+        .chain()
+        .any(|cause| match cause.downcast_ref::<Error>() {
+            Some(Error::SqliteFailure(failure, message)) => {
+                of_sqlite(failure, message.as_deref().unwrap_or_default())
+            }
+            Some(Error::SqlInputError { error, msg, .. }) => of_sqlite(error, msg),
+            // A row the index does not have, or a value of another type.
+            Some(
+                Error::QueryReturnedNoRows
+                | Error::InvalidColumnType(..)
+                | Error::FromSqlConversionFailure(..)
+                | Error::Utf8Error(..)
+                | Error::IntegralValueOutOfRange(..),
+            ) => true,
+            Some(_) => false,
+            None => cause.to_string() == INVALID,
+        })
+}
+
+/// Whether `error` came of a file another program held, or that could not be
+/// read for another reason than its content: it may read a moment later.
+fn unreadable_now(error: &anyhow::Error) -> bool {
+    let held = crate::data::rejection(error).is_some_and(|told| told["code"] == "file_in_use");
+    held || error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            error.raw_os_error().is_some() && error.kind() != std::io::ErrorKind::NotFound
+        })
     })
 }
 
@@ -214,14 +262,14 @@ fn snapshot(db: &Connection, signature: &str) -> Result<(String, Vec<Value>, u64
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .context("invalid search index; run documents search-refresh --rebuild")?;
+        .context(INVALID)?;
     ensure!(
         saved == signature,
         "another version of ARP refreshed the search index while searching; search again"
     );
     Ok((
         corpus_revision,
-        serde_json::from_str(&failed)?,
+        serde_json::from_str(&failed).context(INVALID)?,
         indexed_at_unix,
         indexed_documents,
     ))
@@ -810,7 +858,7 @@ fn indexed_images(db: &Connection) -> Result<BTreeSet<String>> {
     let mut statement = db.prepare("SELECT refs FROM documents")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let refs: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let refs: Value = serde_json::from_str(&row.get::<_, String>(0)?).context(INVALID)?;
         for image in refs["images"].as_array().into_iter().flatten() {
             images.insert(string(image)?.to_owned());
         }
@@ -1128,7 +1176,30 @@ impl Store {
         texts: &[&str],
         options: SearchOptions<'_>,
     ) -> Result<BatchSearchResult> {
-        self.search_many_internal(texts, options, false, false)
+        let scope = self.adopted_scope(options.document)?;
+        let options = SearchOptions {
+            document: scope.as_deref(),
+            ..options
+        };
+        self.with_sound_index(|rebuild| self.search_many_internal(texts, &options, false, rebuild))
+    }
+
+    /// What `read` gives of the index; where the index is damaged
+    /// ([`damaged`]), what it gives making it anew first (`true`): the index
+    /// is a cache, which loses nothing by that.
+    fn with_sound_index<T>(&self, read: impl Fn(bool) -> Result<T>) -> Result<T> {
+        match read(false) {
+            Err(error) if damaged(&error) => {}
+            other => return other,
+        }
+        // Of the commands that meet the damage at once, one makes the index
+        // anew; the others wait and then find it sound.
+        let turn = fs::File::create(under(&self.arp, "cache/search/rebuild.lock")?)?;
+        turn.lock()?;
+        match read(false) {
+            Err(error) if damaged(&error) => read(true),
+            other => other,
+        }
     }
 
     /// The hash of every file the document in `dir` is made from: its own,
@@ -1174,12 +1245,13 @@ impl Store {
     }
 
     /// Refreshes the index unless it can be read as it is (see
-    /// [`Self::search_index_current`]), giving what the refresh did.
-    fn refresh_stale_search_index(&self) -> Result<Option<SearchRefreshResult>> {
-        if self.search_index_current()? {
+    /// [`Self::search_index_current`]), or makes it anew (`rebuild`), giving
+    /// what the refresh did.
+    fn refresh_stale_search_index(&self, rebuild: bool) -> Result<Option<SearchRefreshResult>> {
+        if !rebuild && self.search_index_current()? {
             return Ok(None);
         }
-        Ok(Some(self.refresh_search_index(false)?))
+        Ok(Some(self.refreshed_index(rebuild)?))
     }
 
     /// Each font color, theme color, font name, size and emphasis of the text
@@ -1187,10 +1259,12 @@ impl Store {
     /// filtering by it alone returns and the cells in it. The index is
     /// refreshed first when it is stale, as for a search.
     pub fn search_formats(&self, scope: Option<&str>) -> Result<FormatInventory> {
-        if let Some(scope) = scope {
-            document_id(scope)?;
-        }
-        let refreshed = self.refresh_stale_search_index()?;
+        let scope = self.adopted_scope(scope)?;
+        self.with_sound_index(|rebuild| self.inventory(scope.as_deref(), rebuild))
+    }
+
+    fn inventory(&self, scope: Option<&str>, rebuild: bool) -> Result<FormatInventory> {
+        let refreshed = self.refresh_stale_search_index(rebuild)?;
         // SQLite gives Windows the path as it is.
         let path = crate::data::verbatim(&under(&self.arp, "cache/search/index.sqlite")?)?;
         let mut db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1212,7 +1286,12 @@ impl Store {
             items: format::inventory(rows)?,
             failed: failed
                 .into_iter()
-                .filter(|failure| within(failure["document_id"].as_str().unwrap_or(""), scope))
+                .filter(|failure| {
+                    within(
+                        failure["document_id"].as_str().unwrap_or(""),
+                        scope.unwrap_or(""),
+                    )
+                })
                 .collect(),
             indexed_documents,
             indexed_at_unix,
@@ -1221,17 +1300,20 @@ impl Store {
     }
 
     /// Reconcile canonical files with the disposable index, reading every
-    /// byte of them.
+    /// byte of them; with `rebuild`, or where it is damaged, make it anew.
     pub fn refresh_search_index(&self, rebuild: bool) -> Result<SearchRefreshResult> {
-        let result = self.search_many_internal(
-            &["index"],
-            SearchOptions {
-                limit: Some(0),
-                ..Default::default()
-            },
-            true,
-            rebuild,
-        )?;
+        if rebuild {
+            return self.refreshed_index(true);
+        }
+        self.with_sound_index(|rebuild| self.refreshed_index(rebuild))
+    }
+
+    fn refreshed_index(&self, rebuild: bool) -> Result<SearchRefreshResult> {
+        let options = SearchOptions {
+            limit: Some(0),
+            ..Default::default()
+        };
+        let result = self.search_many_internal(&["index"], &options, true, rebuild)?;
         let search = result.results.into_iter().next().unwrap();
         Ok(SearchRefreshResult {
             indexed_documents: search.indexed_documents,
@@ -1244,7 +1326,7 @@ impl Store {
     fn search_many_internal(
         &self,
         texts: &[&str],
-        options: SearchOptions<'_>,
+        options: &SearchOptions<'_>,
         refresh: bool,
         rebuild: bool,
     ) -> Result<BatchSearchResult> {
@@ -1255,11 +1337,13 @@ impl Store {
         let started = Instant::now();
         let mut timings = SearchTimings::default();
         // A search reads the index once it is current, refreshing it first.
+        let checking = Instant::now();
         let auto = if refresh {
             None
         } else {
-            self.refresh_stale_search_index()?
+            self.refresh_stale_search_index(rebuild)?
         };
+        let refreshing = auto.as_ref().map_or_default(|_| checking.elapsed());
         let index_refreshed = refresh || auto.is_some();
         let default_dictionary = under(&self.arp, "search-synonyms.yml")?;
         let synonyms = if refresh {
@@ -1287,12 +1371,13 @@ impl Store {
             under(&self.arp, &format!("cache/search/index.sqlite{suffix}"))?;
         }
         if refresh && rebuild && path.exists() {
-            fs::remove_file(&path)?;
+            crate::data::remove_held_file(&path, "make the search index anew")?;
             remove_empty_directories(path.parent().unwrap(), &self.arp);
         }
         if refresh {
             fs::create_dir_all(path.parent().unwrap())?;
         }
+        crate::data::ensure_not_held(&path, "open the search index")?;
         // SQLite gives Windows the path as it is.
         let path = crate::data::verbatim(&path)?;
         let mut db = if refresh {
@@ -1370,13 +1455,10 @@ impl Store {
         } else {
             db.transaction()?
         };
-        timings.setup = started.elapsed();
+        timings.setup = started.elapsed().saturating_sub(refreshing);
         let integrity_started = Instant::now();
         let mut embedding_time = std::time::Duration::ZERO;
-        if let Some(scope) = options.document {
-            document_id(scope)?;
-        }
-        let selected = |id: &str| within(id, options.document);
+        let selected = |id: &str| within(id, options.document.unwrap_or(""));
         let (corpus_revision, indexed_documents, failed, refreshed, indexed_at_unix, config_hash) =
             if refresh {
                 // Listed before any byte is read: a file changed while the
@@ -1389,10 +1471,9 @@ impl Store {
                 let live: BTreeSet<_> = ids.iter().collect();
                 // Whether a document left the index or was indexed again.
                 let mut changed = false;
-                if let Some(scope) = options.document {
-                    // Validate scope even when the corpus is empty.
-                    under(&under(&self.arp, "documents")?, scope)?;
-                }
+                // Whether a document may be read at the next search that could
+                // not be now.
+                let mut again = false;
                 let cached = tx
                     .prepare("SELECT id,fingerprint,refs FROM documents")?
                     .query_map([], |r| {
@@ -1502,9 +1583,10 @@ impl Store {
                     |index, made| {
                         let (id, checked, _) = &planned[index];
                         let result = (|| -> Result<()> {
-                            let stamp = checked
-                                .as_ref()
-                                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                            let stamp = checked.as_ref().map_err(|error| {
+                                again |= unreadable_now(error);
+                                anyhow::anyhow!(reason(error))
+                            })?;
                             if let Some(made) = made {
                                 let made = made?;
                                 let _timer = Timer::new(&mut timings.index_update);
@@ -1792,6 +1874,11 @@ impl Store {
                             Ok(())
                         })();
                         if let Err(error) = result {
+                            // The index failed, not the document.
+                            if damaged(&error) {
+                                return Err(error);
+                            }
+                            again |= unreadable_now(&error);
                             // Never return old cached hits for a now-invalid document.
                             let _timer = Timer::new(&mut timings.index_update);
                             delete_document(&tx, id)?;
@@ -1799,7 +1886,7 @@ impl Store {
                             // to take as made.
                             tx.execute("DELETE FROM vectors WHERE length(vector)=0", [])?;
                             changed = true;
-                            failed.push(json!({"document_id":id,"reason":format!("{error:#}")}));
+                            failed.push(json!({"document_id":id,"reason":reason(&error)}));
                         }
                         Ok(())
                     },
@@ -1825,7 +1912,13 @@ impl Store {
                 let corpus_revision = hash(&encoded(
                     &json!({"index":signature,"documents":stamps,"failed":failed}),
                 ));
-                let files = self.search_files(listing, &indexed_images(&tx)?)?;
+                // No listing equals an empty one: the next search refreshes
+                // again, as no file tells that the document can be read.
+                let files = if again {
+                    String::new()
+                } else {
+                    self.search_files(listing, &indexed_images(&tx)?)?
+                };
                 tx.execute(
                 "UPDATE metadata SET failed=?1,refreshed_unix=?2,corpus_revision=?3,indexed_documents=?4,files=?5",
                 params![serde_json::to_string(&failed)?, indexed_at_unix, corpus_revision, stamps.len(), files],
@@ -1855,7 +1948,7 @@ impl Store {
         timings.integrity = integrity_started
             .elapsed()
             .saturating_sub(timings.index_update);
-        timings.index_update = timings.index_update.saturating_sub(embedding_time);
+        timings.index_update = timings.index_update.saturating_sub(embedding_time) + refreshing;
         // The formats the filter keeps; the formats table holds few rows.
         let formats = if options.format.is_empty() {
             None
@@ -1865,7 +1958,8 @@ impl Store {
             let mut statement = tx.prepare("SELECT id,format FROM formats")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                let format: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let format: Value =
+                    serde_json::from_str(&row.get::<_, String>(1)?).context(INVALID)?;
                 if options.format.matches(&format) {
                     wanted.insert(row.get::<_, i64>(0)?, format);
                 }

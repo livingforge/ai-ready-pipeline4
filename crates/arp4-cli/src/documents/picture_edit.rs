@@ -200,7 +200,7 @@ impl Store {
             |values, inspected| {
                 excel::parse_picture_operations(values, &inspected.extraction.sheets).map(|_| ())
             },
-            |dir, inspected, values, planned| {
+            |dir, inspected, values, _, planned| {
                 self.pictured_content(dir, inspected, values, &edit.sheet, planned)
             },
         )?;

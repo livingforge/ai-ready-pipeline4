@@ -445,8 +445,17 @@ pub(super) fn deleted_drawings_warning(
         })
         .collect();
     Some(format!(
-        "the cells deleted take drawings {} with them (drawings.deleted), as Excel deletes what lies within deleted rows or columns and moves and sizes with its cells; if one is to stay, first set it to move without sizing (documents drawings place {document} --sheet {sheet} --drawing <its id> --placement oneCell --reason <why>) or move it with --from and --to, then delete the cells (documents operations remove {document} {operation} takes a recorded deletion back)",
-        names.join(", ")
+        "the cells deleted take drawings {} with them (drawings.deleted), as Excel deletes what lies within deleted rows or columns and moves and sizes with its cells; if one is to stay, first set it to move without sizing ({}) or move it with --from and --to, then delete the cells ({} takes a recorded deletion back)",
+        names.join(", "),
+        suggest(
+            "documents drawings place",
+            &[document],
+            &format!(
+                "{} --drawing <its id> --placement oneCell --reason <why>",
+                option("--sheet", sheet)
+            )
+        ),
+        suggest("documents operations remove", &[document, operation], "")
     ))
 }
 

@@ -172,10 +172,14 @@ impl Store {
                 .unwrap_or_default(),
         );
         hashes.insert("@config".into(), config_hash.to_owned());
+        // An image gone stamps as an original gone does: the document stays
+        // searchable, with an interpretation that is not ready.
         for image in &references.images {
+            let path = under(&self.root, image)?;
+            let held = path.is_file().then(|| hash_file(&path, buffer));
             hashes.insert(
                 format!("@region/{image}"),
-                hash_file(&under(&self.root, image)?, buffer)?,
+                held.transpose()?.unwrap_or_default(),
             );
         }
         let files = hash(&encoded(&json!(hashes)));

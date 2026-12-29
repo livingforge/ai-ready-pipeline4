@@ -15,13 +15,17 @@ pub(super) fn check_formula(formula: &str, outside: bool) -> Result<()> {
     excel::check_formula(formula)
 }
 
-/// The refusal of a command that takes a reviewed document.
-fn not_reviewed() -> anyhow::Error {
-    Rejection(json!({"code":"not_reviewed","message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again. The reviewer is whoever checks the document: checking a change the user asked you to make, give your own name (the agent doing the work) and do not stop to ask the user for one"})).into()
+/// The refusal of a command that takes a reviewed document, which `document`
+/// is not. The command may take several, as a capture does.
+fn not_reviewed(document: &str) -> anyhow::Error {
+    Rejection(json!({"code":"not_reviewed","document_id":document,"message":"the document is not reviewed as it stands: it was never reviewed, or an edit after its review changed it (every edit calls for a review again); run documents review <document> --reviewer <name>, then this command again. The reviewer is whoever checks the document: checking a change the user asked you to make, give your own name (the agent doing the work) and do not stop to ask the user for one"})).into()
 }
 
 impl Store {
     pub fn inspect(&self, dir: &Path, require_reviewed: bool) -> Result<Inspection> {
+        if !require_reviewed && let Some(left) = self.left(dir)? {
+            return Ok(left);
+        }
         self.inspect_with(dir, require_reviewed, &BTreeMap::new())
     }
     /// Inspects the document as it would be with the files in `planned` (by
@@ -168,7 +172,8 @@ impl Store {
             let (extraction, original) = with_added_sheets(extraction, &mappings["operations"])?;
             let reviewed = self.reviewed(&metadata, dir, &fp, planned)?;
             if require_reviewed && !reviewed {
-                return Err(not_reviewed());
+                self.ensure_original_of(&meta, source_current)?;
+                return Err(not_reviewed(id));
             }
             return Ok((
                 Inspection {
@@ -303,26 +308,19 @@ impl Store {
         }
         let operations =
             excel::parse_operations(array(&mappings["operations"])?, &operated.sheets)?;
-        let image_operations =
-            excel::parse_image_operations(array(&mappings["operations"])?, &operated.sheets)?;
-        let shape_operations =
-            crate::document_source::parse_shape_operations(array(&mappings["operations"])?)?;
-        let assets: Vec<String> = image_operations
-            .iter()
-            .map(|o| o.asset.clone())
-            .chain(
-                shape_operations
-                    .iter()
-                    .filter_map(|o| o.asset().map(str::to_owned)),
-            )
-            .chain(
-                excel::parse_picture_operations(array(&mappings["operations"])?, &operated.sheets)?
-                    .into_iter()
-                    .filter_map(|o| o.asset),
-            )
-            .collect();
-        if validate {
-            self.image_assets(dir, &assets)?;
+        excel::parse_image_operations(array(&mappings["operations"])?, &operated.sheets)?;
+        crate::document_source::parse_shape_operations(array(&mappings["operations"])?)?;
+        excel::parse_picture_operations(array(&mappings["operations"])?, &operated.sheets)?;
+        // The images of the operations; without one, only the operation can
+        // be taken back.
+        let images = match validate {
+            true => self.recorded_images(dir, id, array(&mappings["operations"])?),
+            false => Ok(()),
+        };
+        if !keep.lost_images {
+            images
+                .as_ref()
+                .map_err(|lost| sheet_edit::rejection("invalid_asset", lost.as_str()))?;
         }
         let mut entries = entries;
         shift_entries(&mut entries, &operated, &operations)?;
@@ -394,7 +392,9 @@ impl Store {
         }
         let reviewed = self.reviewed(&metadata, dir, &fp, planned)?;
         if require_reviewed && !reviewed {
-            return Err(not_reviewed());
+            // No review makes up for an original that changed.
+            self.ensure_original_of(&meta, source_current)?;
+            return Err(not_reviewed(id));
         }
         let (pending, content_edited) = match &known {
             Some(known) => (known.pending, known.content_edited),
@@ -411,7 +411,7 @@ impl Store {
             Cow::Owned(operated) => Some(operated),
             Cow::Borrowed(_) => None,
         };
-        if validate {
+        if validate && images.is_ok() {
             self.save_known_inspection(
                 &fp,
                 &Known {
@@ -447,6 +447,41 @@ impl Store {
                 pages: kept_pages,
             },
         ))
+    }
+    /// Checks the images the recorded `operations` of the document `id` in
+    /// `dir` add; the error names the operation of the first one that is
+    /// missing or no image, and the ways out.
+    pub(super) fn recorded_images(
+        &self,
+        dir: &Path,
+        id: &str,
+        operations: &[Value],
+    ) -> std::result::Result<(), String> {
+        let logical = self.logical(dir).map_err(|error| format!("{error:#}"))?;
+        for operation in operations {
+            let (Some(asset), Some(operation)) =
+                (operation["asset"].as_str(), operation["id"].as_str())
+            else {
+                continue;
+            };
+            if let Err(error) = image_asset(&logical, asset) {
+                let mut options = format!("--id {operation}");
+                if dir.join("proposal.json").is_file() {
+                    options.push_str(" --proposal");
+                }
+                return Err(format!(
+                    "{error:#}: the recorded operation {operation} shows this image. Put the file back in {}, or take the operation back with {}",
+                    dir.strip_prefix(&self.root)
+                        .unwrap_or(dir)
+                        .join("assets")
+                        .display()
+                        .to_string()
+                        .replace('\\', "/"),
+                    suggest("documents operations remove", &[id], &options)
+                ));
+            }
+        }
+        Ok(())
     }
     /// Whether the review of the document in `dir`, whose management folder
     /// is `metadata`, is of its content as `fingerprint` names it. A review
@@ -638,6 +673,16 @@ impl Store {
         if !structure_format(&inspected.meta)? {
             return Ok(None);
         }
+        self.replayed(inspected).map(Some)
+    }
+    /// The corrections of the document replayed on its extraction, of any
+    /// format, with their report. Only an original as it was extracted is
+    /// read, to check that it is: what the records hold of an earlier one is
+    /// read from them alone.
+    pub(super) fn replayed(
+        &self,
+        inspected: &Inspection,
+    ) -> Result<(crate::document_structure::Structure, Value)> {
         let replay = if inspected.source_current {
             crate::document_structure::replay_verified_corrections
         } else {
@@ -651,7 +696,102 @@ impl Store {
             string(&inspected.meta["extraction"])?,
             &inspected.axes,
         )
-        .map(Some)
+    }
+    /// The structure interpretation of the document, whose original must be
+    /// the one it was made from, and its replay report ([`Store::interpretation`]).
+    pub fn current_interpretation(
+        &self,
+        inspected: &Inspection,
+    ) -> Result<(crate::document_structure::Structure, Value)> {
+        self.ensure_original(inspected)?;
+        self.interpretation(inspected)?.ok_or_else(|| {
+            super::structure_view::no_structure(
+                inspected.meta["document_id"]
+                    .as_str()
+                    .unwrap_or("the document"),
+            )
+        })
+    }
+    /// Refuses an edit of a document no export would write: one whose
+    /// original is not the one it was made from ([`Store::ensure_original`]),
+    /// or is digitally signed.
+    pub(super) fn ensure_editable(&self, inspected: &Inspection) -> Result<()> {
+        self.ensure_original(inspected)?;
+        let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
+        if crate::document_source::is_office(&import::extension(&source)) {
+            crate::document_source::ensure_original_unsigned(&source).map_err(|error| {
+                sheet_edit::rejection("writeback_refused", format!("{error:#}"))
+            })?;
+        }
+        Ok(())
+    }
+    /// Refuses a document whose original is not the one it was made from,
+    /// with what brings it up to date.
+    pub(super) fn ensure_original(&self, inspected: &Inspection) -> Result<()> {
+        self.ensure_original_of(&inspected.meta, inspected.source_current)
+    }
+    /// [`Store::ensure_original`] of the document or proposal `meta`
+    /// describes, whose original is the one it was made from when `current`.
+    pub(super) fn ensure_original_of(&self, meta: &Value, current: bool) -> Result<()> {
+        let Some((message, next)) = self.original_since(meta, current)? else {
+            return Ok(());
+        };
+        let mut payload = json!({"code":"source_changed","message":message});
+        if !next.is_empty() {
+            payload["next_actions"] = json!(next);
+        }
+        Err(Rejection(payload).into())
+    }
+    /// What became of the original of the document `meta` describes since it
+    /// was made from it, and the commands that bring the document up to date;
+    /// none while the original is the same, as `current` tells.
+    pub(super) fn original_since(
+        &self,
+        meta: &Value,
+        current: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if current {
+            return Ok(None);
+        }
+        let path = string(&meta["source"]["path"])?;
+        let id = string(&meta["document_id"])?;
+        let Some(original) = self.original(path)? else {
+            return Ok(Some((
+                format!(
+                    "the original {path} is missing since it was imported; put it back at that place, or take the document to it with documents move if it was moved, then run the command again"
+                ),
+                vec![],
+            )));
+        };
+        // The version of the original there now may wait as a proposal, which
+        // another import leaves as it is.
+        let proposed = self
+            .entry("changes", id)
+            .map(|dir| dir.join("document.yml"))
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| read(&meta, None).ok())
+            .map(|meta| meta["source"]["sha256"].clone());
+        Ok(Some(
+            if proposed.is_some()
+                && proposed == Some(json!(crate::data::hash_file(&original, false)?))
+            {
+                (
+                    format!(
+                        "the original {path} changed since this document was made from it, and its new version waits as the proposal of {id}: adopt it, or name it with --proposal where the command takes that"
+                    ),
+                    vec![suggest("documents status", &[id], "")],
+                )
+            } else {
+                let import = suggest("documents import", &[path], "--adopt");
+                (
+                    format!(
+                        "the original {path} changed since it was imported; run `{import}`, then run the command again on the document, or on its proposal where the import keeps the work of the document from it"
+                    ),
+                    vec![import],
+                )
+            },
+        ))
     }
     /// What a status row reads of [`Store::interpretation`]: whether it is
     /// ready, the number of conflicts of its replay and the digest of its
@@ -835,9 +975,12 @@ impl Store {
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    return Ok(
-                        json!([{"document_id":original,"state":"not_imported","original":shown}]),
-                    );
+                    let (reason, next) = self.import_step(&path, &original)?;
+                    let mut row = json!({"document_id":original,"state":"not_imported","original":shown,"next":next});
+                    if let Some(reason) = reason {
+                        row["reason"] = json!(reason);
+                    }
+                    return Ok(json!([row]));
                 }
                 return Ok(json!([{"document_id":id,"state":"invalid",
                     "error":self.unknown_id(&id)?}]));
@@ -861,40 +1004,123 @@ impl Store {
         Ok(json!(self.states(&dirs, require_reviewed)?))
     }
 
+    /// The document or folder ID that `given` names among the documents
+    /// `known`: that ID, or the path of an original or of a folder of
+    /// originals as import takes it, from the project root or absolute; empty
+    /// for the sources folder itself, below which every document lies. None
+    /// when no document of `known` is at or below it.
+    pub(super) fn scope_among(&self, given: &str, known: &BTreeSet<String>) -> Option<String> {
+        let holds = |scope: &str| {
+            let below = format!("{scope}/");
+            known.contains(scope)
+                || known
+                    .range(below.clone()..)
+                    .next()
+                    .is_some_and(|id| id.starts_with(&below))
+        };
+        let given = given.replace('\\', "/");
+        let typed = given.trim_start_matches("./").trim_end_matches('/');
+        if typed.is_empty() {
+            return None;
+        }
+        if holds(typed) {
+            return Some(typed.to_owned());
+        }
+        // The path from the project root, also of an original that is gone.
+        if let Some(folder) = self.sources_folder()
+            && let Some(rest) = typed.strip_prefix(&format!("{folder}/"))
+            && holds(rest)
+        {
+            return Some(rest.to_owned());
+        }
+        // The path in other letters, or absolute.
+        let (_, id) = self.resolve(Path::new(&given)).ok()?;
+        (holds(&id) || (id.is_empty() && !known.is_empty())).then_some(id)
+    }
+
+    /// The scope `given` names among the adopted documents ([`within`]), as a
+    /// search or a check of their links takes it: refused where it holds
+    /// none, as finding nothing there would read as nothing being there.
+    pub(super) fn adopted_scope(&self, given: Option<&str>) -> Result<Option<String>> {
+        let Some(given) = given else {
+            return Ok(None);
+        };
+        // One document is found without listing them all.
+        if self.holds("documents", given) {
+            return Ok(Some(given.to_owned()));
+        }
+        let adopted = self.ids("documents", None)?.into_iter().collect();
+        if let Some(scope) = self.scope_among(given, &adopted) {
+            return Ok((!scope.is_empty()).then_some(scope));
+        }
+        let proposed = self.ids("changes", None)?.into_iter().collect();
+        let refusal = match self.scope_among(given, &proposed) {
+            Some(scope) => {
+                // A folder's proposals are adopted together.
+                let adopt = match scope.as_str() {
+                    "" => suggest("documents adopt", &[], "--all"),
+                    scope => suggest("documents adopt", &[scope], ""),
+                };
+                json!({"code":"document_not_found",
+                    "message":format!("{given} is imported but not adopted: what is not adopted is not searched or checked; adopt it with `{adopt}`"),
+                    "next_actions":[adopt]})
+            }
+            None => {
+                let (message, next) = self.no_scope(given)?;
+                let mut refusal = json!({"code":"document_not_found","message":message});
+                if !next.is_empty() {
+                    refusal["next_actions"] = json!(next);
+                }
+                refusal
+            }
+        };
+        Err(Rejection(refusal).into())
+    }
+
+    /// Why `given` names no document, proposal or folder of them, with what
+    /// to do or to name instead; and the commands importing it, where it is an
+    /// original or a folder of originals none of which is imported.
+    pub(super) fn no_scope(&self, given: &str) -> Result<(String, Vec<String>)> {
+        if let Ok((path, id)) = self.resolve(Path::new(given)) {
+            if let Some(reason) = self.superseded_reason(&id) {
+                return Ok((reason, vec![]));
+            }
+            if path.is_file()
+                && let (Some(reason), next) = self.import_step(&path, &id)?
+            {
+                return Ok((
+                    format!("the original is not imported: {reason}{}", commands(&next)),
+                    next,
+                ));
+            }
+            // The sources folder itself is told as any unknown name is.
+            if path.is_file() || (path.is_dir() && !id.is_empty()) {
+                let what = match path.is_file() {
+                    true => "the original is not imported",
+                    false => "no original in that folder is imported",
+                };
+                let path = path.strip_prefix(&self.root).unwrap_or(&path);
+                let path = path.to_string_lossy().replace('\\', "/");
+                let import = suggest("documents import", &[&path], "--adopt");
+                return Ok((format!("{what}; run `{import}` first"), vec![import]));
+            }
+        }
+        let typed = given.replace('\\', "/");
+        let typed = typed.trim_start_matches("./").trim_end_matches('/');
+        Ok((self.unknown_id(typed)?, vec![]))
+    }
+
     /// Why `id` names no document, proposal or folder of them, with what to
     /// name instead.
     fn unknown_id(&self, id: &str) -> Result<String> {
-        let mut known = self.ids("documents", None)?;
-        known.extend(self.ids("changes", None)?);
+        let known = self.known_ids()?;
         if known.is_empty() {
             return Ok(
                 "no document is imported; run documents import <original or folder> --adopt"
                     .to_owned(),
             );
         }
-        // The documents of that file name, in whatever folder.
-        let file = id.rsplit('/').next().unwrap_or(id).to_lowercase();
-        known.sort();
-        known.dedup();
-        // A name without its extension names the documents it is the stem of:
-        // agents gave order for order.xlsx.
-        let near: Vec<&str> = known
-            .iter()
-            .filter(|known| {
-                let name = known.rsplit('/').next().unwrap_or(known).to_lowercase();
-                name == file || name.rsplit_once('.').is_some_and(|(stem, _)| stem == file)
-            })
-            .map(String::as_str)
-            .take(5)
-            .collect();
-        Ok(if near.is_empty() {
-            no_such_id(id)
-        } else {
-            format!(
-                "no document or folder of that ID; the documents of that name are {}",
-                near.join(", ")
-            )
-        })
+        Ok(super::not_among(&known, id))
     }
 
     /// The status row of the document or proposal in `dir`: its state, and the
@@ -956,7 +1182,7 @@ impl Store {
                 );
                 let current = self.document(string(&r.meta["document_id"])?)?;
                 let held = self.fingerprint(&current)?;
-                if held.as_deref() != plan["base"].as_str() {
+                if !self.holds_base(&current, held.as_deref(), &plan)? {
                     blockers.push("authority_changed");
                 }
                 no_changes = held.as_ref() == Some(&r.fingerprint);
@@ -990,7 +1216,7 @@ impl Store {
         let mut row = match inspected {
             Ok(row) => row,
             Err(e) => {
-                json!({"document_id":id,"directory":dir,"state":"invalid","error":format!("{e:#}")})
+                json!({"document_id":id,"directory":dir,"state":"invalid","error":reason(&e)})
             }
         };
         if is_proposal {
@@ -1007,6 +1233,9 @@ pub(super) struct Keep<'a> {
     pub(super) layout: bool,
     /// The content pages with these titles, the names of their sheets.
     pub(super) pages: &'a [&'a str],
+    /// Read the document though the image of a recorded operation is missing
+    /// or no image, for the command that takes such an operation back.
+    pub(super) lost_images: bool,
 }
 
 /// What an inspection kept, as [`Keep`] asked.
@@ -1165,7 +1394,7 @@ fn validate_coverage(
     for (index, e) in entries.iter(extraction).enumerate() {
         let (page, block, field) = (e.page()?, e.block()?, e.field().unwrap_or(""));
         let value = fields.get(index).map(|field| &field.value);
-        ensure!(!e.reason()?.trim().is_empty(), "new text requires reason");
+        ensure!(!crate::data::blank(e.reason()?), "new text requires reason");
         let mapped_target = e.target()?;
         if let Some(MappingTarget::Cell { sheet, cell }) = mapped_target {
             if let Some(place) = cells.place(sheet, cell) {
@@ -1191,7 +1420,7 @@ fn validate_coverage(
         match e.writeback()? {
             "excluded" => {
                 let reason = e.reason()?;
-                ensure!(!reason.trim().is_empty(), "exclusion requires reason");
+                ensure!(!crate::data::blank(reason), "exclusion requires reason");
                 // An excluded cell is never written, so an edit would be lost.
                 if let (Some(MappingTarget::Cell { sheet, cell }), Some(value)) =
                     (&mapped_target, value)
@@ -1396,7 +1625,10 @@ fn validate_coverage(
         "mapping coverage mismatch"
     );
     for o in array(&mappings["omissions"])? {
-        ensure!(!string(&o["reason"])?.trim().is_empty(), "invalid omission");
+        ensure!(
+            !crate::data::blank(string(&o["reason"])?),
+            "invalid omission"
+        );
         let (sheet, cell) = target(&o["target"])?;
         ensure!(
             cells

@@ -12,7 +12,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod form;
+pub mod transaction;
+mod violation;
 mod yaml;
+pub use form::read_as;
+pub(crate) use form::{fault, formed};
+pub(crate) use violation::Violation;
+pub use violation::{validate_member, validate_operation};
 pub(crate) use yaml::{Node as YamlNode, Reader as YamlReader};
 
 /// Replaces non-overlapping `edits` of `original` in one pass. Replacing each
@@ -43,7 +50,42 @@ pub fn hash(bytes: &[u8]) -> String {
 /// extraction can be over 100 MiB, and read whole and normalized as a copy it
 /// took twice that.
 pub fn hash_file(path: &Path, text: bool) -> Result<String> {
-    hash_read(fs::File::open(path)?, text, HASH_PART)
+    let hashed = hash_read(open_original(path)?, text, HASH_PART);
+    hashed.map_err(|error| match error.downcast::<std::io::Error>() {
+        Ok(error) => not_read(error, path),
+        Err(error) => error,
+    })
+}
+
+/// The bytes of the original at `path`.
+pub fn read_original(path: &Path) -> Result<Vec<u8>> {
+    let_read(path, || fs::read(path))
+}
+
+/// The original at `path`, or another file, opened to be read.
+pub fn open_original(path: &Path) -> Result<fs::File> {
+    let_read(path, || fs::File::open(path))
+}
+
+/// Copies the original at `path` to the new file `to`.
+pub fn copy_original(path: &Path, to: &Path) -> Result<()> {
+    let_read(path, || fs::copy(path, to).map(drop))
+}
+
+/// What `read` gives of the file `path`, tried again while another program
+/// holds it open and lets nobody else read it, as [`move_path`] is.
+fn let_read<T>(path: &Path, read: impl FnMut() -> std::io::Result<T>) -> Result<T> {
+    // A folder is refused in the words of a file held open.
+    let read = match path.is_dir() {
+        true => Err(std::io::ErrorKind::IsADirectory.into()),
+        false => patiently(read),
+    };
+    read.map_err(|error| not_read(error, path))
+}
+
+/// The refusal of reading the file `path`, which failed with `error`.
+fn not_read(error: std::io::Error, path: &Path) -> anyhow::Error {
+    held(&error, path, "cannot read the file").unwrap_or_else(|| unread(error, path))
 }
 
 /// The bytes [`hash_file`] reads at a time.
@@ -838,6 +880,68 @@ pub fn parse_keyed(text: &str, is_json: bool) -> Result<Value> {
         yaml::parse_keyed(text)
     }
 }
+/// [`parse`] with each number the text it is written as, but below the
+/// members named `values`: `1.10`, `0012` and `2026.10` are those texts, which
+/// the numbers they read as are not.
+pub fn parse_written(text: &str, is_json: bool, values: &'static str) -> Result<Value> {
+    if !is_json {
+        return yaml::parse_written(text, values);
+    }
+    let read = parse(text, is_json)?;
+    let mut quoted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let length = match c {
+            '"' => {
+                let mut escaped = false;
+                rest.char_indices()
+                    .skip(1)
+                    .find(|&(_, c)| {
+                        let ends = c == '"' && !escaped;
+                        escaped = c == '\\' && !escaped;
+                        ends
+                    })
+                    .map_or(rest.len(), |(at, _)| at + 1)
+            }
+            '-' | '0'..='9' => {
+                let end =
+                    rest.find(|c: char| !matches!(c, '-' | '+' | '.' | 'e' | 'E' | '0'..='9'));
+                let length = end.unwrap_or(rest.len());
+                quoted.push('"');
+                quoted.push_str(&rest[..length]);
+                quoted.push('"');
+                rest = &rest[length..];
+                continue;
+            }
+            c => c.len_utf8(),
+        };
+        quoted.push_str(&rest[..length]);
+        rest = &rest[length..];
+    }
+    let mut written = parse(&quoted, true)?;
+    keep_values(&mut written, read, values);
+    Ok(written)
+}
+/// Gives the members named `values` of `written` what they are in `read`.
+fn keep_values(written: &mut Value, read: Value, values: &str) {
+    match (written, read) {
+        (Value::Object(written), Value::Object(read)) => {
+            for (key, read) in read {
+                if key == values {
+                    written.insert(key, read);
+                } else if let Some(written) = written.get_mut(&key) {
+                    keep_values(written, read, values);
+                }
+            }
+        }
+        (Value::Array(written), Value::Array(read)) => {
+            for (written, read) in written.iter_mut().zip(read) {
+                keep_values(written, read, values);
+            }
+        }
+        _ => {}
+    }
+}
 /// The compiled validator of document schema `name`. Inspection validates every
 /// content page, so each schema is parsed and compiled once.
 fn validator(name: &str) -> Result<std::sync::Arc<jsonschema::Validator>> {
@@ -870,11 +974,8 @@ fn validator_at(name: &str, pointer: &str) -> Result<std::sync::Arc<jsonschema::
 /// rather than the document whole.
 pub fn validate_part(name: &str, pointer: &str, at: &str, value: &Value) -> Result<()> {
     if let Err(error) = validator_at(name, pointer)?.validate(value) {
-        bail!(
-            "{name}: {error} at {at}{}{}",
-            error.instance_path(),
-            fixed_value(name, pointer, &error)
-        )
+        let told = Violation::of(&error, true, &|error| fixed_value(name, pointer, error));
+        bail!("{name}: {} at {at}{}", told.message, told.path)
     };
     Ok(())
 }
@@ -899,6 +1000,22 @@ fn fixed_value(name: &str, pointer: &str, error: &jsonschema::ValidationError<'_
             });
             fixed.map_or_else(String::new, |value| format!(": add {property}: {value}"))
         }
+        // The members of which each form takes one.
+        ValidationErrorKind::OneOfMultipleValid { .. } => {
+            let schema = crate::schema(name).unwrap_or(Value::Null);
+            let forms = schema.pointer(&format!("{pointer}{}", error.schema_path()));
+            let names: Vec<&str> = forms
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|form| form["required"][0].as_str())
+                .collect();
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(": give only one of {}", names.join(", "))
+            }
+        }
         // A request written as an older contract took it, or as a stored
         // file is.
         ValidationErrorKind::AdditionalProperties { unexpected } => format!(
@@ -921,11 +1038,11 @@ fn json_type(value: &Value) -> &'static str {
 }
 pub fn validate(name: &str, value: &Value) -> Result<()> {
     if let Err(error) = validator(name)?.validate(value) {
-        bail!(
-            "{name}: {error} at {}{}",
-            error.instance_path(),
-            fixed_value(name, "", &error)
-        )
+        let told = Violation::of(&error, true, &|error| fixed_value(name, "", error));
+        if told.path.is_empty() {
+            bail!("{name}: {}", told.message)
+        }
+        bail!("{name}: {} at {}", told.message, told.path)
     };
     // A journal recording nothing is left out.
     if name == "mappings"
@@ -936,18 +1053,74 @@ pub fn validate(name: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 pub fn read(path: &Path, schema: Option<&str>) -> Result<Value> {
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|error| unread(error, path))?;
     // A request written by Windows PowerShell as UTF-8 starts with a byte
     // order mark, which is no part of its JSON or YAML.
-    let value = parse(
-        text.strip_prefix('\u{feff}').unwrap_or(&text),
-        path.extension().is_some_and(|s| s == "json"),
-    )
-    .with_context(|| path.display().to_string())?;
+    let json = path.extension().is_some_and(|s| s == "json");
+    let value = parse(text.strip_prefix('\u{feff}').unwrap_or(&text), json)
+        .with_context(|| not_parsed(&path.display().to_string(), json))?;
     if let Some(name) = schema {
         validate(name, &value)?
     }
     Ok(value)
+}
+/// `error` of reading the file `path`, which it does not name.
+pub fn unread(error: std::io::Error, path: &Path) -> anyhow::Error {
+    let what = if path.is_dir() {
+        "a folder is there, not a file"
+    } else {
+        "cannot be read"
+    };
+    anyhow::Error::new(error).context(format!("{}: {what}", path.display()))
+}
+/// What is wrong with the text of `name`, which [`parse`] refused, read as
+/// JSON alone when `json`.
+pub fn not_parsed(name: &str, json: bool) -> String {
+    if json {
+        format!(
+            "{name} is read as JSON by its extension, and is not valid JSON (YAML goes in a .yml file)"
+        )
+    } else {
+        format!("{name} is not valid YAML or JSON")
+    }
+}
+/// The result `compute` gives, kept in the file `key` of `directory`, one of
+/// `.arp/cache/`, with the newest `kept` others. The file names its key, so
+/// that one of any other content is made again.
+pub fn kept_result(
+    directory: &Path,
+    key: &str,
+    kept: usize,
+    compute: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let path = directory.join(format!("{key}.json"));
+    if let Some(mut saved) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        && saved["key"] == key
+        && let Some(result) = saved.get_mut("result")
+    {
+        return Ok(result.take());
+    }
+    let result = compute()?;
+    // A command that cannot keep its result still answers; the next computes
+    // it again.
+    let saved = json!({"key":key,"result":result});
+    if replace_cache(&path, &serde_json::to_vec(&saved)?).is_ok() {
+        keep_newest(directory, kept);
+    }
+    let Value::Object(mut saved) = saved else {
+        unreachable!("an object")
+    };
+    Ok(saved.remove("result").unwrap_or_default())
+}
+/// What a panic told, in `panic`, the payload it left.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
 }
 /// Stores [`serialized`] of `value` at `path` as [`replace`] does, encoding
 /// it straight into the file: a large output encoded whole first was held
@@ -1161,19 +1334,39 @@ pub fn replace_cache(path: &Path, bytes: &[u8]) -> Result<()> {
     replace_with(path, false, |file| Ok(file.write_all(bytes)?))
 }
 /// A new file that `fill` writes takes the place of `path` whole, flushed to
-/// the disk first when `durable`.
+/// the disk first when `durable`. A failure to put it there names `path`, and
+/// tells when another program holds it open ([`in_use`]), once it is tried
+/// again for a while ([`patiently`]).
 fn replace_with(
     path: &Path,
     durable: bool,
     fill: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
-    let (mut tmp, path) = beside(path)?;
+    let (mut tmp, place) = beside(path)?;
     fill(tmp.as_file_mut())?;
     if durable {
         tmp.as_file().sync_all()?;
     }
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    let mut written = Some(tmp);
+    let mut put = || match written
+        .take()
+        .expect("a failure gives it back")
+        .persist(&place)
+    {
+        Ok(_) => Ok(()),
+        Err(failed) => {
+            written = Some(failed.file);
+            Err(failed.error)
+        }
+    };
+    // Windows denies access to a folder and a read-only file in the words of
+    // one held open, and no wait mends that.
+    let waits = |file: fs::Metadata| file.is_file() && !file.permissions().readonly();
+    let put = match fs::metadata(path).is_ok_and(waits) {
+        true => patiently(put),
+        false => put(),
+    };
+    put.map_err(|error| in_use(error, path, "cannot write the file"))
 }
 /// A new temporary file in the folder of `path`, made first, and `path`, both
 /// [`verbatim`]: tempfile's persist gives Windows the paths as they are.
@@ -1217,6 +1410,26 @@ pub fn verbatim(path: &Path) -> Result<PathBuf> {
 pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(plain(&fs::canonicalize(path)?))
 }
+/// The project folder `root` as [`canonicalize`] gives it: one that is not
+/// there is refused by its name.
+pub fn project_folder(root: &Path) -> Result<PathBuf> {
+    canonicalize(root).with_context(|| {
+        format!(
+            "the project root {} cannot be opened: --root names an existing folder",
+            root.display()
+        )
+    })
+}
+/// The path of `path` below the folder `root`, both as [`canonicalize`] gives
+/// them, when it lies there: either may have kept the prefix [`plain`] takes
+/// off, for a name Windows reads otherwise without it.
+pub fn below(path: &Path, root: &Path) -> Result<Option<PathBuf>> {
+    if let Ok(below) = path.strip_prefix(root) {
+        return Ok(Some(below.to_owned()));
+    }
+    let (path, root) = (verbatim(path)?, verbatim(root)?);
+    Ok(path.strip_prefix(root).ok().map(Path::to_owned))
+}
 /// `path` without the `\\?\` prefix of a Windows path given as `\\?\C:\…` or
 /// `\\?\UNC\server\share\…`, as a root is resolved by [`canonicalize`], so
 /// that the two compare. A path with a name Windows reads otherwise without
@@ -1259,33 +1472,18 @@ fn plain_name(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    let device = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let reserved = matches!(
-        device.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|kind| {
-        device.strip_prefix(kind).is_some_and(|number| {
-            matches!(
-                number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
     !name.is_empty()
-        && !reserved
+        && !RESERVED_NAME.is_match(name)
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c))
 }
+/// Writes the new file `path`; one there is left as it is, and refused
+/// unless it holds the same `bytes`.
 pub fn immutable(path: &Path, bytes: &[u8]) -> Result<()> {
     if path.exists() {
         ensure!(
-            fs::read(path)? == bytes,
-            "immutable evidence changed: {}",
+            fs::read(path).map_err(|error| unread(error, path))? == bytes,
+            "{} exists with other content, and is not overwritten: name a new file",
             path.display()
         );
         return Ok(());
@@ -1316,26 +1514,85 @@ pub fn remove_empty_directories(directory: &Path, boundary: &Path) {
 /// sync does for a moment with files just written: the move is tried again
 /// for a while before it fails (see [`patiently`]).
 pub fn move_path(from: &Path, to: &Path, what: &str) -> Result<()> {
-    patiently(|| fs::rename(from, to))
-        .with_context(|| format!("{what}: move {} to {}", from.display(), to.display()))
+    let step = || format!("{what}: move {} to {}", from.display(), to.display());
+    patiently(|| fs::rename(from, to)).map_err(|error| match to.exists() {
+        true => anyhow::Error::new(error).context(step()),
+        false => {
+            held(&error, from, &step()).unwrap_or_else(|| anyhow::Error::new(error).context(step()))
+        }
+    })
 }
 /// Removes the folder `path` and all it holds, as `what`, tried again while
 /// another program holds a file of it open, as [`move_path`] is.
 pub fn remove_folder(path: &Path, what: &str) -> Result<()> {
-    patiently(|| fs::remove_dir_all(path))
-        .with_context(|| format!("{what}: remove {}", path.display()))
+    let step = || format!("{what}: remove {}", path.display());
+    patiently(|| fs::remove_dir_all(path)).map_err(|error| {
+        held(&error, path, &step()).unwrap_or_else(|| anyhow::Error::new(error).context(step()))
+    })
+}
+/// Removes the file `path`, to do `what`, tried again while another program
+/// holds it open, as [`move_path`] is.
+pub fn remove_held_file(path: &Path, what: &str) -> Result<()> {
+    patiently(|| fs::remove_file(path)).map_err(|error| in_use(error, path, what))
+}
+/// Refuses the file `path`, to do `what`, while another program holds it open
+/// and lets nobody else read it: tried again first, as [`move_path`] is. A
+/// file that is not there is held by nobody.
+pub fn ensure_not_held(path: &Path, what: &str) -> Result<()> {
+    patiently(|| fs::File::open(path).map(drop))
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        })
+        .map_err(|error| in_use(error, path, what))
+}
+/// The refusal of `what` for `error` on the file `path`: of one another
+/// program holds open, with the way out.
+fn in_use(error: std::io::Error, path: &Path, what: &str) -> anyhow::Error {
+    if let Some(refusal) = held(&error, path, what) {
+        return refusal;
+    }
+    let what = if read_only(path) {
+        format!(
+            "{what}: {} is read-only; have the user clear its read-only attribute, then run the command again",
+            path.display()
+        )
+    } else {
+        format!("{what}: {}", path.display())
+    };
+    anyhow::Error::new(error).context(what)
+}
+/// Whether the file `path` is marked read-only, to which Windows denies access
+/// in the words of one held open.
+fn read_only(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().readonly())
+}
+/// The refusal of `what` for `error` where another program holds the file
+/// `path`, or one in the folder `path`, open.
+fn held(error: &std::io::Error, path: &Path, what: &str) -> Option<anyhow::Error> {
+    if !held_open(error) || read_only(path) {
+        return None;
+    }
+    let inside = if path.is_dir() { "a file in " } else { "" };
+    let refusal = json!({"code":"file_in_use","message":format!(
+        "{what}: another program has {inside}{} open and lets no other use it. Close that program, then run the command again ({error})",
+        path.display()
+    )});
+    Some(Rejection(refusal).into())
+}
+/// Whether Windows failed a step with `error` as another program holds a file
+/// open: access denied, sharing violation, a part of the file locked, or a
+/// folder whose deleted file is still open.
+fn held_open(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145))
 }
 /// How long [`patiently`] waits in all for a file another program holds open.
 const HELD_OPEN_WAIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// `step` done again, waiting longer each time, while it fails as Windows
-/// fails a step on a file another program holds open (access denied, sharing
-/// violation, or a folder whose deleted file is still open), until
+/// fails a step on a file another program holds open ([`held_open`]), until
 /// [`HELD_OPEN_WAIT`] has passed.
 fn patiently<T>(mut step: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let held_open = |error: &std::io::Error| {
-        cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 145))
-    };
     let mut wait = std::time::Duration::from_millis(20);
     let mut waited = std::time::Duration::ZERO;
     loop {
@@ -1471,9 +1728,11 @@ pub fn identifier(id: &str) -> Result<()> {
 /// A document ID is the original's path below the sources directory, so that the
 /// adopted records mirror the folders of the originals. Each segment must also be a
 /// file name that Windows and Git can check out.
-/// The names Windows opens a device for, with any extension.
+/// The names Windows takes for devices, whatever follows a dot, and with
+/// spaces before it.
 static RESERVED_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$").unwrap()
+    regex::Regex::new(r"(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9¹²³]) *(\..*)?$")
+        .unwrap()
 });
 
 pub fn document_id(id: &str) -> Result<()> {
@@ -1518,6 +1777,53 @@ pub fn rejection(error: &anyhow::Error) -> Option<&Value> {
         .chain()
         .find_map(|e| e.downcast_ref::<Rejection>())
         .map(|r| &r.0)
+}
+/// `error` told after `told`: of a refusal in its message, which alone is
+/// shown of it, a context of it being left out.
+pub fn told_first(error: anyhow::Error, told: &str) -> anyhow::Error {
+    let Some(mut payload) = rejection(&error).cloned() else {
+        return error.context(told.to_owned());
+    };
+    payload["message"] = json!(match payload["message"].as_str() {
+        Some(message) => format!("{told}: {message}"),
+        None => told.to_owned(),
+    });
+    Rejection(payload).into()
+}
+/// The first character of `text` no XML file holds, and so no Office file,
+/// with its place counted from 1: a control character other than a tab and a
+/// line break, or U+FFFE or U+FFFF.
+pub fn control_character(text: &str) -> Option<(char, usize)> {
+    let refused = |c: char| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    };
+    let (at, found) = text.chars().enumerate().find(|&(_, c)| refused(c))?;
+    Some((found, at + 1))
+}
+/// Refuses `text` when it has such a character, naming it and its place.
+pub fn ensure_no_control(text: &str) -> Result<()> {
+    if let Some((found, at)) = control_character(text) {
+        bail!(
+            "the text holds the control character U+{:04X} (character {at} of it), which an Office file cannot hold: leave it out",
+            u32::from(found)
+        );
+    }
+    Ok(())
+}
+/// Whether `text` shows nothing: it is empty, or holds white space and
+/// characters without a shape alone, as a zero-width space. It names nobody
+/// and gives no reason.
+pub fn blank(text: &str) -> bool {
+    static SHAPELESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800}]*$").unwrap()
+    });
+    SHAPELESS.is_match(text)
+}
+/// What `error` says in words: of a refusal its message, without the rest of
+/// its payload.
+pub fn reason(error: &anyhow::Error) -> String {
+    let message = rejection(error).and_then(|payload| payload["message"].as_str());
+    message.map_or_else(|| format!("{error:#}"), str::to_owned)
 }
 
 /// A text that JSON values equal by `==` share and no unequal value has, so
@@ -1888,6 +2194,47 @@ mod tests {
             fs::write(&path, text).unwrap();
             assert_eq!(read(&path, None).unwrap(), json!({"a":1}), "{name}");
         }
+    }
+
+    /// A file that cannot be used is refused by its name and by what is wrong
+    /// with it, not in the words of the system or a parser alone.
+    #[test]
+    fn a_file_that_cannot_be_used_is_refused_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| dir.path().join(name);
+        let refused = |result: Result<()>, told: &[&str]| {
+            let found = format!("{:#}", result.unwrap_err());
+            for told in told {
+                assert!(found.contains(told), "{told}: {found}");
+            }
+        };
+        let read = |name: &str| super::read(&place(name), None).map(|_| ());
+        refused(read("none.json"), &["none.json: cannot be read"]);
+        fs::create_dir(place("folder")).unwrap();
+        refused(read("folder"), &["folder: a folder is there, not a file"]);
+        fs::write(place("a.json"), "a: [1, 2]\n").unwrap();
+        refused(
+            read("a.json"),
+            &[
+                "a.json is read as JSON by its extension",
+                "YAML goes in a .yml file",
+            ],
+        );
+        fs::write(place("a.yml"), "a: [1, 2\n").unwrap();
+        refused(read("a.yml"), &["a.yml is not valid YAML or JSON"]);
+        fs::write(place("b.yml"), "a: 1\n").unwrap();
+        refused(
+            read_as::<Vec<u32>>(&place("b.yml")).map(|_| ()),
+            &["b.yml: invalid type: map, expected a sequence"],
+        );
+        refused(
+            immutable(&place("b.yml"), b"other"),
+            &["b.yml exists with other content", "name a new file"],
+        );
+        refused(
+            project_folder(&place("none")).map(|_| ()),
+            &["the project root", "none cannot be opened"],
+        );
     }
 
     /// A refused member is told as what to write instead: the value the
@@ -2455,6 +2802,75 @@ mod tests {
         assert!(!to.exists());
     }
 
+    /// A file held for a moment is written once it is let go, and one held on
+    /// is refused as the file in use, as the folder it is moved in is.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_is_waited_for_and_then_told_as_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("a");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("book.xlsx");
+        fs::write(&path, "x").unwrap();
+        let hold = || {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(1).open(&path).unwrap()
+        };
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        replace(&path, b"written").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"written");
+        let _held = hold();
+        let other = temp.path().join("other.xlsx");
+        fs::write(&other, "x").unwrap();
+        let to = temp.path().join("b");
+        for refused in [
+            replace(&path, b"again"),
+            move_path(&folder, &to, "move the document"),
+            // Held so that nobody else reads it.
+            {
+                let mut options = fs::OpenOptions::new();
+                let alone = options.read(true).share_mode(0).open(&other).unwrap();
+                let refused = hash_file(&other, false).map(drop);
+                for read in [
+                    read_original(&other).map(drop),
+                    copy_original(&other, &temp.path().join("copy.xlsx")),
+                    crate::document_source::Source::open(&other).map(drop),
+                ] {
+                    let error = read.unwrap_err();
+                    assert_eq!(rejection(&error).unwrap()["code"], "file_in_use");
+                    assert!(reason(&error).contains("other.xlsx"), "{error}");
+                }
+                drop(alone);
+                refused
+            },
+            // Held open to all, its content locked.
+            {
+                let locked = fs::File::open(&other).unwrap();
+                locked.lock().unwrap();
+                assert!(read_original(&other).is_err());
+                hash_file(&other, false).map(drop)
+            },
+            remove_folder(&folder, "discard the proposal"),
+        ] {
+            let error = refused.unwrap_err();
+            let refusal = rejection(&error).unwrap();
+            assert_eq!(refusal["code"], "file_in_use", "{refusal}");
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.contains("Close that program"), "{message}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"written");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        // One not read for another reason is named too.
+        let gone = read_original(&folder.join("gone.xlsx")).unwrap_err();
+        assert!(format!("{gone:#}").contains("gone.xlsx"), "{gone:#}");
+    }
+
     #[test]
     fn yaml_written_by_arp_reads_back_beyond_parser_default_budgets() {
         let dir = tempfile::tempdir().unwrap();
@@ -2472,7 +2888,7 @@ mod tests {
             fs::write(&path, text).unwrap();
             let error = format!("{:#}", read(&path, None).unwrap_err());
             assert!(
-                error.starts_with(&format!("{}: ", path.display()))
+                error.starts_with(&format!("{} is ", path.display()))
                     && error.contains("duplicate key"),
                 "{error}"
             );

@@ -98,11 +98,13 @@ pub fn errors(schema: &Value, value: &Value) -> Result<Vec<Value>> {
 /// already holds the reply. A short scalar is echoed as `value` since it is cheaper
 /// than a second lookup; objects and long strings are never inlined.
 fn schema_violation(error: jsonschema::ValidationError<'_>) -> Value {
-    let mut diagnostic = json!({"code":"schema_violation","path":error.instance_path().to_string(),
-        "message":error.masked().to_string()});
-    let instance = error.instance();
+    let told = crate::data::Violation::of(&error, false, &|_| String::new());
+    // The part of the reply `path` names, below what the error is of.
+    let below = &told.path[error.instance_path().as_str().len()..];
+    let instance = error.instance().pointer(below).unwrap_or(&Value::Null);
+    let mut diagnostic = json!({"code":"schema_violation","path":told.path,"message":told.message});
     if !instance.is_object() && !instance.is_array() && instance.to_string().len() <= 120 {
-        diagnostic["value"] = instance.clone().into_owned();
+        diagnostic["value"] = instance.clone();
     }
     diagnostic
 }
@@ -444,6 +446,46 @@ mod tests {
             let mut reply = empty.clone();
             *reply.pointer_mut(pointer).unwrap() = invalid.clone();
             assert!(!errors(&schema, &reply).unwrap().is_empty(), "{invalid}");
+        }
+    }
+
+    /// A value or condition of one of several forms is told what it lacks
+    /// of the form it names, where it lacks it.
+    #[test]
+    fn a_value_is_told_what_it_breaks_of_its_own_kind() {
+        let input = input("上限5回");
+        for (pointer, value, path, message) in [
+            (
+                "/items/0/value",
+                json!({"kind":"quantity","amount":5,"comparison":"lte","interpretation":{"kind":"canonical"}}),
+                "/items/0/value",
+                "\"unit\" is a required property",
+            ),
+            (
+                "/items/0/value",
+                json!({"kind":"quantity","amount":"5","unit":"回","comparison":"lte","interpretation":{"kind":"canonical"}}),
+                "/items/0/value/amount",
+                "value is not of type \"number\"",
+            ),
+            (
+                "/items/0/value",
+                json!({"kind":"number"}),
+                "/items/0/value/kind",
+                "must be one of quantity, quantity_expression, text, table",
+            ),
+            (
+                "/items/0/condition",
+                json!({"basis":"assumed","text":"前提"}),
+                "/items/0/condition",
+                "\"reason\" is a required property",
+            ),
+        ] {
+            let mut response = reply(&input);
+            *response.pointer_mut(pointer).unwrap() = value;
+            let found = diagnostics(&input, &response).unwrap();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0]["path"], path);
+            assert_eq!(found[0]["message"], message);
         }
     }
 

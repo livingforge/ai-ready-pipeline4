@@ -59,7 +59,7 @@
 
 **Agent と利用者が直接読むもの**
 
-- `extraction.json` のセルの `font`（[文書操作](../guides/documents.md)、スキル `arp4` の `references/reading.md`・`references/value-edits.md`）。
+- `extraction.json` のセルの `font`（[文書操作](../guides/documents.md)、スキル `arp4` の `references/reading.md`、`arp4-edit` の `references/value-edits.md`）。
 - `spec structure read` の `original_cells`（抽出結果のシートをそのまま渡す）。
 - `layout.yml` の `element_metadata` の `role`・`headers`・結合の幅・`font`、および `visuals`（版12以降、`role`・`headers` は保存せず、`documents elements-read` の出力で返す）。
 

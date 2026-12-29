@@ -450,7 +450,12 @@ pub(super) fn rebase(
             result["review"] = journal["review"].clone();
         }
     }
-    let ready = ready_hashed(root, current, extraction_hash, &result, original)?;
+    let (ready, lost) = ready_hashed(root, current, extraction_hash, &result, original)?;
+    // The corrections stay as they are while an image is gone: they hold
+    // again once it is back.
+    conflicts.extend(lost.iter().map(|lost| {
+        json!({"kind":"region","id":lost["region"],"image":lost["image"],"reason":lost["state"]})
+    }));
     let mut report = json!({"state":if ready {"reviewed"} else {"needs_review"},
         "ready":ready,"carried_elements":carried_elements,
         "carried_visuals":carried_visuals,"conflicts":conflicts});

@@ -71,6 +71,15 @@ pub(super) fn orders() -> Package {
     .and_sheet("T", worksheet(&cells(&[("A1", "=S!C3")])))
 }
 
+/// A worksheet of an array formula beside others: `B2:B3` doubles `A2:A3`,
+/// and `C2` and `C3` each read their row, all with results. The rows of the
+/// spill in `E2:E4` hold nothing else from the fourth on.
+pub(super) fn arrays() -> Package {
+    book(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>数量</t></is></c><c r="B1" t="inlineStr"><is><t>倍</t></is></c><c r="C1" t="inlineStr"><is><t>判定</t></is></c></row><row r="2"><c r="A2"><v>5</v></c><c r="B2"><f t="array" ref="B2:B3">A2:A3*2</f><v>10</v></c><c r="C2" t="str"><f>IF(A2&gt;3,"要","不要")</f><v>要</v></c><c r="E2"><f t="array" ref="E2:E4">{1;2;3}</f><v>71</v></c></row><row r="3"><c r="A3"><v>7</v></c><c r="B3"><v>14</v></c><c r="C3" t="str"><f>IF(A3&gt;3,"要","不要")</f><v>要</v></c><c r="E3"><v>72</v></c></row><row r="4"><c r="E4"><v>73</v></c></row><row r="6"><c r="A6" t="inlineStr"><is><t>備考</t></is></c></row></sheetData>"#,
+    )
+}
+
 impl Project {
     /// An empty project whose originals are in `docs`.
     pub(super) fn empty() -> Self {
@@ -117,7 +126,7 @@ impl Project {
 
     /// The files of the adopted [`BOOK`], to find that an edit wrote none.
     pub(super) fn files(&self) -> BTreeMap<String, Vec<u8>> {
-        self.store.snapshot_files(BOOK, false).unwrap()
+        self.store.document_files(BOOK, false).unwrap()
     }
 
     /// The cells of `sheet` as every pending change writes them, in the
@@ -126,12 +135,16 @@ impl Project {
         listed(&self.store.shown_sheets(BOOK, false).unwrap(), sheet)
     }
 
-    /// The part `name` of [`BOOK`] as every pending change writes it.
-    pub(super) fn part(&self, name: &str) -> String {
+    /// [`BOOK`] as every pending change writes it.
+    pub(super) fn written(&self) -> excel::Workbook {
         let dir = self.store.structure_dir(BOOK, false).unwrap();
         let inspected = self.store.inspect(&dir, false).unwrap();
-        let book = self.store.written_workbook(&dir, &inspected).unwrap();
-        String::from_utf8(book.parts[name].clone()).unwrap()
+        self.store.written_workbook(&dir, &inspected).unwrap()
+    }
+
+    /// The part `name` of [`BOOK`] as every pending change writes it.
+    pub(super) fn part(&self, name: &str) -> String {
+        String::from_utf8(self.written().parts[name].clone()).unwrap()
     }
 
     /// The cells of `sheet` as [`Store::extraction_view`] reads them, as

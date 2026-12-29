@@ -376,17 +376,14 @@ impl Deck<'_> {
 
     fn block(&mut self, block: &Block) {
         match block {
-            Block::Text(text) => {
+            Block::Text(held) => {
+                let text = held.text();
                 if !text.trim().is_empty() {
-                    self.text(text, 0);
+                    self.text(&text, 0);
                 }
             }
             Block::Formula(formula) => {
-                self.losses.add(
-                    "formula_as_text",
-                    "a formula is written as its text: the cells it names are not where the original has them",
-                );
-                let mut paragraph = Paragraph::new(formula);
+                let mut paragraph = Paragraph::new(&formula.text());
                 paragraph.code = true;
                 self.paragraph(paragraph);
             }
@@ -401,20 +398,13 @@ impl Deck<'_> {
                 };
                 self.text(&format!("{mark} {}", checkbox.text), 0);
             }
-            Block::Object("drawing") => self
-                .losses
-                .add("drawing_left_out", "a drawing holding no text is left out"),
-            Block::Object(_) => self.losses.add(
-                "object_left_out",
-                "a chart or a picture the content reads nothing of is left out",
-            ),
-            Block::Blank => {}
+            Block::Object(_) | Block::Blank => {}
         }
     }
 
     fn table(&mut self, table: &Table) {
         if let Some(title) = &table.title {
-            self.bold(title);
+            self.bold(&title.text());
         }
         if !table.columns.is_empty() {
             let rows = table
@@ -425,13 +415,7 @@ impl Deck<'_> {
                     row.cells
                         .iter()
                         .map(|cell| {
-                            if cell.formula() {
-                                self.losses.add(
-                                    "formula_as_text",
-                                    "a formula is written as its text: the cells it names are not where the original has them",
-                                );
-                            }
-                            let mut text = plain(&cell.value);
+                            let mut text = cell.held.text();
                             if under > 0 && !text.is_empty() && !cell.repeated {
                                 text = format!("{}└ {text}", "　".repeat(under - 1));
                                 under = 0;
@@ -441,12 +425,15 @@ impl Deck<'_> {
                         .collect()
                 })
                 .collect();
-            if let Some(grid) = Grid::new(table.headed(), rows) {
+            let headers = table
+                .headed()
+                .map(|headers| headers.into_iter().map(|header| header.text).collect());
+            if let Some(grid) = Grid::new(headers, rows) {
                 self.grid(grid);
             }
         }
         for note in &table.notes {
-            let mut paragraph = Paragraph::new(note);
+            let mut paragraph = Paragraph::new(&note.text());
             paragraph.size = 10.0;
             self.paragraph(paragraph);
         }
@@ -567,10 +554,6 @@ impl Deck<'_> {
     }
 
     fn diagram(&mut self, diagram: &Diagram) {
-        self.losses.add(
-            "diagram_as_text",
-            "the shapes of a diagram are written as a list of their texts and the lines joining them, not drawn",
-        );
         self.bold("図形のまとまり");
         fn under(deck: &mut Deck<'_>, diagram: &Diagram, around: Option<&str>, depth: usize) {
             let known = |key: &str| diagram.shapes.iter().any(|shape| shape.key == key);

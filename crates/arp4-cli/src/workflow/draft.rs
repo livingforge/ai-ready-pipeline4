@@ -98,7 +98,13 @@ fn edit(value: &mut Value, changes: &[(Vec<String>, Option<Value>)]) -> Result<(
 
 fn merge(mut reply: Value, patch: &Value) -> Result<Value> {
     let errors = crate::semantic_contract::errors(&schema(), patch)?;
-    ensure!(errors.is_empty(), "invalid draft patch: {errors:?}");
+    if !errors.is_empty() {
+        return Err(crate::data::Rejection(json!({"code":"invalid_draft_patch",
+            "message":"the correction does not have the form of draft.schema",
+            "diagnostics":errors,
+            "next_action":"Give draft (the revision) with set {\"<JSON pointer>\": value} or remove [\"<JSON pointer>\"], or a complete reply without draft."}))
+        .into());
+    }
     let mut changes = Vec::new();
     if let Some(set) = patch["set"].as_object() {
         for (path, value) in set {
@@ -157,7 +163,10 @@ impl Workflow {
             self.compact_payload(self.store.json(s(&saved["reply"])?)?)?,
             &value,
         )
-        .map_err(|error| rejection("invalid_draft_patch", &format!("{error:#}")))
+        .map_err(|error| match crate::data::rejection(&error) {
+            Some(_) => error,
+            None => rejection("invalid_draft_patch", &format!("{error:#}")),
+        })
     }
 
     pub(super) fn retain_draft(&mut self, i: usize, value: &Value) -> Result<()> {

@@ -29,6 +29,7 @@ pub enum Provider {
 }
 #[derive(Args, Clone)]
 pub struct RunOptions {
+    /// What calls the model: Claude Code, or a command of your own.
     #[arg(long, value_enum)]
     pub provider: Provider,
     /// Absolute or relative path to the provider executable; no shell evaluation.
@@ -45,25 +46,35 @@ pub struct RunOptions {
     /// proxy and certificate settings it reaches its service with.
     #[arg(long = "pass-env")]
     pub pass_env: Vec<String>,
+    /// The model called, by the name the provider knows it by.
     #[arg(long)]
     pub model: String,
+    /// Calls of the model this run may make, retries among them.
     #[arg(long, default_value_t = 1)]
     pub max_calls: u32,
     /// Claude Code only; per-call budget, default 2 USD. Rejected by command provider.
     #[arg(long)]
     pub max_budget_usd: Option<f64>,
+    /// Seconds one call may take.
     #[arg(long, default_value_t = 900)]
     pub timeout: u64,
+    /// Output tokens a call may use to extract, link or restructure.
     #[arg(long, default_value_t = 16000)]
     pub extract_max_tokens: u32,
+    /// Output tokens a call may use to repair.
     #[arg(long, default_value_t = 8000)]
     pub repair_max_tokens: u32,
+    /// Output tokens a call may use to review.
     #[arg(long, default_value_t = 12000)]
     pub review_max_tokens: u32,
+    /// Reasoning effort for extracting and linking.
     #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
     pub extract_effort: String,
+    /// Reasoning effort for repairs: adaptive is medium, and high for repairs of
+    /// several sources or composed conditions and after a refused reply.
     #[arg(long, default_value = "adaptive", value_parser = ["adaptive", "low", "medium", "high"])]
     pub repair_effort: String,
+    /// Reasoning effort for reviewing and restructuring.
     #[arg(long, default_value = "high", value_parser = ["low", "medium", "high"])]
     pub review_effort: String,
     /// Total reported cost ceiling for this workflow (Claude only, including previous calls).

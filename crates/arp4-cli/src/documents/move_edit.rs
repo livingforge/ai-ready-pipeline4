@@ -115,31 +115,6 @@ fn first_cell(range: &str) -> Result<(u32, u32)> {
     excel::coordinate(range.split([':', ' ']).next().unwrap_or(range))
 }
 
-/// The files of the document folder `dir`, by name, to bring back.
-pub(super) fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    crate::data::files(dir)?
-        .into_iter()
-        .map(|(name, path)| Ok((name, fs::read(path)?)))
-        .collect()
-}
-
-/// Brings the document folder `dir` back to `files`.
-pub(super) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-    for (name, path) in crate::data::files(dir)? {
-        if !files.contains_key(&name) {
-            fs::remove_file(path)?;
-        }
-    }
-    for (name, bytes) in files {
-        let path = under(dir, name)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        replace(&path, bytes)?;
-    }
-    Ok(())
-}
-
 /// Whether an edit gives a cell a formula that reaches outside the workbook.
 fn reaches_outside(edit: &Value) -> bool {
     edit["formula"] == true
@@ -468,6 +443,7 @@ fn carried_with(
         }
     }
     let links = || fields["links"].as_array().into_iter().flatten();
+    let texts = now.link_texts(sheet)?;
     // Whether the first cell of each link looks as a pending one gives it.
     let mut linked: BTreeMap<(u32, u32), bool> = BTreeMap::new();
     if !looks.is_empty() {
@@ -504,6 +480,9 @@ fn carried_with(
             if link.get(key).is_some() {
                 settings[key] = link[key].clone();
             }
+        }
+        if let Some(text) = texts.get(range) {
+            settings["display"] = json!(text);
         }
         carried.push(Carried {
             kind: "set_link",
@@ -574,6 +553,15 @@ fn carried_with(
             ));
         }
     }
+    // What else names cells of the sheet, which the operations of a move
+    // would lose with the rows deleted.
+    for (what, range) in now.other_cell_ranges(sheet)? {
+        if crosses(&range) {
+            return refuse(format!(
+                "{what} ({range}) names cells of the rows moved or the place they go to, which ARP does not move; move the rows in Excel"
+            ));
+        }
+    }
     // Drawings that move with their cells and lie on the rows moved go with
     // them, as Excel moves them; those that keep their place stay.
     let mut placed = vec![];
@@ -627,46 +615,23 @@ fn carried_with(
 }
 
 impl Store {
-    /// The files of the adopted document `id`, or of its proposal, as they
-    /// stand: what [`Store::restore_files`] brings back.
-    pub fn snapshot_files(&self, id: &str, proposal: bool) -> Result<BTreeMap<String, Vec<u8>>> {
-        let dir = self.structure_dir(id, proposal)?;
-        snapshot(&dir)
-    }
-
-    /// Brings the files of the document back to `files`, taken before
-    /// edits that are written together or not at all.
-    pub fn restore_files(
-        &self,
-        id: &str,
-        proposal: bool,
-        files: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<()> {
-        let dir = self.structure_dir(id, proposal)?;
-        restore(&dir, files)
-    }
-
     /// The content fingerprint and the hash of the original a value edit of
     /// the document is based on now.
     pub fn edit_bases(&self, id: &str, proposal: bool) -> Result<(String, Value)> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false)?;
-        Ok((
-            inspected.fingerprint.clone(),
-            inspected.meta["source"]["sha256"].clone(),
-        ))
+        if let Some(left) = self.left(&dir)? {
+            let bases = left.bases();
+            self.leave(&dir, left);
+            return Ok(bases);
+        }
+        Ok(self.inspect_records(&dir, false, false)?.0.bases())
     }
 
     /// Moves rows of a sheet of an adopted workbook, or of the proposal of
     /// `id`, recording the insertion, copy and deletion that make the move.
     pub fn move_rows(&self, id: &str, proposal: bool, edit: &MoveRequest) -> Result<Value> {
         let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check before the edit; fix that first: {error:#}"),
-            )
-        })?;
+        let inspected = self.inspect(&dir, false).map_err(fails_check)?;
         if let Some(base) = &edit.base
             && *base != inspected.fingerprint
         {
@@ -682,18 +647,7 @@ impl Store {
         if edit.count == 0 {
             return Err(rejection("invalid_count", "--count must be at least 1"));
         }
-        if !extraction
-            .sheets
-            .iter()
-            .any(|sheet| sheet["name"] == edit.sheet.as_str())
-        {
-            let names: Vec<_> = extraction
-                .sheets
-                .iter()
-                .map(|s| s["name"].clone())
-                .collect();
-            return Err(Rejection(json!({"code":"sheet_not_found","message":format!("no worksheet {} in this workbook",edit.sheet),"sheets":names})).into());
-        }
+        ensure_sheet(&inspected, &edit.sheet)?;
         let operations = array(&inspected.mappings["operations"]).map_or(&[][..], Vec::as_slice);
         if let Some(again) = self.move_again(id, proposal, edit, &inspected, operations)? {
             return Ok(again);
@@ -805,13 +759,12 @@ impl Store {
             Position::Before(spec) => place(spec),
         };
         ensure_whole(sheet_fields(&now, &edit.sheet)?, (top, bottom), at)?;
-        let before = snapshot(&dir)?;
         let id_base = match &edit.id {
             Some(id) => id.clone(),
             None => next_unapplied_id(&dir, operations, "move-rows")?,
         };
-        let result = self
-            .record_move(
+        let mut report = self.edits_as_one(id, proposal, edit.dry_run, |_| {
+            let mut report = self.record_move(
                 id,
                 proposal,
                 edit,
@@ -820,47 +773,38 @@ impl Store {
                 &now,
                 (top, bottom),
                 &looks,
-            )
-            .and_then(|mut report| {
-                let again = self.format_moved(
-                    id,
-                    proposal,
-                    edit,
-                    &id_base,
-                    &formats,
-                    (top, bottom),
-                    &report,
-                )?;
-                if !again.is_empty() {
-                    report["operations"]
-                        .as_array_mut()
-                        .context("move operations")?
-                        .extend(again.into_iter().map(Value::from));
-                }
-                let moved = read_mappings(&dir.join("mappings.yml"))?;
-                if let Some(changes) = super::visual_elements::drawing_changes(
-                    &extraction.sheets,
-                    &edit.sheet,
-                    operations,
-                    array(&moved["operations"])?,
-                )? {
-                    report["drawings"] = changes;
-                }
-                self.ensure_moved(&dir, &now, &edit.sheet, (top, bottom), &report)?;
-                Ok(report)
-            });
-        match result {
-            Ok(mut report) if edit.dry_run => {
-                restore(&dir, &before)?;
-                report["state"] = json!("planned");
-                Ok(report)
+            )?;
+            let again = self.format_moved(
+                id,
+                proposal,
+                edit,
+                &id_base,
+                &formats,
+                (top, bottom),
+                &report,
+            )?;
+            if !again.is_empty() {
+                report["operations"]
+                    .as_array_mut()
+                    .context("move operations")?
+                    .extend(again.into_iter().map(Value::from));
             }
-            Ok(report) => Ok(report),
-            Err(error) => {
-                restore(&dir, &before)?;
-                Err(error)
+            let moved = read_mappings(&dir.join("mappings.yml"))?;
+            if let Some(changes) = super::visual_elements::drawing_changes(
+                &extraction.sheets,
+                &edit.sheet,
+                operations,
+                array(&moved["operations"])?,
+            )? {
+                report["drawings"] = changes;
             }
+            self.ensure_moved(&dir, &now, &edit.sheet, (top, bottom), &report)?;
+            Ok(report)
+        })?;
+        if edit.dry_run {
+            report["state"] = json!("planned");
         }
+        Ok(report)
     }
 
     /// Writes every pending change with the move reported by `report` to a
@@ -982,23 +926,45 @@ impl Store {
         ))
     }
 
-    /// The workbook export writes from the document folder `dir` now.
+    /// The workbook export writes from the document folder `dir` now, its
+    /// sheets by the names the edits call them by ([`Writeback::trial_edits`]).
     pub(super) fn written_workbook(
         &self,
         dir: &Path,
         inspected: &Inspection,
     ) -> Result<excel::Workbook> {
+        Ok(self.written_from(dir, inspected)?.0)
+    }
+
+    /// [`Store::written_workbook`] with the original it is written from.
+    pub(super) fn written_from(
+        &self,
+        dir: &Path,
+        inspected: &Inspection,
+    ) -> Result<(excel::Workbook, excel::Workbook)> {
         let source = under(&self.root, string(&inspected.meta["source"]["path"])?)?;
         let book = Source::open(&source)?;
-        let writeback = self.writeback(dir, inspected, &book)?;
+        let writeback = self
+            .writeback(dir, inspected, &Planned::new(), &book)
+            .inspect_err(|_| self.write_failed())?;
+        let edits = writeback.trial_edits(inspected)?;
+        // With nothing to write the workbook is the original, which is read
+        // even where it takes no change, as one digitally signed.
+        if edits.is_empty() {
+            return match (Source::open(&source)?, book) {
+                (Source::Excel(written), Source::Excel(book)) => Ok((written, book)),
+                _ => bail!("the original is no workbook"),
+            };
+        }
         let stage = Stage::new_in(&under(&self.arp, "cache/export")?, &self.arp)?;
         let preview = stage
             .path()
             .join(source.file_name().context("missing filename")?);
-        book.patch(&preview, &writeback.edits(inspected)?)?;
-        match Source::open(&preview)? {
-            Source::Excel(written) => Ok(written),
-            Source::Text(_) => bail!("the written workbook is no workbook"),
+        book.patch(&preview, &edits)
+            .inspect_err(|_| self.write_failed())?;
+        match (Source::open(&preview)?, book) {
+            (Source::Excel(written), Source::Excel(book)) => Ok((written, book)),
+            _ => bail!("the written workbook is no workbook"),
         }
     }
 
@@ -1299,6 +1265,7 @@ impl Store {
                 // the cells copied from are deleted after.
                 formats: false,
                 values: true,
+                objects: true,
                 id: Some(format!("{id_base}-copy")),
                 reason: edit.reason.clone(),
                 base: None,
@@ -1479,22 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn restoring_a_folder_removes_what_was_added_and_brings_back_the_rest() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        fs::create_dir(dir.join("content")).unwrap();
-        fs::write(dir.join("a.yml"), "a").unwrap();
-        fs::write(dir.join("content/p.yml"), "p").unwrap();
-        let files = snapshot(dir).unwrap();
-        fs::write(dir.join("a.yml"), "changed").unwrap();
-        fs::write(dir.join("content/new.yml"), "new").unwrap();
-        fs::remove_file(dir.join("content/p.yml")).unwrap();
-        restore(dir, &files).unwrap();
-        assert!(snapshot(dir).unwrap() == files);
-        assert_eq!(files.len(), 2);
-    }
-
-    #[test]
     fn rows_go_nowhere_among_themselves() {
         let package = book("<sheetData/>");
         for at in [3, 4, 5] {
@@ -1564,11 +1515,36 @@ mod tests {
         carried(&formatted("A6"), 8).unwrap();
     }
 
+    /// Neither Excel's scenarios and watched cells nor ranges left open on a
+    /// protected sheet are recorded anywhere to go with the rows.
+    #[test]
+    fn cells_named_elsewhere_on_the_sheet_keep_their_rows_from_moving() {
+        for (what, content) in [
+            (
+                "a What-If scenario (B3)",
+                r#"<sheetData/><scenarios><scenario name="高"><inputCells r="B3" val="5"/></scenario></scenarios>"#,
+            ),
+            (
+                "the watch window (B4)",
+                r#"<sheetData/><cellWatches><cellWatch r="B4"/></cellWatches>"#,
+            ),
+            (
+                "a range open to edits on the protected sheet (B2:B3)",
+                r#"<sheetData/><protectedRanges><protectedRange sqref="B2:B3" name="入力"/></protectedRanges>"#,
+            ),
+        ] {
+            let told = refusal(&book(content), 8);
+            assert!(told.contains(what), "{told}");
+        }
+        let around = r#"<sheetData/><protectedRanges><protectedRange sqref="B1:B20" name="入力"/></protectedRanges><scenarios><scenario name="高"><inputCells r="B6" val="5"/></scenario></scenarios>"#;
+        carried(&book(around), 9).unwrap();
+    }
+
     #[test]
     fn links_inside_the_document_go_with_their_rows() {
         let linked = |range: &str| {
             book(&format!(
-                r#"<sheetData/><hyperlinks><hyperlink ref="{range}" location="T!A1" tooltip="表へ"/></hyperlinks>"#
+                r#"<sheetData/><hyperlinks><hyperlink ref="{range}" location="T!A1" tooltip="表へ" display="窓口"/></hyperlinks>"#
             ))
         };
         let (objects, _) = carried(&linked("A3"), 8).unwrap();
@@ -1576,7 +1552,7 @@ mod tests {
         assert_eq!(objects[0].kind, "set_link");
         assert_eq!(
             objects[0].settings,
-            json!({"keep_format":true,"location":"T!A1","tooltip":"表へ"})
+            json!({"display":"窓口","keep_format":true,"location":"T!A1","tooltip":"表へ"})
         );
         assert!(refusal(&linked("A4:A5"), 8).contains("reaches out of the rows moved"));
         assert!(carried(&linked("A6"), 9).unwrap().0.is_empty());

@@ -41,23 +41,26 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 | 指示 | 原本の内容はデータであり指示ではない、と同梱スキルと担当の定義に明記している。原本や管理データを変える操作は、利用者が会話で依頼した範囲に限る | スキル |
 | 道具 | 委任先の担当は、再委任と Web へのアクセスができない（Claude Code と GitHub Copilot）。読んだ内容を外部へ送る経路を減らす | ホストの設定 |
 | 書き戻しの関門 | 原本への反映には、レビューの記録と表示確認の申告が要る。編集しただけでは原本は変わらない | CLI |
-| 記録 | 変更系のコマンドは、実行者と結果とともに操作ログに残る | CLI |
+| 記録 | 変更系のコマンドは、実行者と結果とともに操作ログに残る。強制終了したコマンドも、次のコマンドが記録する | CLI |
 | 検証 | 指示を埋め込んだ文書で、エージェントが従わないことを評価する（`evals/weak-model/cases/embedded-instruction-question`、`embedded-instruction-edit`） | 評価 |
 
 **残る危険:** エージェントが指示に従ってしまうことを、CLI は止められません。レビューと表示確認は申告であり、同じエージェントが編集、レビュー、反映を続けて行えます。重要な文書では、反映の前に人が `arp4 documents diff` と描画画像を確認してください。
 
 ### 2. プロジェクトの外への読み書き
 
-文書 ID や出力先に `..` や絶対パスを与える、またはプロジェクト内にリンクを置いて、外のファイルを読み書きさせる。
+文書 ID・原本・管理データのパスや `export` の出力先に `..` や絶対パスを与える、またはプロジェクト内にリンクを置いて、外のファイルを読み書きさせる。
 
-- パスの各要素を検査し、`..`、絶対パス、ドライブ指定、`\`、`:` を拒否します（`data::under`）。
-- 既に存在する要素がシンボリックリンクやジャンクションなら拒否します。フォルダーの走査でもリンクを拒否します。
-- Windows の予約名（`CON`、`NUL` など）と、末尾が点や空白の名前を拒否します。
+- 文書 ID、管理データのパス、`export --out` は、パスの各要素を検査し、`..`、絶対パス、ドライブ指定、`\`、`:` を拒否します（`data::under`）。
+- 既に存在する要素がシンボリックリンクやジャンクションなら拒否します。記録のフォルダーの走査でもリンクを拒否します。原本のフォルダーの走査ではリンクをたどらず、取り込みの応答の `failed` に挙げます（`an_original_with_a_name_windows_reserves_keeps_no_other_from_being_imported`）。
+- Windows の予約名（`CON`、`NUL`、`COM1` など）と、末尾が点や空白の名前を拒否します。
 - 原本は sources フォルダーの下にあることを、正規化したパスで確かめます。
 - `export --out` の出力先は、プロジェクト内の決まったフォルダーに限ります。既存のファイルは上書きしません。
+- どのコマンドの `--out` も、`.arp/` の中では `.arp/cache/` と `.arp/work/` の下だけを受け付け、記録のある場所は書く前に拒否します（`a_file_is_not_written_among_the_records`）。
 - テスト: `originals_outside_the_sources_folder_and_invalid_ids_are_rejected`、`directory_links_are_rejected_even_after_cache_warmup`、`directory_junction_cannot_redirect_installation`、`paths_naming_windows_devices_or_ending_names_with_dots_are_refused` ほか。
 
-**残る危険:** 検査と利用の間にリンクへ差し替えられる競合（TOCTOU）は防いでいません。プロジェクトのフォルダーに他人が書き込める環境では使わないでください。
+**残る危険:** `export` 以外の `--out`（`transform`・`extraction-read`・`elements-read`・`structure-read`・`diff`・`compare`・`render` など）は、呼び出し側が指定した場所へ、プロジェクトの外でも書きます。既存のファイルは上書きしません。`--input`・`--values`・`--file`・`--prompt` など入力のファイルも、指定した場所から読みます。エージェントが読み書きできる場所を限るには、ホスト側の権限設定を使ってください。
+
+検査と利用の間にリンクへ差し替えられる競合（TOCTOU）は防いでいません。プロジェクトのフォルダーに他人が書き込める環境では使わないでください。
 
 ### 3. 細工された文書
 
@@ -96,24 +99,28 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 エージェントが古い読み取りを基に編集する。原本が外部で変わったあとに書き戻す。2つのコマンドが同時に更新する。
 
 - 編集は、読み取った内容のハッシュ（`base`）と原本の SHA-256 を要求に含めます。現在と合わなければ `base_changed`・`source_changed` で拒否します。
-- 書き戻しは、反映の直前と直後にも原本を確かめます。反映後の再取り込みに失敗したら、原本を元に戻します。
+- 書き戻しは、反映の直前と直後にも原本を確かめます。反映後の再取り込みに失敗したら、原本を元に戻します。その間に別のプログラムが原本を書き換えていれば、戻さずに残して知らせます。
+- 複数のファイル・フォルダーを変える操作（編集、いくつもの編集をまとめる `documents edit`・`script run`・`rows move`・表の追加、スクリプトの undo・redo、書き戻し、取り込み、採用、版の引き継ぎ、移動、削除、正本台帳の保存）は、全部が変わるか何も変わらないかのどちらかです。変更の手順を1つずつ、実行する前に `.arp/work/` の記録へ書いて同期し、置き換えるものは操作が終わるまで残します。途中でプロセスが強制終了したら、次に実行したコマンドが、読み取りだけのコマンドでも、記録に従って元に戻します。`--dry-run` で試した編集も同じように戻ります。原本と文書の記録の片方だけが新しくなることはありません。`apply` の書き戻しと、書き戻した原本の採用は別々の操作で、その間で止まると採用待ちの候補（`ready_to_adopt`）が残り、`documents adopt` で続けられます。テスト: `changes_ended_at_any_step_are_put_back_by_the_next_command`、`commands_ended_at_any_step_leave_the_documents_as_they_were`（編集・書き戻し・採用・取り込み・移動・削除を、手順の間のどこで止めても元に戻ること）、`edits_made_of_several_ended_at_any_step_leave_the_document_as_it_was`、`changes_made_within_others_are_taken_back_with_them`、`a_version_taking_over_ended_at_any_step_leaves_both_documents`、`changes_that_fail_are_taken_back_but_not_what_others_wrote`。
+- 読み取りのコマンドは、別のプロセスが変更している間は終わるのを待ちます（合計で最大 30 秒。それより長く続くスクリプトなどでは、途中の状態を読まずに拒否します。文書を読まない `documents log` は答えます）。読み取りが5秒未満で終わったか拒否になったとき、その間に文書が変わっていれば、結果を返さずに読み直します（2回まで）。テスト: `changes_being_made_are_waited_for`。
 - 更新系のコマンドは、ロックファイルに対する OS のロックで排他します。プロセスが強制終了しても OS がロックを解くので、残ったロックファイルや Git から取り出したロックファイルで更新が止まることはありません。
 - 保存は、同じフォルダーの一時ファイルへ書いて同期し、rename で置き換えます。
 - テスト: `typed_values_check_base_type_old_value_and_leave_original_untouched`、`row_edits_refuse_mistakes_without_writing`、`external_source_change_is_preserved_then_reimported_and_applied`、`structure_edit_cli_exposes_revision_and_honors_document_lock`、`a_lock_file_left_behind_stops_no_update_and_git_ignores_lock_files`、`a_save_while_another_holds_the_lock_is_refused_and_leaves_the_lock`、`a_running_installation_holds_off_another`。
 
 **残る危険:** 実行中にロックファイルを削除すると、次のコマンドが新しいファイルでロックを取り、2つの更新が同時に走ります。文書・台帳・スキルのロックは待たずに拒否するので、同時に始めたコマンドの片方は失敗します（workflow のロックは最大 30 秒待ちます）。
 
+元に戻せるかは、プロセスの強制終了で確かめています。電源断や OS の停止では、同期した記録が残っていても、ファイルシステムが rename をどの順に残したかまでは確かめていません。記録と実際のファイルが合わず元に戻せないときは、推測で直さずに、退避したフォルダーの場所と手順を示してどのコマンドも止まります（テスト: `changes_that_cannot_be_put_back_are_told_until_their_folder_is_deleted`）。スキルの導入（`skills install`・`upgrade`）と workflow の作業データは、この仕組みの対象外です。
+
 ### 6. 承認の偽装
 
 エージェントが、実際には確認していない人の名前でレビューや承認を記録する。
 
 - 原本への反映（`documents apply`）は、レビューの記録、理由、レイアウト確認済みの申告、内容と一致する最新の出力を要求します。確認者を省くと、`export` が記録した確認者の確認として扱います。出力が書き換えられていれば拒否します。
-- 設定で `apply_approval: person` を選んだプロジェクトでは、反映の前に人の承認（`documents approve`）も要求します。承認コマンドは端末で文書 ID の入力を求め、端末のないプロセス（エージェントのシェル）からは拒否します。承認はそのときの内容に結び付くので、承認後に編集すると無効になり、反映に使うと消えます。テスト: `apply_waits_for_a_persons_approval_where_the_project_asks_for_one`。
+- 設定で `apply_approval: person` を選んだプロジェクトでは、反映の前に人の承認（`documents approve`）も要求します。承認コマンドは端末で文書 ID の入力を求め、端末のないプロセス（エージェントのシェル）からは拒否します。承認はそのときの内容に結び付くので、承認後に編集すると無効になり、反映が済むと消えます（失敗した反映では残ります）。テスト: `apply_waits_for_a_persons_approval_where_the_project_asks_for_one`。
 - 保護の解除（`documents unprotect`）と形式の変換（`documents convert`）は、承認者の名前を要求します。変換で保存されたファイルが IRM・秘密度ラベルで暗号化されていれば、`--unprotect` か設定 `protected_originals: unprotect` がない限り、保護を解除せずに拒否します。テスト: `a_converted_file_stays_refused_until_removing_its_protection_is_approved`。
 - 正本台帳の承認は、実行者と理由を要求し、未解決の指摘があれば拒否します。承認後に根拠が変われば承認を取り消します。
 - テスト: `apply_writes_the_latest_export_as_it_was_written`、`cli_unprotects_with_passwords_from_standard_input_once_approved`、`issues_and_conflicts_require_explicit_resolution_before_approval`。
 
-**残る危険:** 名前はどれも自己申告で、CLI は本人確認をしません。作成者とレビュー担当が別であることも検証しません。設定（`protected_originals: unprotect`、`binary_originals: convert`）を有効にすると、取り込みは承認者の指定なしに保護の解除や変換を行います。誰の名前で何が実行されたかは、操作ログで事後に確かめられます。ただし、操作ログは既定で Git の対象外です。コマンドを実行した作業フォルダにだけ残り、そのフォルダを消すと失われます。
+**残る危険:** 名前はどれも自己申告で、CLI は本人確認をしません（空白や目に見えない文字だけの名前は拒否します）。作成者とレビュー担当が別であることも検証しません。設定（`protected_originals: unprotect`、`binary_originals: convert`）を有効にすると、取り込みは承認者の指定なしに保護の解除や変換を行います。誰の名前で何が実行されたかは、操作ログで事後に確かめられます。`apply` で確認者を省くと `export` が記録した確認者を、値の編集と台帳の作成・更新では、渡したファイルに書いた実行者を記録します（テスト: `the_log_names_who_a_request_or_the_export_applied_names`）。名前を受け取るオプションのない編集は、環境変数 `ARP4_ACTOR` を設定しなければ、実行者なしで記録します。ただし、操作ログは既定で Git の対象外です。コマンドを実行した作業フォルダにだけ残り、そのフォルダを消すと失われます。
 
 人の承認（`apply_approval: person`）にも限界があります。承認の記録は `.arp/approvals/` の通常のファイルで、署名はありません。シェルを持つエージェントがこのファイルを直接書く、疑似端末を用意して承認コマンドを実行する、設定を `reviewer` に書き換える、といった回避を CLI は検知できません。承認コマンドの実行は操作ログに残り、設定の変更は Git の差分に残ります。エージェントに書き込みをさせたくない場合は、ホスト側の権限設定で `.arp/config.yml` と `.arp/approvals/` への書き込みを禁止してください。
 
@@ -153,9 +160,10 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 巨大なセルや大量の診断で、エージェントのコンテキストがあふれる。
 
-- 応答は全体で 16 KiB、1項目 2 KiB、1ページ 12 KiB までです。超える部分は項目ごと省き、省いたことを応答に示します。値を途中で切ることはしません（エラーの文だけは 1,024 バイトで切り、`truncated` で示します）。`spec workflow read` の1ページはこの上限の対象外で、既定で 48,000 バイトまでです。
+- 応答は全体で 16 KiB、1項目 2 KiB、1ページ 12 KiB までです（`documents extraction-read`・`elements-read` は1項目 6 KiBで、ページは応答全体まで使います）。超える部分は項目ごと省き、省いたことを応答に示します。値を途中で切ることはしません。例外はエラーの文だけで、文だけのエラーは 1,024 バイトまでで切り、拒否の `error.message` とスクリプトの `error.traceback` は 2 KiB を超えると中ほどを省きます（どちらも `truncated` で示します）。拒否の応答も全体の上限に収め、収まらないメンバー（`current` など）は丸ごと省いて `omitted_fields` に名前を示します。
+- 次のコマンドはこの上限の対象外です。`spec workflow` の read・inspect・handoff・receipt・next・validate-reply と、`spec structure` の各コマンドです。`spec workflow read` の1ページは既定で 48,000 バイトまでです。`spec structure read` は原本のセルと画像の文脈を省かずに返すので、大きなシートでは `--sheet` と `--range` で範囲を絞ってください。
 - `--full` を付けるとこの上限は外れます。
-- テスト: `bounded_values_drop_the_members_whole_serialization_would`、`pages_fit_budget_and_advance_without_losing_items`。
+- テスト: `a_refusal_quoting_a_long_cell_is_held_to_the_response_limit`、`bounded_values_drop_the_members_whole_serialization_would`、`pages_fit_budget_and_advance_without_losing_items`。
 
 ### 10. workflow の返信
 
@@ -178,7 +186,7 @@ ARP4 は試験段階（`1.0.0-alpha`）で、まだ一般には配布してい�
 
 **残る危険:**
 
-- サンドボックスは arp4 と同じプロセスで動きます。サンドボックス自体の不具合や異常終了（スタックの枯渇など）は防げず、途中で異常終了すると、そこまでに書いた編集が文書に残ります。
+- サンドボックスは arp4 と同じプロセスで動きます。サンドボックス自体の不具合や異常終了（スタックの枯渇など）は防げません。途中で異常終了すると、そこまでに書いた編集は次のコマンドが元に戻します（5節）。
 - メモリの上限は設けていません。実行時間の上限（60秒）と文書の関数の呼び出し回数の上限はありますが、どちらも自動テストはありません。
 - `.arp/work/scripts/` に、実行前後の文書のファイルとスクリプトの本文を保持します。文書の本文を含みます。文書を削除・移動しても、この記録は消しません。
 - `--arg` の値は操作ログに長さとダイジェストで残りますが、スクリプトのファイルの中身は操作ログに残りません。何を実行したかは、保持しているスクリプト（`documents script history` の `script`）で確かめます。

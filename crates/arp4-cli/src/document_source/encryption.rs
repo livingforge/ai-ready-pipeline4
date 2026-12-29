@@ -55,10 +55,10 @@ impl Protected {
     pub fn office(protection: Protection) -> Self {
         let message = match protection {
             Protection::Password => {
-                "the file is encrypted with a password and is not imported; with the user's approval, remove the encryption from the original with documents unprotect --password-stdin"
+                "the file is encrypted with a password and is not imported; with the user's approval, remove the encryption from the original with documents unprotect <original> --approved-by <user> --password-stdin"
             }
             Protection::RightsManagement => {
-                "the file is encrypted by IRM or a sensitivity label and is not imported; with the user's approval, remove the protection from the original with documents unprotect"
+                "the file is encrypted by IRM or a sensitivity label and is not imported; with the user's approval, remove the protection from the original with documents unprotect <original> --approved-by <user>"
             }
         };
         Self {

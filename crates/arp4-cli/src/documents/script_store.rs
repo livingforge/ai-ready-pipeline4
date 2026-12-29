@@ -6,7 +6,6 @@
 //! again: undo brings back the files before the run when the document still
 //! stands as the run left it, and redo brings back the files after it when
 //! the document still stands as before the run.
-use super::move_edit::{restore, snapshot};
 use super::sheet_edit::rejection;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -25,32 +24,65 @@ pub struct ScriptRun<'a> {
 }
 
 impl Store {
-    /// The worksheets of the workbook `id`, or of its proposal, as every
-    /// pending change leaves them, each with its cells.
-    pub fn shown_sheets(&self, id: &str, proposal: bool) -> Result<Vec<Value>> {
-        let dir = self.structure_dir(id, proposal)?;
-        let inspected = self.inspect(&dir, false).map_err(|error| {
-            rejection(
-                "invalid_document",
-                format!("the document fails check; fix that first: {error:#}"),
-            )
-        })?;
+    /// The workbook `dir` holds; a document of another format is refused.
+    fn scripted(&self, dir: &Path) -> Result<Inspection> {
+        let inspected = self.inspect(dir, false).map_err(fails_check)?;
         if !identity::is_excel(&inspected.extraction) {
             return Err(rejection(
                 "unsupported_format",
                 "a script reads and edits Excel workbooks only",
             ));
         }
-        let now = self
-            .written_workbook(&dir, &inspected)
-            .map_err(|error| rejection("writeback_refused", format!("{error:#}")))?;
-        Ok(now.sheet_values())
+        Ok(inspected)
+    }
+
+    /// The content fingerprint of the workbook `id`, or of its proposal, a
+    /// script is to run on.
+    pub fn content_for_script(&self, id: &str, proposal: bool) -> Result<String> {
+        let dir = self.structure_dir(id, proposal)?;
+        Ok(self.scripted(&dir)?.fingerprint)
+    }
+
+    /// The worksheets of the workbook `id`, or of its proposal, as every
+    /// pending change leaves them, each with its cells. A formula has the
+    /// result the original holds where no change reaches what it is
+    /// calculated from; a cell whose result only Excel can tell is
+    /// `uncalculated`. `date1904` tells from when the dates are counted.
+    pub fn shown_sheets(&self, id: &str, proposal: bool) -> Result<Vec<Value>> {
+        let dir = self.structure_dir(id, proposal)?;
+        let inspected = self.scripted(&dir)?;
+        let refused = |error| rejection("writeback_refused", format!("{error:#}"));
+        let (mut now, original) = self.written_from(&dir, &inspected).map_err(refused)?;
+        let unknown = now.keep_results(&original).map_err(refused)?;
+        let mut sheets = now.sheet_values();
+        for (sheet, unknown) in sheets.iter_mut().zip(unknown) {
+            sheet["date1904"] = json!(now.date1904);
+            for index in unknown {
+                sheet["cells"][index]["uncalculated"] = json!(true);
+            }
+        }
+        self.leave(&dir, inspected);
+        Ok(sheets)
+    }
+
+    /// The refusal of the sheet `name`, which is none of the sheets `names`
+    /// of [`Store::shown_sheets`].
+    pub fn unknown_sheet(
+        &self,
+        id: &str,
+        proposal: bool,
+        name: &str,
+        names: Vec<Value>,
+    ) -> anyhow::Error {
+        match self.operations(id, proposal) {
+            Ok(recorded) => Rejection(missing_sheet(name, names, &recorded)).into(),
+            Err(error) => error,
+        }
     }
 
     /// The content fingerprint of the document as it stands.
     pub fn content_of(&self, id: &str, proposal: bool) -> Result<String> {
-        let dir = self.structure_dir(id, proposal)?;
-        Ok(self.inspect(&dir, false)?.fingerprint)
+        Ok(self.edit_bases(id, proposal)?.0)
     }
 
     /// Where the runs of scripts on the document are kept.
@@ -71,55 +103,58 @@ impl Store {
         read(&path, Some("script-history"))
     }
 
-    fn write_history(&self, runs: &Path, history: &Value) -> Result<()> {
+    fn write_history(&self, changes: &mut Transaction, runs: &Path, history: &Value) -> Result<()> {
         validate("script-history", history)?;
-        fs::create_dir_all(runs)?;
-        write(&runs.join("history.json"), history)
+        let path = runs.join("history.json");
+        changes.write(&path, &serialized(&path, history)?)
     }
 
-    fn drop_run(&self, runs: &Path, number: u64) -> Result<()> {
-        let dir = runs.join(number.to_string());
-        if dir.is_dir() {
-            fs::remove_dir_all(&dir)?;
-        }
-        Ok(())
+    /// The files of the adopted document `id`, or of its proposal, as they
+    /// stand, for [`Store::keep_script_run`].
+    pub fn document_files(&self, id: &str, proposal: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+        crate::data::files(&self.structure_dir(id, proposal)?)?
+            .into_iter()
+            .map(|(name, path)| Ok((name, fs::read(path)?)))
+            .collect()
     }
 
     /// Keeps a run that changed the document from the files `before` to
-    /// what it holds now. The runs undone before it can no longer be done
-    /// again and are dropped. Returns the number of the run.
+    /// what it holds now, as one of the `changes` of that run. The runs undone
+    /// before it can no longer be done again and are dropped. Returns the
+    /// number of the run.
     pub fn keep_script_run(
         &self,
+        changes: &mut Transaction,
         id: &str,
         proposal: bool,
         before: &BTreeMap<String, Vec<u8>>,
         before_content: &str,
         run: &ScriptRun<'_>,
     ) -> Result<u64> {
-        let dir = self.structure_dir(id, proposal)?;
         let runs = self.script_runs(id, proposal)?;
         let mut history = self.read_history(&runs)?;
         let mut kept = array(&history["runs"])?.clone();
         let undone = usize::try_from(history["undone"].as_u64().unwrap_or(0))?.min(kept.len());
-        for dropped in kept.split_off(kept.len() - undone) {
-            self.drop_run(&runs, dropped["number"].as_u64().unwrap_or(0))?;
-        }
-        while kept.len() >= MOST_RUNS {
-            let oldest = kept.remove(0);
-            self.drop_run(&runs, oldest["number"].as_u64().unwrap_or(0))?;
-        }
+        let mut dropped = kept.split_off(kept.len() - undone);
+        dropped.extend(kept.drain(..(kept.len() + 1).saturating_sub(MOST_RUNS)));
         let number = kept
             .last()
             .and_then(|last| last["number"].as_u64())
             .unwrap_or(0)
             + 1;
         let folder = runs.join(number.to_string());
-        if folder.is_dir() {
-            fs::remove_dir_all(&folder)?;
+        let mut gone: BTreeSet<PathBuf> = dropped
+            .iter()
+            .map(|run| runs.join(run["number"].as_u64().unwrap_or(0).to_string()))
+            .collect();
+        gone.insert(folder.clone());
+        for gone in gone.iter().filter(|gone| gone.is_dir()) {
+            changes.remove(gone, "drop a run no longer kept")?;
         }
+        let ready = changes.folder()?;
         let save = |part: &str, files: &BTreeMap<String, Vec<u8>>| -> Result<()> {
             for (name, bytes) in files {
-                let path = under(&folder.join(part), name)?;
+                let path = under(&ready.join(part), name)?;
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -128,8 +163,9 @@ impl Store {
             Ok(())
         };
         save("before", before)?;
-        save("after", &snapshot(&dir)?)?;
-        fs::write(folder.join("script.py"), run.source)?;
+        save("after", &self.document_files(id, proposal)?)?;
+        fs::write(ready.join("script.py"), run.source)?;
+        changes.moves(&[(ready.clone(), folder, "keep the run")])?;
         let sha = Sha256::digest(run.source.as_bytes());
         kept.push(json!({
             "number":number,
@@ -142,7 +178,7 @@ impl Store {
         }));
         history["runs"] = Value::Array(kept);
         history["undone"] = json!(0);
-        self.write_history(&runs, &history)?;
+        self.write_history(changes, &runs, &history)?;
         Ok(number)
     }
 
@@ -172,7 +208,20 @@ impl Store {
                 })
             })
             .collect();
-        Ok(json!({"runs":shown,"can_undo":done > 0,"can_redo":undone > 0}))
+        // As step_script asks: the document stands as the run left it, or as
+        // it stood before it.
+        let current = if kept.is_empty() {
+            String::new()
+        } else {
+            self.content_of(id, proposal)?
+        };
+        let stands =
+            |run: Option<&Value>, side: &str| run.is_some_and(|run| run[side] == current.as_str());
+        Ok(json!({
+            "runs":shown,
+            "can_undo":stands(done.checked_sub(1).and_then(|last| kept.get(last)), "after"),
+            "can_redo":stands(kept.get(done), "before"),
+        }))
     }
 
     /// Undoes the last run not undone (`redo` false), or does again the run
@@ -192,14 +241,17 @@ impl Store {
             ("undo", done.checked_sub(1).and_then(|last| kept.get(last)))
         };
         let Some(run) = run else {
-            return Err(rejection(
-                &format!("nothing_to_{word}"),
-                if redo {
-                    "no run of a script on this document is undone; documents script history lists the runs"
-                } else {
-                    "no run of a script on this document is left to undo; documents script history lists the runs"
-                },
-            ));
+            return Err(if redo {
+                rejection(
+                    "nothing_to_redo",
+                    "no run of a script on this document is undone; documents script history lists the runs",
+                )
+            } else {
+                rejection(
+                    "nothing_to_undo",
+                    "no run of a script on this document is left to undo; documents script history lists the runs",
+                )
+            });
         };
         let (from, to, part) = if redo {
             ("before", "after", "after")
@@ -209,38 +261,45 @@ impl Store {
         let current = self.content_of(id, proposal)?;
         if run[from] != current.as_str() {
             return Err(Rejection(json!({"code":"document_changed","message":format!(
-                "the document changed after run {} of the script, so {word} would discard that change; take the later changes back first, or edit the values again",
+                "the document changed after run {} of the script, so {word} would discard that change; take the operations recorded later back first (documents operations remove); after an edit of values, an export applied or a new import, edit the values again instead",
                 run["number"]
             ),"run":run["number"]})).into());
         }
         let folder = runs
             .join(run["number"].as_u64().unwrap_or(0).to_string())
             .join(part);
-        let files: BTreeMap<String, Vec<u8>> = crate::data::files(&folder)?
-            .into_iter()
-            .map(|(name, path)| Ok((name, fs::read(path)?)))
-            .collect::<Result<_>>()?;
-        if files.is_empty() {
-            return Err(rejection(
-                "script_run_missing",
-                format!("the files kept for run {} are gone", run["number"]),
-            ));
-        }
-        let held = snapshot(&dir)?;
-        restore(&dir, &files)?;
-        let restored = self.content_of(id, proposal);
-        if restored.as_ref().ok().map(String::as_str) != run[to].as_str() {
-            restore(&dir, &held)?;
-            return Err(rejection(
-                "script_run_missing",
-                format!(
+        let missing = |message: String| rejection("script_run_missing", message);
+        history["undone"] = json!(if redo { undone - 1 } else { undone + 1 });
+        Transaction::run(&self.arp, |changes| {
+            let files = crate::data::files(&folder)?;
+            if files.is_empty() {
+                return Err(missing(format!(
+                    "the files kept for run {} are gone",
+                    run["number"]
+                )));
+            }
+            let ready = changes.folder()?;
+            for (name, path) in files {
+                let to = under(&ready, &name)?;
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(path, to)?;
+            }
+            let previous = changes.place();
+            changes.moves(&[
+                (dir.clone(), previous, "set the document aside"),
+                (ready, dir.clone(), "put the document of the run in place"),
+            ])?;
+            let restored = self.content_of(id, proposal);
+            if restored.as_ref().ok().map(String::as_str) != run[to].as_str() {
+                return Err(missing(format!(
                     "the files kept for run {} do not give the document that run recorded",
                     run["number"]
-                ),
-            ));
-        }
-        history["undone"] = json!(if redo { undone - 1 } else { undone + 1 });
-        self.write_history(&runs, &history)?;
+                )));
+            }
+            self.write_history(changes, &runs, &history)
+        })?;
         Ok(json!({
             "state":if redo {"redone"} else {"undone"},
             "run":run["number"],
@@ -258,8 +317,8 @@ impl Store {
     /// The names of the first pages of the document `id`, or of its
     /// proposal when it is not adopted: the sheets, slides or pages a read
     /// or an edit names with --sheet.
-    pub fn page_names(&self, id: &str) -> Result<Vec<Value>> {
-        let dir = self.document(id).or_else(|_| self.proposal(id))?;
+    pub fn page_names(&self, id: &str, proposal: bool) -> Result<Vec<Value>> {
+        let dir = self.structure_dir(id, proposal)?;
         let inspected = self.inspect(&dir, false)?;
         Ok(inspected
             .extraction
@@ -282,6 +341,19 @@ mod tests {
             .unwrap();
     }
 
+    fn keep(
+        project: &Project,
+        files: &BTreeMap<String, Vec<u8>>,
+        content: &str,
+        run: &ScriptRun<'_>,
+    ) -> u64 {
+        let store = &project.store;
+        let keep = |changes: &mut Transaction| {
+            store.keep_script_run(changes, BOOK, false, files, content, run)
+        };
+        Transaction::run(&store.arp, keep).unwrap()
+    }
+
     /// Changes B2 of the order table from `before` to `after` as a run of a
     /// script, and keeps the run.
     fn run(project: &Project, before: i64, after: i64) -> u64 {
@@ -293,10 +365,7 @@ mod tests {
             reason: "test",
             changes: 1,
         };
-        project
-            .store
-            .keep_script_run(BOOK, false, &files, &content, &run)
-            .unwrap()
+        keep(project, &files, &content, &run)
     }
 
     fn value(project: &Project) -> String {
@@ -364,6 +433,30 @@ mod tests {
         assert_eq!(refusal["code"], "document_changed");
         assert_eq!(refusal["run"], 1);
         assert!(project.files() == before);
+        // The history says so before it is tried.
+        let history = project.store.script_history(BOOK, false).unwrap();
+        assert_eq!(history["can_undo"], false);
+        // An operation taken back leaves the document as the run did.
+        let project = Project::orders();
+        run(&project, 2, 20);
+        let after = Position::After("2".into());
+        project.insert_rows("later", after, 1).unwrap();
+        let stands = |key: &str| project.store.script_history(BOOK, false).unwrap()[key].clone();
+        assert_eq!(stands("can_undo"), false);
+        project
+            .store
+            .remove_operation(BOOK, false, "later", None, false)
+            .unwrap();
+        assert_eq!(stands("can_undo"), true);
+        project.store.step_script(BOOK, false, false).unwrap();
+        assert_eq!(stands("can_redo"), true);
+        set(&project, 2, 3);
+        let history = project.store.script_history(BOOK, false).unwrap();
+        assert_eq!(history["can_redo"], false);
+        assert_eq!(
+            code(project.store.step_script(BOOK, false, true)),
+            "document_changed"
+        );
     }
 
     /// Files kept for a run that no longer give the content it recorded
@@ -401,10 +494,7 @@ mod tests {
             changes: 1,
         };
         for number in 1..=MOST_RUNS as u64 + 1 {
-            let kept = store
-                .keep_script_run(BOOK, false, &files, &content, &run)
-                .unwrap();
-            assert_eq!(kept, number);
+            assert_eq!(keep(&project, &files, &content, &run), number);
         }
         let history = store.script_history(BOOK, false).unwrap();
         let runs = history["runs"].as_array().unwrap();
@@ -418,11 +508,17 @@ mod tests {
     fn scripts_read_workbooks_only() {
         let project = Project::empty();
         project.adopt("note.html", "<p>本文</p>".as_bytes());
-        let error = project.store.shown_sheets("note.html", false).unwrap_err();
+        let error = project
+            .store
+            .content_for_script("note.html", false)
+            .unwrap_err();
         assert_eq!(
             crate::data::rejection(&error).unwrap()["code"],
             "unsupported_format"
         );
-        assert_eq!(project.store.page_names("note.html").unwrap().len(), 1);
+        assert_eq!(
+            project.store.page_names("note.html", false).unwrap().len(),
+            1
+        );
     }
 }

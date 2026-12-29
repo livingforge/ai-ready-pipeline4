@@ -437,9 +437,11 @@ fn to_operations(
                         count: 1,
                         style_from: None,
                         style_rows: 1,
+                        style_above: false,
                         merges: false,
                         vba_unchanged: false,
                         band: None,
+                        unmerged: vec![],
                     });
                 }
             }
@@ -455,9 +457,11 @@ fn to_operations(
                         count: 1,
                         style_from: if rows { above } else { None },
                         style_rows: 1,
+                        style_above: false,
                         merges: false,
                         vba_unchanged: false,
                         band: None,
+                        unmerged: vec![],
                     });
                 }
                 cursor += 1;
